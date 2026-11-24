@@ -34,6 +34,10 @@ learning, and IPC adapters through dependency-injection traits:
   using `zlink` with systemd `LISTEN_FDS` socket activation, plus a typed client
   proxy.
 - `crates/dp2`: command-line daemon and Varlink control client.
+- `crates/dp2-test-hub`: a stand-in for the Hugging Face Hub that serves local
+  model files with the same redirect and version headers, at a limited rate,
+  optionally corrupted or offline. It lets tests download models without the
+  network.
 - `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 47–50 top-bar
   extension compiled to ESM JavaScript, communicating directly with the Varlink
   Unix socket and rendering an inline `St.ImageContent` preview.

@@ -22,6 +22,7 @@ _: {
     dp2Unwrapped = craneLib.buildPackage (commonArgs
       // {
         inherit cargoArtifacts;
+        cargoExtraArgs = "--locked --package dp2";
         doCheck = false;
         meta = {
           description = "PipeWire virtual camera powered by Depth Pro 2 and Varlink";
@@ -75,6 +76,20 @@ _: {
       inherit (dp2Unwrapped) meta;
     };
 
+    dp2TestHub = craneLib.buildPackage (commonArgs
+      // {
+        inherit cargoArtifacts;
+        pname = "dp2-test-hub";
+        cargoExtraArgs = "--locked --package dp2-test-hub";
+        doCheck = false;
+        meta = {
+          description = "Hugging Face Hub stand-in that serves local model files for dp2 tests";
+          license = pkgs.lib.licenses.gpl3Plus;
+          platforms = pkgs.lib.platforms.unix;
+          mainProgram = "dp2-test-hub";
+        };
+      });
+
     gnomeShellExtension = pkgs.stdenvNoCC.mkDerivation {
       pname = "gnome-shell-extension-dp2";
       version = "0.1.0";
@@ -115,6 +130,7 @@ _: {
       default = dp2Wrapped;
       dp2 = dp2Wrapped;
       dp2-unwrapped = dp2Unwrapped;
+      dp2-test-hub = dp2TestHub;
       gnome-shell-extension = gnomeShellExtension;
     };
 

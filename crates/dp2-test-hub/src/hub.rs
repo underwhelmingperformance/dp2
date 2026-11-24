@@ -1,0 +1,609 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    fmt::Write as _,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::stream;
+use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode, body::Frame, header, server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::{io::AsyncReadExt, net::TcpListener};
+use tracing::{debug, warn};
+
+/// Commit that the `main` branch of every hosted repository resolves to.
+pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Size of each body chunk, and the unit of rate limiting.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// How the hub answers requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubMode {
+    /// Serve files at the normal rate.
+    #[default]
+    Normal,
+    /// Serve files at the slow rate, so a download stays in progress for a
+    /// while.
+    Slow,
+    /// Report the correct size and SHA-256 but flip the first byte of every
+    /// download.
+    Corrupt,
+    /// Answer every request with `503 Service Unavailable`.
+    Offline,
+}
+
+/// Errors returned when parsing a [`HubMode`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown hub mode '{0}' (expected normal, slow, corrupt or offline)")]
+pub struct UnknownMode(String);
+
+/// Parses `normal`, `slow`, `corrupt` or `offline`, ignoring surrounding
+/// whitespace.
+///
+/// # Errors
+///
+/// Returns [`UnknownMode`] for any other value.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_test_hub::HubMode;
+///
+/// assert_eq!("corrupt\n".parse::<HubMode>()?, HubMode::Corrupt);
+/// # Ok::<(), dp2_test_hub::UnknownMode>(())
+/// ```
+impl FromStr for HubMode {
+    type Err = UnknownMode;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            "normal" => Ok(Self::Normal),
+            "slow" => Ok(Self::Slow),
+            "corrupt" => Ok(Self::Corrupt),
+            "offline" => Ok(Self::Offline),
+            other => Err(UnknownMode(other.to_owned())),
+        }
+    }
+}
+
+/// A local file served by the hub, with the size and SHA-256 that the hub
+/// reports for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedFile {
+    /// Path of the local file.
+    pub path: PathBuf,
+    /// Lowercase hexadecimal SHA-256 of the file.
+    pub sha256: String,
+    /// Size of the file in bytes.
+    pub size: u64,
+}
+
+impl HostedFile {
+    /// Reads the file at `path` to compute its size and SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the file cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::HostedFile;
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let path = dir.path().join("model.onnx");
+    /// std::fs::write(&path, b"abc")?;
+    /// let file = HostedFile::open(&path)?;
+    /// assert_eq!(
+    ///     (file.size, file.sha256.as_str()),
+    ///     (
+    ///         3,
+    ///         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    ///     )
+    /// );
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let mut file = File::open(&path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 1024 * 1024];
+        let mut size = 0_u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        let mut sha256 = String::with_capacity(64);
+        for byte in hasher.finalize() {
+            let _ = write!(sha256, "{byte:02x}");
+        }
+        Ok(Self { path, sha256, size })
+    }
+}
+
+/// What the hub does for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    /// Redirect from `main` to the commit, with the version headers.
+    Redirect { location: String, file: HostedFile },
+    /// Stream the file. `corrupt` flips its first byte.
+    Body {
+        file: HostedFile,
+        corrupt: bool,
+        bytes_per_sec: u64,
+    },
+    /// The headers of a file response, without a body.
+    Head { file: HostedFile },
+    /// An empty response with this status.
+    Status(StatusCode),
+}
+
+/// A stand-in for the Hugging Face Hub that serves local files under
+/// `/<owner>/<name>/resolve/<revision>/<path>`.
+///
+/// For `HEAD` or `GET` on revision `main` it answers like the Hub does for a
+/// file stored in LFS: a `302` redirect to [`COMMIT`] that has the
+/// `X-Repo-Commit`, `X-Linked-Size` and `X-Linked-ETag` headers. For
+/// revision [`COMMIT`] it streams the file at a limited rate. Every request is
+/// recorded so tests can check which ones a client made.
+#[derive(Debug)]
+pub struct TestHub {
+    files: BTreeMap<(String, String), HostedFile>,
+    mode: RwLock<HubMode>,
+    mode_file: Option<PathBuf>,
+    bytes_per_sec: u64,
+    slow_bytes_per_sec: u64,
+    requests: Mutex<Vec<String>>,
+}
+
+impl TestHub {
+    /// Creates a hub with no files that streams at `bytes_per_sec`, or at
+    /// `slow_bytes_per_sec` in [`HubMode::Slow`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::{HubMode, TestHub};
+    ///
+    /// let hub = TestHub::new(1 << 20, 1 << 10);
+    /// assert_eq!(hub.mode(), HubMode::Normal);
+    /// ```
+    #[must_use]
+    pub fn new(bytes_per_sec: u64, slow_bytes_per_sec: u64) -> Self {
+        Self {
+            files: BTreeMap::new(),
+            mode: RwLock::new(HubMode::Normal),
+            mode_file: None,
+            bytes_per_sec: bytes_per_sec.max(1),
+            slow_bytes_per_sec: slow_bytes_per_sec.max(1),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Serves `file` as `path` in `repository` (in `owner/name` form).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::{HostedFile, TestHub};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let path = dir.path().join("model.onnx");
+    /// std::fs::write(&path, b"abc")?;
+    /// let mut hub = TestHub::new(1 << 20, 1 << 10);
+    /// hub.host("owner/repo", "onnx/model.onnx", HostedFile::open(&path)?);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn host(&mut self, repository: &str, path: &str, file: HostedFile) {
+        self.files
+            .insert((repository.to_owned(), path.to_owned()), file);
+    }
+
+    /// Reads the mode from `path` on every request, so a test outside the
+    /// process can change it. [`TestHub::set_mode`] then has no effect, and
+    /// a missing file means [`HubMode::Normal`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::{HubMode, TestHub};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let mode = dir.path().join("mode");
+    /// std::fs::write(&mode, "offline")?;
+    /// let hub = TestHub::new(1 << 20, 1 << 10).with_mode_file(&mode);
+    /// assert_eq!(hub.mode(), HubMode::Offline);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_mode_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mode_file = Some(path.into());
+        self
+    }
+
+    /// Sets the mode for later requests.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::{HubMode, TestHub};
+    ///
+    /// let hub = TestHub::new(1 << 20, 1 << 10);
+    /// hub.set_mode(HubMode::Corrupt);
+    /// assert_eq!(hub.mode(), HubMode::Corrupt);
+    /// ```
+    pub fn set_mode(&self, mode: HubMode) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    /// Returns the mode that applies to the next request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::{HubMode, TestHub};
+    ///
+    /// assert_eq!(TestHub::new(1, 1).mode(), HubMode::Normal);
+    /// ```
+    #[must_use]
+    pub fn mode(&self) -> HubMode {
+        let Some(path) = &self.mode_file else {
+            return *self
+                .mode
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return HubMode::Normal;
+        };
+        raw.parse().unwrap_or_else(|err| {
+            warn!(error = %err, "ignoring invalid mode file");
+            HubMode::Normal
+        })
+    }
+
+    /// Returns the requests received so far as `METHOD /path` lines.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_hub::TestHub;
+    ///
+    /// assert!(TestHub::new(1, 1).requests().is_empty());
+    /// ```
+    #[must_use]
+    pub fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Accepts connections on `listener` and serves them until the future is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if accepting a connection fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_test_hub::TestHub;
+    /// use tokio::net::TcpListener;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let listener = TcpListener::bind("127.0.0.1:0").await?;
+    /// Arc::new(TestHub::new(1 << 20, 1 << 10))
+    ///     .serve(listener)
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let hub = Arc::clone(&self);
+            tokio::spawn(async move {
+                let service = service_fn(move |request| {
+                    let hub = Arc::clone(&hub);
+                    async move { Ok::<_, Infallible>(hub.handle(&request).await) }
+                });
+                if let Err(err) = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    debug!(error = %err, "test hub connection ended with an error");
+                }
+            });
+        }
+    }
+
+    async fn handle<B>(&self, request: &Request<B>) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
+        let path = request.uri().path();
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("{} {path}", request.method()));
+        respond(self.route(request.method(), path)).await
+    }
+
+    fn route(&self, method: &Method, path: &str) -> Route {
+        let mode = self.mode();
+        if mode == HubMode::Offline {
+            return Route::Status(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if method != Method::GET && method != Method::HEAD {
+            return Route::Status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        let mut parts = path.trim_start_matches('/').splitn(5, '/');
+        let (Some(owner), Some(name), Some("resolve"), Some(revision), Some(file_path)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Route::Status(StatusCode::NOT_FOUND);
+        };
+        let key = (format!("{owner}/{name}"), file_path.to_owned());
+        let Some(file) = self.files.get(&key).cloned() else {
+            return Route::Status(StatusCode::NOT_FOUND);
+        };
+
+        match revision {
+            "main" => Route::Redirect {
+                location: format!("/{owner}/{name}/resolve/{COMMIT}/{file_path}"),
+                file,
+            },
+            COMMIT if method == Method::HEAD => Route::Head { file },
+            COMMIT => Route::Body {
+                file,
+                corrupt: mode == HubMode::Corrupt,
+                bytes_per_sec: if mode == HubMode::Slow {
+                    self.slow_bytes_per_sec
+                } else {
+                    self.bytes_per_sec
+                },
+            },
+            _ => Route::Status(StatusCode::NOT_FOUND),
+        }
+    }
+}
+
+fn empty() -> UnsyncBoxBody<Bytes, io::Error> {
+    Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
+fn with_status(status: StatusCode) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
+    let mut response = Response::new(empty());
+    *response.status_mut() = status;
+    response
+}
+
+async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
+    match route {
+        Route::Status(status) => with_status(status),
+        Route::Redirect { location, file } => Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, location)
+            .header("x-repo-commit", COMMIT)
+            .header("x-linked-size", file.size)
+            .header("x-linked-etag", format!("\"{}\"", file.sha256))
+            .body(empty())
+            .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
+        Route::Head { file } => Response::builder()
+            .header(header::CONTENT_LENGTH, file.size)
+            .body(empty())
+            .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
+        Route::Body {
+            file,
+            corrupt,
+            bytes_per_sec,
+        } => match tokio::fs::File::open(&file.path).await {
+            Ok(handle) => Response::builder()
+                .header(header::CONTENT_LENGTH, file.size)
+                .body(throttled_body(handle, corrupt, bytes_per_sec))
+                .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
+            Err(err) => {
+                warn!(path = %file.path.display(), error = %err, "cannot open hosted file");
+                with_status(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        },
+    }
+}
+
+/// Streams `file` in chunks, pausing after each chunk so the transfer runs
+/// at about `bytes_per_sec`.
+fn throttled_body(
+    file: tokio::fs::File,
+    corrupt: bool,
+    bytes_per_sec: u64,
+) -> UnsyncBoxBody<Bytes, io::Error> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the rate only paces a test transfer, so approximate arithmetic is enough"
+    )]
+    let pause = Duration::from_secs_f64(CHUNK_BYTES as f64 / bytes_per_sec as f64);
+    let chunks = stream::unfold((file, corrupt), move |(mut file, flip)| async move {
+        let mut buf = vec![0_u8; CHUNK_BYTES];
+        let n = match file.read(&mut buf).await {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(err) => return Some((Err(err), (file, false))),
+        };
+        buf.truncate(n);
+        if flip {
+            buf[0] ^= 0xff;
+        }
+        tokio::time::sleep(pause).await;
+        Some((Ok(Frame::data(Bytes::from(buf))), (file, false)))
+    });
+    StreamBody::new(chunks).boxed_unsync()
+}
+
+/// Parses `raw` as a hosted file of the form `owner/name:path=file`.
+///
+/// # Errors
+///
+/// Returns a message describing the expected form if `raw` does not match it.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::PathBuf;
+///
+/// use dp2_test_hub::parse_hosted_file;
+///
+/// assert_eq!(
+///     parse_hosted_file("owner/repo:onnx/model.onnx=/srv/model.onnx")?,
+///     (
+///         "owner/repo".to_owned(),
+///         "onnx/model.onnx".to_owned(),
+///         PathBuf::from("/srv/model.onnx")
+///     )
+/// );
+/// # Ok::<(), String>(())
+/// ```
+pub fn parse_hosted_file(raw: &str) -> Result<(String, String, PathBuf), String> {
+    let invalid = || format!("expected OWNER/NAME:PATH=FILE, got '{raw}'");
+    let (location, file) = raw.split_once('=').ok_or_else(invalid)?;
+    let (repository, path) = location.split_once(':').ok_or_else(invalid)?;
+    if !repository.contains('/') || path.is_empty() || file.is_empty() {
+        return Err(invalid());
+    }
+    Ok((
+        repository.to_owned(),
+        path.to_owned(),
+        Path::new(file).to_path_buf(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn hub_with_file() -> (TestHub, HostedFile) {
+        let file = HostedFile {
+            path: PathBuf::from("/srv/model.onnx"),
+            sha256: "ab".repeat(32),
+            size: 3,
+        };
+        let mut hub = TestHub::new(1000, 10);
+        hub.host("owner/repo", "onnx/model.onnx", file.clone());
+        (hub, file)
+    }
+
+    #[rstest]
+    #[case::head_main(
+        HubMode::Normal,
+        Method::HEAD,
+        "/owner/repo/resolve/main/onnx/model.onnx"
+    )]
+    #[case::get_commit_normal(
+        HubMode::Normal,
+        Method::GET,
+        "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
+    )]
+    #[case::get_commit_slow(
+        HubMode::Slow,
+        Method::GET,
+        "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
+    )]
+    #[case::get_commit_corrupt(
+        HubMode::Corrupt,
+        Method::GET,
+        "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
+    )]
+    #[case::head_commit(
+        HubMode::Normal,
+        Method::HEAD,
+        "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
+    )]
+    #[case::offline(
+        HubMode::Offline,
+        Method::HEAD,
+        "/owner/repo/resolve/main/onnx/model.onnx"
+    )]
+    #[case::unknown_file(
+        HubMode::Normal,
+        Method::HEAD,
+        "/owner/repo/resolve/main/onnx/other.onnx"
+    )]
+    #[case::unknown_revision(
+        HubMode::Normal,
+        Method::GET,
+        "/owner/repo/resolve/v2/onnx/model.onnx"
+    )]
+    #[case::not_a_resolve_path(HubMode::Normal, Method::GET, "/api/models/owner/repo")]
+    #[case::post(
+        HubMode::Normal,
+        Method::POST,
+        "/owner/repo/resolve/main/onnx/model.onnx"
+    )]
+    fn routes_requests(#[case] mode: HubMode, #[case] method: Method, #[case] path: &str) {
+        let (hub, file) = hub_with_file();
+        hub.set_mode(mode);
+        let commit_path =
+            "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx";
+
+        let expected = match (mode, method.as_str(), path) {
+            (HubMode::Offline, _, _) => Route::Status(StatusCode::SERVICE_UNAVAILABLE),
+            (_, "POST", _) => Route::Status(StatusCode::METHOD_NOT_ALLOWED),
+            (_, _, "/owner/repo/resolve/main/onnx/model.onnx") => Route::Redirect {
+                location: commit_path.to_owned(),
+                file: file.clone(),
+            },
+            (_, "HEAD", p) if p == commit_path => Route::Head { file: file.clone() },
+            (_, "GET", p) if p == commit_path => Route::Body {
+                file: file.clone(),
+                corrupt: mode == HubMode::Corrupt,
+                bytes_per_sec: if mode == HubMode::Slow { 10 } else { 1000 },
+            },
+            _ => Route::Status(StatusCode::NOT_FOUND),
+        };
+        assert_eq!(hub.route(&method, path), expected);
+    }
+
+    #[rstest]
+    #[case::missing_equals("owner/repo:onnx/model.onnx")]
+    #[case::missing_colon("owner/repo=/srv/model.onnx")]
+    #[case::bare_repository("repo:onnx/model.onnx=/srv/model.onnx")]
+    #[case::empty_file("owner/repo:onnx/model.onnx=")]
+    fn rejects_malformed_file_locations(#[case] raw: &str) {
+        assert_eq!(
+            parse_hosted_file(raw),
+            Err(format!("expected OWNER/NAME:PATH=FILE, got '{raw}'"))
+        );
+    }
+}

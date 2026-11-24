@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use headers::{Header, HeaderMapExt};
 use reqwest::{
-    StatusCode,
+    StatusCode, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect,
 };
@@ -57,6 +57,15 @@ pub enum RemoteError {
     /// The HTTP client could not be built.
     #[error("failed to build the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
+
+    /// The Hub endpoint is not a valid URL.
+    #[error("invalid Hub endpoint '{endpoint}': {reason}")]
+    Endpoint {
+        /// Endpoint as given.
+        endpoint: String,
+        /// Why it was rejected.
+        reason: String,
+    },
 
     /// The request failed before a response arrived, or the response body
     /// stopped arriving.
@@ -165,10 +174,15 @@ impl HfModelSource {
     /// # Ok::<(), dp2_depth::RemoteError>(())
     /// ```
     pub fn new() -> Result<Self, RemoteError> {
-        Self::with_endpoint(HUGGING_FACE_ENDPOINT)
+        let endpoint = Url::parse(HUGGING_FACE_ENDPOINT).map_err(|err| RemoteError::Endpoint {
+            endpoint: HUGGING_FACE_ENDPOINT.into(),
+            reason: err.to_string(),
+        })?;
+        Self::with_endpoint(&endpoint)
     }
 
-    /// Creates a source for a Hub-compatible server at `endpoint`.
+    /// Creates a source for a Hub-compatible server at `endpoint`, such as a
+    /// mirror or a test server.
     ///
     /// # Errors
     ///
@@ -177,12 +191,13 @@ impl HfModelSource {
     /// # Examples
     ///
     /// ```
-    /// use dp2_depth::HfModelSource;
+    /// use dp2_depth::{HfModelSource, Url};
     ///
-    /// let _source = HfModelSource::with_endpoint("https://hub.example.org")?;
-    /// # Ok::<(), dp2_depth::RemoteError>(())
+    /// let endpoint = Url::parse("https://hub.example.org")?;
+    /// let _source = HfModelSource::with_endpoint(&endpoint)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn with_endpoint(endpoint: impl Into<String>) -> Result<Self, RemoteError> {
+    pub fn with_endpoint(endpoint: &Url) -> Result<Self, RemoteError> {
         let _already_installed = rustls::crypto::ring::default_provider().install_default();
         let user_agent = concat!("dp2/", env!("CARGO_PKG_VERSION"));
         let metadata = reqwest::Client::builder()
@@ -199,7 +214,7 @@ impl HfModelSource {
             .build()
             .map_err(RemoteError::Client)?;
         Ok(Self {
-            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
             metadata,
             download,
         })

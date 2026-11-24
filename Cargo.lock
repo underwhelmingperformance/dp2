@@ -497,6 +497,7 @@ dependencies = [
  "assert_matches",
  "bytes",
  "dp2-core",
+ "dp2-test-hub",
  "futures-util",
  "half",
  "headers",
@@ -527,6 +528,26 @@ dependencies = [
  "rstest",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "dp2-test-hub"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "pretty_assertions",
+ "rstest",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -855,6 +876,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",

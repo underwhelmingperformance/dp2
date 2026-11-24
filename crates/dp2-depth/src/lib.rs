@@ -29,6 +29,7 @@ pub use remote::{
     ByteStream, HUGGING_FACE_ENDPOINT, HfModelSource, ModelSource, RemoteError, RemoteFile,
     RemoteRevision,
 };
+pub use reqwest::Url;
 pub use store::{
     KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, ProgressFn, RefreshOutcome,
     StagingFile, StagingStorage, builtin_model_specs, default_model_cache_dir, is_disk_full_error,

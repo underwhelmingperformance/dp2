@@ -22,7 +22,7 @@ use dp2_core::{
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
-    builtin_model_specs, default_model_cache_dir,
+    Url, builtin_model_specs, default_model_cache_dir,
 };
 use dp2_pipewire::{PipeWireSourceManager, PipeWireVideoSink};
 use dp2_varlink::{Dp2VarlinkClient, JobResultInfo, ModelJobInfo, serve_from_systemd_or_socket};
@@ -96,9 +96,11 @@ pub async fn run_command<W: Write>(
 ) -> Result<(), AppError> {
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
-        Command::DownloadModel { id, cache_dir } => {
-            run_download_model(&id, cache_dir.as_deref(), writer).await
-        }
+        Command::DownloadModel {
+            id,
+            cache_dir,
+            hub_endpoint,
+        } => run_download_model(&id, cache_dir.as_deref(), &hub_endpoint, writer).await,
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
 }
@@ -115,13 +117,14 @@ fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 async fn run_download_model<W: Write>(
     id: &str,
     explicit_cache_dir: Option<&Path>,
+    hub_endpoint: &Url,
     writer: &mut W,
 ) -> Result<(), AppError> {
     let cache_dir = resolve_user_cache_dir(explicit_cache_dir).ok_or(AppError::MissingCacheDir)?;
     let cache = ModelCache::new(
         cache_dir,
         builtin_model_specs(),
-        HfModelSource::new()?,
+        HfModelSource::with_endpoint(hub_endpoint)?,
         Arc::new(OsStagingStorage),
     );
     let last_decile = AtomicU64::new(u64::MAX);
