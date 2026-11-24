@@ -13,7 +13,8 @@ use dp2_core::{
     Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectId, ModelId, PixelFormat,
 };
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCache, ModelCatalog,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HfModelSource, ModelCache,
+    ModelCatalog, OsStagingStorage, RemoteError, builtin_model_specs,
 };
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
@@ -81,7 +82,8 @@ pub enum Command {
     },
     /// List configured Depth Pro 2 model variants.
     ListModels(SocketArgs),
-    /// Switch the active Depth Pro 2 model variant at runtime.
+    /// Switch the active Depth Pro 2 model, downloading it first if it is not
+    /// cached, and wait for the job to finish.
     SetModel {
         /// Shared Varlink socket option.
         #[command(flatten)]
@@ -89,9 +91,19 @@ pub enum Command {
         /// Model identifier from `dp2 list-models`.
         id: String,
     },
-    /// Refresh cached Depth Pro 2 models over Varlink, preserving cached
-    /// copies if a refresh fails.
+    /// Refresh cached Depth Pro 2 models from Hugging Face and wait for the
+    /// job to finish. A model whose refresh fails keeps its cached copy.
     RefreshModels(SocketArgs),
+    /// List unfinished model jobs on a running daemon.
+    ListJobs(SocketArgs),
+    /// Cancel an unfinished model job.
+    CancelJob {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Job identifier from `dp2 list-jobs`.
+        id: u64,
+    },
     /// Download or refresh a Depth Pro 2 model directly into the local cache.
     DownloadModel {
         /// Model identifier (`s`, `s-stream4`, `b`, or `b-stream4`).
@@ -179,8 +191,8 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
 
-    /// Disable automatic downloading and remote refreshing of Depth Pro 2
-    /// models.
+    /// Disable downloading and refreshing Depth Pro 2 models. Models already
+    /// in the cache directory remain selectable.
     #[arg(long, default_value_t = false)]
     pub no_auto_download: bool,
 
@@ -362,15 +374,16 @@ impl RunArgs {
     }
 
     /// Builds the [`ModelCatalog`] combining `--model-dir`, `--model`, and
-    /// `--extra-model` entries, returning both the catalog and the initial
-    /// model identifier if one was configured.
+    /// `--extra-model` entries, returning both the catalogue and the initial
+    /// model identifier: the `--model` entry, or else the first model whose
+    /// file is on disk.
     ///
     /// # Examples
     ///
     /// ```
     /// use clap::Parser;
     /// use dp2::{Cli, Command};
-    /// use dp2_core::{ModelFactory, ModelId};
+    /// use dp2_core::ModelId;
     ///
     /// let cli = Cli::try_parse_from([
     ///     "dp2",
@@ -385,7 +398,7 @@ impl RunArgs {
     /// };
     /// let (catalog, primary) = args.model_catalog();
     /// assert_eq!(primary, Some(ModelId::new("s-stream4")));
-    /// assert_eq!(catalog.list_models().len(), 2);
+    /// assert_eq!(catalog.models().len(), 2);
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]
@@ -414,10 +427,7 @@ impl RunArgs {
         for (id, path) in &self.extra_models {
             let cfg = DepthPro2Config {
                 model_path: path.clone(),
-                ort_dylib_path: self.ort_dylib.clone(),
-                focal_length: focal.clone(),
-                intra_threads: self.ort_threads,
-                execution_provider: self.execution_provider,
+                ..self.depth_template()
             };
             catalog.register(ModelCatalog::entry_from_config(
                 Some(ModelId::new(id.clone())),
@@ -426,54 +436,97 @@ impl RunArgs {
         }
 
         if primary_id.is_none() {
-            primary_id = catalog.first_available_id();
+            primary_id = catalog.first_local_id();
         }
 
         (catalog, primary_id)
     }
 
-    /// Builds the [`ModelCatalog`] and attaches an automatic [`ModelCache`]
-    /// when auto-download is enabled and a cache directory is available.
+    /// Opens the model cache in `--cache-dir`, or in `default_cache_dir` when
+    /// the flag is absent. Returns `None` when neither is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if the HTTP client for Hugging Face cannot be
+    /// built.
     ///
     /// # Examples
     ///
     /// ```
     /// use clap::Parser;
     /// use dp2::{Cli, Command};
-    /// use dp2_core::ModelFactory;
     ///
     /// let dir = tempfile::tempdir()?;
     /// let cli = Cli::try_parse_from(["dp2", "run"])?;
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// let (catalog, _) = args.model_catalog_with_cache(Some(dir.path()));
-    /// assert!(!catalog.list_models().is_empty());
+    /// let cache = args
+    ///     .model_cache(Some(dir.path()))?
+    ///     .expect("cache directory given");
+    /// assert_eq!(cache.cache_dir(), dir.path());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn model_cache(
+        &self,
+        default_cache_dir: Option<&Path>,
+    ) -> Result<Option<ModelCache<HfModelSource>>, RemoteError> {
+        let Some(cache_dir) = self.cache_dir.as_deref().or(default_cache_dir) else {
+            return Ok(None);
+        };
+        Ok(Some(ModelCache::new(
+            cache_dir,
+            builtin_model_specs(),
+            HfModelSource::new()?,
+            Arc::new(OsStagingStorage),
+        )))
+    }
+
+    /// Builds the catalogue from [`RunArgs::model_catalog`] and the models of
+    /// `cache`. Models already in the cache are always listed. Models that
+    /// would need a download are listed only when `--no-auto-download` is
+    /// absent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
+    /// let Command::Run(args) = cli.command else {
+    ///     panic!("expected run")
+    /// };
+    /// let cache = args.model_cache(Some(dir.path()))?;
+    /// let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
+    /// assert_eq!((catalog.models().len(), primary), (4, None));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn model_catalog_with_cache(
+    pub fn model_catalog_with_cache<S>(
         &self,
-        default_cache_dir: Option<&Path>,
+        cache: Option<&ModelCache<S>>,
     ) -> (ModelCatalog, Option<ModelId>) {
         let (mut catalog, mut primary_id) = self.model_catalog();
-        if !self.no_auto_download
-            && let Some(cache_dir) = self.cache_dir.as_deref().or(default_cache_dir)
-        {
-            let focal = self.focal_policy();
-            let cache = Arc::new(ModelCache::new(cache_dir));
-            catalog = catalog.with_auto_cache(
-                cache,
-                self.ort_dylib.as_deref(),
-                &focal,
-                self.ort_threads,
-                self.execution_provider,
-            );
+        if let Some(cache) = cache {
+            catalog =
+                catalog.with_cached_models(cache, &self.depth_template(), !self.no_auto_download);
             if primary_id.is_none() {
-                primary_id = catalog.first_available_id();
+                primary_id = catalog.first_local_id();
             }
         }
         (catalog, primary_id)
+    }
+
+    fn depth_template(&self) -> DepthPro2Config {
+        DepthPro2Config {
+            model_path: PathBuf::new(),
+            ort_dylib_path: self.ort_dylib.clone(),
+            focal_length: self.focal_policy(),
+            intra_threads: self.ort_threads,
+            execution_provider: self.execution_provider,
+        }
     }
 
     /// Builds the initial [`EffectConfig`] selected by these CLI flags.
@@ -717,6 +770,7 @@ pub fn default_varlink_socket(
 mod tests {
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
 
@@ -748,6 +802,39 @@ mod tests {
                     ("focus".into(), "1.5".into()),
                 ]),
             }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::downloads_enabled(&[][..], &["s", "s-stream4", "b", "b-stream4"][..])]
+    #[case::downloads_disabled(&["--no-auto-download"][..], &["s"][..])]
+    fn catalogue_lists_cached_models_and_downloadable_ones_when_enabled(
+        #[case] flags: &[&str],
+        #[case] expected: &[&str],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("depthpro2-s.onnx"), b"cached")?;
+        let cache_dir = dir.path().to_string_lossy().into_owned();
+        let mut argv = vec!["dp2", "run", "--cache-dir", cache_dir.as_str()];
+        argv.extend_from_slice(flags);
+        let Command::Run(args) = Cli::try_parse_from(argv)?.command else {
+            panic!("expected run");
+        };
+
+        let cache = args.model_cache(None)?;
+        let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
+
+        let ids: Vec<String> = catalog.models().into_iter().map(|m| m.id.into()).collect();
+        assert_eq!(
+            (ids, primary),
+            (
+                expected
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect::<Vec<_>>(),
+                Some(ModelId::new("s"))
+            )
         );
         Ok(())
     }

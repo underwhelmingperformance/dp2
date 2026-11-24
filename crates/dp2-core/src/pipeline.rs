@@ -16,9 +16,10 @@ use tracing::{debug, info, info_span};
 
 use crate::{
     Clock, DepthError, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError,
-    EffectRegistry, FrameEffect, FrameError, ModelDescriptor, ModelFactory, ModelId,
-    ModelRefreshReport, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    EffectRegistry, EstimatorSink, FrameEffect, FrameError, JobId, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelJob, ModelObserver, ModelsSnapshot, PipelineError, PreviewFrame,
+    SinkInfo, SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
 };
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
@@ -66,7 +67,8 @@ struct ControllerInner {
     status: RwLock<PipelineStatus>,
     observer: RwLock<Option<Arc<dyn StateObserver>>>,
     source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
-    model_factory: RwLock<Option<Arc<dyn ModelFactory>>>,
+    model_control: RwLock<Option<Arc<dyn ModelControl>>>,
+    model_observer: RwLock<Option<Arc<dyn ModelObserver>>>,
     pending_source: Mutex<Option<Box<dyn VideoSource>>>,
     pending_estimator: Mutex<Option<Box<dyn DepthEstimator>>>,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
@@ -144,7 +146,8 @@ impl PipelineController {
                 status: RwLock::new(status),
                 observer: RwLock::new(None),
                 source_factory: RwLock::new(None),
-                model_factory: RwLock::new(None),
+                model_control: RwLock::new(None),
+                model_observer: RwLock::new(None),
                 pending_source: Mutex::new(None),
                 pending_estimator: Mutex::new(None),
                 latest_output: RwLock::new(None),
@@ -196,8 +199,9 @@ impl PipelineController {
         *guard = Some(factory);
     }
 
-    /// Attaches a [`ModelFactory`] enabling runtime Depth Pro 2 model listing
-    /// and hot-swapping.
+    /// Attaches the [`ModelControl`] that lists models and runs model jobs.
+    /// An observer set earlier with
+    /// [`PipelineController::set_model_observer`] is passed on to `control`.
     ///
     /// # Examples
     ///
@@ -206,7 +210,7 @@ impl PipelineController {
     ///
     /// use dp2_core::{
     ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelFactory,
+    ///     testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
@@ -221,28 +225,46 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// controller.set_model_factory(Arc::new(FakeModelFactory::new()));
+    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
     /// assert!(controller.list_models().is_empty());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn set_model_factory(&self, factory: Arc<dyn ModelFactory>) {
+    pub fn set_model_control(&self, control: Arc<dyn ModelControl>) {
+        let observer = self
+            .inner
+            .model_observer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(observer) = observer {
+            control.set_observer(observer);
+        }
         let mut guard = self
             .inner
-            .model_factory
+            .model_control
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(factory);
+        *guard = Some(control);
     }
 
-    /// Records the initially loaded Depth Pro 2 model identifier in status
-    /// snapshots.
+    /// Sets the observer that receives model and job changes from the attached
+    /// [`ModelControl`], including one attached later.
     ///
     /// # Examples
     ///
     /// ```
+    /// use std::sync::Arc;
+    ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelId, PipelineController, SinkInfo, SourceInfo,
+    ///     EffectConfig, EffectRegistry, ModelObserver, ModelsSnapshot, PipelineController, SinkInfo,
+    ///     SourceInfo,
     /// };
+    ///
+    /// struct Ignore;
+    ///
+    /// impl ModelObserver for Ignore {
+    ///     fn on_models_changed(&self, _snapshot: &ModelsSnapshot) {}
+    /// }
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -256,24 +278,21 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// controller.set_active_model(ModelId::new("s-stream4"));
-    /// assert_eq!(
-    ///     controller.status().active_model,
-    ///     Some(ModelId::new("s-stream4"))
-    /// );
-    /// # Ok::<(), dp2_core::EffectError>(())
+    /// controller.set_model_observer(Arc::new(Ignore));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn set_active_model(&self, model: ModelId) {
-        let snapshot = {
-            let mut status = self
+    pub fn set_model_observer(&self, observer: Arc<dyn ModelObserver>) {
+        {
+            let mut guard = self
                 .inner
-                .status
+                .model_observer
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            status.active_model = Some(model);
-            status.clone()
-        };
-        self.notify(&snapshot);
+            *guard = Some(observer.clone());
+        }
+        if let Ok(control) = self.model_control() {
+            control.set_observer(observer);
+        }
     }
 
     /// Configures whether [`crate::DynamicVideoSource`] stays alive waiting for
@@ -584,7 +603,38 @@ impl PipelineController {
         factory.remove_video(name)
     }
 
-    /// Lists all configured Depth Pro 2 model variants.
+    /// Returns the selectable models and the model jobs, or an empty snapshot
+    /// when no [`ModelControl`] is attached.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, ModelsSnapshot, PipelineController, SinkInfo, SourceInfo,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// assert_eq!(controller.models_snapshot(), ModelsSnapshot::default());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn models_snapshot(&self) -> ModelsSnapshot {
+        self.model_control()
+            .map_or_else(|_| ModelsSnapshot::default(), |control| control.snapshot())
+    }
+
+    /// Lists the selectable Depth Pro 2 models.
     ///
     /// # Examples
     ///
@@ -608,56 +658,16 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn list_models(&self) -> Vec<ModelDescriptor> {
-        let factory = self
-            .inner
-            .model_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        factory.map_or_else(Vec::new, |f| f.list_models())
+        self.models_snapshot().models
     }
 
-    /// Refreshes cached models via the configured [`ModelFactory`], returning
-    /// per-model refresh outcomes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// assert!(controller.refresh_models().is_empty());
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    #[must_use]
-    pub fn refresh_models(&self) -> Vec<ModelRefreshReport> {
-        let factory = self
-            .inner
-            .model_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        factory.map_or_else(Vec::new, |f| f.refresh_models())
-    }
-
-    /// Loads a replacement Depth Pro 2 model via the configured
-    /// [`ModelFactory`] and queues it for activation before the next frame.
+    /// Queues a job that makes `id` the active model and returns the job. The
+    /// model is downloaded first if it is not on disk.
     ///
     /// # Errors
     ///
-    /// Returns [`DepthError`] if no [`ModelFactory`] is attached or if `id`
-    /// cannot be loaded.
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or it
+    /// rejects the request.
     ///
     /// # Examples
     ///
@@ -665,12 +675,10 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelId, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelFactory,
+    ///     EffectConfig, EffectRegistry, JobResult, ModelId, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeModelControl,
     /// };
     ///
-    /// let factory = Arc::new(FakeModelFactory::new());
-    /// factory.register_constant("b", "Depth Pro 2 B", "B (97M)", 3.0);
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
@@ -683,45 +691,103 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// controller.set_model_factory(factory);
-    /// let applied = controller.switch_model(&ModelId::new("b"))?;
-    /// assert_eq!(applied, ModelId::new("b"));
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.register_constant("b", "Depth Pro 2 B", "B (97M)", 3.0);
+    /// control.set_sink(Arc::new(controller.clone()));
+    /// controller.set_model_control(control);
+    ///
+    /// let job = controller.select_model(&ModelId::new("b"))?;
+    /// assert_eq!(job.result, Some(JobResult::Done));
+    /// assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn switch_model(&self, id: &ModelId) -> Result<ModelId, DepthError> {
-        let factory = self
-            .inner
-            .model_factory
+    pub fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError> {
+        self.model_control()?.select_model(id)
+    }
+
+    /// Queues a job that refreshes every cached model and returns the job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or it
+    /// cannot refresh models.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, ModelControlError, PipelineController, SinkInfo, SourceInfo,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// assert_eq!(
+    ///     controller.refresh_models(),
+    ///     Err(ModelControlError::NotConfigured)
+    /// );
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn refresh_models(&self) -> Result<ModelJob, ModelControlError> {
+        self.model_control()?.refresh_models()
+    }
+
+    /// Cancels the unfinished model job `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or no
+    /// unfinished job has `id`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, JobId, ModelControlError, PipelineController, SinkInfo,
+    ///     SourceInfo, testing::FakeModelControl,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// assert_eq!(
+    ///     controller.cancel_model_job(JobId::from(7)),
+    ///     Err(ModelControlError::NoSuchJob(JobId::from(7)))
+    /// );
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn cancel_model_job(&self, id: JobId) -> Result<(), ModelControlError> {
+        self.model_control()?.cancel_job(id)
+    }
+
+    fn model_control(&self) -> Result<Arc<dyn ModelControl>, ModelControlError> {
+        self.inner
+            .model_control
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| {
-                DepthError::Inference("runtime model switching is not configured".into())
-            })?;
-
-        let estimator = factory.load_model(id)?;
-        {
-            let mut pending = self
-                .inner
-                .pending_estimator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *pending = Some(estimator);
-        }
-
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            status.active_model = Some(id.clone());
-            status.clone()
-        };
-
-        info!(model = %id, "queued runtime Depth Pro 2 model switch");
-        self.notify(&snapshot);
-        Ok(id.clone())
+            .ok_or(ModelControlError::NotConfigured)
     }
 
     /// Returns a downsampled RGBA8 [`PreviewFrame`] of the most recently
@@ -1183,6 +1249,32 @@ impl PipelineController {
         if let Some(observer) = observer {
             observer.on_status_changed(snapshot);
         }
+    }
+}
+
+impl EstimatorSink for PipelineController {
+    fn install_estimator(&self, id: ModelId, estimator: Box<dyn DepthEstimator>) {
+        {
+            let mut pending = self
+                .inner
+                .pending_estimator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *pending = Some(estimator);
+        }
+
+        let snapshot = {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.active_model = Some(id.clone());
+            status.clone()
+        };
+
+        info!(model = %id, "queued Depth Pro 2 model for activation");
+        self.notify(&snapshot);
     }
 }
 

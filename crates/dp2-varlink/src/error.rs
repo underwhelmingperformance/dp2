@@ -28,7 +28,19 @@ pub enum Dp2ServiceError {
         message: String,
     },
 
-    /// Loading or switching a Depth Pro 2 model failed.
+    /// The requested model is not in the catalogue.
+    ModelNotFound {
+        /// Unrecognised model identifier.
+        id: String,
+    },
+
+    /// No unfinished model job has the requested identifier.
+    NoSuchJob {
+        /// Unrecognised job identifier.
+        id: u64,
+    },
+
+    /// A model request could not be queued.
     ModelFailed {
         /// Explanation of the model failure.
         message: String,
@@ -47,6 +59,8 @@ impl std::fmt::Display for Dp2ServiceError {
             Self::UnknownEffect { id } => write!(f, "unknown effect: {id}"),
             Self::InvalidParameter { message } => write!(f, "invalid parameter: {message}"),
             Self::SourceFailed { message } => write!(f, "source error: {message}"),
+            Self::ModelNotFound { id } => write!(f, "unknown model: {id}"),
+            Self::NoSuchJob { id } => write!(f, "no unfinished model job with id {id}"),
             Self::ModelFailed { message } => write!(f, "model error: {message}"),
             Self::PreviewFailed { message } => write!(f, "preview error: {message}"),
         }

@@ -181,7 +181,7 @@ mod tests {
         Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId, Pipeline,
         PixelFormat, SinkInfo, StepOutcome,
         testing::{
-            FakeClock, FakeDepthEstimator, FakeModelFactory, FakeSourceFactory, SpyObserver,
+            FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, SpyObserver,
             SpyVideoSink,
         },
     };
@@ -197,9 +197,9 @@ mod tests {
         source_factory.register_frames("cam0", "Camera 0", vec![frame_a]);
         source_factory.register_frames("cam1", "Camera 1", vec![frame_b]);
 
-        let model_factory = Arc::new(FakeModelFactory::new());
-        model_factory.register_constant("s", "Depth Pro 2 S", "S (24M)", 1.0);
-        model_factory.register_constant("b", "Depth Pro 2 B", "B (97M)", 4.0);
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("s", "Depth Pro 2 S", "S (24M)", 1.0);
+        model_control.register_constant("b", "Depth Pro 2 B", "B (97M)", 4.0);
 
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
@@ -219,10 +219,11 @@ mod tests {
             },
         )?;
         controller.set_source_factory(source_factory);
-        controller.set_model_factory(model_factory);
+        model_control.set_sink(Arc::new(controller.clone()));
+        controller.set_model_control(model_control);
 
         controller.switch_source(Some("cam0"))?;
-        controller.switch_model(&ModelId::new("s"))?;
+        controller.select_model(&ModelId::new("s"))?;
 
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
@@ -240,7 +241,7 @@ mod tests {
         assert_eq!(preview1.rgba, vec![255, 255, 255, 255, 255, 255, 255, 255]);
 
         controller.switch_source(Some("cam1"))?;
-        controller.switch_model(&ModelId::new("b"))?;
+        controller.select_model(&ModelId::new("b"))?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
         let preview2 = controller

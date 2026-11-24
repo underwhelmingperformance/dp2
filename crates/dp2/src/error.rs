@@ -39,6 +39,23 @@ pub enum AppError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
+    /// Model cache download or verification failure.
+    #[error(transparent)]
+    ModelStore(#[from] dp2_depth::ModelStoreError),
+
+    /// The HTTP client for Hugging Face could not be built.
+    #[error(transparent)]
+    Remote(#[from] dp2_depth::RemoteError),
+
+    /// A followed model job finished without success.
+    #[error("model job {id} did not complete: {reason}")]
+    JobFailed {
+        /// Identifier of the job.
+        id: u64,
+        /// Failure or cancellation message reported by the daemon.
+        reason: String,
+    },
+
     /// Varlink socket path was not provided and `XDG_RUNTIME_DIR` is unset.
     #[error("no Varlink socket path configured; pass --socket or set XDG_RUNTIME_DIR")]
     MissingSocketPath,

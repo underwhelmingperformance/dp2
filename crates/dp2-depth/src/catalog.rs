@@ -5,18 +5,11 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
-use dp2_core::{
-    DepthError, DepthEstimator, ModelDescriptor, ModelFactory, ModelId, ModelRefreshReport,
-    ModelRefreshStatus, ModelTier,
-};
+use dp2_core::{ModelDescriptor, ModelId, ModelState, ModelTier};
 
-use crate::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCache,
-    OnnxDepthPro2Estimator, RefreshOutcome,
-};
+use crate::{DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCache};
 
 /// A configured Depth Pro 2 ONNX model entry stored in [`ModelCatalog`].
 #[derive(Debug, Clone, PartialEq)]
@@ -25,36 +18,27 @@ pub struct ModelEntry {
     pub descriptor: ModelDescriptor,
     /// ONNX Runtime configuration used to instantiate this model.
     pub config: DepthPro2Config,
+    /// Whether the model cache can download this model when its file is
+    /// missing.
+    pub downloadable: bool,
 }
 
-/// Catalog of Depth Pro 2 ONNX models implementing [`ModelFactory`] for runtime
-/// model-size switching.
-#[derive(Clone, Default)]
+/// Registry of the Depth Pro 2 ONNX models that a daemon can select.
+#[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
     entries: BTreeMap<ModelId, ModelEntry>,
-    cache: Option<Arc<ModelCache>>,
-}
-
-impl std::fmt::Debug for ModelCatalog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelCatalog")
-            .field("entries", &self.entries)
-            .field("has_cache", &self.cache.is_some())
-            .finish()
-    }
 }
 
 impl ModelCatalog {
-    /// Creates an empty model catalog.
+    /// Creates an empty model catalogue.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::ModelFactory;
     /// use dp2_depth::ModelCatalog;
     ///
     /// let catalog = ModelCatalog::new();
-    /// assert!(catalog.list_models().is_empty());
+    /// assert!(catalog.models().is_empty());
     /// ```
     #[must_use]
     pub fn new() -> Self {
@@ -66,23 +50,14 @@ impl ModelCatalog {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{ModelDescriptor, ModelFactory, ModelId, ModelTier};
-    /// use dp2_depth::{DepthPro2Config, ModelCatalog, ModelEntry};
+    /// use dp2_depth::{DepthPro2Config, ModelCatalog};
     ///
     /// let mut catalog = ModelCatalog::new();
-    /// catalog.register(ModelEntry {
-    ///     descriptor: ModelDescriptor {
-    ///         id: ModelId::new("s-stream4"),
-    ///         name: "Depth Pro 2 S (Streaming)".into(),
-    ///         description: "Temporally consistent 24M parameter model".into(),
-    ///         size_label: "S (24M)".into(),
-    ///         tier: ModelTier::Small,
-    ///         streaming: true,
-    ///         available: true,
-    ///     },
-    ///     config: DepthPro2Config::new("models/depthpro2-s-stream4.onnx"),
-    /// });
-    /// assert_eq!(catalog.list_models().len(), 1);
+    /// catalog.register(ModelCatalog::entry_from_config(
+    ///     None,
+    ///     DepthPro2Config::new("models/depthpro2-s-stream4.onnx"),
+    /// ));
+    /// assert_eq!(catalog.models().len(), 1);
     /// ```
     pub fn register(&mut self, entry: ModelEntry) {
         self.entries.insert(entry.descriptor.id.clone(), entry);
@@ -95,15 +70,18 @@ impl ModelCatalog {
     /// ```
     /// use std::path::Path;
     ///
-    /// use dp2_core::ModelId;
+    /// use dp2_core::{ModelId, ModelState};
     /// use dp2_depth::{DepthPro2Config, ModelCatalog};
     ///
     /// let entry = ModelCatalog::entry_from_config(
     ///     None,
     ///     DepthPro2Config::new(Path::new("models/depthpro2-b-stream4.onnx")),
     /// );
-    /// assert_eq!(entry.descriptor.id, ModelId::new("b-stream4"));
-    /// assert_eq!(entry.descriptor.size_label, "B (97M)");
+    /// assert_eq!(
+    ///     (entry.descriptor.id, entry.descriptor.size_label.as_str()),
+    ///     (ModelId::new("b-stream4"), "B (97M)")
+    /// );
+    /// assert_eq!(entry.descriptor.state, ModelState::Remote);
     /// ```
     #[must_use]
     pub fn entry_from_config(id: Option<ModelId>, config: DepthPro2Config) -> ModelEntry {
@@ -123,7 +101,7 @@ impl ModelCatalog {
 
         let (tier, streaming) = classify_model_stem(&lower);
         let (name, size_label, description) = tier_text(tier, streaming, inferred_id.as_str());
-        let available = config.model_path.is_file();
+        let state = file_state(&config.model_path);
 
         ModelEntry {
             descriptor: ModelDescriptor {
@@ -133,23 +111,24 @@ impl ModelCatalog {
                 size_label,
                 tier,
                 streaming,
-                available,
+                state,
+                job_id: None,
             },
             config,
+            downloadable: false,
         }
     }
 
     /// Scans `dir` for `*.onnx` files and registers each discovered Depth Pro 2
     /// model using the shared ONNX Runtime settings.
     ///
-    /// Non-existent directories are treated as empty catalogs so
+    /// Non-existent directories are treated as empty catalogues so
     /// socket-activated services can start cleanly before weights are
     /// downloaded.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::ModelFactory;
     /// use dp2_depth::{FocalLengthPolicy, ModelCatalog};
     ///
     /// let dir = tempfile::tempdir()?;
@@ -157,7 +136,7 @@ impl ModelCatalog {
     /// std::fs::write(dir.path().join("depthpro2-b-stream4.onnx"), b"")?;
     /// let catalog =
     ///     ModelCatalog::from_directory(dir.path(), None, &FocalLengthPolicy::default(), None);
-    /// assert_eq!(catalog.list_models().len(), 2);
+    /// assert_eq!(catalog.models().len(), 2);
     /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
@@ -206,7 +185,8 @@ impl ModelCatalog {
         catalog
     }
 
-    /// Applies `preference` to every model currently registered in the catalog.
+    /// Applies `preference` to every model currently registered in the
+    /// catalogue.
     ///
     /// # Examples
     ///
@@ -214,7 +194,7 @@ impl ModelCatalog {
     /// use dp2_depth::{ExecutionProviderPreference, ModelCatalog};
     ///
     /// let catalog = ModelCatalog::new().with_execution_provider(ExecutionProviderPreference::Cuda);
-    /// assert_eq!(catalog.first_available_id(), None);
+    /// assert_eq!(catalog.first_local_id(), None);
     /// ```
     #[must_use]
     pub fn with_execution_provider(mut self, preference: ExecutionProviderPreference) -> Self {
@@ -224,143 +204,156 @@ impl ModelCatalog {
         self
     }
 
-    /// Attaches a [`ModelCache`] for automatic on-demand downloading and safe
-    /// refreshing of Depth Pro 2 ONNX models.
+    /// Adds the built-in models of `cache` that are not already registered.
     ///
-    /// Any built-in model from `cache` that is not already registered locally
-    /// is added so users can switch to it and download it into the cache on
-    /// demand.
+    /// Each entry copies the ONNX Runtime settings from `template` and points
+    /// at the model's file in the cache directory. A model whose file is
+    /// missing is added only when `include_remote` is `true`, and is then
+    /// marked as downloadable.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::ModelFactory;
-    /// use dp2_depth::{ExecutionProviderPreference, FocalLengthPolicy, ModelCache, ModelCatalog};
+    /// use dp2_depth::{
+    ///     DepthPro2Config, HfModelSource, ModelCache, ModelCatalog, OsStagingStorage,
+    ///     builtin_model_specs,
+    /// };
     ///
     /// let dir = tempfile::tempdir()?;
-    /// let cache = Arc::new(ModelCache::new(dir.path()));
-    /// let catalog = ModelCatalog::new().with_auto_cache(
-    ///     cache,
-    ///     None,
-    ///     &FocalLengthPolicy::default(),
-    ///     None,
-    ///     ExecutionProviderPreference::Auto,
+    /// let cache = ModelCache::new(
+    ///     dir.path(),
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
     /// );
-    /// assert!(!catalog.list_models().is_empty());
-    /// # Ok::<(), std::io::Error>(())
+    /// let template = DepthPro2Config::new("unused.onnx");
+    /// assert_eq!(
+    ///     ModelCatalog::new()
+    ///         .with_cached_models(&cache, &template, true)
+    ///         .models()
+    ///         .len(),
+    ///     4
+    /// );
+    /// assert!(
+    ///     ModelCatalog::new()
+    ///         .with_cached_models(&cache, &template, false)
+    ///         .models()
+    ///         .is_empty()
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn with_auto_cache(
+    pub fn with_cached_models<S>(
         mut self,
-        cache: Arc<ModelCache>,
-        ort_dylib_path: Option<&Path>,
-        focal_length: &FocalLengthPolicy,
-        intra_threads: Option<usize>,
-        execution_provider: ExecutionProviderPreference,
+        cache: &ModelCache<S>,
+        template: &DepthPro2Config,
+        include_remote: bool,
     ) -> Self {
         for spec in cache.known_specs() {
             if self.entries.contains_key(&spec.id) {
                 continue;
             }
-            let target_path = cache.cache_dir().join(&spec.filename);
+            let state = if cache.cached_path(&spec.id).is_some() {
+                ModelState::Local
+            } else {
+                ModelState::Remote
+            };
+            if state == ModelState::Remote && !include_remote {
+                continue;
+            }
             let config = DepthPro2Config {
-                model_path: target_path,
-                ort_dylib_path: ort_dylib_path.map(Path::to_path_buf),
-                focal_length: focal_length.clone(),
-                intra_threads,
-                execution_provider,
+                model_path: cache.cache_dir().join(&spec.filename),
+                ..template.clone()
             };
             self.entries.insert(
                 spec.id.clone(),
                 ModelEntry {
-                    descriptor: spec.descriptor(true),
+                    descriptor: spec.descriptor(state),
                     config,
+                    downloadable: include_remote,
                 },
             );
         }
-        self.cache = Some(cache);
         self
     }
 
-    /// Returns the first available model identifier in deterministic order, if
-    /// any.
+    /// Returns the entry for `id`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::ModelCatalog;
+    ///
+    /// assert_eq!(ModelCatalog::new().get(&ModelId::new("s")), None);
+    /// ```
+    #[must_use]
+    pub fn get(&self, id: &ModelId) -> Option<&ModelEntry> {
+        self.entries.get(id)
+    }
+
+    /// Returns the entries ordered by tier, then streaming flag, then id.
     ///
     /// # Examples
     ///
     /// ```
     /// use dp2_depth::ModelCatalog;
     ///
-    /// let catalog = ModelCatalog::new();
-    /// assert_eq!(catalog.first_available_id(), None);
+    /// assert!(ModelCatalog::new().entries().is_empty());
     /// ```
     #[must_use]
-    pub fn first_available_id(&self) -> Option<ModelId> {
-        self.list_models()
+    pub fn entries(&self) -> Vec<&ModelEntry> {
+        let mut entries: Vec<&ModelEntry> = self.entries.values().collect();
+        entries.sort_by(|a, b| {
+            let (a, b) = (&a.descriptor, &b.descriptor);
+            (a.tier, a.streaming, &a.id).cmp(&(b.tier, b.streaming, &b.id))
+        });
+        entries
+    }
+
+    /// Returns the model descriptors in [`ModelCatalog::entries`] order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::ModelCatalog;
+    ///
+    /// assert!(ModelCatalog::new().models().is_empty());
+    /// ```
+    #[must_use]
+    pub fn models(&self) -> Vec<ModelDescriptor> {
+        self.entries()
             .into_iter()
-            .find(|m| m.available)
-            .map(|m| m.id)
+            .map(|entry| entry.descriptor.clone())
+            .collect()
+    }
+
+    /// Returns the first model, in [`ModelCatalog::entries`] order, whose file
+    /// is on disk.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::ModelCatalog;
+    ///
+    /// assert_eq!(ModelCatalog::new().first_local_id(), None);
+    /// ```
+    #[must_use]
+    pub fn first_local_id(&self) -> Option<ModelId> {
+        self.entries()
+            .into_iter()
+            .find(|entry| entry.config.model_path.is_file())
+            .map(|entry| entry.descriptor.id.clone())
     }
 }
 
-impl ModelFactory for ModelCatalog {
-    fn list_models(&self) -> Vec<ModelDescriptor> {
-        let mut models: Vec<ModelDescriptor> = self
-            .entries
-            .values()
-            .map(|e| e.descriptor.clone())
-            .collect();
-        models.sort_by(|a, b| (a.tier, a.streaming, &a.id).cmp(&(b.tier, b.streaming, &b.id)));
-        models
-    }
-
-    fn load_model(&self, id: &ModelId) -> Result<Box<dyn DepthEstimator>, DepthError> {
-        let entry = self
-            .entries
-            .get(id)
-            .ok_or_else(|| DepthError::Inference(format!("unknown Depth Pro 2 model '{id}'")))?;
-        let mut config = entry.config.clone();
-        if !config.model_path.is_file()
-            && let Some(ref cache) = self.cache
-        {
-            config.model_path = cache.ensure_model(id)?;
-        }
-        let estimator = OnnxDepthPro2Estimator::from_config(&config)?;
-        Ok(Box::new(estimator))
-    }
-
-    fn refresh_models(&self) -> Vec<ModelRefreshReport> {
-        let Some(ref cache) = self.cache else {
-            return Vec::new();
-        };
-
-        cache
-            .refresh_cached_models()
-            .into_iter()
-            .map(|(id, result)| match result {
-                Ok(RefreshOutcome::Updated { .. }) => ModelRefreshReport {
-                    id,
-                    status: ModelRefreshStatus::Updated,
-                    message: None,
-                },
-                Ok(RefreshOutcome::UpToDate { .. }) => ModelRefreshReport {
-                    id,
-                    status: ModelRefreshStatus::UpToDate,
-                    message: None,
-                },
-                Ok(RefreshOutcome::FallbackToCached { warning, .. }) => ModelRefreshReport {
-                    id,
-                    status: ModelRefreshStatus::FallbackCached,
-                    message: Some(warning),
-                },
-                Err(err) => ModelRefreshReport {
-                    id,
-                    status: ModelRefreshStatus::Failed,
-                    message: Some(err.to_string()),
-                },
-            })
-            .collect()
+fn file_state(path: &Path) -> ModelState {
+    if path.is_file() {
+        ModelState::Local
+    } else {
+        ModelState::Remote
     }
 }
 
@@ -443,12 +436,9 @@ mod tests {
 
         let catalog =
             ModelCatalog::from_directory(dir.path(), None, &FocalLengthPolicy::default(), None);
-        let ids: Vec<ModelId> = catalog.list_models().into_iter().map(|m| m.id).collect();
+        let ids: Vec<ModelId> = catalog.models().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![ModelId::new("s-stream4"), ModelId::new("b")]);
-        assert_eq!(
-            catalog.first_available_id(),
-            Some(ModelId::new("s-stream4"))
-        );
+        assert_eq!(catalog.first_local_id(), Some(ModelId::new("s-stream4")));
         Ok(())
     }
 }

@@ -7,21 +7,27 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
 };
 
 use clap::Parser;
 use dp2_core::{
-    Clock, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, ModelFactory,
-    ModelId, Pipeline, PipelineController, PipelineStatus, SourceFactory, SourceInfo, SystemClock,
+    Clock, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, ModelId,
+    Pipeline, PipelineController, PipelineStatus, SourceFactory, SourceInfo, SystemClock,
     VideoSink, VideoSource,
 };
-use dp2_depth::{ModelCache, RefreshOutcome, default_model_cache_dir};
+use dp2_depth::{
+    HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
+    builtin_model_specs, default_model_cache_dir,
+};
 use dp2_pipewire::{PipeWireSourceManager, PipeWireVideoSink};
-use dp2_varlink::{Dp2VarlinkClient, serve_from_systemd_or_socket};
+use dp2_varlink::{Dp2VarlinkClient, JobResultInfo, ModelJobInfo, serve_from_systemd_or_socket};
 use tokio::sync::oneshot;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{AppError, Cli, Command, RunArgs, default_varlink_socket, init_tracing};
 
@@ -91,7 +97,7 @@ pub async fn run_command<W: Write>(
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
         Command::DownloadModel { id, cache_dir } => {
-            run_download_model(&id, cache_dir.as_deref(), writer)
+            run_download_model(&id, cache_dir.as_deref(), writer).await
         }
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
@@ -106,16 +112,26 @@ fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     default_model_cache_dir(xdg_cache.as_deref(), home.as_deref())
 }
 
-fn run_download_model<W: Write>(
+async fn run_download_model<W: Write>(
     id: &str,
     explicit_cache_dir: Option<&Path>,
     writer: &mut W,
 ) -> Result<(), AppError> {
     let cache_dir = resolve_user_cache_dir(explicit_cache_dir).ok_or(AppError::MissingCacheDir)?;
-    let cache = ModelCache::new(cache_dir);
-    let outcome = cache
-        .refresh_model(&ModelId::new(id))
-        .map_err(dp2_core::DepthError::from)?;
+    let cache = ModelCache::new(
+        cache_dir,
+        builtin_model_specs(),
+        HfModelSource::new()?,
+        Arc::new(OsStagingStorage),
+    );
+    let last_decile = AtomicU64::new(u64::MAX);
+    let progress = |received: u64, total: u64| {
+        let decile = received.saturating_mul(10) / total.max(1);
+        if last_decile.swap(decile, Ordering::Relaxed) != decile {
+            info!(model = id, received, total, "downloading model");
+        }
+    };
+    let outcome = cache.refresh_model(&ModelId::new(id), &progress).await?;
     let payload = match outcome {
         RefreshOutcome::Updated { path, sha256 } => serde_json::json!({
             "id": id,
@@ -125,17 +141,51 @@ fn run_download_model<W: Write>(
         }),
         RefreshOutcome::UpToDate { path } => serde_json::json!({
             "id": id,
-            "status": "up-to-date",
+            "status": "up_to_date",
             "path": path,
         }),
         RefreshOutcome::FallbackToCached { path, warning } => serde_json::json!({
             "id": id,
-            "status": "fallback-cached",
+            "status": "fallback_cached",
             "path": path,
             "warning": warning,
         }),
     };
     write_json_line(writer, &payload)
+}
+
+/// Logs a followed model job, at info level when its state changes and at
+/// debug level for download progress.
+fn job_logger() -> impl FnMut(&ModelJobInfo) {
+    let mut last_state = None;
+    move |job| {
+        if last_state == Some(job.state) {
+            debug!(
+                job = job.id,
+                received = job.received_bytes,
+                total = job.total_bytes,
+                "model job progress"
+            );
+            return;
+        }
+        last_state = Some(job.state);
+        info!(job = job.id, state = ?job.state, model = job.model, "model job update");
+    }
+}
+
+/// Writes a finished job and turns a failed or cancelled job into an error.
+fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppError> {
+    write_json_line(writer, job)?;
+    if job.result == Some(JobResultInfo::Done) {
+        return Ok(());
+    }
+    Err(AppError::JobFailed {
+        id: job.id,
+        reason: job
+            .message
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", job.result)),
+    })
 }
 
 async fn connect_client(
@@ -156,6 +206,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::ListSources(args)
         | Command::ListModels(args)
         | Command::RefreshModels(args)
+        | Command::ListJobs(args)
         | Command::ResetDepth(args)
         | Command::Shutdown(args) => args.socket.as_deref(),
         Command::SetEffect { socket, .. }
@@ -163,6 +214,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::ImportVideo { socket, .. }
         | Command::RemoveVideo { socket, .. }
         | Command::SetModel { socket, .. }
+        | Command::CancelJob { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
 }
@@ -199,12 +251,21 @@ async fn run_control_command<W: Write>(
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
-        Command::ListModels(_) => write_json_line(writer, &client.list_models().await?),
+        Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?),
         Command::SetModel { id, .. } => {
-            let applied = client.set_model(&id).await?;
-            write_json_line(writer, &serde_json::json!({ "model": applied }))
+            let job = client.follow_set_model(&id, job_logger()).await?;
+            finish_job(writer, &job)
         }
-        Command::RefreshModels(_) => write_json_line(writer, &client.refresh_models().await?),
+        Command::RefreshModels(_) => {
+            let job = client.follow_refresh_models(job_logger()).await?;
+            finish_job(writer, &job)
+        }
+        Command::ListJobs(_) => write_json_line(writer, &client.list_jobs().await?),
+        Command::CancelJob { id, .. } => {
+            client.cancel_job(id).await?;
+            writeln!(writer, "{{\"ok\":true}}")?;
+            Ok(())
+        }
         Command::Preview { max_width, .. } => {
             write_json_line(writer, &client.get_preview(Some(max_width)).await?)
         }
@@ -235,15 +296,8 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     ));
 
     let default_cache = resolve_user_cache_dir(None);
-    let (catalog, primary_model_id) = args.model_catalog_with_cache(default_cache.as_deref());
-    let model_factory = Arc::new(catalog);
-
-    let initial_estimator = if let Some(ref id) = primary_model_id {
-        Some(model_factory.load_model(id)?)
-    } else {
-        warn!("starting without a loaded Depth Pro 2 model; select one via Varlink");
-        None
-    };
+    let cache = args.model_cache(default_cache.as_deref())?;
+    let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
     let initial_source_info = SourceInfo {
         name: args.source.clone().unwrap_or_else(|| "none".into()),
@@ -260,10 +314,23 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         sink.info(),
     )?;
     controller.set_source_factory(source_manager.clone());
-    controller.set_model_factory(model_factory);
     controller.set_stay_alive_when_idle(args.idle || args.source.is_none());
+
+    let downloads = if args.no_auto_download { None } else { cache };
+    let (manager, manager_task) = ModelManager::new(
+        catalog,
+        downloads,
+        Arc::new(OnnxEstimatorLoader),
+        Arc::new(controller.clone()),
+    );
+    let manager_runner = tokio::spawn(manager_task.run());
+    controller.set_model_control(Arc::new(manager));
     if let Some(id) = primary_model_id {
-        controller.set_active_model(id);
+        if let Err(err) = controller.select_model(&id) {
+            warn!(model = %id, error = %err, "could not queue the initial model");
+        }
+    } else {
+        warn!("starting without a Depth Pro 2 model; select one via Varlink");
     }
 
     let initial_source = if args.idle {
@@ -285,7 +352,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     };
 
     let source = DynamicVideoSource::new(initial_source, controller.clone());
-    let estimator = DynamicDepthEstimator::new(initial_estimator, controller.clone());
+    let estimator = DynamicDepthEstimator::new(None, controller.clone());
 
     let status = run_pipeline_with_varlink_opt(
         source,
@@ -295,7 +362,9 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         controller,
         fallback_socket.as_deref(),
     )
-    .await?;
+    .await;
+    manager_runner.abort();
+    let status = status?;
 
     info!(frames = status.frames_processed, "pipeline stopped cleanly");
     Ok(())

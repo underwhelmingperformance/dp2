@@ -23,6 +23,7 @@ publish = false
 [workspace.dependencies]
 assert_matches = "1.5.0"
 base64 = "0.22.1"
+bytes = "1.12.2"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crossbeam-channel = "0.5.15"
 derive_more = { version = "2.1.1", features = ["display", "from", "into"] }
@@ -32,6 +33,7 @@ dp2-pipewire = { path = "crates/dp2-pipewire" }
 dp2-varlink = { path = "crates/dp2-varlink" }
 futures-util = "0.3.32"
 half = "2.7.1"
+headers = "0.4.2"
 listenfd = "1.0.2"
 ndarray = "0.17.2"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
@@ -50,13 +52,24 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
 ] }
 pipewire = { version = "0.10.1", features = ["v1_0_0"] }
 pretty_assertions = "1.4.1"
+reqwest = { version = "0.13.5", default-features = false, features = [
+  "rustls-no-provider",
+  "stream",
+] }
 rstest = "0.27.0"
+rustls = { version = "0.23.46", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.51.1", features = [
+  "fs",
+  "io-util",
   "macros",
   "net",
   "rt-multi-thread",
@@ -72,7 +85,6 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
   "json",
   "std",
 ] }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 zlink = { version = "0.9.1", default-features = false, features = [
   "proxy",
   "service",

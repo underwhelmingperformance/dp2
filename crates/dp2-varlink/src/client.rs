@@ -5,14 +5,15 @@
 use std::path::Path;
 
 use dp2_core::EffectConfig;
+use futures_util::StreamExt;
 use zlink::{
     proxy,
     tokio::unix::{Stream, connect},
 };
 
 use crate::{
-    AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, ModelInfo,
-    ModelRefreshInfo, ModelReply, ModelsReply, PreviewFrameInfo, PreviewReply, RefreshModelsReply,
+    AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
+    JobStateInfo, JobsReply, ModelInfo, ModelJobInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
     SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
 };
 
@@ -39,9 +40,40 @@ trait Dp2Proxy {
         &mut self,
         name: &str,
     ) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
-    async fn list_models(&mut self) -> zlink::Result<Result<ModelsReply, ()>>;
-    async fn set_model(&mut self, id: &str) -> zlink::Result<Result<ModelReply, Dp2ServiceError>>;
-    async fn refresh_models(&mut self) -> zlink::Result<Result<RefreshModelsReply, ()>>;
+    async fn list_models(
+        &mut self,
+        id: Option<&str>,
+    ) -> zlink::Result<Result<ModelsReply, Dp2ServiceError>>;
+    async fn set_model(
+        &mut self,
+        id: &str,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<Result<JobReply, Dp2ServiceError>>;
+    #[zlink(more, rename = "SetModel")]
+    async fn follow_set_model(
+        &mut self,
+        id: &str,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
+    >;
+    async fn refresh_models(
+        &mut self,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<Result<JobReply, Dp2ServiceError>>;
+    #[zlink(more, rename = "RefreshModels")]
+    async fn follow_refresh_models(
+        &mut self,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
+    >;
+    async fn list_jobs(
+        &mut self,
+        id: Option<u64>,
+        model: Option<&str>,
+    ) -> zlink::Result<Result<JobsReply, ()>>;
+    async fn cancel_job(&mut self, id: u64) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn get_preview(
         &mut self,
         max_width: Option<u32>,
@@ -281,7 +313,139 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
-    /// Lists configured Depth Pro 2 model variants.
+    /// Lists the selectable Depth Pro 2 models, or only the model `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if `id` is unknown or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let _models = client.list_models(None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_models(&mut self, id: Option<&str>) -> Result<Vec<ModelInfo>, VarlinkError> {
+        let reply = self.connection.list_models(id).await??;
+        Ok(reply.models)
+    }
+
+    /// Queues a job that makes `id` the active model and returns the queued
+    /// job without waiting for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon rejects the request or IPC
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.set_model("b-stream4").await?;
+    /// println!("queued job {}", job.id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_model(&mut self, id: &str) -> Result<ModelJobInfo, VarlinkError> {
+        let reply = self.connection.set_model(id, None).await??;
+        Ok(reply.job)
+    }
+
+    /// Queues a job that makes `id` the active model, calls `on_update` with
+    /// each state of the job, and returns the finished job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon rejects the request, the reply
+    /// stream ends before the job finishes, or IPC fails. A job that finishes
+    /// as failed or cancelled is returned, not reported as an error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client
+    ///     .follow_set_model("b-stream4", |job| println!("{:?}", job.state))
+    ///     .await?;
+    /// println!("finished with {:?}", job.result);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn follow_set_model(
+        &mut self,
+        id: &str,
+        on_update: impl FnMut(&ModelJobInfo),
+    ) -> Result<ModelJobInfo, VarlinkError> {
+        let replies = self.connection.follow_set_model(id, Some(true)).await?;
+        follow_job(replies, on_update).await
+    }
+
+    /// Queues a job that refreshes every cached model and returns the queued
+    /// job without waiting for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon cannot refresh models or IPC
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.refresh_models().await?;
+    /// println!("queued job {}", job.id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_models(&mut self) -> Result<ModelJobInfo, VarlinkError> {
+        let reply = self.connection.refresh_models(None).await??;
+        Ok(reply.job)
+    }
+
+    /// Queues a job that refreshes every cached model, calls `on_update` with
+    /// each state of the job, and returns the finished job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon cannot refresh models, the reply
+    /// stream ends before the job finishes, or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.follow_refresh_models(|_| {}).await?;
+    /// println!("{:?}", job.refresh_results);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn follow_refresh_models(
+        &mut self,
+        on_update: impl FnMut(&ModelJobInfo),
+    ) -> Result<ModelJobInfo, VarlinkError> {
+        let replies = self.connection.follow_refresh_models(Some(true)).await?;
+        follow_job(replies, on_update).await
+    }
+
+    /// Lists unfinished model jobs.
     ///
     /// # Errors
     ///
@@ -294,24 +458,24 @@ impl Dp2VarlinkClient {
     ///
     /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
     /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _models = client.list_models().await?;
+    /// let _jobs = client.list_jobs().await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn list_models(&mut self) -> Result<Vec<ModelInfo>, VarlinkError> {
+    pub async fn list_jobs(&mut self) -> Result<Vec<ModelJobInfo>, VarlinkError> {
         let reply = self
             .connection
-            .list_models()
+            .list_jobs(None, None)
             .await?
             .map_err(|()| unexpected_unit_error())?;
-        Ok(reply.models)
+        Ok(reply.jobs)
     }
 
-    /// Switches the active Depth Pro 2 model variant at runtime.
+    /// Cancels the unfinished model job `id`.
     ///
     /// # Errors
     ///
-    /// Returns [`VarlinkError`] if loading the model or IPC fails.
+    /// Returns [`VarlinkError`] if no unfinished job has `id` or IPC fails.
     ///
     /// # Examples
     ///
@@ -320,39 +484,13 @@ impl Dp2VarlinkClient {
     ///
     /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
     /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _model = client.set_model("b-stream4").await?;
+    /// client.cancel_job(3).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn set_model(&mut self, id: &str) -> Result<String, VarlinkError> {
-        let reply = self.connection.set_model(id).await??;
-        Ok(reply.model)
-    }
-
-    /// Refreshes cached Depth Pro 2 models from their remote sources.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VarlinkError`] if the Varlink IPC call fails.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use dp2_varlink::Dp2VarlinkClient;
-    ///
-    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
-    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _results = client.refresh_models().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn refresh_models(&mut self) -> Result<Vec<ModelRefreshInfo>, VarlinkError> {
-        let reply = self
-            .connection
-            .refresh_models()
-            .await?
-            .map_err(|()| unexpected_unit_error())?;
-        Ok(reply.results)
+    pub async fn cancel_job(&mut self, id: u64) -> Result<(), VarlinkError> {
+        self.connection.cancel_job(id).await??;
+        Ok(())
     }
 
     /// Fetches a downsampled RGBA8 preview frame of the most recent output.
@@ -433,6 +571,22 @@ impl Dp2VarlinkClient {
     }
 }
 
+/// Reads job replies until one reports the job as finished.
+async fn follow_job(
+    replies: impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
+    mut on_update: impl FnMut(&ModelJobInfo),
+) -> Result<ModelJobInfo, VarlinkError> {
+    let mut replies = std::pin::pin!(replies);
+    while let Some(reply) = replies.next().await {
+        let job = reply??.job;
+        on_update(&job);
+        if job.state == JobStateInfo::Finished {
+            return Ok(job);
+        }
+    }
+    Err(VarlinkError::Transport(zlink::Error::UnexpectedEof))
+}
+
 fn unexpected_unit_error() -> VarlinkError {
     VarlinkError::Service(Dp2ServiceError::InvalidParameter {
         message: "unexpected empty error reply from service".into(),
@@ -445,15 +599,15 @@ mod tests {
 
     use assert_matches::assert_matches;
     use dp2_core::{
-        Colormap, DepthMapConfig, EffectConfig, EffectId, EffectRegistry, PipelineController,
-        SinkInfo, SourceInfo,
-        testing::{FakeModelFactory, FakeSourceFactory},
+        Colormap, DepthMapConfig, EffectConfig, EffectId, EffectRegistry, JobId, ModelId,
+        PipelineController, SinkInfo, SourceInfo,
+        testing::{FakeModelControl, FakeSourceFactory},
     };
     use pretty_assertions::assert_eq;
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{serve_on_listener, serve_on_socket};
+    use crate::{JobResultInfo, serve_on_listener, serve_on_socket};
 
     #[tokio::test]
     async fn varlink_round_trip_status_list_swap_and_shutdown()
@@ -478,10 +632,11 @@ mod tests {
         source_factory.register_empty("cam1", "Desk Camera");
         controller.set_source_factory(source_factory);
 
-        let model_factory = Arc::new(FakeModelFactory::new());
-        model_factory.register_constant("s-stream4", "Depth Pro 2 S", "S (24M)", 1.0);
-        model_factory.register_constant("b-stream4", "Depth Pro 2 B", "B (97M)", 2.0);
-        controller.set_model_factory(model_factory);
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("s-stream4", "Depth Pro 2 S", "S (24M)", 1.0);
+        model_control.register_constant("b-stream4", "Depth Pro 2 B", "B (97M)", 2.0);
+        model_control.set_sink(Arc::new(controller.clone()));
+        controller.set_model_control(model_control);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_fut = serve_on_socket(&socket_path, controller.clone(), async move {
@@ -506,10 +661,18 @@ mod tests {
             assert_eq!(imported.name, "dp2-video-sample");
             client.remove_video("dp2-video-sample").await?;
 
-            let models = client.list_models().await?;
+            let models = client.list_models(None).await?;
             assert_eq!(models.len(), 2);
-            let active_model = client.set_model("b-stream4").await?;
-            assert_eq!(active_model, "b-stream4");
+            let job = client.set_model("b-stream4").await?;
+            assert_eq!(
+                (job.state, job.result),
+                (JobStateInfo::Finished, Some(JobResultInfo::Done))
+            );
+            assert_matches!(
+                client.list_models(Some("missing")).await,
+                Err(VarlinkError::Service(Dp2ServiceError::ModelNotFound { id }))
+                    if id == "missing"
+            );
 
             assert_eq!(client.get_preview(Some(240)).await?, None);
 
@@ -552,6 +715,96 @@ mod tests {
         let (server_res, client_res) = tokio::join!(server_fut, client_fut);
         server_res?;
         client_res?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn following_a_model_job_does_not_block_other_clients()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("b", "Depth Pro 2 B", "B (97M)", 2.0);
+        model_control.set_sink(Arc::new(controller.clone()));
+        model_control.set_manual(true);
+        controller.set_model_control(model_control.clone());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller.clone(), async move {
+            let _ = shutdown_rx.await;
+        });
+
+        let saw_running = tokio::sync::Notify::new();
+        let follower = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut updates = Vec::new();
+            let finished = client
+                .follow_set_model("b", |job| {
+                    if job.state == JobStateInfo::Running {
+                        saw_running.notify_one();
+                    }
+                    updates.push((job.state, job.received_bytes, job.total_bytes));
+                })
+                .await?;
+            Ok::<_, VarlinkError>((finished, updates))
+        };
+
+        let driver = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut jobs = client.list_jobs().await?;
+            for _ in 0..500 {
+                if !jobs.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                jobs = client.list_jobs().await?;
+            }
+            let job = jobs.first().cloned().expect("model job was queued");
+
+            // The follower's call is still open, and this connection is
+            // answered while the job is running.
+            let status = client.get_status().await?;
+            model_control.report_progress(JobId::from(job.id), 5, Some(10));
+            saw_running.notified().await;
+            model_control.complete_job(JobId::from(job.id));
+            Ok::<_, VarlinkError>((job.id, status.active_model))
+        };
+
+        let clients = async {
+            let result = tokio::try_join!(follower, driver);
+            let _ = shutdown_tx.send(());
+            result
+        };
+        let (server_res, client_res) = tokio::join!(server_fut, clients);
+        server_res?;
+        let ((finished, updates), (job_id, model_while_running)) = client_res?;
+
+        assert_eq!(model_while_running, None);
+        assert_eq!(
+            (finished.id, finished.state, finished.result),
+            (job_id, JobStateInfo::Finished, Some(JobResultInfo::Done))
+        );
+        assert_eq!(
+            updates,
+            vec![
+                (JobStateInfo::Waiting, None, None),
+                (JobStateInfo::Running, Some(5), Some(10)),
+                (JobStateInfo::Finished, None, None),
+            ]
+        );
+        assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
         Ok(())
     }
 
