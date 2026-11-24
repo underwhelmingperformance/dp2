@@ -4,6 +4,7 @@
 
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
+import St from "gi://St";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import {
@@ -131,6 +132,7 @@ export function populateModelMenu(
   models: readonly ModelInfo[],
   activeModelId: string | null,
   onSelect: (id: string) => void,
+  onRefreshModels: () => void,
 ): void {
   modelMenu.menu.removeAll();
   modelMenu.visible = models.length > 0;
@@ -163,6 +165,14 @@ export function populateModelMenu(
     }
     modelMenu.menu.addMenuItem(item);
   }
+
+  modelMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+  const refreshItem = new PopupMenu.PopupImageMenuItem(
+    "Refresh Models",
+    "view-refresh-symbolic",
+  );
+  refreshItem.connect("activate", onRefreshModels);
+  modelMenu.menu.addMenuItem(refreshItem);
 }
 
 function updateSourceMenuHeader(
@@ -218,6 +228,19 @@ export function populateSourceMenu(
   );
   chooseVideo.connect("activate", onChooseVideo);
   sourceMenu.menu.addMenuItem(chooseVideo);
+}
+
+export function buildPanelIconBox(): St.BoxLayout {
+  const panelBox = new St.BoxLayout({
+    style_class: "panel-status-menu-box dp2-panel-box",
+  });
+  panelBox.add_child(
+    new St.Icon({
+      icon_name: "camera-video-symbolic",
+      style_class: "system-status-icon",
+    }),
+  );
+  return panelBox;
 }
 
 export function createSubMenu(

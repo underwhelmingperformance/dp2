@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    env,
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -13,9 +14,10 @@ use std::{
 use clap::Parser;
 use dp2_core::{
     Clock, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, ModelFactory,
-    Pipeline, PipelineController, PipelineStatus, SourceFactory, SourceInfo, SystemClock,
+    ModelId, Pipeline, PipelineController, PipelineStatus, SourceFactory, SourceInfo, SystemClock,
     VideoSink, VideoSource,
 };
+use dp2_depth::{ModelCache, RefreshOutcome, default_model_cache_dir};
 use dp2_pipewire::{PipeWireSourceManager, PipeWireVideoSink};
 use dp2_varlink::{Dp2VarlinkClient, serve_from_systemd_or_socket};
 use tokio::sync::oneshot;
@@ -86,11 +88,54 @@ pub async fn run_command<W: Write>(
     xdg_runtime_dir: Option<&Path>,
     writer: &mut W,
 ) -> Result<(), AppError> {
-    if let Command::Run(args) = cli.command {
-        return run_daemon(&args, xdg_runtime_dir).await;
+    match cli.command {
+        Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
+        Command::DownloadModel { id, cache_dir } => {
+            run_download_model(&id, cache_dir.as_deref(), writer)
+        }
+        other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
+}
 
-    run_control_command(cli.command, xdg_runtime_dir, writer).await
+fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.to_path_buf());
+    }
+    let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    default_model_cache_dir(xdg_cache.as_deref(), home.as_deref())
+}
+
+fn run_download_model<W: Write>(
+    id: &str,
+    explicit_cache_dir: Option<&Path>,
+    writer: &mut W,
+) -> Result<(), AppError> {
+    let cache_dir = resolve_user_cache_dir(explicit_cache_dir).ok_or(AppError::MissingCacheDir)?;
+    let cache = ModelCache::new(cache_dir);
+    let outcome = cache
+        .refresh_model(&ModelId::new(id))
+        .map_err(dp2_core::DepthError::from)?;
+    let payload = match outcome {
+        RefreshOutcome::Updated { path, sha256 } => serde_json::json!({
+            "id": id,
+            "status": "updated",
+            "path": path,
+            "sha256": sha256,
+        }),
+        RefreshOutcome::UpToDate { path } => serde_json::json!({
+            "id": id,
+            "status": "up-to-date",
+            "path": path,
+        }),
+        RefreshOutcome::FallbackToCached { path, warning } => serde_json::json!({
+            "id": id,
+            "status": "fallback-cached",
+            "path": path,
+            "warning": warning,
+        }),
+    };
+    write_json_line(writer, &payload)
 }
 
 async fn connect_client(
@@ -104,11 +149,13 @@ async fn connect_client(
 fn command_socket(command: &Command) -> Option<&Path> {
     match command {
         Command::Run(args) => args.varlink_socket.as_deref(),
+        Command::DownloadModel { .. } => None,
         Command::Status(args)
         | Command::ListEffects(args)
         | Command::GetEffect(args)
         | Command::ListSources(args)
         | Command::ListModels(args)
+        | Command::RefreshModels(args)
         | Command::ResetDepth(args)
         | Command::Shutdown(args) => args.socket.as_deref(),
         Command::SetEffect { socket, .. }
@@ -127,7 +174,7 @@ async fn run_control_command<W: Write>(
 ) -> Result<(), AppError> {
     let mut client = connect_client(command_socket(&command), xdg_runtime_dir).await?;
     match command {
-        Command::Run(_) => unreachable!("handled by run_command"),
+        Command::Run(_) | Command::DownloadModel { .. } => unreachable!("handled by run_command"),
         Command::Status(_) => write_json_line(writer, &client.get_status().await?),
         Command::ListEffects(_) => write_json_line(writer, &client.list_effects().await?),
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
@@ -157,6 +204,7 @@ async fn run_control_command<W: Write>(
             let applied = client.set_model(&id).await?;
             write_json_line(writer, &serde_json::json!({ "model": applied }))
         }
+        Command::RefreshModels(_) => write_json_line(writer, &client.refresh_models().await?),
         Command::Preview { max_width, .. } => {
             write_json_line(writer, &client.get_preview(Some(max_width)).await?)
         }
@@ -186,7 +234,8 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         sink_dims,
     ));
 
-    let (catalog, primary_model_id) = args.model_catalog();
+    let default_cache = resolve_user_cache_dir(None);
+    let (catalog, primary_model_id) = args.model_catalog_with_cache(default_cache.as_deref());
     let model_factory = Arc::new(catalog);
 
     let initial_estimator = if let Some(ref id) = primary_model_id {

@@ -5,11 +5,13 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
+import { connectUnix, readUntilNul, writeAllBytes } from "./socket.js";
 import type {
   DaemonSnapshot,
   EffectInfo,
   EffectSettings,
   ModelInfo,
+  ModelRefreshInfo,
   PreviewFrameInfo,
   SourceDeviceInfo,
   SourceReply,
@@ -42,67 +44,6 @@ export function resolveSocketPath(): string {
 
   const runtimeDir = GLib.get_user_runtime_dir();
   return GLib.build_filenamev([runtimeDir, INTERFACE_NAME]);
-}
-
-function connectUnix(
-  socketPath: string,
-  cancellable: Gio.Cancellable | null,
-): Promise<Gio.SocketConnection> {
-  const client = new Gio.SocketClient();
-  const address = Gio.UnixSocketAddress.new(socketPath);
-  return new Promise<Gio.SocketConnection>((resolve, reject) => {
-    client.connect_async(address, cancellable, (_src, res) => {
-      try {
-        resolve(client.connect_finish(res));
-      } catch (err) {
-        reject(err);
-      }
-    });
-  });
-}
-
-function writeAllBytes(
-  outStream: Gio.OutputStream,
-  bytes: GLib.Bytes,
-  cancellable: Gio.Cancellable | null,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    outStream.write_bytes_async(
-      bytes,
-      GLib.PRIORITY_DEFAULT,
-      cancellable,
-      (_src, res) => {
-        try {
-          outStream.write_bytes_finish(res);
-          resolve();
-        } catch (err) {
-          reject(err);
-        }
-      },
-    );
-  });
-}
-
-function readUntilNul(
-  dataIn: Gio.DataInputStream,
-  cancellable: Gio.Cancellable | null,
-): Promise<string | Uint8Array> {
-  return new Promise<string | Uint8Array>((resolve, reject) => {
-    dataIn.read_upto_async(
-      "\0",
-      1,
-      GLib.PRIORITY_DEFAULT,
-      cancellable,
-      (_src, res) => {
-        try {
-          const [line] = dataIn.read_upto_finish(res);
-          resolve(line ?? "");
-        } catch (err) {
-          reject(err);
-        }
-      },
-    );
-  });
 }
 
 /**
@@ -254,6 +195,17 @@ export class Dp2VarlinkClient {
       cancellable,
     );
     return reply.model;
+  }
+
+  async refreshModels(
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<ModelRefreshInfo[]> {
+    const reply = await this.call<{ results?: ModelRefreshInfo[] }>(
+      "RefreshModels",
+      {},
+      cancellable,
+    );
+    return reply.results ?? [];
   }
 
   async getPreview(

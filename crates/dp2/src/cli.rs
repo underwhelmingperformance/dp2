@@ -5,13 +5,16 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectId, ModelId, PixelFormat,
 };
-use dp2_depth::{DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCatalog};
+use dp2_depth::{
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCache, ModelCatalog,
+};
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
 
@@ -86,6 +89,17 @@ pub enum Command {
         /// Model identifier from `dp2 list-models`.
         id: String,
     },
+    /// Refresh cached Depth Pro 2 models over Varlink, preserving cached
+    /// copies if a refresh fails.
+    RefreshModels(SocketArgs),
+    /// Download or refresh a Depth Pro 2 model directly into the local cache.
+    DownloadModel {
+        /// Model identifier (for example `s`, `s-stream4`, `b`, `l`, or `h`).
+        id: String,
+        /// Override local model cache directory.
+        #[arg(long, env = "DP2_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+    },
     /// Fetch a downsampled RGBA8 preview frame (JSON with base64 payload).
     Preview {
         /// Shared Varlink socket option.
@@ -159,6 +173,16 @@ pub struct RunArgs {
     /// model-size switching.
     #[arg(long, env = "DP2_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
+
+    /// Writable directory used to cache automatically downloaded Depth Pro 2
+    /// models. Defaults to `$XDG_CACHE_HOME/dp2/models`.
+    #[arg(long, env = "DP2_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable automatic downloading and remote refreshing of Depth Pro 2
+    /// models.
+    #[arg(long, default_value_t = false)]
+    pub no_auto_download: bool,
 
     /// Additional selectable model entries in `ID=PATH` format.
     #[arg(long = "extra-model", value_parser = parse_model_spec)]
@@ -405,6 +429,50 @@ impl RunArgs {
             primary_id = catalog.first_available_id();
         }
 
+        (catalog, primary_id)
+    }
+
+    /// Builds the [`ModelCatalog`] and attaches an automatic [`ModelCache`]
+    /// when auto-download is enabled and a cache directory is available.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    /// use dp2_core::ModelFactory;
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
+    /// let Command::Run(args) = cli.command else {
+    ///     panic!("expected run")
+    /// };
+    /// let (catalog, _) = args.model_catalog_with_cache(Some(dir.path()));
+    /// assert!(!catalog.list_models().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn model_catalog_with_cache(
+        &self,
+        default_cache_dir: Option<&Path>,
+    ) -> (ModelCatalog, Option<ModelId>) {
+        let (mut catalog, mut primary_id) = self.model_catalog();
+        if !self.no_auto_download
+            && let Some(cache_dir) = self.cache_dir.as_deref().or(default_cache_dir)
+        {
+            let focal = self.focal_policy();
+            let cache = Arc::new(ModelCache::new(cache_dir));
+            catalog = catalog.with_auto_cache(
+                cache,
+                self.ort_dylib.as_deref(),
+                &focal,
+                self.ort_threads,
+                self.execution_provider,
+            );
+            if primary_id.is_none() {
+                primary_id = catalog.first_available_id();
+            }
+        }
         (catalog, primary_id)
     }
 

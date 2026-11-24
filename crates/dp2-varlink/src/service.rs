@@ -24,8 +24,9 @@ use zlink::{
 
 use crate::{
     AckReply, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings,
-    EffectsReply, ModelInfo, ModelReply, ModelsReply, PreviewFrameInfo, PreviewReply,
-    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    EffectsReply, ModelInfo, ModelRefreshInfo, ModelReply, ModelsReply, PreviewFrameInfo,
+    PreviewReply, RefreshModelsReply, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
+    StatusSnapshot, VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -122,6 +123,7 @@ struct Dp2Interface {
         EffectInfo,
         EffectSettings,
         ModelInfo,
+        ModelRefreshInfo,
         PreviewFrameInfo,
         SourceDeviceInfo,
         StatusSnapshot
@@ -235,6 +237,17 @@ impl Dp2Interface {
         Ok(ModelReply {
             model: applied.into(),
         })
+    }
+
+    async fn refresh_models(&mut self) -> RefreshModelsReply {
+        RefreshModelsReply {
+            results: self
+                .controller
+                .refresh_models()
+                .into_iter()
+                .map(ModelRefreshInfo::from)
+                .collect(),
+        }
     }
 
     async fn get_preview(&self, max_width: Option<u32>) -> Result<PreviewReply, Dp2ServiceError> {

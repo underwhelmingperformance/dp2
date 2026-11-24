@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig, EffectDescriptor,
-    EffectError, EffectId, ModelDescriptor, PassthroughEffect, PipelineStatus, PreviewFrame,
-    VideoDeviceDescriptor,
+    EffectError, EffectId, ModelDescriptor, ModelRefreshReport, PassthroughEffect, PipelineStatus,
+    PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -310,6 +310,35 @@ pub struct SourceReply {
 pub struct ModelsReply {
     /// Configured Depth Pro 2 model variants.
     pub models: Vec<ModelInfo>,
+}
+
+/// Varlink wire representation of a [`ModelRefreshReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub struct ModelRefreshInfo {
+    /// Model identifier that was checked.
+    pub id: String,
+    /// Outcome status (`"updated"`, `"up-to-date"`, `"fallback-cached"`, or
+    /// `"failed"`).
+    pub status: String,
+    /// Optional warning or error detail.
+    pub message: Option<String>,
+}
+
+impl From<ModelRefreshReport> for ModelRefreshInfo {
+    fn from(value: ModelRefreshReport) -> Self {
+        Self {
+            id: value.id.into(),
+            status: value.status,
+            message: value.message,
+        }
+    }
+}
+
+/// Reply payload for `RefreshModels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct RefreshModelsReply {
+    /// Per-model refresh outcomes.
+    pub results: Vec<ModelRefreshInfo>,
 }
 
 /// Reply payload for `SetModel`.

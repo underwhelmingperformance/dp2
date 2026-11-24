@@ -12,8 +12,8 @@ use zlink::{
 
 use crate::{
     AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, ModelInfo,
-    ModelReply, ModelsReply, PreviewFrameInfo, PreviewReply, SourceDeviceInfo, SourceReply,
-    SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    ModelRefreshInfo, ModelReply, ModelsReply, PreviewFrameInfo, PreviewReply, RefreshModelsReply,
+    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
 };
 
 #[proxy("uk.org.orangesquash.dp2")]
@@ -41,6 +41,7 @@ trait Dp2Proxy {
     ) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn list_models(&mut self) -> zlink::Result<Result<ModelsReply, ()>>;
     async fn set_model(&mut self, id: &str) -> zlink::Result<Result<ModelReply, Dp2ServiceError>>;
+    async fn refresh_models(&mut self) -> zlink::Result<Result<RefreshModelsReply, ()>>;
     async fn get_preview(
         &mut self,
         max_width: Option<u32>,
@@ -326,6 +327,32 @@ impl Dp2VarlinkClient {
     pub async fn set_model(&mut self, id: &str) -> Result<String, VarlinkError> {
         let reply = self.connection.set_model(id).await??;
         Ok(reply.model)
+    }
+
+    /// Refreshes cached Depth Pro 2 models from their remote sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the Varlink IPC call fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let _results = client.refresh_models().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_models(&mut self) -> Result<Vec<ModelRefreshInfo>, VarlinkError> {
+        let reply = self
+            .connection
+            .refresh_models()
+            .await?
+            .map_err(|()| unexpected_unit_error())?;
+        Ok(reply.results)
     }
 
     /// Fetches a downsampled RGBA8 preview frame of the most recent output.

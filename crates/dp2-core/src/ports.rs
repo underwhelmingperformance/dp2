@@ -184,6 +184,19 @@ pub trait SourceFactory: Send + Sync {
     fn remove_video(&self, name: &str) -> Result<(), SourceError>;
 }
 
+/// Result of refreshing one cached Depth Pro 2 model against its remote source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRefreshReport {
+    /// Model identifier that was checked.
+    pub id: ModelId,
+    /// Outcome status (`"updated"`, `"up-to-date"`, `"fallback-cached"`, or
+    /// `"failed"`).
+    pub status: String,
+    /// Optional human-readable warning or error message (for example when
+    /// falling back to a cached version after `ENOSPC` or network loss).
+    pub message: Option<String>,
+}
+
 /// Lists and instantiates Depth Pro 2 estimator backends at runtime.
 pub trait ModelFactory: Send + Sync {
     /// Lists all configured model variants and whether each is available.
@@ -195,6 +208,12 @@ pub trait ModelFactory: Send + Sync {
     ///
     /// Returns [`DepthError`] if `id` is unknown or cannot be loaded.
     fn load_model(&self, id: &ModelId) -> Result<Box<dyn DepthEstimator>, DepthError>;
+
+    /// Refreshes cached models from their remote sources, preserving existing
+    /// cached copies whenever a refresh fails.
+    fn refresh_models(&self) -> Vec<ModelRefreshReport> {
+        Vec::new()
+    }
 }
 
 /// Monotonic clock abstraction for deterministic latency measurement in unit

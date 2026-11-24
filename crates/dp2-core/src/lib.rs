@@ -38,7 +38,7 @@ pub use error::{DepthError, EffectError, FrameError, PipelineError, SinkError, S
 pub use frame::{Dimensions, PixelFormat, VideoFrame};
 pub use pipeline::{Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome};
 pub use ports::{
-    Clock, DepthEstimator, ModelDescriptor, ModelFactory, ModelId, SinkInfo, SourceFactory,
-    SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
+    Clock, DepthEstimator, ModelDescriptor, ModelFactory, ModelId, ModelRefreshReport, SinkInfo,
+    SourceFactory, SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{PreviewFrame, downsample_preview};

@@ -4,7 +4,6 @@
 
 import GLib from "gi://GLib";
 import GObject from "gi://GObject";
-import St from "gi://St";
 
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
@@ -12,6 +11,7 @@ import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import { populateEffectOptions } from "./controls.js";
 import {
   addActionMenuItems,
+  buildPanelIconBox,
   chooseVideoWithZenity,
   createSubMenu,
   populateEffectMenu,
@@ -63,16 +63,7 @@ export const Dp2Indicator = GObject.registerClass(
       this.dynamicSubMenus = [];
       this.lastPreviewSeq = -1;
 
-      const panelBox = new St.BoxLayout({
-        style_class: "panel-status-menu-box dp2-panel-box",
-      });
-      panelBox.add_child(
-        new St.Icon({
-          icon_name: "camera-video-symbolic",
-          style_class: "system-status-icon",
-        }),
-      );
-      this.add_child(panelBox);
+      this.add_child(buildPanelIconBox());
       this.buildMenu();
 
       this.menu.connect("open-state-changed", (_menu, isOpen) => {
@@ -208,6 +199,7 @@ export const Dp2Indicator = GObject.registerClass(
         models,
         status.active_model ?? null,
         (id) => void this.selectModel(id).catch(logFailure("setModel")),
+        () => void this.refreshModels().catch(logFailure("refreshModels")),
       );
       populateSourceMenu(
         this.sourceMenu,
@@ -218,31 +210,36 @@ export const Dp2Indicator = GObject.registerClass(
       );
     }
 
-    private async applyEffect(effectSettings: EffectSettings): Promise<void> {
-      await this.client.setEffect(effectSettings);
+    private async runAndRefresh(op: () => Promise<unknown>): Promise<void> {
+      await op();
       await this.refresh();
     }
 
-    async selectEffect(
+    private applyEffect(effectSettings: EffectSettings): Promise<void> {
+      return this.runAndRefresh(() => this.client.setEffect(effectSettings));
+    }
+
+    selectEffect(
       id: string,
       extra: Partial<EffectSettings> = {},
     ): Promise<void> {
-      await this.applyEffect({ id, ...extra });
+      return this.applyEffect({ id, ...extra });
     }
 
-    async selectSource(name: string): Promise<void> {
-      await this.client.setSource(name);
-      await this.refresh();
+    selectSource(name: string): Promise<void> {
+      return this.runAndRefresh(() => this.client.setSource(name));
     }
 
-    async selectModel(id: string): Promise<void> {
-      await this.client.setModel(id);
-      await this.refresh();
+    selectModel(id: string): Promise<void> {
+      return this.runAndRefresh(() => this.client.setModel(id));
     }
 
-    async importVideoPath(path: string): Promise<void> {
-      await this.client.importVideo(path, true);
-      await this.refresh();
+    refreshModels(): Promise<void> {
+      return this.runAndRefresh(() => this.client.refreshModels());
+    }
+
+    importVideoPath(path: string): Promise<void> {
+      return this.runAndRefresh(() => this.client.importVideo(path, true));
     }
 
     private async chooseVideoFile(): Promise<void> {
