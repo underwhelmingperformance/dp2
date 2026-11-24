@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import GLib from "gi://GLib";
+import Gio from "gi://Gio";
 import GObject from "gi://GObject";
 
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
@@ -15,9 +15,10 @@ import {
   chooseVideoWithZenity,
   createSubMenu,
   populateEffectMenu,
-  populateModelMenu,
   populateSourceMenu,
 } from "./menus.js";
+import { ModelMenuController } from "./models.js";
+import { Poller } from "./poller.js";
 import { PreviewMenuItem } from "./preview.js";
 import {
   formatPreviewCaption,
@@ -29,18 +30,16 @@ import { Dp2VarlinkClient } from "./varlink.js";
 
 const PREVIEW_INTERVAL_MS = 250;
 
-function logFailure(label: string): (err: unknown) => void {
-  return (err: unknown) => logError(err, `dp2 ${label} failed`);
-}
-
 export const Dp2Indicator = GObject.registerClass(
   class Dp2Indicator extends PanelMenu.Button {
     private extensionPath!: string;
     private client!: Dp2VarlinkClient;
-    private previewTimerId!: number;
+    private cancellable!: Gio.Cancellable;
+    private previewPoller!: Poller;
     private refreshInFlight!: boolean;
     private refreshPending!: boolean;
     private lastSources!: SourceDeviceInfo[];
+    private models!: ModelMenuController;
     private dynamicSubMenus!: PopupMenu.PopupSubMenuMenuItem[];
 
     lastPreviewSeq!: number;
@@ -56,7 +55,10 @@ export const Dp2Indicator = GObject.registerClass(
 
       this.extensionPath = "";
       this.client = new Dp2VarlinkClient();
-      this.previewTimerId = 0;
+      this.cancellable = new Gio.Cancellable();
+      this.previewPoller = new Poller(PREVIEW_INTERVAL_MS, () =>
+        this.pollPreviewOnce(),
+      );
       this.refreshInFlight = false;
       this.refreshPending = false;
       this.lastSources = [];
@@ -68,16 +70,29 @@ export const Dp2Indicator = GObject.registerClass(
 
       this.menu.connect("open-state-changed", (_menu, isOpen) => {
         if (isOpen) {
-          this.refresh().catch(logFailure("refresh"));
-          this.startPreviewPolling();
+          this.refresh().catch(this.logFailure("refresh"));
+          this.previewPoller.start();
         } else {
-          this.stopPreviewPolling();
+          this.previewPoller.stop();
         }
       });
     }
 
     setExtensionPath(path: string): void {
       this.extensionPath = path;
+    }
+
+    /**
+     * Returns a rejection handler that logs `label` failures, except those
+     * caused by cancelling outstanding calls when the indicator is destroyed.
+     */
+    private logFailure(label: string): (err: unknown) => void {
+      return (err: unknown) => {
+        if (this.cancellable.is_cancelled()) {
+          return;
+        }
+        logError(err, `dp2 ${label} failed`);
+      };
     }
 
     private allSubMenus(): PopupMenu.PopupSubMenuMenuItem[] {
@@ -131,6 +146,13 @@ export const Dp2Indicator = GObject.registerClass(
         "Model",
         "applications-science-symbolic",
       );
+      this.models = new ModelMenuController(this.modelMenu, {
+        client: this.client,
+        cancellable: this.cancellable,
+        extensionPath: () => this.extensionPath,
+        logFailure: (label) => this.logFailure(label),
+        refresh: () => this.refresh(),
+      });
       this.sourceMenu = this.addManagedSubMenu(
         "Input Source",
         "camera-web-symbolic",
@@ -138,13 +160,16 @@ export const Dp2Indicator = GObject.registerClass(
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
       addActionMenuItems(
         this.menu,
-        () => void this.client.resetDepthState().catch(logFailure("reset")),
-        () => void this.stopService().catch(logFailure("shutdown")),
+        () =>
+          void this.client
+            .resetDepthState(this.cancellable)
+            .catch(this.logFailure("reset")),
+        () => void this.stopService().catch(this.logFailure("shutdown")),
       );
     }
 
     private async stopService(): Promise<void> {
-      await this.client.shutdown();
+      await this.client.shutdown(this.cancellable);
       this.previewItem.showPlaceholder("Service stopped");
       this.previewItem.setCaption("Open menu to reconnect");
     }
@@ -159,11 +184,14 @@ export const Dp2Indicator = GObject.registerClass(
       try {
         do {
           this.refreshPending = false;
-          const snapshot = await this.client.fetchSnapshot();
+          const snapshot = await this.client.fetchSnapshot(this.cancellable);
           this.applySnapshot(snapshot);
           await this.pollPreviewOnce();
         } while (this.refreshPending);
       } catch (err) {
+        if (this.cancellable.is_cancelled()) {
+          return;
+        }
         this.previewItem.showPlaceholder("dp2 service unavailable");
         const message = err instanceof Error ? err.message : String(err);
         this.previewItem.setCaption(message);
@@ -173,7 +201,7 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     private applySnapshot(snapshot: DaemonSnapshot): void {
-      const { status, effects, sources, models } = snapshot;
+      const { status, effects, sources, models, jobs } = snapshot;
       this.lastSources = sources;
       this.dynamicSubMenus = [];
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
@@ -182,31 +210,26 @@ export const Dp2Indicator = GObject.registerClass(
         this.effectMenu,
         effects,
         status.active_effect,
-        (id) => void this.selectEffect(id).catch(logFailure("setEffect")),
+        (id) => void this.selectEffect(id).catch(this.logFailure("setEffect")),
       );
       populateEffectOptions(
         this.optionsSection,
         status.active_effect,
-        (next) => void this.applyEffect(next).catch(logFailure("option")),
+        (next) => void this.applyEffect(next).catch(this.logFailure("option")),
         (subMenu) => {
           this.dynamicSubMenus.push(subMenu);
           this.wireAccordion(subMenu);
         },
       );
-      populateModelMenu(
-        this.modelMenu,
-        this.extensionPath,
-        models,
-        status.active_model ?? null,
-        (id) => void this.selectModel(id).catch(logFailure("setModel")),
-        () => void this.refreshModels().catch(logFailure("refreshModels")),
-      );
+      this.models.update(models, jobs, status.active_model ?? null);
       populateSourceMenu(
         this.sourceMenu,
         sources,
         status.source_name,
-        (name) => void this.selectSource(name).catch(logFailure("setSource")),
-        () => void this.chooseVideoFile().catch(logFailure("choose video")),
+        (name) =>
+          void this.selectSource(name).catch(this.logFailure("setSource")),
+        () =>
+          void this.chooseVideoFile().catch(this.logFailure("choose video")),
       );
     }
 
@@ -216,7 +239,9 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     private applyEffect(effectSettings: EffectSettings): Promise<void> {
-      return this.runAndRefresh(() => this.client.setEffect(effectSettings));
+      return this.runAndRefresh(() =>
+        this.client.setEffect(effectSettings, this.cancellable),
+      );
     }
 
     selectEffect(
@@ -227,19 +252,15 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     selectSource(name: string): Promise<void> {
-      return this.runAndRefresh(() => this.client.setSource(name));
-    }
-
-    selectModel(id: string): Promise<void> {
-      return this.runAndRefresh(() => this.client.setModel(id));
-    }
-
-    refreshModels(): Promise<void> {
-      return this.runAndRefresh(() => this.client.refreshModels());
+      return this.runAndRefresh(() =>
+        this.client.setSource(name, this.cancellable),
+      );
     }
 
     importVideoPath(path: string): Promise<void> {
-      return this.runAndRefresh(() => this.client.importVideo(path, true));
+      return this.runAndRefresh(() =>
+        this.client.importVideo(path, true, this.cancellable),
+      );
     }
 
     private async chooseVideoFile(): Promise<void> {
@@ -249,46 +270,24 @@ export const Dp2Indicator = GObject.registerClass(
       }
     }
 
-    private startPreviewPolling(): void {
-      this.stopPreviewPolling();
-      this.previewTimerId = GLib.timeout_add(
-        GLib.PRIORITY_DEFAULT,
-        PREVIEW_INTERVAL_MS,
-        () => {
-          this.pollPreviewOnce().catch(() => {
-            // Keep polling quietly while the daemon restarts or switches sources.
-          });
-          return GLib.SOURCE_CONTINUE;
-        },
-      );
-    }
-
-    private stopPreviewPolling(): void {
-      if (this.previewTimerId !== 0) {
-        GLib.source_remove(this.previewTimerId);
-        this.previewTimerId = 0;
-      }
-    }
-
     async pollPreviewOnce(): Promise<void> {
-      const frame = await this.client.getPreview(288);
-      if (!frame) {
-        return;
-      }
-
-      if (frame.sequence !== this.lastPreviewSeq) {
+      const frame = await this.client.getPreview(288, this.cancellable);
+      if (frame && frame.sequence !== this.lastPreviewSeq) {
         this.lastPreviewSeq = frame.sequence;
         this.previewItem.updateFrame(frame);
       }
 
-      const status = await this.client.getStatus();
+      const status = await this.client.getStatus(this.cancellable);
+      this.models.setActiveModel(status.active_model ?? null);
       this.previewItem.setCaption(
         formatPreviewCaption(status, this.lastSources),
       );
+      await this.models.pollJobs();
     }
 
     override destroy(): void {
-      this.stopPreviewPolling();
+      this.previewPoller.stop();
+      this.cancellable.cancel();
       super.destroy();
     }
   },

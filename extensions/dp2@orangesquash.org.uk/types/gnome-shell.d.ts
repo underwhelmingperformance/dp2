@@ -56,7 +56,10 @@ declare module "gi://Gio" {
 
   namespace Gio {
     export interface AsyncResult {}
-    export class Cancellable {}
+    export class Cancellable {
+      cancel(): void;
+      is_cancelled(): boolean;
+    }
     export interface Icon {}
     export function icon_new_for_string(str: string): Icon;
 
@@ -86,6 +89,7 @@ declare module "gi://Gio" {
         callback: (src: DataInputStream, res: AsyncResult) => void,
       ): void;
       read_upto_finish(res: AsyncResult): [string | Uint8Array | null, number];
+      read_byte(cancellable: Cancellable | null): number;
     }
 
     export class SocketConnection {
@@ -388,4 +392,6 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
     addToStatusArea(role: string, indicator: PanelMenu.Button): void;
     statusArea: Record<string, PanelMenu.Button | undefined>;
   };
+
+  export function notify(title: string, banner: string): void;
 }

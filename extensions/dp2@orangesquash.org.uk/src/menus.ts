@@ -11,9 +11,11 @@ import {
   cleanSourceLabel,
   modelDisplayLabel,
   modelIconName,
+  modelStatusSuffix,
   type EffectInfo,
   type EffectSettings,
   type ModelInfo,
+  type ModelJob,
   type SourceDeviceInfo,
 } from "./types.js";
 
@@ -130,6 +132,7 @@ export function populateModelMenu(
   modelMenu: PopupMenu.PopupSubMenuMenuItem,
   extensionPath: string,
   models: readonly ModelInfo[],
+  jobs: readonly ModelJob[],
   activeModelId: string | null,
   onSelect: (id: string) => void,
   onRefreshModels: () => void,
@@ -151,18 +154,15 @@ export function populateModelMenu(
 
   for (const model of models) {
     const item = new PopupMenu.PopupImageMenuItem(
-      modelDisplayLabel(model),
+      `${modelDisplayLabel(model)}${modelStatusSuffix(model, jobs)}`,
       modelGIcon(extensionPath, model),
     );
-    item.setSensitive(model.available);
     item.setOrnament(
       model.id === activeModelId
         ? PopupMenu.Ornament.CHECK
         : PopupMenu.Ornament.NONE,
     );
-    if (model.available) {
-      item.connect("activate", () => onSelect(model.id));
-    }
+    item.connect("activate", () => onSelect(model.id));
     modelMenu.menu.addMenuItem(item);
   }
 

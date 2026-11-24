@@ -5,33 +5,19 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
+import { INTERFACE_NAME, decodeReply, encodeCall } from "./protocol.js";
 import { connectUnix, readUntilNul, writeAllBytes } from "./socket.js";
 import type {
   DaemonSnapshot,
   EffectInfo,
   EffectSettings,
   ModelInfo,
-  ModelRefreshInfo,
+  ModelJob,
   PreviewFrameInfo,
   SourceDeviceInfo,
   SourceReply,
   StatusSnapshot,
 } from "./types.js";
-
-export const INTERFACE_NAME = "uk.org.orangesquash.dp2";
-
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder("utf-8");
-
-interface VarlinkErrorPayload {
-  message?: string;
-  id?: string;
-}
-
-interface VarlinkWireReply<T> {
-  error?: string;
-  parameters?: T & VarlinkErrorPayload;
-}
 
 /**
  * Resolves the Unix socket path for the dp2 Varlink service.
@@ -60,44 +46,40 @@ export class Dp2VarlinkClient {
     return this.path;
   }
 
-  async call<T extends object>(
+  /**
+   * Sends one method call and passes each reply to `onReply`. Without `more`
+   * the daemon sends a single reply. With `more` it keeps sending replies
+   * until one has `continues` unset or false.
+   */
+  private async exchange<T extends object>(
     method: string,
-    parameters: Record<string, unknown> = {},
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<T> {
+    parameters: Record<string, unknown>,
+    more: boolean,
+    onReply: (reply: T) => void,
+    cancellable: Gio.Cancellable | null,
+  ): Promise<void> {
     const connection = await connectUnix(this.path, cancellable);
 
     try {
-      const payload = `${JSON.stringify({
-        method: `${INTERFACE_NAME}.${method}`,
-        parameters,
-      })}\0`;
-      const bytes = GLib.Bytes.new(TEXT_ENCODER.encode(payload));
-      await writeAllBytes(connection.get_output_stream(), bytes, cancellable);
+      await writeAllBytes(
+        connection.get_output_stream(),
+        encodeCall(method, parameters, more),
+        cancellable,
+      );
 
       const dataIn = new Gio.DataInputStream({
         base_stream: connection.get_input_stream(),
       });
-      const rawReply = await readUntilNul(dataIn, cancellable);
-
-      if (
-        !rawReply ||
-        (typeof rawReply !== "string" && rawReply.length === 0)
-      ) {
-        throw new Error(`Empty Varlink reply for ${method}`);
+      for (;;) {
+        const raw = await readUntilNul(dataIn, cancellable);
+        const reply = decodeReply<T>(method, raw);
+        onReply(reply.parameters);
+        if (!more || !reply.continues) {
+          return;
+        }
+        // read_upto leaves the NUL terminator in the stream.
+        dataIn.read_byte(cancellable);
       }
-
-      const decoded =
-        typeof rawReply === "string" ? rawReply : TEXT_DECODER.decode(rawReply);
-      const parsed = JSON.parse(decoded) as VarlinkWireReply<T>;
-
-      if (parsed.error) {
-        const detail =
-          parsed.parameters?.message ?? parsed.parameters?.id ?? parsed.error;
-        throw new Error(`${parsed.error}: ${detail}`);
-      }
-
-      return (parsed.parameters ?? {}) as T;
     } finally {
       try {
         connection.close(null);
@@ -105,6 +87,54 @@ export class Dp2VarlinkClient {
         // Connection already closed.
       }
     }
+  }
+
+  async call<T extends object>(
+    method: string,
+    parameters: Record<string, unknown> = {},
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<T> {
+    let reply: T | undefined;
+    await this.exchange<T>(
+      method,
+      parameters,
+      false,
+      (value) => {
+        reply = value;
+      },
+      cancellable,
+    );
+    if (reply === undefined) {
+      throw new Error(`No Varlink reply for ${method}`);
+    }
+    return reply;
+  }
+
+  /**
+   * Calls a job-returning method with `more` and `notify_job_changes`, passes
+   * every job update to `onUpdate`, and resolves with the finished job.
+   */
+  private async followJob(
+    method: string,
+    parameters: Record<string, unknown>,
+    onUpdate: (job: ModelJob) => void,
+    cancellable: Gio.Cancellable | null,
+  ): Promise<ModelJob> {
+    let last: ModelJob | undefined;
+    await this.exchange<{ job: ModelJob }>(
+      method,
+      { ...parameters, notify_job_changes: true },
+      true,
+      ({ job }) => {
+        last = job;
+        onUpdate(job);
+      },
+      cancellable,
+    );
+    if (last?.state !== "finished") {
+      throw new Error(`${method} ended before its job finished`);
+    }
+    return last;
   }
 
   async getStatus(
@@ -185,27 +215,38 @@ export class Dp2VarlinkClient {
     return reply.models ?? [];
   }
 
-  async setModel(
+  /**
+   * Queues a job that makes `id` the active model, downloading it first when
+   * it is not on disk, and resolves with the job once it has finished.
+   */
+  followSetModel(
     id: string,
+    onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null = null,
-  ): Promise<string> {
-    const reply = await this.call<{ model: string }>(
-      "SetModel",
-      { id },
-      cancellable,
-    );
-    return reply.model;
+  ): Promise<ModelJob> {
+    return this.followJob("SetModel", { id }, onUpdate, cancellable);
   }
 
-  async refreshModels(
+  /**
+   * Queues a job that refreshes every cached model and resolves with the job
+   * once it has finished.
+   */
+  followRefreshModels(
+    onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelRefreshInfo[]> {
-    const reply = await this.call<{ results?: ModelRefreshInfo[] }>(
-      "RefreshModels",
+  ): Promise<ModelJob> {
+    return this.followJob("RefreshModels", {}, onUpdate, cancellable);
+  }
+
+  async listJobs(
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<ModelJob[]> {
+    const reply = await this.call<{ jobs?: ModelJob[] }>(
+      "ListJobs",
       {},
       cancellable,
     );
-    return reply.results ?? [];
+    return reply.jobs ?? [];
   }
 
   async getPreview(
@@ -233,12 +274,13 @@ export class Dp2VarlinkClient {
   async fetchSnapshot(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<DaemonSnapshot> {
-    const [status, effects, sources, models] = await Promise.all([
+    const [status, effects, sources, models, jobs] = await Promise.all([
       this.getStatus(cancellable),
       this.listEffects(cancellable),
       this.listSources(cancellable),
       this.listModels(cancellable),
+      this.listJobs(cancellable),
     ]);
-    return { status, effects, sources, models };
+    return { status, effects, sources, models, jobs };
   }
 }

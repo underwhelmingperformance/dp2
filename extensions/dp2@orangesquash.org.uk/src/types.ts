@@ -37,6 +37,8 @@ export interface SourceReply {
 
 export type ModelTier = "small" | "base" | "large" | "huge" | "custom";
 
+export type ModelState = "local" | "remote";
+
 export interface ModelInfo {
   id: string;
   name: string;
@@ -44,7 +46,8 @@ export interface ModelInfo {
   size_label: string;
   tier: ModelTier;
   streaming: boolean;
-  available: boolean;
+  state: ModelState;
+  job_id?: number | null;
 }
 
 export type RefreshStatus =
@@ -54,6 +57,22 @@ export interface ModelRefreshInfo {
   id: string;
   status: RefreshStatus;
   message?: string | null;
+}
+
+export type JobKind = "select_model" | "refresh_models";
+export type JobState = "waiting" | "running" | "finished";
+export type JobResult = "done" | "failed" | "canceled";
+
+export interface ModelJob {
+  id: number;
+  kind: JobKind;
+  model?: string | null;
+  state: JobState;
+  result?: JobResult | null;
+  received_bytes?: number | null;
+  total_bytes?: number | null;
+  message?: string | null;
+  refresh_results: ModelRefreshInfo[];
 }
 
 export interface PreviewFrameInfo {
@@ -89,6 +108,66 @@ export interface DaemonSnapshot {
   effects: EffectInfo[];
   sources: SourceDeviceInfo[];
   models: ModelInfo[];
+  jobs: ModelJob[];
+}
+
+/**
+ * Returns the suffix for a model's menu label: download progress while a job
+ * for the model runs, "Download" for a model that is not on disk yet, and
+ * nothing for a local model.
+ */
+export function modelStatusSuffix(
+  model: ModelInfo,
+  jobs: readonly ModelJob[],
+): string {
+  const job = jobs.find((candidate) => candidate.id === model.job_id);
+  if (job) {
+    const received = job.received_bytes ?? 0;
+    const total = job.total_bytes ?? 0;
+    if (job.state === "running" && total > 0) {
+      return ` · ${Math.floor((received / total) * 100)}%`;
+    }
+    return job.state === "waiting" ? " · Queued" : " · Loading";
+  }
+  return model.state === "remote" ? " · Download" : "";
+}
+
+/**
+ * Given a finished model job, returns a one-line description for a
+ * notification, or null when the job succeeded with nothing to report.
+ */
+export function describeFinishedJob(job: ModelJob): string | null {
+  if (job.result === "failed") {
+    return job.message ?? "The model job failed.";
+  }
+  if (job.result === "canceled" || job.kind !== "refresh_models") {
+    return null;
+  }
+
+  const counts = new Map<RefreshStatus, number>();
+  for (const result of job.refresh_results) {
+    counts.set(result.status, (counts.get(result.status) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  const updated = counts.get("updated") ?? 0;
+  if (updated > 0) {
+    parts.push(`${updated} updated`);
+  }
+  const kept = counts.get("fallback_cached") ?? 0;
+  if (kept > 0) {
+    parts.push(`${kept} kept the cached copy`);
+  }
+  const failed = counts.get("failed") ?? 0;
+  if (failed > 0) {
+    parts.push(`${failed} failed`);
+  }
+  if (parts.length === 0) {
+    return "All cached models are up to date.";
+  }
+  const problems = job.refresh_results
+    .filter((result) => result.message)
+    .map((result) => `${result.id}: ${result.message}`);
+  return [parts.join(", "), ...problems].join("\n");
 }
 
 const TIER_LABELS: Record<Exclude<ModelTier, "custom">, [string, string]> = {
