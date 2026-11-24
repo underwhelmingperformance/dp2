@@ -11,8 +11,8 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DepthError, DepthMap, JobHandle, JobId, ModelControlError, ModelsSnapshot, SinkError,
-    SourceError, VideoFrame,
+    ChangeSubscription, DepthError, DepthMap, JobHandle, JobId, ModelControlError, ModelsSnapshot,
+    SinkError, SourceError, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -270,6 +270,10 @@ pub struct ModelRefreshReport {
 pub trait ModelControl: Send + Sync {
     /// Returns the current models and jobs.
     fn snapshot(&self) -> ModelsSnapshot;
+
+    /// Returns a subscription that wakes whenever [`ModelControl::snapshot`]
+    /// may have changed.
+    fn subscribe(&self) -> ChangeSubscription;
 
     /// Requests that `id` becomes the active model and returns the job that
     /// makes it so, with a subscription to the job's later states.

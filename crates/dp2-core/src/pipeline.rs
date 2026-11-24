@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    Clock, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectRegistry,
-    EstimatorSink, FrameEffect, FrameError, JobHandle, JobId, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, SinkInfo,
-    SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions, EffectConfig,
+    EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect, FrameError,
+    JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
+    OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
 };
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
@@ -708,6 +708,39 @@ impl PipelineController {
     pub fn models_snapshot(&self) -> ModelsSnapshot {
         self.model_control()
             .map_or_else(|_| ModelsSnapshot::default(), |control| control.snapshot())
+    }
+
+    /// Returns a subscription that wakes whenever
+    /// [`PipelineController::models_snapshot`] may have changed. Without a
+    /// [`ModelControl`] the snapshot never changes, and neither does the
+    /// subscription.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let _changes = controller.subscribe_models();
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn subscribe_models(&self) -> ChangeSubscription {
+        self.model_control().map_or_else(
+            |_| ChangeNotifier::new().subscribe(),
+            |control| control.subscribe(),
+        )
     }
 
     /// Lists the selectable Depth Pro 2 models.

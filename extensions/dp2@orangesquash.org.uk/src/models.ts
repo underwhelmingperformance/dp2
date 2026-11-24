@@ -15,19 +15,18 @@ import {
   type ModelInfo,
   type ModelJob,
 } from "./types.js";
-import type { Dp2VarlinkClient } from "./varlink.js";
+import type { Dp2ModelClient } from "./modelClient.js";
 
 /** Services that the model menu borrows from its indicator. */
 export interface ModelMenuHost {
   client: Pick<
-    Dp2VarlinkClient,
+    Dp2ModelClient,
     | "followSetModel"
     | "followRefreshModels"
     | "followJob"
     | "cancelJob"
     | "removeModel"
-    | "listModels"
-    | "listJobs"
+    | "watchModels"
   >;
   cancellable: Gio.Cancellable;
   /**
@@ -87,17 +86,16 @@ export class ModelMenuController implements ModelMenuActions {
   }
 
   /**
-   * Re-reads models and jobs. The indicator calls this while its menu is
+   * Follows the daemon's models and jobs until the stream ends or
+   * `cancellable` is cancelled. The indicator runs this while its menu is
    * open, so jobs started elsewhere, for example from the command line, also
    * show their progress.
    */
-  async pollJobs(): Promise<void> {
-    const { client, cancellable } = this.host;
-    const [catalog, jobs] = await Promise.all([
-      client.listModels(cancellable),
-      client.listJobs(cancellable),
-    ]);
-    this.update(catalog, jobs, this.activeModel);
+  watch(cancellable: Gio.Cancellable): Promise<void> {
+    return this.host.client.watchModels(
+      (catalog, jobs) => this.update(catalog, jobs, this.activeModel),
+      cancellable,
+    );
   }
 
   select(id: string): void {

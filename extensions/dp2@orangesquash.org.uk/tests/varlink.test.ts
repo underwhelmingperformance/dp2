@@ -43,7 +43,9 @@ it("follows an existing job until it finishes", async () => {
   ]);
   const updates: ModelJob[] = [];
 
-  const finished = await client.followJob(4, (update) => updates.push(update));
+  const finished = await client.models.followJob(4, (update) =>
+    updates.push(update),
+  );
 
   expect([finished, updates, connection.sent]).toStrictEqual([
     done,
@@ -61,7 +63,7 @@ it("follows an existing job until it finishes", async () => {
 it("rejects when the reply stream ends before the job finishes", async () => {
   const { client } = clientWith([{ parameters: { job: job() } }]);
 
-  await expect(client.followSetModel("s", () => {})).rejects.toThrow(
+  await expect(client.models.followSetModel("s", () => {})).rejects.toThrow(
     "SetModel ended before its job finished",
   );
 });

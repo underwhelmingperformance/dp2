@@ -10,14 +10,13 @@ import {
   VarlinkChannel,
   type VarlinkConnector,
 } from "./channel.js";
+import { Dp2ModelClient } from "./modelClient.js";
 import { INTERFACE_NAME } from "./protocol.js";
 import { connectUnixSocket } from "./socket.js";
 import type {
   DaemonSnapshot,
   EffectInfo,
   EffectSettings,
-  ModelCatalogInfo,
-  ModelJob,
   PreviewFrameInfo,
   SourceDeviceInfo,
   SourceReply,
@@ -42,6 +41,8 @@ export function resolveSocketPath(): string {
  */
 export class Dp2VarlinkClient {
   private readonly channel: VarlinkChannel;
+  /** The calls about models and model jobs. */
+  readonly models: Dp2ModelClient;
 
   constructor(
     socketPath: string = resolveSocketPath(),
@@ -49,37 +50,11 @@ export class Dp2VarlinkClient {
     replyTimeoutMs: number = REPLY_TIMEOUT_MS,
   ) {
     this.channel = new VarlinkChannel(socketPath, connect, replyTimeoutMs);
+    this.models = new Dp2ModelClient(this.channel);
   }
 
   get socketPath(): string {
     return this.channel.socketPath;
-  }
-
-  /**
-   * Calls a job-returning method with `more` and `notify_job_changes`, passes
-   * every job update to `onUpdate`, and resolves with the finished job.
-   */
-  private async followJobReplies(
-    method: string,
-    parameters: Record<string, unknown>,
-    onUpdate: (job: ModelJob) => void,
-    cancellable: Gio.Cancellable | null,
-  ): Promise<ModelJob> {
-    let last: ModelJob | undefined;
-    await this.channel.exchange<{ job: ModelJob }>(
-      method,
-      { ...parameters, notify_job_changes: true },
-      true,
-      ({ job }) => {
-        last = job;
-        onUpdate(job);
-      },
-      cancellable,
-    );
-    if (last?.state !== "finished") {
-      throw new Error(`${method} ended before its job finished`);
-    }
-    return last;
   }
 
   async getStatus(
@@ -157,84 +132,21 @@ export class Dp2VarlinkClient {
     );
   }
 
-  async listModels(
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelCatalogInfo> {
-    const reply = await this.channel.call<Partial<ModelCatalogInfo>>(
-      "ListModels",
-      {},
-      cancellable,
-    );
-    return {
-      models: reply.models ?? [],
-      downloads_enabled: reply.downloads_enabled ?? false,
-    };
-  }
-
   /**
-   * Queues a job that makes `id` the active model, downloading it first when
-   * it is not on disk, and resolves with the job once it has finished.
+   * Follows the daemon's status, passing every status to `onUpdate`, until
+   * the stream ends or `cancellable` is cancelled.
    */
-  followSetModel(
-    id: string,
-    onUpdate: (job: ModelJob) => void,
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelJob> {
-    return this.followJobReplies("SetModel", { id }, onUpdate, cancellable);
-  }
-
-  /**
-   * Queues a job that refreshes every cached model and resolves with the job
-   * once it has finished.
-   */
-  followRefreshModels(
-    onUpdate: (job: ModelJob) => void,
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelJob> {
-    return this.followJobReplies("RefreshModels", {}, onUpdate, cancellable);
-  }
-
-  /**
-   * Follows the unfinished job `id`, which another client or an earlier
-   * indicator may have started, and resolves with the job once it has
-   * finished.
-   */
-  followJob(
-    id: number,
-    onUpdate: (job: ModelJob) => void,
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelJob> {
-    return this.followJobReplies("GetJob", { id }, onUpdate, cancellable);
-  }
-
-  /** Removes the downloaded copy of model `id` from the daemon's cache. */
-  async removeModel(
-    id: string,
+  watchStatus(
+    onUpdate: (status: StatusSnapshot) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    await this.channel.call<{ ok: boolean }>(
-      "RemoveModel",
-      { id },
-      cancellable,
-    );
-  }
-
-  async cancelJob(
-    id: number,
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<void> {
-    await this.channel.call<{ ok: boolean }>("CancelJob", { id }, cancellable);
-  }
-
-  async listJobs(
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelJob[]> {
-    const reply = await this.channel.call<{ jobs?: ModelJob[] }>(
-      "ListJobs",
+    return this.channel.exchange<{ status: StatusSnapshot }>(
+      "WatchStatus",
       {},
+      true,
+      ({ status }) => onUpdate(status),
       cancellable,
     );
-    return reply.jobs ?? [];
   }
 
   async getPreview(
@@ -276,8 +188,8 @@ export class Dp2VarlinkClient {
       this.getStatus(cancellable),
       this.listEffects(cancellable),
       this.listSources(cancellable),
-      this.listModels(cancellable),
-      this.listJobs(cancellable),
+      this.models.listModels(cancellable),
+      this.models.listJobs(cancellable),
     ]);
     return { status, effects, sources, catalog, jobs };
   }

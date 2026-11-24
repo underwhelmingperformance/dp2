@@ -766,3 +766,19 @@ async fn removes_a_downloaded_model_that_is_not_in_use() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn subscribers_wake_on_changes_but_not_on_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let h = harness(dir.path(), &source, &["s"], true);
+    let mut changes = h.manager.subscribe();
+
+    let _ = h.manager.snapshot();
+    let after_read = changes.changed().now_or_never();
+    h.manager.select_model(&ModelId::new("s"))?;
+    let after_select = changes.changed().now_or_never();
+
+    assert_eq!((after_read, after_select), (None, Some(())));
+    Ok(())
+}

@@ -108,6 +108,11 @@ the new version and switches to it in the same way.
 downloaded. Its `downloads_enabled` is false under `--no-auto-download`, and
 then a `remote` model cannot be selected and `RefreshModels` fails.
 
+`WatchModels`, called with `more`, sends the models, the unfinished jobs and
+`downloads_enabled`, and sends them again after every change, including each
+percent of download progress. The GNOME extension follows it and `WatchStatus`
+while its menu is open, instead of polling.
+
 `RemoveModel` deletes a downloaded model from the cache. A model can be removed
 when it is not active and has no unfinished job, which `ListModels` reports as
 `removable`.

@@ -9,9 +9,9 @@ use std::{
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, EstimatorSink, JobBoard, JobHandle, JobId, JobKind, JobProgress,
-    JobResult, JobState, ModelControl, ModelControlError, ModelDescriptor, ModelId,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
+    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, EstimatorSink, JobBoard,
+    JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -225,6 +225,34 @@ struct Inner<S> {
     loader: Arc<dyn EstimatorLoader>,
     sink: Arc<dyn EstimatorSink>,
     state: Mutex<State>,
+    changes: ChangeNotifier,
+}
+
+/// The manager's state, locked for a change. Dropping the guard notifies the
+/// subscribers of [`ModelControl::subscribe`].
+struct Changing<'a> {
+    state: MutexGuard<'a, State>,
+    changes: &'a ChangeNotifier,
+}
+
+impl std::ops::Deref for Changing<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Changing<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        self.changes.notify();
+    }
 }
 
 /// Owns the model catalogue and cache and runs model jobs in the background.
@@ -322,6 +350,7 @@ impl<S: ModelSource> ModelManager<S> {
                 selection: Selection::default(),
                 models,
             }),
+            changes: ChangeNotifier::new(),
         });
         let task = ModelManagerTask {
             inner: Arc::clone(&inner),
@@ -384,7 +413,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             .catalog
             .get(id)
             .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
-        let mut state = lock(&self.inner.state);
+        let mut state = self.inner.change();
         if !state.is_local(id) && !self.inner.can_download(entry) {
             return Err(ModelControlError::DownloadDisabled(id.clone()));
         }
@@ -420,6 +449,10 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         Ok(handle)
     }
 
+    fn subscribe(&self) -> ChangeSubscription {
+        self.inner.changes.subscribe()
+    }
+
     fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {
         lock(&self.inner.state)
             .board
@@ -431,7 +464,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         if self.inner.cache.is_none() {
             return Err(ModelControlError::RefreshDisabled);
         }
-        let mut state = lock(&self.inner.state);
+        let mut state = self.inner.change();
         let existing = state
             .board
             .active_of_kind(JobKind::RefreshModels)
@@ -457,7 +490,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         let Some(cache) = self.inner.cache.as_ref().filter(|_| entry.downloadable) else {
             return Err(ModelControlError::NotRemovable(id.clone()));
         };
-        let mut state = lock(&self.inner.state);
+        let mut state = self.inner.change();
         if !state.is_local(id) {
             return Err(ModelControlError::NotRemovable(id.clone()));
         }
@@ -478,7 +511,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
     }
 
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError> {
-        if lock(&self.inner.state).cancel(id, "cancelled on request") {
+        if self.inner.change().cancel(id, "cancelled on request") {
             Ok(())
         } else {
             Err(ModelControlError::NoSuchJob(id))
@@ -541,6 +574,13 @@ impl<S: ModelSource> ModelManagerTask<S> {
 }
 
 impl<S> Inner<S> {
+    fn change(&self) -> Changing<'_> {
+        Changing {
+            state: lock(&self.state),
+            changes: &self.changes,
+        }
+    }
+
     fn can_download(&self, entry: &ModelEntry) -> bool {
         entry.downloadable && self.cache.is_some()
     }
@@ -574,7 +614,7 @@ impl<S> Inner<S> {
     /// if the job was cancelled while it waited.
     fn start(&self, command: &Command) -> Option<Arc<CancelHandle>> {
         let id = command.job();
-        let mut state = lock(&self.state);
+        let mut state = self.change();
         let cancel = state.cancels.get(&id).cloned()?;
         state.board.start(id)?;
         if let Some(record) = command.model().and_then(|model| state.record_mut(model)) {
@@ -585,7 +625,7 @@ impl<S> Inner<S> {
 
     fn finish(&self, command: &Command, outcome: JobOutcome) {
         let id = command.job();
-        let mut state = lock(&self.state);
+        let mut state = self.change();
         state.cancels.remove(&id);
         if state
             .selection
@@ -633,12 +673,14 @@ impl<S> Inner<S> {
                     total_bytes: Some(total),
                 }),
             );
+            drop(state);
+            self.changes.notify();
         }
     }
 
     /// Records that a download for `job` has finished and `model` is local.
     fn downloaded(&self, job: JobId, model: &ModelId) {
-        let mut state = lock(&self.state);
+        let mut state = self.change();
         state.board.set_progress(job, None);
         if let Some(record) = state.record_mut(model) {
             record.state = ModelState::Local;
@@ -703,7 +745,7 @@ impl<S: ModelSource> Inner<S> {
         let estimator = self.load(config).await.map_err(JobFailure::Failed)?;
         // Install under the state lock, so a request that arrives at the same
         // time sees either the previous model or this one as installed.
-        let mut state = lock(&self.state);
+        let mut state = self.change();
         if let Some(reason) = cancel.reason() {
             return Err(JobFailure::Canceled(reason));
         }
@@ -728,7 +770,7 @@ impl<S: ModelSource> Inner<S> {
                 reason = cancel.requested() => return JobOutcome::canceled(reason, results),
                 refreshed = cache.refresh_model(id, &progress) => refreshed,
             };
-            lock(&self.state).board.set_progress(job, None);
+            self.change().board.set_progress(job, None);
             let (status, message) = match refreshed {
                 Ok(RefreshOutcome::Updated { path, .. }) => {
                     (ModelRefreshStatus::Updated, self.reload(entry, path).await)
@@ -776,7 +818,7 @@ impl<S: ModelSource> Inner<S> {
     }
 
     fn record_refresh(&self, report: &ModelRefreshReport) {
-        let mut state = lock(&self.state);
+        let mut state = self.change();
         let Some(record) = state.record_mut(&report.id) else {
             return;
         };

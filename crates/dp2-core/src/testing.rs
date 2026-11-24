@@ -15,11 +15,11 @@ use std::{
 };
 
 use crate::{
-    Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink, JobBoard, JobHandle, JobId,
-    JobKind, JobProgress, JobResult, ModelControl, ModelControlError, ModelDescriptor, ModelId,
-    ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
-    PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink,
+    JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState,
+    ModelTier, ModelsSnapshot, PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, StateObserver, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 /// In-memory [`VideoSource`] that yields pre-scripted frames or errors.
@@ -748,6 +748,7 @@ pub struct FakeModelControl {
     sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
     installed: Mutex<Option<ModelId>>,
     manual: AtomicBool,
+    changes: ChangeNotifier,
 }
 
 impl FakeModelControl {
@@ -889,6 +890,8 @@ impl FakeModelControl {
                 total_bytes,
             }),
         );
+        drop(board);
+        self.changes.notify();
     }
 
     /// Finishes job `id` successfully, installing the selected model's
@@ -922,7 +925,9 @@ impl FakeModelControl {
                 })
                 .collect(),
         };
-        lock(&self.board).finish(id, JobResult::Done, None, refresh_results)
+        let finished = lock(&self.board).finish(id, JobResult::Done, None, refresh_results);
+        self.changes.notify();
+        finished
     }
 
     /// Finishes job `id` as failed with `message` and returns the finished
@@ -941,7 +946,10 @@ impl FakeModelControl {
     /// # Ok::<(), dp2_core::ModelControlError>(())
     /// ```
     pub fn fail_job(&self, id: JobId, message: &str) -> Option<ModelJob> {
-        lock(&self.board).finish(id, JobResult::Failed, Some(message.into()), Vec::new())
+        let failed =
+            lock(&self.board).finish(id, JobResult::Failed, Some(message.into()), Vec::new());
+        self.changes.notify();
+        failed
     }
 
     fn install(&self, model: &ModelId) {
@@ -964,6 +972,7 @@ impl FakeModelControl {
 
     fn queue(&self, kind: JobKind, model: Option<ModelId>) -> JobHandle {
         let queued = lock(&self.board).create(kind, model);
+        self.changes.notify();
         if self.manual.load(Ordering::Acquire) {
             return queued;
         }
@@ -1025,6 +1034,10 @@ impl ModelControl for FakeModelControl {
         }
     }
 
+    fn subscribe(&self) -> ChangeSubscription {
+        self.changes.subscribe()
+    }
+
     fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {
         lock(&self.board)
             .watch(id)
@@ -1045,6 +1058,7 @@ impl ModelControl for FakeModelControl {
         if finished.is_none() {
             return Err(ModelControlError::NoSuchJob(id));
         }
+        self.changes.notify();
         Ok(())
     }
 }
