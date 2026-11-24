@@ -796,6 +796,7 @@ impl FakeModelControl {
             state: ModelState::Local,
             job_id: None,
             last_error: None,
+            removable: false,
         };
         lock(&self.models).insert(
             model_id,
@@ -1014,6 +1015,14 @@ impl ModelControl for FakeModelControl {
         }
         drop(board);
         Ok(self.queue(JobKind::SelectModel, Some(id.clone())))
+    }
+
+    fn remove_model(&self, id: &ModelId) -> Result<(), ModelControlError> {
+        if lock(&self.models).contains_key(id) {
+            Err(ModelControlError::NotRemovable(id.clone()))
+        } else {
+            Err(ModelControlError::UnknownModel(id.clone()))
+        }
     }
 
     fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {

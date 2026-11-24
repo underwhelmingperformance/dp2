@@ -218,6 +218,8 @@ pub struct ModelInfo {
     /// Why the most recent job for this model failed, until a later job for
     /// it starts.
     pub last_error: Option<String>,
+    /// Whether `RemoveModel` can remove the model now.
+    pub removable: bool,
 }
 
 /// Varlink wire representation of a [`ModelState`].
@@ -252,6 +254,7 @@ impl From<ModelDescriptor> for ModelInfo {
             state: value.state.into(),
             job_id: value.job_id.map(u64::from),
             last_error: value.last_error,
+            removable: value.removable,
         }
     }
 }

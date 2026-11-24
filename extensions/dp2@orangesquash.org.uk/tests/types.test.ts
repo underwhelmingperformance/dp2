@@ -31,6 +31,7 @@ function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
     streaming: false,
     state: "local",
     job_id: null,
+    removable: false,
     ...overrides,
   };
 }

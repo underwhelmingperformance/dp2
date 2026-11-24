@@ -86,6 +86,7 @@ trait Dp2Proxy {
     ) -> zlink::Result<
         impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
     >;
+    async fn remove_model(&mut self, id: &str) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn cancel_job(&mut self, id: u64) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn get_preview(
         &mut self,
@@ -537,6 +538,30 @@ impl Dp2VarlinkClient {
     ) -> Result<ModelJobInfo, VarlinkError> {
         let replies = self.connection.follow_job(id, Some(true)).await?;
         read_job_updates(replies, on_update).await
+    }
+
+    /// Removes the downloaded copy of model `id` from the daemon's model
+    /// cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the model is not downloaded, is active,
+    /// has an unfinished job, or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.remove_model("b").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn remove_model(&mut self, id: &str) -> Result<(), VarlinkError> {
+        self.connection.remove_model(id).await??;
+        Ok(())
     }
 
     /// Cancels the unfinished model job `id`.

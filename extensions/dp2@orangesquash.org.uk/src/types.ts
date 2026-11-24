@@ -49,6 +49,7 @@ export interface ModelInfo {
   state: ModelState;
   job_id?: number | null;
   last_error?: string | null;
+  removable: boolean;
 }
 
 /** The models that `ListModels` returns, and whether downloads are possible. */

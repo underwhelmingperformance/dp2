@@ -207,6 +207,18 @@ export class Dp2VarlinkClient {
     return this.followJobReplies("GetJob", { id }, onUpdate, cancellable);
   }
 
+  /** Removes the downloaded copy of model `id` from the daemon's cache. */
+  async removeModel(
+    id: string,
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<void> {
+    await this.channel.call<{ ok: boolean }>(
+      "RemoveModel",
+      { id },
+      cancellable,
+    );
+  }
+
   async cancelJob(
     id: number,
     cancellable: Gio.Cancellable | null = null,

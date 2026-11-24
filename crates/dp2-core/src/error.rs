@@ -101,6 +101,23 @@ pub enum ModelControlError {
     /// The task that runs model jobs has stopped.
     #[error("the model manager has stopped")]
     Stopped,
+
+    /// The model is not a downloaded copy in the model cache.
+    #[error("model '{0}' is not downloaded into the model cache, so it cannot be removed")]
+    NotRemovable(ModelId),
+
+    /// The model is active or has an unfinished job.
+    #[error("model '{0}' is active or has an unfinished job, so it cannot be removed")]
+    ModelInUse(ModelId),
+
+    /// Removing the model's files failed.
+    #[error("could not remove model '{id}': {message}")]
+    RemoveFailed {
+        /// The model.
+        id: ModelId,
+        /// Why the files could not be removed.
+        message: String,
+    },
 }
 
 /// Errors returned when reading frames from a video source.

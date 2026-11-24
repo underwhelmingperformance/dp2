@@ -25,6 +25,7 @@ export interface ModelMenuHost {
     | "followRefreshModels"
     | "followJob"
     | "cancelJob"
+    | "removeModel"
     | "listModels"
     | "listJobs"
   >;
@@ -111,6 +112,14 @@ export class ModelMenuController implements ModelMenuActions {
     void this.run("refresh the models", (onUpdate) =>
       client.followRefreshModels(onUpdate, cancellable),
     );
+  }
+
+  remove(id: string): void {
+    const { client, cancellable } = this.host;
+    client
+      .removeModel(id, cancellable)
+      .catch((err: unknown) => this.reportError("remove the model", err))
+      .finally(() => this.refreshHost());
   }
 
   cancel(jobId: number): void {

@@ -220,6 +220,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::RemoveVideo { socket, .. }
         | Command::SetModel { socket, .. }
         | Command::CancelJob { socket, .. }
+        | Command::RemoveModel { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
 }
@@ -266,6 +267,11 @@ async fn run_control_command<W: Write>(
             finish_job(writer, &job)
         }
         Command::ListJobs(_) => write_json_line(writer, &client.list_jobs().await?),
+        Command::RemoveModel { id, .. } => {
+            client.remove_model(&id).await?;
+            writeln!(writer, "{{\"ok\":true}}")?;
+            Ok(())
+        }
         Command::CancelJob { id, .. } => {
             client.cancel_job(id).await?;
             writeln!(writer, "{{\"ok\":true}}")?;

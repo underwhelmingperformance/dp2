@@ -108,6 +108,10 @@ the new version and switches to it in the same way.
 downloaded. Its `downloads_enabled` is false under `--no-auto-download`, and
 then a `remote` model cannot be selected and `RefreshModels` fails.
 
+`RemoveModel` deletes a downloaded model from the cache. A model can be removed
+when it is not active and has no unfinished job, which `ListModels` reports as
+`removable`.
+
 `ListJobs` lists unfinished jobs, `GetJob` returns one (and follows it when
 called with `more` and `notify_job_changes`), and `CancelJob` cancels one. In
 `ListModels`, each model has a `state` of `local` or `remote`, the `job_id` of

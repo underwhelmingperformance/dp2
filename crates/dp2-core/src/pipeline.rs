@@ -817,6 +817,46 @@ impl PipelineController {
         self.model_control()?.refresh_models()
     }
 
+    /// Removes the downloaded copy of model `id` from the model cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or
+    /// the model cannot be removed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, ModelControlError, ModelId, PipelineController, SinkInfo,
+    ///     SourceInfo, testing::FakeModelControl,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// assert_eq!(
+    ///     controller.remove_model(&ModelId::new("x")),
+    ///     Err(ModelControlError::UnknownModel(ModelId::new("x")))
+    /// );
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn remove_model(&self, id: &ModelId) -> Result<(), ModelControlError> {
+        self.model_control()?.remove_model(id)
+    }
+
     /// Returns the current state of the unfinished model job `id` with a
     /// subscription to its later states.
     ///
