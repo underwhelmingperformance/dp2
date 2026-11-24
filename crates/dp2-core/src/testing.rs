@@ -728,7 +728,7 @@ impl FakeModelControl {
     /// use dp2_core::{ModelControl, testing::FakeModelControl};
     ///
     /// let control = FakeModelControl::new();
-    /// control.register_constant("s", "Depth Pro 2 S", "S (24M)", 2.0);
+    /// control.register_constant("s", "Depth Pro 2 S", "24M", 2.0);
     /// assert_eq!(control.snapshot().models.len(), 1);
     /// ```
     pub fn register_constant(

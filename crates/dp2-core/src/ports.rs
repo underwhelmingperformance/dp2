@@ -87,7 +87,8 @@ pub struct ModelDescriptor {
     pub name: String,
     /// Short summary of speed, resolution, and streaming properties.
     pub description: String,
-    /// Short size label (for example `"S (24M)"` or `"B (97M)"`).
+    /// Approximate parameter count (for example `"24M"` or `"97M"`), or
+    /// `"Custom"` for a model of unknown size.
     pub size_label: String,
     /// Size tier of the model.
     pub tier: ModelTier,

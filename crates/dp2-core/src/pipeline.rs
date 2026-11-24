@@ -727,7 +727,7 @@ impl PipelineController {
     ///     },
     /// )?;
     /// let control = Arc::new(FakeModelControl::new());
-    /// control.register_constant("b", "Depth Pro 2 B", "B (97M)", 3.0);
+    /// control.register_constant("b", "Depth Pro 2 B", "97M", 3.0);
     /// control.set_sink(Arc::new(controller.clone()));
     /// controller.set_model_control(control);
     ///

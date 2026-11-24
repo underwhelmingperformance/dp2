@@ -46,7 +46,7 @@ pub struct KnownModelSpec {
     pub filename: String,
     /// Human-readable display name.
     pub name: String,
-    /// Concise model size label (for example `"S (24M)"`).
+    /// Approximate parameter count (for example `"24M"`).
     pub size_label: String,
     /// Size tier of the model.
     pub tier: ModelTier,
@@ -109,8 +109,8 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
                 path: &str,
                 description: &str| {
         let (letter, size_label) = match tier {
-            ModelTier::Base => ("B", "B (97M)"),
-            _ => ("S", "S (24M)"),
+            ModelTier::Base => ("B", "97M"),
+            _ => ("S", "24M"),
         };
         let suffix = if streaming { " (Streaming)" } else { "" };
         KnownModelSpec {

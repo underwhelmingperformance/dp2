@@ -205,7 +205,7 @@ pub struct ModelInfo {
     pub name: String,
     /// Short summary of speed and capabilities.
     pub description: String,
-    /// Short parameter-count / size label.
+    /// Approximate parameter count, for example `24M`.
     pub size_label: String,
     /// Size tier of the model.
     pub tier: ModelTierInfo,
