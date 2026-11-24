@@ -205,6 +205,15 @@ impl State {
             .is_some_and(|record| record.state == ModelState::Local)
     }
 
+    /// Whether the downloaded copy of `id` can be removed: it is local, not
+    /// installed, has no unfinished job, and no refresh is running.
+    fn can_remove(&self, id: &ModelId) -> bool {
+        self.is_local(id)
+            && self.selection.installed.as_ref() != Some(id)
+            && self.board.active_job_for(id).is_none()
+            && self.board.active_of_kind(JobKind::RefreshModels).is_empty()
+    }
+
     fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
         self.models.get_mut(id)
     }
@@ -439,6 +448,35 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         Ok(handle)
     }
 
+    fn remove_model(&self, id: &ModelId) -> Result<(), ModelControlError> {
+        let entry = self
+            .inner
+            .catalog
+            .get(id)
+            .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
+        let Some(cache) = self.inner.cache.as_ref().filter(|_| entry.downloadable) else {
+            return Err(ModelControlError::NotRemovable(id.clone()));
+        };
+        let mut state = lock(&self.inner.state);
+        if !state.is_local(id) {
+            return Err(ModelControlError::NotRemovable(id.clone()));
+        }
+        if !state.can_remove(id) {
+            return Err(ModelControlError::ModelInUse(id.clone()));
+        }
+        cache
+            .remove_model(id)
+            .map_err(|err| ModelControlError::RemoveFailed {
+                id: id.clone(),
+                message: err.to_string(),
+            })?;
+        if let Some(record) = state.record_mut(id) {
+            record.state = ModelState::Remote;
+            record.last_error = None;
+        }
+        Ok(())
+    }
+
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError> {
         if lock(&self.inner.state).cancel(id, "cancelled on request") {
             Ok(())
@@ -520,6 +558,7 @@ impl<S> Inner<S> {
                     state: record.map_or(ModelState::Remote, |record| record.state),
                     job_id: state.board.active_job_for(id),
                     last_error: record.and_then(|record| record.last_error.clone()),
+                    removable: self.cache.is_some() && entry.downloadable && state.can_remove(id),
                     ..entry.descriptor.clone()
                 }
             })

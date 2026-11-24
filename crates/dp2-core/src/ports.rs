@@ -102,6 +102,10 @@ pub struct ModelDescriptor {
     /// Why the most recent job for this model failed. It is cleared when a
     /// later job for the model starts.
     pub last_error: Option<String>,
+    /// Whether [`ModelControl::remove_model`] can remove the model now: it is
+    /// downloaded into the model cache, is not active, and has no unfinished
+    /// job.
+    pub removable: bool,
 }
 
 /// Whether a model's weights are on disk.
@@ -300,6 +304,16 @@ pub trait ModelControl: Send + Sync {
     /// Returns [`ModelControlError::RefreshDisabled`] when this controller
     /// cannot download models.
     fn refresh_models(&self) -> Result<JobHandle, ModelControlError>;
+
+    /// Removes the downloaded copy of `id` from the model cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError::NotRemovable`] for a model that is not
+    /// downloaded into the cache, [`ModelControlError::ModelInUse`] for the
+    /// active model or one with an unfinished job, and
+    /// [`ModelControlError::RemoveFailed`] if its files cannot be removed.
+    fn remove_model(&self, id: &ModelId) -> Result<(), ModelControlError>;
 
     /// Cancels an unfinished job.
     ///

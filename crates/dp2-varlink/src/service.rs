@@ -333,6 +333,13 @@ impl Dp2Interface {
         JobsReply { jobs }
     }
 
+    async fn remove_model(&mut self, id: String) -> Result<AckReply, Dp2ServiceError> {
+        self.controller
+            .remove_model(&ModelId::new(id))
+            .map_err(map_model_error)?;
+        Ok(AckReply { ok: true })
+    }
+
     async fn cancel_job(&mut self, id: u64) -> Result<AckReply, Dp2ServiceError> {
         self.controller
             .cancel_model_job(JobId::from(id))

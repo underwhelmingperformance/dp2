@@ -97,6 +97,14 @@ pub enum Command {
     RefreshModels(SocketArgs),
     /// List unfinished model jobs on a running daemon.
     ListJobs(SocketArgs),
+    /// Remove a downloaded model from the model cache of a running daemon.
+    RemoveModel {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Model identifier from `dp2 list-models`.
+        id: String,
+    },
     /// Cancel an unfinished model job.
     CancelJob {
         /// Shared Varlink socket option.

@@ -645,6 +645,15 @@
                 "|| true"
             ).strip()
             assert errors == "", errors
+
+        with subtest("removing a downloaded model that is not in use"):
+            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
+            assert models["s"]["removable"] and not models["s-stream4"]["removable"], models
+            as_alice("dp2 remove-model s")
+            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
+            assert models["s"]["state"] == "remote", models
+            cached = as_alice("ls -A ~/.cache/dp2/models").split()
+            assert "depthpro2-s.onnx" not in cached, cached
       '';
     };
 

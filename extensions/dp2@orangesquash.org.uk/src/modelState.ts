@@ -26,6 +26,12 @@ export interface CancelRow {
   label: string;
 }
 
+/** A menu item that removes a downloaded model. */
+export interface RemoveRow {
+  id: string;
+  label: string;
+}
+
 /** Everything that the Model submenu shows. */
 export interface ModelMenuState {
   /** The submenu's own label. */
@@ -34,6 +40,7 @@ export interface ModelMenuState {
   activeIconName: string | null;
   rows: ModelRow[];
   cancels: CancelRow[];
+  removals: RemoveRow[];
   /** Whether the cache can be refreshed. */
   refreshSensitive: boolean;
   /** An explanation shown above the models, or null. */
@@ -49,6 +56,7 @@ export interface ModelMenuView {
 export interface ModelMenuActions {
   select(id: string): void;
   cancel(jobId: number): void;
+  remove(id: string): void;
   refresh(): void;
 }
 
@@ -85,6 +93,12 @@ export function modelMenuState(
       sensitive: downloadsEnabled || model.state === "local",
     })),
     cancels,
+    removals: models
+      .filter((model) => model.removable)
+      .map((model) => ({
+        id: model.id,
+        label: `Remove ${modelDisplayLabel(model)} Download`,
+      })),
     refreshSensitive: downloadsEnabled,
     notice: downloadsEnabled
       ? null

@@ -81,6 +81,7 @@ impl KnownModelSpec {
             state,
             job_id: None,
             last_error: None,
+            removable: false,
         }
     }
 }
@@ -191,6 +192,12 @@ pub enum ModelStoreError {
         needed: u64,
         /// Bytes available on the filesystem.
         available: u64,
+    },
+    /// Another operation is using the cache.
+    #[error("the model cache is busy, so model '{id}' cannot be removed now")]
+    Busy {
+        /// Identifier of the model.
+        id: ModelId,
     },
     /// General filesystem I/O failure while managing the local cache.
     #[error("model cache I/O error at '{}': {source}", path.display())]
@@ -602,6 +609,59 @@ impl<S> ModelCache<S> {
         Some(target)
     }
 
+    /// Removes the downloaded file of `id`, its manifest entry and any
+    /// partial download of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelStoreError::UnknownModel`] for a model that the cache
+    /// does not know, [`ModelStoreError::Busy`] while a download or refresh
+    /// holds the cache, or [`ModelStoreError::Io`] if a file cannot be
+    /// removed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::{HfModelSource, ModelCache, OsStagingStorage, builtin_model_specs};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// std::fs::write(dir.path().join("depthpro2-s.onnx"), b"weights")?;
+    /// let cache = ModelCache::new(
+    ///     dir.path(),
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
+    /// );
+    /// cache.remove_model(&ModelId::new("s"))?;
+    /// assert_eq!(cache.cached_path(&ModelId::new("s")), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn remove_model(&self, id: &ModelId) -> Result<(), ModelStoreError> {
+        let spec = self
+            .specs
+            .get(id)
+            .ok_or_else(|| ModelStoreError::UnknownModel(id.clone()))?;
+        let Ok(_guard) = self.lock.try_lock() else {
+            return Err(ModelStoreError::Busy { id: id.clone() });
+        };
+        let target = self.cache_dir.join(&spec.filename);
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(classify_io_error(&target, err)),
+        }
+        let mut manifest = self.load_manifest();
+        if manifest.models.remove(id.as_str()).is_some() {
+            self.save_manifest(&manifest)?;
+        }
+        self.remove_partials(spec, None);
+        info!(model = %id, path = %target.display(), "removed Depth Pro 2 model from cache");
+        Ok(())
+    }
+
     fn manifest_path(&self) -> PathBuf {
         self.cache_dir.join("manifest.json")
     }
@@ -629,6 +689,25 @@ impl<S> ModelCache<S> {
 
     /// Removes staging files left behind by processes that stopped
     /// mid-download.
+    /// Removes the partial downloads of `spec` except `keep`. A partial
+    /// download of an earlier revision can no longer be resumed.
+    fn remove_partials(&self, spec: &KnownModelSpec, keep: Option<&Path>) {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let prefix = format!("{STAGING_PREFIX}{}@", spec.id);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix)
+                && name.ends_with(STAGING_SUFFIX)
+                && Some(entry.path().as_path()) != keep
+            {
+                remove_partial(&entry.path());
+            }
+        }
+    }
+
     fn remove_stale_staging_files(&self) {
         let Ok(entries) = fs::read_dir(&self.cache_dir) else {
             return;
@@ -869,7 +948,7 @@ impl<S: ModelSource> ModelCache<S> {
         }
 
         let partial_path = self.partial_path(spec, revision);
-        self.remove_outdated_partials(spec, &partial_path);
+        self.remove_partials(spec, Some(&partial_path));
         let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
         if resumed > revision.size {
             remove_partial(&partial_path);
@@ -954,25 +1033,6 @@ impl<S: ModelSource> ModelCache<S> {
             "{STAGING_PREFIX}{}@{}{STAGING_SUFFIX}",
             spec.id, revision.commit
         ))
-    }
-
-    /// Removes the partial downloads of earlier revisions of `spec`, which
-    /// can no longer be resumed.
-    fn remove_outdated_partials(&self, spec: &KnownModelSpec, current: &Path) {
-        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
-            return;
-        };
-        let prefix = format!("{STAGING_PREFIX}{}@", spec.id);
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix)
-                && name.ends_with(STAGING_SUFFIX)
-                && entry.path() != current
-            {
-                remove_partial(&entry.path());
-            }
-        }
     }
 }
 

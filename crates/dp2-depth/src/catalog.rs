@@ -114,6 +114,7 @@ impl ModelCatalog {
                 state,
                 job_id: None,
                 last_error: None,
+                removable: false,
             },
             config,
             downloadable: false,

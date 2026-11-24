@@ -20,6 +20,7 @@ function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
     state: "remote",
     job_id: null,
     last_error: null,
+    removable: false,
     ...overrides,
   };
 }
@@ -76,6 +77,7 @@ class Harness {
           return this.followExisting(onUpdate);
         },
         cancelJob: () => Promise.resolve(),
+        removeModel: () => Promise.resolve(),
         listModels: () => Promise.resolve(catalog([])),
         listJobs: () => Promise.resolve([]),
       },
@@ -98,7 +100,7 @@ class Harness {
 it("lists models with their status, the active model and job cancellation", () => {
   const state = modelMenuState(
     catalog([
-      model({ state: "local" }),
+      model({ state: "local", removable: true }),
       model({ id: "b", tier: "base", size_label: "97M", job_id: 4 }),
     ]),
     [
@@ -131,6 +133,7 @@ it("lists models with their status, the active model and job cancellation", () =
       { jobId: 4, label: "Cancel Base (97M)" },
       { jobId: 5, label: "Cancel Refresh" },
     ],
+    removals: [{ id: "s", label: "Remove Small (24M) Download" }],
     refreshSensitive: true,
     notice: null,
   });
@@ -169,6 +172,7 @@ it("disables what needs a download when downloads are disabled", () => {
       },
     ],
     cancels: [],
+    removals: [],
     refreshSensitive: false,
     notice: "Downloads are disabled (--no-auto-download)",
   });

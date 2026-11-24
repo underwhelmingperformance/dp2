@@ -64,6 +64,7 @@ export class GnomeModelMenuView implements ModelMenuView {
     const layout = JSON.stringify([
       state.rows.map((row) => row.id),
       state.cancels,
+      state.removals,
       state.notice,
     ]);
     if (layout !== this.layout) {
@@ -116,6 +117,14 @@ export class GnomeModelMenuView implements ModelMenuView {
       item.connect("activate", () => this.actions.cancel(cancel.jobId));
       menu.addMenuItem(item);
     }
+    for (const removal of state.removals) {
+      const item = new PopupMenu.PopupImageMenuItem(
+        removal.label,
+        "user-trash-symbolic",
+      );
+      item.connect("activate", () => this.actions.remove(removal.id));
+      menu.addMenuItem(item);
+    }
     this.refreshItem = new PopupMenu.PopupImageMenuItem(
       "Refresh Models",
       "view-refresh-symbolic",
@@ -137,6 +146,7 @@ export function createModelMenuController(
   const actions: ModelMenuActions = {
     select: (id) => controller.select(id),
     cancel: (jobId) => controller.cancel(jobId),
+    remove: (id) => controller.remove(id),
     refresh: () => controller.refresh(),
   };
   const controller = new ModelMenuController(

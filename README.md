@@ -222,6 +222,7 @@ dp2 set-model s-stream4
 dp2 refresh-models
 dp2 list-jobs
 dp2 cancel-job 3
+dp2 remove-model b
 dp2 stop     # release the camera and remove the virtual camera
 dp2 start    # open the camera again
 ```

@@ -713,3 +713,56 @@ async fn the_task_ends_when_every_handle_is_dropped() -> Result<(), Box<dyn std:
     tokio::time::timeout(Duration::from_secs(5), task.run()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn removes_a_downloaded_model_that_is_not_in_use() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut h = harness(dir.path(), &source, &["s", "b"], true);
+    let (s, b) = (ModelId::new("s"), ModelId::new("b"));
+    for id in [&s, &b] {
+        h.manager.select_model(id)?;
+        h.task.run_pending().await;
+    }
+    let removable = |h: &Harness| -> Vec<(String, ModelState, bool)> {
+        h.manager
+            .snapshot()
+            .models
+            .into_iter()
+            .map(|m| (m.id.into(), m.state, m.removable))
+            .collect()
+    };
+    let before = removable(&h);
+
+    let results = (
+        h.manager.remove_model(&s),
+        h.manager.remove_model(&s),
+        h.manager.remove_model(&b),
+    );
+
+    assert_eq!(
+        (
+            before,
+            results,
+            removable(&h),
+            dir.path().join("depthpro2-s.onnx").exists()
+        ),
+        (
+            vec![
+                ("b".to_owned(), ModelState::Local, false),
+                ("s".to_owned(), ModelState::Local, true),
+            ],
+            (
+                Ok(()),
+                Err(ModelControlError::NotRemovable(s.clone())),
+                Err(ModelControlError::ModelInUse(b.clone())),
+            ),
+            vec![
+                ("b".to_owned(), ModelState::Local, false),
+                ("s".to_owned(), ModelState::Remote, false),
+            ],
+            false,
+        )
+    );
+    Ok(())
+}
