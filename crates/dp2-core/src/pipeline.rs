@@ -1399,6 +1399,7 @@ where
         let effect = self.controller.current_effect();
         let needs_reset = self.controller.take_depth_reset();
 
+        let mut model_missing = false;
         let (depth, inference_ms, focal_length_px) = if effect.requires_depth() {
             if needs_reset || self.depth_was_skipped {
                 debug!("resetting depth estimator temporal state");
@@ -1407,10 +1408,18 @@ where
             }
 
             let t0 = self.clock.now();
-            let depth_map = self.estimator.estimate(&frame)?;
-            let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
-            let focal = depth_map.focal_length_px();
-            (Some(depth_map), Some(elapsed_ms), Some(focal))
+            match self.estimator.estimate(&frame) {
+                Ok(depth_map) => {
+                    let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
+                    let focal = depth_map.focal_length_px();
+                    (Some(depth_map), Some(elapsed_ms), Some(focal))
+                }
+                Err(DepthError::NoModelLoaded) => {
+                    model_missing = true;
+                    (None, None, None)
+                }
+                Err(err) => return Err(err.into()),
+            }
         } else {
             self.depth_was_skipped = true;
             if needs_reset {
@@ -1420,7 +1429,11 @@ where
         };
 
         let t0 = self.clock.now();
-        let output = effect.apply(&frame, depth.as_ref())?;
+        let output = if model_missing {
+            frame.clone()
+        } else {
+            effect.apply(&frame, depth.as_ref())?
+        };
         let now = self.clock.now();
         let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
 

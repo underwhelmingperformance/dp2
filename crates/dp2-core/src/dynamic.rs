@@ -156,9 +156,7 @@ impl DepthEstimator for DynamicDepthEstimator {
         }
 
         let Some(ref mut estimator) = self.current else {
-            return Err(DepthError::Inference(
-                "no Depth Pro 2 model is currently loaded".into(),
-            ));
+            return Err(DepthError::NoModelLoaded);
         };
 
         estimator.estimate(frame)
@@ -307,6 +305,42 @@ mod tests {
         // Each passthrough frame reads the clock twice, 5 ms apart, so the
         // first frame of a measurement reports 1000 / 5 = 200 FPS.
         assert_eq!(controller.status().current_fps, Some(200.0));
+        Ok(())
+    }
+
+    #[test]
+    fn frames_pass_through_until_a_model_is_loaded() -> Result<(), Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let frame =
+            VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 1, vec![10, 20, 30, 40, 50, 60])?;
+        let source_factory = Arc::new(FakeSourceFactory::new());
+        source_factory.register_frames("cam0", "Camera 0", vec![frame.clone()]);
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::DepthMap(DepthMapConfig::default()),
+            SourceInfo {
+                name: "none".into(),
+                description: "No source".into(),
+            },
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        controller.set_source_factory(source_factory);
+        controller.switch_source(Some("cam0"))?;
+
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            DynamicDepthEstimator::new(None, controller.clone()),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+        let (_source, sink, _estimator) = pipeline.into_parts();
+        assert_eq!(sink.frames(), &[frame]);
         Ok(())
     }
 
