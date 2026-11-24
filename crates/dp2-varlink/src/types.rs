@@ -113,7 +113,7 @@ impl TryFrom<EffectSettings> for EffectConfig {
             DepthMapEffect::ID => {
                 let colormap = match value.colormap.as_deref() {
                     None => Colormap::default(),
-                    Some(name) => parse_colormap(name)?,
+                    Some(name) => name.parse::<Colormap>()?,
                 };
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -369,18 +369,6 @@ const fn colormap_to_str(colormap: Colormap) -> &'static str {
         Colormap::Viridis => "viridis",
         Colormap::Magma => "magma",
         Colormap::Grayscale => "grayscale",
-    }
-}
-
-fn parse_colormap(name: &str) -> Result<Colormap, EffectError> {
-    match name {
-        "turbo" => Ok(Colormap::Turbo),
-        "viridis" => Ok(Colormap::Viridis),
-        "magma" => Ok(Colormap::Magma),
-        "grayscale" | "greyscale" => Ok(Colormap::Grayscale),
-        other => Err(EffectError::InvalidParameter(format!(
-            "unsupported colormap '{other}'; expected one of turbo, viridis, magma, grayscale"
-        ))),
     }
 }
 
