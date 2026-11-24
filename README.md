@@ -18,18 +18,19 @@ live inline preview at runtime.
 ## Demo
 
 Recorded in a NixOS GNOME 50 Wayland session running `dp2` via systemd user
-socket activation with the Depth Pro 2 S ONNX model and a looping CC0 video
-imported as a PipeWire camera device:
+socket activation with Depth Pro 2 ONNX models (`Small`, `Small · Streaming`,
+and `Base`) and a looping CC0 video imported as a PipeWire camera device:
 
 ![GNOME Shell extension live demo switching depth palettes, models, and passthrough][demo-gif]
 
-|               Depth Map (Turbo)               |               Depth Map (Magma)               |                     Passthrough                      |
-| :-------------------------------------------: | :-------------------------------------------: | :--------------------------------------------------: |
-| ![Turbo depth map in GNOME Shell][shot-turbo] | ![Magma depth map in GNOME Shell][shot-magma] | ![Passthrough feed in GNOME Shell][shot-passthrough] |
+|               Depth Map (Turbo)               |               Model Selection                |               Depth Map (Magma, Base)               |                     Passthrough                      |
+| :-------------------------------------------: | :------------------------------------------: | :-------------------------------------------------: | :--------------------------------------------------: |
+| ![Turbo depth map in GNOME Shell][shot-turbo] | ![Model submenu in GNOME Shell][shot-models] | ![Magma depth map with Base model][shot-magma-base] | ![Passthrough feed in GNOME Shell][shot-passthrough] |
 
 [demo-gif]: docs/demos/gnome-depth-map-demo.gif
 [shot-turbo]: docs/demos/gnome-depth-turbo.png
-[shot-magma]: docs/demos/gnome-depth-magma-stream.png
+[shot-models]: docs/demos/gnome-models-menu.png
+[shot-magma-base]: docs/demos/gnome-depth-magma-base.png
 [shot-passthrough]: docs/demos/gnome-passthrough.png
 
 ## Architecture
@@ -49,9 +50,10 @@ dependency-injection traits:
 - `crates/dp2-varlink`: Varlink control server (with systemd `LISTEN_FDS` socket
   activation) and typed client for `uk.org.orangesquash.dp2`.
 - `crates/dp2`: command-line daemon and Varlink control client.
-- `extensions/dp2@orangesquash.org.uk`: GNOME Shell 47–50 top-bar extension with
-  inline `St.ImageContent` preview, linked model and palette controls, input
-  source switching, and video file import.
+- `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 47–50 top-bar
+  extension with an inline `St.ImageContent` preview and native expanding
+  submenus for effects, effect options, Depth Pro 2 models, input sources, and
+  looping video file import.
 
 ## Installing with Nix
 

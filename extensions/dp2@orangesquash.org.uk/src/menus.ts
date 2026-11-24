@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Gio from "gi://Gio";
+import GLib from "gi://GLib";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import {
   cleanSourceLabel,
+  modelDisplayLabel,
+  modelIconName,
   type EffectInfo,
   type EffectSettings,
+  type ModelInfo,
   type SourceDeviceInfo,
 } from "./types.js";
 
@@ -44,6 +48,15 @@ export function chooseVideoWithZenity(): Promise<string> {
   });
 }
 
+function modelGIcon(extensionPath: string, model: ModelInfo): Gio.Icon {
+  const iconPath = GLib.build_filenamev([
+    extensionPath,
+    "icons",
+    `${modelIconName(model)}.svg`,
+  ]);
+  return Gio.icon_new_for_string(iconPath);
+}
+
 export function populateEffectMenu(
   effectMenu: PopupMenu.PopupSubMenuMenuItem,
   effects: readonly EffectInfo[],
@@ -63,11 +76,51 @@ export function populateEffectMenu(
     const item = new PopupMenu.PopupImageMenuItem(effect.name, iconName);
     item.setOrnament(
       activeEffect.id === effect.id
-        ? PopupMenu.Ornament.DOT
-        : PopupMenu.Ornament.NO_DOT,
+        ? PopupMenu.Ornament.CHECK
+        : PopupMenu.Ornament.NONE,
     );
     item.connect("activate", () => onSelect(effect.id));
     effectMenu.menu.addMenuItem(item);
+  }
+}
+
+export function populateModelMenu(
+  modelMenu: PopupMenu.PopupSubMenuMenuItem,
+  extensionPath: string,
+  models: readonly ModelInfo[],
+  activeModelId: string | null,
+  onSelect: (id: string) => void,
+): void {
+  modelMenu.menu.removeAll();
+  modelMenu.visible = models.length > 0;
+  if (models.length === 0) {
+    return;
+  }
+
+  const activeModel = models.find((model) => model.id === activeModelId);
+  if (activeModel) {
+    modelMenu.label.text = `Model: ${modelDisplayLabel(activeModel)}`;
+    modelMenu.icon.gicon = modelGIcon(extensionPath, activeModel);
+  } else {
+    modelMenu.label.text = "Model";
+    modelMenu.icon.icon_name = "applications-science-symbolic";
+  }
+
+  for (const model of models) {
+    const item = new PopupMenu.PopupImageMenuItem(
+      modelDisplayLabel(model),
+      modelGIcon(extensionPath, model),
+    );
+    item.setSensitive(model.available);
+    item.setOrnament(
+      model.id === activeModelId
+        ? PopupMenu.Ornament.CHECK
+        : PopupMenu.Ornament.NONE,
+    );
+    if (model.available) {
+      item.connect("activate", () => onSelect(model.id));
+    }
+    modelMenu.menu.addMenuItem(item);
   }
 }
 
@@ -107,8 +160,8 @@ export function populateSourceMenu(
     const item = new PopupMenu.PopupImageMenuItem(label, iconName);
     item.setOrnament(
       src.name === activeSourceName
-        ? PopupMenu.Ornament.DOT
-        : PopupMenu.Ornament.NO_DOT,
+        ? PopupMenu.Ornament.CHECK
+        : PopupMenu.Ornament.NONE,
     );
     item.connect("activate", () => onSelectSource(src.name));
     sourceMenu.menu.addMenuItem(item);
@@ -124,4 +177,33 @@ export function populateSourceMenu(
   );
   chooseVideo.connect("activate", onChooseVideo);
   sourceMenu.menu.addMenuItem(chooseVideo);
+}
+
+export function createSubMenu(
+  title: string,
+  iconName: string,
+): PopupMenu.PopupSubMenuMenuItem {
+  const item = new PopupMenu.PopupSubMenuMenuItem(title, true);
+  item.icon.icon_name = iconName;
+  return item;
+}
+
+export function addActionMenuItems(
+  menu: PopupMenu.PopupMenuBase,
+  onResetDepth: () => void,
+  onStopService: () => void,
+): void {
+  const resetItem = new PopupMenu.PopupImageMenuItem(
+    "Reset Depth State",
+    "view-refresh-symbolic",
+  );
+  resetItem.connect("activate", onResetDepth);
+  menu.addMenuItem(resetItem);
+
+  const stopItem = new PopupMenu.PopupImageMenuItem(
+    "Stop Virtual Camera",
+    "media-playback-stop-symbolic",
+  );
+  stopItem.connect("activate", onStopService);
+  menu.addMenuItem(stopItem);
 }

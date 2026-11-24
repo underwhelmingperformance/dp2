@@ -6,6 +6,7 @@ import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
 import type {
+  DaemonSnapshot,
   EffectInfo,
   EffectSettings,
   ModelInfo,
@@ -275,5 +276,17 @@ export class Dp2VarlinkClient {
 
   async shutdown(cancellable: Gio.Cancellable | null = null): Promise<void> {
     await this.call<{ ok: boolean }>("Shutdown", {}, cancellable);
+  }
+
+  async fetchSnapshot(
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<DaemonSnapshot> {
+    const [status, effects, sources, models] = await Promise.all([
+      this.getStatus(cancellable),
+      this.listEffects(cancellable),
+      this.listSources(cancellable),
+      this.listModels(cancellable),
+    ]);
+    return { status, effects, sources, models };
   }
 }

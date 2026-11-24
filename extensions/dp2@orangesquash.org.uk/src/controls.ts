@@ -2,287 +2,196 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Clutter from "gi://Clutter";
-import Gio from "gi://Gio";
-import GLib from "gi://GLib";
-import St from "gi://St";
-
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
-import {
-  modelIconName,
-  shortModelLabel,
-  type EffectSettings,
-  type LinkedOption,
-  type ModelInfo,
-} from "./types.js";
+import type { ChoiceOption, EffectSettings } from "./types.js";
 
-const COLORMAPS: readonly LinkedOption[] = [
+const COLORMAPS: readonly ChoiceOption[] = [
   { id: "turbo", label: "Turbo" },
   { id: "viridis", label: "Viridis" },
   { id: "magma", label: "Magma" },
-  { id: "grayscale", label: "Grey" },
+  { id: "grayscale", label: "Greyscale" },
 ];
 
-const DOF_BLUR_OPTIONS: readonly LinkedOption[] = [
+const DOF_BLUR_OPTIONS: readonly ChoiceOption[] = [
   { id: "4", label: "Soft" },
   { id: "8", label: "Medium" },
   { id: "14", label: "Strong" },
 ];
 
-const DOF_FOCUS_OPTIONS: readonly LinkedOption[] = [
+const DOF_FOCUS_OPTIONS: readonly ChoiceOption[] = [
   { id: "auto", label: "Auto" },
   { id: "1.0", label: "Near" },
   { id: "2.5", label: "Mid" },
   { id: "5.0", label: "Far" },
 ];
 
-const BG_BLUR_CUTOFFS: readonly LinkedOption[] = [
-  { id: "1.5", label: "1.5m" },
-  { id: "2.5", label: "2.5m" },
-  { id: "4.0", label: "4.0m" },
+const BG_BLUR_CUTOFFS: readonly ChoiceOption[] = [
+  { id: "1.5", label: "1.5 m" },
+  { id: "2.5", label: "2.5 m" },
+  { id: "4.0", label: "4.0 m" },
 ];
 
-const BG_BACKDROPS: readonly LinkedOption[] = [
+const BG_BACKDROPS: readonly ChoiceOption[] = [
   { id: "gradient", label: "Sunset" },
   { id: "#1b3a57", label: "Studio" },
   { id: "#1f2428", label: "Dark" },
   { id: "#00b140", label: "Chroma" },
 ];
 
-function linkedButtonClasses(
-  index: number,
-  total: number,
-  isActive: boolean,
-): string {
-  const classes = ["dp2-linked-button"];
-  if (index === 0) {
-    classes.push("dp2-linked-first");
-  }
-  if (index === total - 1) {
-    classes.push("dp2-linked-last");
-  }
-  if (isActive) {
-    classes.push("dp2-linked-active");
-  }
-  return classes.join(" ");
-}
-
-export function buildActionButton(
+function buildChoiceSubMenu(
+  title: string,
   iconName: string,
-  labelText: string,
-): St.Button {
-  const content = new St.BoxLayout({
-    x_align: Clutter.ActorAlign.CENTER,
-    y_align: Clutter.ActorAlign.CENTER,
-    style_class: "dp2-button-content",
-  });
-  content.add_child(new St.Icon({ icon_name: iconName, icon_size: 14 }));
-  content.add_child(
-    new St.Label({ text: labelText, y_align: Clutter.ActorAlign.CENTER }),
-  );
-  return new St.Button({
-    child: content,
-    can_focus: true,
-    x_expand: true,
-    style_class: "dp2-footer-button",
-  });
-}
-
-function buildModelButton(
-  extensionPath: string,
-  model: ModelInfo,
-  styleClass: string,
-  onSelect: (id: string) => void,
-): St.Button {
-  const iconPath = GLib.build_filenamev([
-    extensionPath,
-    "icons",
-    `${modelIconName(model)}.svg`,
-  ]);
-  const content = new St.BoxLayout({
-    x_align: Clutter.ActorAlign.CENTER,
-    y_align: Clutter.ActorAlign.CENTER,
-    style_class: "dp2-button-content",
-  });
-  content.add_child(
-    new St.Icon({ gicon: Gio.icon_new_for_string(iconPath), icon_size: 14 }),
-  );
-  content.add_child(
-    new St.Label({
-      text: shortModelLabel(model),
-      y_align: Clutter.ActorAlign.CENTER,
-    }),
-  );
-
-  const btn = new St.Button({
-    child: content,
-    can_focus: model.available,
-    reactive: model.available,
-    x_expand: true,
-    style_class: styleClass,
-  });
-  if (model.available) {
-    btn.connect("clicked", () => onSelect(model.id));
-  }
-  return btn;
-}
-
-export function buildModelRow(
-  extensionPath: string,
-  models: readonly ModelInfo[],
-  activeModelId: string | null,
-  onSelect: (id: string) => void,
-): PopupMenu.PopupBaseMenuItem {
-  const rowItem = new PopupMenu.PopupBaseMenuItem({
-    reactive: false,
-    can_focus: false,
-    style_class: "dp2-segmented-item",
-  });
-  const linked = new St.BoxLayout({
-    x_expand: true,
-    style_class: "dp2-linked",
-  });
-
-  for (const [index, model] of models.entries()) {
-    const classes = linkedButtonClasses(
-      index,
-      models.length,
-      model.id === activeModelId,
-    );
-    linked.add_child(buildModelButton(extensionPath, model, classes, onSelect));
-  }
-
-  rowItem.add_child(linked);
-  return rowItem;
-}
-
-export function buildLinkedRow(
-  options: readonly LinkedOption[],
+  options: readonly ChoiceOption[],
   activeId: string,
   onSelect: (id: string) => void,
-): PopupMenu.PopupBaseMenuItem {
-  const rowItem = new PopupMenu.PopupBaseMenuItem({
-    reactive: false,
-    can_focus: false,
-    style_class: "dp2-segmented-item",
-  });
-  const linked = new St.BoxLayout({
-    x_expand: true,
-    style_class: "dp2-linked",
-  });
+): PopupMenu.PopupSubMenuMenuItem {
+  const activeOption = options.find((opt) => opt.id === activeId);
+  const label = activeOption ? `${title}: ${activeOption.label}` : title;
+  const subMenu = new PopupMenu.PopupSubMenuMenuItem(label, true);
+  subMenu.icon.icon_name = iconName;
 
-  for (const [index, opt] of options.entries()) {
-    const btn = new St.Button({
-      label: opt.label,
-      can_focus: true,
-      x_expand: true,
-      style_class: linkedButtonClasses(
-        index,
-        options.length,
-        opt.id === activeId,
-      ),
-    });
-    btn.connect("clicked", () => onSelect(opt.id));
-    linked.add_child(btn);
+  for (const opt of options) {
+    const item = new PopupMenu.PopupMenuItem(opt.label);
+    item.setOrnament(
+      opt.id === activeId ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
+    );
+    item.connect("activate", () => onSelect(opt.id));
+    subMenu.menu.addMenuItem(item);
   }
 
-  rowItem.add_child(linked);
-  return rowItem;
+  return subMenu;
 }
 
-function populateDepthMapOptions(
+function withParam(
+  active: EffectSettings,
+  key: string,
+  value: string,
+): EffectSettings {
+  return {
+    ...active,
+    parameters: { ...active.parameters, [key]: value },
+  };
+}
+
+function addDepthMapOptions(
   section: PopupMenu.PopupMenuSection,
-  activeEffect: EffectSettings,
+  active: EffectSettings,
   onApply: (next: EffectSettings) => void,
+  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
-  section.addMenuItem(
-    buildLinkedRow(COLORMAPS, activeEffect.colormap ?? "turbo", (colormap) => {
-      onApply({ ...activeEffect, colormap });
-    }),
+  const colormap = active.colormap ?? "turbo";
+  const colormapMenu = buildChoiceSubMenu(
+    "Colour Map",
+    "color-select-symbolic",
+    COLORMAPS,
+    colormap,
+    (id) => onApply({ ...active, id: "depth-map", colormap: id }),
   );
-  const invertToggle = new PopupMenu.PopupSwitchMenuItem(
+  registerSubMenu(colormapMenu);
+  section.addMenuItem(colormapMenu);
+
+  const invertItem = new PopupMenu.PopupSwitchMenuItem(
     "Invert Depth",
-    Boolean(activeEffect.invert),
+    Boolean(active.invert),
   );
-  invertToggle.connect("toggled", (_item, state) => {
-    onApply({ ...activeEffect, invert: state });
+  invertItem.connect("toggled", (_item, state) => {
+    onApply({ ...active, id: "depth-map", invert: state });
   });
-  section.addMenuItem(invertToggle);
+  section.addMenuItem(invertItem);
 }
 
-export function buildFooterItem(
-  onReset: () => void,
-  onStop: () => void,
-): PopupMenu.PopupBaseMenuItem {
-  const footerItem = new PopupMenu.PopupBaseMenuItem({
-    reactive: false,
-    can_focus: false,
-    style_class: "dp2-footer-item",
-  });
-  const row = new St.BoxLayout({
-    x_expand: true,
-    style_class: "dp2-footer-row",
-  });
+function addDofOptions(
+  section: PopupMenu.PopupMenuSection,
+  active: EffectSettings,
+  params: Record<string, string>,
+  onApply: (next: EffectSettings) => void,
+  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
+): void {
+  const blurMenu = buildChoiceSubMenu(
+    "Blur Strength",
+    "camera-photo-symbolic",
+    DOF_BLUR_OPTIONS,
+    params.blur_radius ?? "8",
+    (id) => onApply(withParam(active, "blur_radius", id)),
+  );
+  registerSubMenu(blurMenu);
+  section.addMenuItem(blurMenu);
 
-  const resetBtn = buildActionButton("view-refresh-symbolic", "Reset Depth");
-  resetBtn.connect("clicked", onReset);
+  const focusMenu = buildChoiceSubMenu(
+    "Focus Distance",
+    "find-location-symbolic",
+    DOF_FOCUS_OPTIONS,
+    params.focus_meters ?? "auto",
+    (id) => onApply(withParam(active, "focus_meters", id)),
+  );
+  registerSubMenu(focusMenu);
+  section.addMenuItem(focusMenu);
+}
 
-  const stopBtn = buildActionButton("media-playback-stop-symbolic", "Stop");
-  stopBtn.add_style_class_name("dp2-footer-stop");
-  stopBtn.connect("clicked", onStop);
+function addBackgroundOptions(
+  section: PopupMenu.PopupMenuSection,
+  active: EffectSettings,
+  params: Record<string, string>,
+  onApply: (next: EffectSettings) => void,
+  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
+): void {
+  const cutoffMenu = buildChoiceSubMenu(
+    "Depth Cutoff",
+    "view-reveal-symbolic",
+    BG_BLUR_CUTOFFS,
+    params.threshold_meters ?? "2.5",
+    (id) => onApply(withParam(active, "threshold_meters", id)),
+  );
+  registerSubMenu(cutoffMenu);
+  section.addMenuItem(cutoffMenu);
 
-  row.add_child(resetBtn);
-  row.add_child(stopBtn);
-  footerItem.add_child(row);
-  return footerItem;
+  if (active.id === "background-replace") {
+    const backdropMenu = buildChoiceSubMenu(
+      "Backdrop",
+      "image-x-generic-symbolic",
+      BG_BACKDROPS,
+      params.background ?? "gradient",
+      (id) => onApply(withParam(active, "background", id)),
+    );
+    registerSubMenu(backdropMenu);
+    section.addMenuItem(backdropMenu);
+  }
 }
 
 export function populateEffectOptions(
   section: PopupMenu.PopupMenuSection,
   activeEffect: EffectSettings,
   onApply: (next: EffectSettings) => void,
+  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
   section.removeAll();
   const params = activeEffect.parameters ?? {};
-  const patch = (next: Record<string, string>): void =>
-    onApply({
-      id: activeEffect.id,
-      parameters: { ...activeEffect.parameters, ...next },
-    });
 
   if (activeEffect.id === "depth-map") {
-    populateDepthMapOptions(section, activeEffect, onApply);
-    return;
-  }
-  if (activeEffect.id === "depth-of-field") {
-    section.addMenuItem(
-      buildLinkedRow(DOF_BLUR_OPTIONS, params["blur_radius"] ?? "8", (r) =>
-        patch({ blur_radius: r }),
-      ),
+    addDepthMapOptions(section, activeEffect, onApply, registerSubMenu);
+  } else if (activeEffect.id === "depth-of-field") {
+    addDofOptions(section, activeEffect, params, onApply, registerSubMenu);
+  } else if (
+    activeEffect.id === "background-blur" ||
+    activeEffect.id === "background-replace"
+  ) {
+    addBackgroundOptions(
+      section,
+      activeEffect,
+      params,
+      onApply,
+      registerSubMenu,
     );
-    section.addMenuItem(
-      buildLinkedRow(DOF_FOCUS_OPTIONS, params["focus_meters"] ?? "auto", (f) =>
-        patch({ focus_meters: f }),
-      ),
+  } else if (activeEffect.id === "split-view") {
+    const colormapMenu = buildChoiceSubMenu(
+      "Colour Map",
+      "color-select-symbolic",
+      COLORMAPS,
+      params.colormap ?? "turbo",
+      (id) => onApply(withParam(activeEffect, "colormap", id)),
     );
-    return;
-  }
-  if (activeEffect.id === "background-blur") {
-    section.addMenuItem(
-      buildLinkedRow(
-        BG_BLUR_CUTOFFS,
-        params["threshold_meters"] ?? "2.5",
-        (t) => patch({ threshold_meters: t }),
-      ),
-    );
-    return;
-  }
-  if (activeEffect.id === "background-replace") {
-    section.addMenuItem(
-      buildLinkedRow(BG_BACKDROPS, params["background"] ?? "gradient", (bg) =>
-        patch({ background: bg }),
-      ),
-    );
+    registerSubMenu(colormapMenu);
+    section.addMenuItem(colormapMenu);
   }
 }

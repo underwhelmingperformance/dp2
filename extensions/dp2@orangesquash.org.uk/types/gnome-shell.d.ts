@@ -279,6 +279,7 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
 }
 
 declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
+  import type Gio from "gi://Gio";
   import type St from "gi://St";
 
   export const Ornament: {
@@ -301,6 +302,7 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
       style_class?: string;
     }): void;
     setOrnament(ornament: number): void;
+    setSensitive(sensitive: boolean): void;
     connect(signal: "activate", callback: () => void): number;
   }
 
@@ -318,7 +320,7 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
 
   export class PopupImageMenuItem extends PopupBaseMenuItem {
     label: St.Label;
-    constructor(text: string, icon: string);
+    constructor(text: string, icon: string | Gio.Icon);
   }
 
   export class PopupSwitchMenuItem extends PopupBaseMenuItem {
