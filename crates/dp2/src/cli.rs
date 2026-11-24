@@ -94,7 +94,7 @@ pub enum Command {
     RefreshModels(SocketArgs),
     /// Download or refresh a Depth Pro 2 model directly into the local cache.
     DownloadModel {
-        /// Model identifier (for example `s`, `s-stream4`, `b`, `l`, or `h`).
+        /// Model identifier (`s`, `s-stream4`, `b`, or `b-stream4`).
         id: String,
         /// Override local model cache directory.
         #[arg(long, env = "DP2_CACHE_DIR")]
