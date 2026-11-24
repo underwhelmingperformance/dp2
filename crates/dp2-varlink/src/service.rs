@@ -24,9 +24,9 @@ use zlink::{
 
 use crate::{
     AckReply, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings,
-    EffectsReply, ModelInfo, ModelRefreshInfo, ModelReply, ModelsReply, PreviewFrameInfo,
-    PreviewReply, RefreshModelsReply, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
-    StatusSnapshot, VarlinkError,
+    EffectsReply, ModelInfo, ModelRefreshInfo, ModelReply, ModelTierInfo, ModelsReply,
+    PreviewFrameInfo, PreviewReply, RefreshModelsReply, RefreshStatusInfo, SourceDeviceInfo,
+    SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -124,7 +124,9 @@ struct Dp2Interface {
         EffectSettings,
         ModelInfo,
         ModelRefreshInfo,
+        ModelTierInfo,
         PreviewFrameInfo,
+        RefreshStatusInfo,
         SourceDeviceInfo,
         StatusSnapshot
     ]

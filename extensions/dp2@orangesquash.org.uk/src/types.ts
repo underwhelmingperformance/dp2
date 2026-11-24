@@ -35,17 +35,24 @@ export interface SourceReply {
   description: string;
 }
 
+export type ModelTier = "small" | "base" | "large" | "huge" | "custom";
+
 export interface ModelInfo {
   id: string;
   name: string;
   description: string;
   size_label: string;
+  tier: ModelTier;
+  streaming: boolean;
   available: boolean;
 }
 
+export type RefreshStatus =
+  "updated" | "up_to_date" | "fallback_cached" | "failed";
+
 export interface ModelRefreshInfo {
   id: string;
-  status: string;
+  status: RefreshStatus;
   message?: string | null;
 }
 
@@ -84,41 +91,36 @@ export interface DaemonSnapshot {
   models: ModelInfo[];
 }
 
+const TIER_LABELS: Record<Exclude<ModelTier, "custom">, [string, string]> = {
+  small: ["Small", "24M"],
+  base: ["Base", "97M"],
+  large: ["Large", "334M"],
+  huge: ["Huge", "872M"],
+};
+
 export function modelDisplayLabel(model: ModelInfo): string {
-  const tokens = model.id.toLowerCase().split(/[-_]/u);
-  const isStream = tokens.some((token) => token.startsWith("stream"));
-  const suffix = isStream ? " · Streaming" : "";
-
-  if (tokens.includes("s")) {
-    return `Small${suffix} (24M)`;
+  if (model.tier === "custom") {
+    return model.name;
   }
-  if (tokens.includes("b")) {
-    return `Base${suffix} (97M)`;
-  }
-  if (tokens.includes("l")) {
-    return `Large${suffix} (334M)`;
-  }
-  if (tokens.includes("h")) {
-    return `Huge${suffix} (872M)`;
-  }
-
-  return model.name;
+  const [label, params] = TIER_LABELS[model.tier];
+  const suffix = model.streaming ? " · Streaming" : "";
+  return `${label}${suffix} (${params})`;
 }
 
 export function modelIconName(model: ModelInfo): string {
-  const id = model.id.toLowerCase();
-  const tokens = id.split(/[-_]/u);
-
-  if (tokens.some((token) => token.startsWith("stream"))) {
+  if (model.streaming) {
     return "dp2-model-stream-symbolic";
   }
-  if (tokens.includes("b")) {
-    return "dp2-model-b-symbolic";
+  switch (model.tier) {
+    case "base":
+      return "dp2-model-b-symbolic";
+    case "large":
+    case "huge":
+      return "dp2-model-l-symbolic";
+    case "small":
+    case "custom":
+      return "dp2-model-s-symbolic";
   }
-  if (tokens.includes("l") || tokens.includes("h")) {
-    return "dp2-model-l-symbolic";
-  }
-  return "dp2-model-s-symbolic";
 }
 
 export function formatFps(fps: number | null | undefined): string | null {

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig, EffectDescriptor,
-    EffectError, EffectId, ModelDescriptor, ModelRefreshReport, PassthroughEffect, PipelineStatus,
-    PreviewFrame, VideoDeviceDescriptor,
+    EffectError, EffectId, ModelDescriptor, ModelRefreshReport, ModelRefreshStatus, ModelTier,
+    PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -166,6 +166,35 @@ impl From<VideoDeviceDescriptor> for SourceDeviceInfo {
     }
 }
 
+/// Varlink wire representation of a [`ModelTier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "ModelTier", rename_all = "snake_case")]
+pub enum ModelTierInfo {
+    /// Depth Pro 2 S.
+    Small,
+    /// Depth Pro 2 B.
+    Base,
+    /// Depth Pro 2 L.
+    Large,
+    /// Depth Pro 2 H+.
+    Huge,
+    /// A model whose size is unknown.
+    Custom,
+}
+
+impl From<ModelTier> for ModelTierInfo {
+    fn from(value: ModelTier) -> Self {
+        match value {
+            ModelTier::Small => Self::Small,
+            ModelTier::Base => Self::Base,
+            ModelTier::Large => Self::Large,
+            ModelTier::Huge => Self::Huge,
+            ModelTier::Custom => Self::Custom,
+        }
+    }
+}
+
 /// Varlink wire representation of a Depth Pro 2 [`ModelDescriptor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct ModelInfo {
@@ -177,6 +206,10 @@ pub struct ModelInfo {
     pub description: String,
     /// Short parameter-count / size label.
     pub size_label: String,
+    /// Size tier of the model.
+    pub tier: ModelTierInfo,
+    /// Whether the model keeps temporal state between frames.
+    pub streaming: bool,
     /// Whether weights are currently present locally.
     pub available: bool,
 }
@@ -188,6 +221,8 @@ impl From<ModelDescriptor> for ModelInfo {
             name: value.name,
             description: value.description,
             size_label: value.size_label,
+            tier: value.tier.into(),
+            streaming: value.streaming,
             available: value.available,
         }
     }
@@ -312,14 +347,39 @@ pub struct ModelsReply {
     pub models: Vec<ModelInfo>,
 }
 
+/// Varlink wire representation of a [`ModelRefreshStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "RefreshStatus", rename_all = "snake_case")]
+pub enum RefreshStatusInfo {
+    /// A newer version was downloaded and installed.
+    Updated,
+    /// The cached file already matches the remote version.
+    UpToDate,
+    /// The refresh failed and the previously cached file remains in use.
+    FallbackCached,
+    /// The refresh failed and no usable cached file exists.
+    Failed,
+}
+
+impl From<ModelRefreshStatus> for RefreshStatusInfo {
+    fn from(value: ModelRefreshStatus) -> Self {
+        match value {
+            ModelRefreshStatus::Updated => Self::Updated,
+            ModelRefreshStatus::UpToDate => Self::UpToDate,
+            ModelRefreshStatus::FallbackCached => Self::FallbackCached,
+            ModelRefreshStatus::Failed => Self::Failed,
+        }
+    }
+}
+
 /// Varlink wire representation of a [`ModelRefreshReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct ModelRefreshInfo {
     /// Model identifier that was checked.
     pub id: String,
-    /// Outcome status (`"updated"`, `"up-to-date"`, `"fallback-cached"`, or
-    /// `"failed"`).
-    pub status: String,
+    /// Outcome of the refresh.
+    pub status: RefreshStatusInfo,
     /// Optional warning or error detail.
     pub message: Option<String>,
 }
@@ -328,7 +388,7 @@ impl From<ModelRefreshReport> for ModelRefreshInfo {
     fn from(value: ModelRefreshReport) -> Self {
         Self {
             id: value.id.into(),
-            status: value.status,
+            status: value.status.into(),
             message: value.message,
         }
     }

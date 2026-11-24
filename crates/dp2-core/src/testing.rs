@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    Clock, DepthError, DepthEstimator, DepthMap, ModelDescriptor, ModelFactory, ModelId,
+    Clock, DepthError, DepthEstimator, DepthMap, ModelDescriptor, ModelFactory, ModelId, ModelTier,
     PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
@@ -730,6 +730,8 @@ impl FakeModelFactory {
             name: name.into(),
             description: "Deterministic fake depth model".into(),
             size_label: size_label.into(),
+            tier: ModelTier::Custom,
+            streaming: false,
             available: true,
         };
         self.models
