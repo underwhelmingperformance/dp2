@@ -75,8 +75,9 @@ it disconnects, and other clients can find it with `ListJobs`.
 Enter the Nix development shell (`nix develop`) and use `just`:
 
 ```sh
-just check       # clippy, unit tests, doctests, cargo doc, cargo-deny, cargo-audit, REUSE, TypeScript, nix flake check
-just ts-check    # tsc --noEmit and oxlint for the GNOME Shell extension
+just check       # clippy, unit tests, doctests, cargo doc, cargo-deny, cargo-audit, REUSE, TypeScript checks and tests, nix flake check
+just ts-check    # tsc --noEmit and oxlint for the GNOME Shell extension and its tests
+just ts-test     # vitest unit tests for the GNOME Shell extension
 just vm-test     # run Linux NixOS VM integration tests (vm-pipeline and vm-gnome-extension)
 just record-demo # rebuild the 60 fps GNOME 50 screencast and all effect screenshots into docs/demos/
 nix fmt          # format Rust, Nix, TypeScript, CSS, JSON, Markdown, and shell scripts

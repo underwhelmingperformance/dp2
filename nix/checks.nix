@@ -12,6 +12,11 @@
     extensionSrc = builtins.path {
       name = "dp2-gnome-shell-extension-src";
       path = ../extensions + "/dp2@orangesquash.org.uk";
+      filter = path: _type: baseNameOf path != "node_modules";
+    };
+    extensionNodeModules = pkgs.importNpmLock.buildNodeModules {
+      npmRoot = extensionSrc;
+      inherit (pkgs) nodejs;
     };
   in {
     checks = {
@@ -54,7 +59,31 @@
         pkgs.runCommandLocal "dp2-gnome-extension-oxlint" {
           nativeBuildInputs = [pkgs.oxlint];
         } ''
-          oxlint --config ${extensionSrc}/oxlint.json --deny-warnings ${extensionSrc}/src
+          oxlint --config ${extensionSrc}/oxlint.json --deny-warnings \
+            ${extensionSrc}/src ${extensionSrc}/tests
+          touch "$out"
+        '';
+
+      gnome-extension-test-typecheck =
+        pkgs.runCommandLocal "dp2-gnome-extension-test-tsc" {
+          nativeBuildInputs = [pkgs.typescript];
+        } ''
+          cp -r ${extensionSrc} src
+          chmod -R u+w src
+          ln -s ${extensionNodeModules}/node_modules src/node_modules
+          tsc --project src/tsconfig.test.json
+          touch "$out"
+        '';
+
+      gnome-extension-test =
+        pkgs.runCommandLocal "dp2-gnome-extension-vitest" {
+          nativeBuildInputs = [pkgs.nodejs];
+        } ''
+          cp -r ${extensionSrc} src
+          chmod -R u+w src
+          ln -s ${extensionNodeModules}/node_modules src/node_modules
+          cd src
+          HOME="$TMPDIR" node node_modules/vitest/vitest.mjs run
           touch "$out"
         '';
     };

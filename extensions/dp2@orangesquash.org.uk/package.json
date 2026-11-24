@@ -1,0 +1,11 @@
+{
+  "name": "dp2-gnome-shell-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.1"
+  }
+}

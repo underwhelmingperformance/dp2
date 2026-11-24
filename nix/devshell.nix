@@ -34,6 +34,7 @@ _: {
             pkgs.cargo-audit
             pkgs.cargo-deny
             pkgs.just
+            pkgs.nodejs
             pkgs.onnxruntime
             pkgs.oxlint
             pkgs.reuse
