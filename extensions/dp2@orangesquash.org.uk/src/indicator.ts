@@ -40,7 +40,6 @@ export const Dp2Indicator = GObject.registerClass(
     private refreshPending!: boolean;
     private lastSources!: SourceDeviceInfo[];
     private models!: ModelMenuController;
-    private dynamicSubMenus!: PopupMenu.PopupSubMenuMenuItem[];
 
     lastPreviewSeq!: number;
     effectMenu!: PopupMenu.PopupSubMenuMenuItem;
@@ -62,7 +61,6 @@ export const Dp2Indicator = GObject.registerClass(
       this.refreshInFlight = false;
       this.refreshPending = false;
       this.lastSources = [];
-      this.dynamicSubMenus = [];
       this.lastPreviewSeq = -1;
 
       this.add_child(buildPanelIconBox());
@@ -95,34 +93,11 @@ export const Dp2Indicator = GObject.registerClass(
       };
     }
 
-    private allSubMenus(): PopupMenu.PopupSubMenuMenuItem[] {
-      return [
-        this.effectMenu,
-        ...this.dynamicSubMenus,
-        this.modelMenu,
-        this.sourceMenu,
-      ];
-    }
-
-    private wireAccordion(subMenu: PopupMenu.PopupSubMenuMenuItem): void {
-      subMenu.menu.connect("open-state-changed", (_menu, isOpen) => {
-        if (!isOpen) {
-          return;
-        }
-        for (const other of this.allSubMenus()) {
-          if (other !== subMenu && other.menu.isOpen) {
-            other.menu.close(true);
-          }
-        }
-      });
-    }
-
     private addManagedSubMenu(
       title: string,
       iconName: string,
     ): PopupMenu.PopupSubMenuMenuItem {
       const item = createSubMenu(title, iconName);
-      this.wireAccordion(item);
       this.menu.addMenuItem(item);
       return item;
     }
@@ -203,7 +178,6 @@ export const Dp2Indicator = GObject.registerClass(
     private applySnapshot(snapshot: DaemonSnapshot): void {
       const { status, effects, sources, models, jobs } = snapshot;
       this.lastSources = sources;
-      this.dynamicSubMenus = [];
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
 
       populateEffectMenu(
@@ -216,10 +190,6 @@ export const Dp2Indicator = GObject.registerClass(
         this.optionsSection,
         status.active_effect,
         (next) => void this.applyEffect(next).catch(this.logFailure("option")),
-        (subMenu) => {
-          this.dynamicSubMenus.push(subMenu);
-          this.wireAccordion(subMenu);
-        },
       );
       this.models.update(models, jobs, status.active_model ?? null);
       populateSourceMenu(

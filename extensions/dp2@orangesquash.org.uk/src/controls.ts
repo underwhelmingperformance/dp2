@@ -227,7 +227,6 @@ function addDepthMapOptions(
   section: PopupMenu.PopupMenuSection,
   active: EffectSettings,
   onApply: (next: EffectSettings) => void,
-  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
   const colormapMenu = buildChoiceSubMenu(
     "Colour Map",
@@ -236,7 +235,6 @@ function addDepthMapOptions(
     active.colormap ?? "turbo",
     (id) => onApply({ ...active, id: "depth-map", colormap: id }),
   );
-  registerSubMenu(colormapMenu);
   section.addMenuItem(colormapMenu);
 
   const invertItem = new PopupMenu.PopupSwitchMenuItem(
@@ -253,11 +251,10 @@ export function populateEffectOptions(
   section: PopupMenu.PopupMenuSection,
   activeEffect: EffectSettings,
   onApply: (next: EffectSettings) => void,
-  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
   section.removeAll();
   if (activeEffect.id === "depth-map") {
-    addDepthMapOptions(section, activeEffect, onApply, registerSubMenu);
+    addDepthMapOptions(section, activeEffect, onApply);
     return;
   }
 
@@ -279,7 +276,6 @@ export function populateEffectOptions(
           parameters: { ...activeEffect.parameters, [spec.key]: id },
         }),
     );
-    registerSubMenu(subMenu);
     section.addMenuItem(subMenu);
   }
 }
