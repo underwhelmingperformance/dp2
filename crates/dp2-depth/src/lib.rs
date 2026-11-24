@@ -26,8 +26,8 @@ pub use preprocess::{
     focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
 };
 pub use remote::{
-    ByteStream, HUGGING_FACE_ENDPOINT, HfModelSource, ModelSource, RemoteError, RemoteFile,
-    RemoteRevision,
+    ByteStream, Download, HUGGING_FACE_ENDPOINT, HfModelSource, ModelSource, RemoteError,
+    RemoteFile, RemoteRevision,
 };
 pub use reqwest::Url;
 pub use store::{

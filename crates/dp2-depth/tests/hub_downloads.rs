@@ -133,3 +133,30 @@ async fn keeps_the_cached_model_while_the_hub_is_offline() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn resumes_a_partial_download_with_a_range_request() -> Result<(), Box<dyn std::error::Error>>
+{
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    std::fs::write(
+        cache_dir.path().join(format!(".tmp-s@{COMMIT}.part")),
+        b"depth ",
+    )?;
+    let cache = cache(cache_dir.path(), address)?;
+
+    let path = cache.ensure_model(&ModelId::new("s"), &|_, _| {}).await?;
+
+    assert_eq!(
+        (std::fs::read(&path)?, hub.requests()),
+        (
+            b"depth model bytes".to_vec(),
+            vec![
+                format!("HEAD {MODEL_PATH}"),
+                format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx (bytes=6-)"),
+            ]
+        )
+    );
+    Ok(())
+}

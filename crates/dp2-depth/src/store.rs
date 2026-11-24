@@ -10,10 +10,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,15 +22,16 @@ use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
-use crate::{ModelSource, RemoteError, RemoteFile, RemoteRevision};
+use crate::{Download, ModelSource, RemoteError, RemoteFile, RemoteRevision};
 
-/// Staging files older than this belong to a process that stopped without
-/// cleaning up. A running download writes continuously and its HTTP client
-/// gives up after a much shorter stall, so it never leaves its file this old.
-const STALE_STAGING_AGE: Duration = Duration::from_mins(10);
+/// A partial download is kept so the next attempt can resume it. One that
+/// nothing has resumed for this long is removed.
+const STALE_STAGING_AGE: Duration = Duration::from_hours(7 * 24);
 
 /// Prefix and suffix of the temporary files that downloads write into the
-/// cache directory before renaming them into place.
+/// cache directory before renaming them into place. A download's file is
+/// named `<prefix><model>@<commit><suffix>`, so an attempt to download the
+/// same revision finds the file and resumes it.
 const STAGING_PREFIX: &str = ".tmp-";
 const STAGING_SUFFIX: &str = ".part";
 
@@ -179,6 +177,21 @@ pub enum ModelStoreError {
         #[source]
         source: io::Error,
     },
+    /// The cache's filesystem does not have room for the download.
+    #[error(
+        "not enough disk space for model '{id}' in '{}': needs {needed} bytes, {available} available",
+        path.display()
+    )]
+    InsufficientSpace {
+        /// Identifier of the model.
+        id: ModelId,
+        /// The cache directory.
+        path: PathBuf,
+        /// Bytes still to download.
+        needed: u64,
+        /// Bytes available on the filesystem.
+        available: u64,
+    },
     /// General filesystem I/O failure while managing the local cache.
     #[error("model cache I/O error at '{}': {source}", path.display())]
     Io {
@@ -261,18 +274,29 @@ fn classify_io_error(path: &Path, source: io::Error) -> ModelStoreError {
 /// Reports download progress as `(received_bytes, total_bytes)`.
 pub type ProgressFn<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 
-/// Dependency-injection port for creating staging files in the cache directory.
+/// Dependency-injection port for the staging files of downloads and the space
+/// available for them.
 ///
 /// The default [`OsStagingStorage`] opens a real temporary file beside the
 /// destination so the final rename is atomic. Tests can inject a custom
-/// implementation that fails mid-write with `ENOSPC`.
+/// implementation that fails mid-write with `ENOSPC` or reports little free
+/// space.
 pub trait StagingStorage: Send + Sync {
-    /// Opens a writable staging file at `path`.
+    /// Opens a writable staging file at `path`. With `append`, writes go after
+    /// the existing contents. Otherwise the file is created or truncated.
     ///
     /// # Errors
     ///
-    /// Returns [`io::Error`] if the staging file cannot be created.
-    fn create_staging(&self, path: &Path) -> io::Result<Box<dyn StagingFile>>;
+    /// Returns [`io::Error`] if the staging file cannot be opened.
+    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>>;
+
+    /// Returns the bytes that an unprivileged process can still write to the
+    /// filesystem containing `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the filesystem cannot be queried.
+    fn available_space(&self, dir: &Path) -> io::Result<u64>;
 }
 
 /// Writable temporary file that is flushed and synced before the atomic
@@ -301,8 +325,19 @@ impl StagingFile for tokio::fs::File {
 pub struct OsStagingStorage;
 
 impl StagingStorage for OsStagingStorage {
-    fn create_staging(&self, path: &Path) -> io::Result<Box<dyn StagingFile>> {
-        Ok(Box::new(tokio::fs::File::from_std(File::create(path)?)))
+    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>> {
+        let file = File::options()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)?;
+        Ok(Box::new(tokio::fs::File::from_std(file)))
+    }
+
+    fn available_space(&self, dir: &Path) -> io::Result<u64> {
+        let stats = rustix::fs::statvfs(dir)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
     }
 }
 
@@ -415,7 +450,6 @@ pub struct ModelCache<S> {
     source: S,
     storage: Arc<dyn StagingStorage>,
     lock: tokio::sync::Mutex<()>,
-    temp_counter: AtomicU64,
 }
 
 impl<S> ModelCache<S> {
@@ -452,7 +486,6 @@ impl<S> ModelCache<S> {
             source,
             storage,
             lock: tokio::sync::Mutex::new(()),
-            temp_counter: AtomicU64::new(1),
         }
     }
 
@@ -835,26 +868,48 @@ impl<S: ModelSource> ModelCache<S> {
             });
         }
 
-        let nonce = self.temp_counter.fetch_add(1, Ordering::Relaxed);
-        let temp_path = self.cache_dir.join(format!(
-            "{STAGING_PREFIX}{}-{}-{nonce}{STAGING_SUFFIX}",
-            spec.id,
-            std::process::id()
-        ));
+        let partial_path = self.partial_path(spec, revision);
+        self.remove_outdated_partials(spec, &partial_path);
+        let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
+        if resumed > revision.size {
+            remove_partial(&partial_path);
+            resumed = 0;
+        }
+
+        let needed = revision.size - resumed;
+        let available = self
+            .storage
+            .available_space(&self.cache_dir)
+            .map_err(|err| classify_io_error(&self.cache_dir, err))?;
+        if available < needed {
+            return Err(ModelStoreError::InsufficientSpace {
+                id: spec.id.clone(),
+                path: self.cache_dir.clone(),
+                needed,
+                available,
+            });
+        }
+
+        let Download { offset, mut body } =
+            self.source.fetch(&spec.remote, revision, resumed).await?;
+        let mut hasher = if offset > 0 {
+            info!(model = %spec.id, offset, "resuming the model download");
+            hash_prefix(&partial_path, offset).await?
+        } else {
+            Sha256::new()
+        };
         let mut file = self
             .storage
-            .create_staging(&temp_path)
-            .map_err(|err| classify_io_error(&temp_path, err))?;
-        let guard = StagingGuard::new(temp_path.clone());
+            .open_staging(&partial_path, offset > 0)
+            .map_err(|err| classify_io_error(&partial_path, err))?;
 
-        let mut body = self.source.fetch(&spec.remote, revision).await?;
-        let mut hasher = Sha256::new();
-        let mut received = 0_u64;
-        progress(0, revision.size);
+        let mut received = offset;
+        progress(received, revision.size);
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
             received += chunk.len() as u64;
             if received > revision.size {
+                remove_partial(&partial_path);
                 return Err(ModelStoreError::SizeMismatch {
                     id: spec.id.clone(),
                     expected: revision.size,
@@ -863,7 +918,7 @@ impl<S: ModelSource> ModelCache<S> {
             }
             file.write_all(&chunk)
                 .await
-                .map_err(|err| classify_io_error(&temp_path, err))?;
+                .map_err(|err| classify_io_error(&partial_path, err))?;
             hasher.update(&chunk);
             progress(received, revision.size);
         }
@@ -877,6 +932,7 @@ impl<S: ModelSource> ModelCache<S> {
 
         let sha256 = hex(&hasher.finalize());
         if sha256 != revision.sha256 {
+            remove_partial(&partial_path);
             return Err(ModelStoreError::ChecksumMismatch {
                 id: spec.id.clone(),
                 expected: revision.sha256.clone(),
@@ -886,14 +942,66 @@ impl<S: ModelSource> ModelCache<S> {
 
         file.finish()
             .await
-            .map_err(|err| classify_io_error(&temp_path, err))?;
+            .map_err(|err| classify_io_error(&partial_path, err))?;
         drop(file);
-        tokio::fs::rename(&temp_path, target_path)
+        tokio::fs::rename(&partial_path, target_path)
             .await
-            .map_err(|err| classify_io_error(target_path, err))?;
-        guard.keep();
-        Ok(())
+            .map_err(|err| classify_io_error(target_path, err))
     }
+
+    fn partial_path(&self, spec: &KnownModelSpec, revision: &RemoteRevision) -> PathBuf {
+        self.cache_dir.join(format!(
+            "{STAGING_PREFIX}{}@{}{STAGING_SUFFIX}",
+            spec.id, revision.commit
+        ))
+    }
+
+    /// Removes the partial downloads of earlier revisions of `spec`, which
+    /// can no longer be resumed.
+    fn remove_outdated_partials(&self, spec: &KnownModelSpec, current: &Path) {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let prefix = format!("{STAGING_PREFIX}{}@", spec.id);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix)
+                && name.ends_with(STAGING_SUFFIX)
+                && entry.path() != current
+            {
+                remove_partial(&entry.path());
+            }
+        }
+    }
+}
+
+/// Removes a partial download whose contents cannot be used.
+fn remove_partial(path: &Path) {
+    if fs::remove_file(path).is_ok() {
+        info!(path = %path.display(), "removed a partial model download");
+    }
+}
+
+/// Hashes the first `len` bytes of the partial download at `path`, so a
+/// resumed download can continue the hash.
+async fn hash_prefix(path: &Path, len: u64) -> Result<Sha256, ModelStoreError> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut reader = File::open(&owned)?.take(len);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 1024 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                return Ok(hasher);
+            }
+            hasher.update(&buf[..n]);
+        }
+    })
+    .await
+    .map_err(|err| classify_io_error(path, io::Error::other(err)))?
+    .map_err(|err: io::Error| classify_io_error(path, err))
 }
 
 fn hash_file(path: &Path) -> io::Result<(String, u64)> {

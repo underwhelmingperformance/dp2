@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -20,7 +20,8 @@ use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ByteStream, KnownModelSpec, ModelSource, RemoteError, RemoteFile, RemoteRevision, store::hex,
+    ByteStream, Download, KnownModelSpec, ModelSource, RemoteError, RemoteFile, RemoteRevision,
+    store::hex,
 };
 
 /// Returns a small-tier model specification for `id` whose remote file the
@@ -81,6 +82,8 @@ pub(crate) struct FakeSource {
     files: Mutex<HashMap<String, Remote>>,
     resolves: AtomicUsize,
     fetches: AtomicUsize,
+    offsets: Mutex<Vec<u64>>,
+    ignores_ranges: AtomicBool,
 }
 
 impl FakeSource {
@@ -90,6 +93,8 @@ impl FakeSource {
             files: Mutex::new(HashMap::new()),
             resolves: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
+            offsets: Mutex::new(Vec::new()),
+            ignores_ranges: AtomicBool::new(false),
         })
     }
 
@@ -117,6 +122,20 @@ impl FakeSource {
             return remote.clone();
         }
         self.remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Makes the server send the whole file whatever offset is requested, as
+    /// a server without range support does.
+    pub(crate) fn ignore_ranges(&self) {
+        self.ignores_ranges.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns the offset of every fetch so far.
+    pub(crate) fn fetch_offsets(&self) -> Vec<u64> {
+        self.offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -153,27 +172,49 @@ impl ModelSource for Arc<FakeSource> {
         &self,
         file: &RemoteFile,
         _revision: &RemoteRevision,
-    ) -> impl Future<Output = Result<ByteStream, RemoteError>> + Send {
+        offset: u64,
+    ) -> impl Future<Output = Result<Download, RemoteError>> + Send {
         self.fetches.fetch_add(1, Ordering::SeqCst);
-        let response: Result<ByteStream, RemoteError> = match self.current(file) {
+        self.offsets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(offset);
+        let start = if self.ignores_ranges.load(Ordering::SeqCst) {
+            0
+        } else {
+            offset
+        };
+        let skip = usize::try_from(start).unwrap_or(usize::MAX);
+        let response = match self.current(file) {
             Remote::Serves { body, .. } => {
                 let chunks: Vec<Result<Bytes, RemoteError>> = body
+                    .get(skip..)
+                    .unwrap_or_default()
                     .chunks(4)
                     .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
                     .collect();
                 // Yield before each chunk, as a network stream does, so other
                 // tasks observe the progress between chunks.
-                Ok(Box::pin(stream::iter(chunks).then(|chunk| async move {
+                let body: ByteStream = Box::pin(stream::iter(chunks).then(|chunk| async move {
                     tokio::task::yield_now().await;
                     chunk
-                })))
+                }));
+                Ok(Download {
+                    offset: start,
+                    body,
+                })
             }
             Remote::Stalls { body, .. } => {
-                let first = Ok(Bytes::copy_from_slice(&body[..4]));
-                Ok(Box::pin(futures_util::StreamExt::chain(
+                let rest = body.get(skip..).unwrap_or_default();
+                let first = Ok(Bytes::copy_from_slice(&rest[..rest.len().min(4)]));
+                let body: ByteStream = Box::pin(futures_util::StreamExt::chain(
                     stream::iter([first]),
                     stream::pending(),
-                )))
+                ));
+                Ok(Download {
+                    offset: start,
+                    body,
+                })
             }
             Remote::Offline => Err(offline()),
         };

@@ -28,15 +28,24 @@ use crate::{
 };
 
 /// Staging storage whose files accept `limit` bytes and then fail with
-/// `ENOSPC`.
+/// `ENOSPC`, on a filesystem that reports `free` bytes available.
 struct EnospcAfterBytes {
     limit: Mutex<Option<usize>>,
+    free: u64,
 }
 
 impl EnospcAfterBytes {
     fn new(limit: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             limit: Mutex::new(limit),
+            free: u64::MAX,
+        })
+    }
+
+    fn with_free_space(free: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit: Mutex::new(None),
+            free,
         })
     }
 
@@ -87,15 +96,22 @@ impl StagingFile for LimitedFile {
 }
 
 impl StagingStorage for EnospcAfterBytes {
-    fn create_staging(&self, path: &Path) -> io::Result<Box<dyn StagingFile>> {
+    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>> {
         let remaining = *self
             .limit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Box::new(LimitedFile {
-            file: fs::File::create(path)?,
-            remaining,
-        }))
+        let file = fs::File::options()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)?;
+        Ok(Box::new(LimitedFile { file, remaining }))
+    }
+
+    fn available_space(&self, _dir: &Path) -> io::Result<u64> {
+        Ok(self.free)
     }
 }
 
@@ -213,13 +229,16 @@ fn corrupt_remote(kind: &str) -> Remote {
     Remote::Serves { revision, body }
 }
 
+/// A truncated body is kept so the next attempt resumes it. A body with wrong
+/// bytes is removed.
 #[rstest]
-#[case::checksum("checksum")]
-#[case::truncated("truncated")]
-#[case::oversized("oversized")]
+#[case::checksum("checksum", &[][..])]
+#[case::truncated("truncated", &[".tmp-s@c2.part"][..])]
+#[case::oversized("oversized", &[][..])]
 #[tokio::test]
 async fn rejects_corrupt_initial_download(
     #[case] kind: &str,
+    #[case] kept: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(corrupt_remote(kind));
@@ -235,17 +254,18 @@ async fn rejects_corrupt_initial_download(
         ModelStoreError::ChecksumMismatch { .. } | ModelStoreError::SizeMismatch { .. }
     );
     assert_eq!(cache.cached_path(&ModelId::new("s")), None);
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(staging_files(dir.path()), kept);
     Ok(())
 }
 
 #[rstest]
-#[case::checksum("checksum")]
-#[case::truncated("truncated")]
-#[case::offline("offline")]
+#[case::checksum("checksum", &[][..])]
+#[case::truncated("truncated", &[".tmp-s@c2.part"][..])]
+#[case::offline("offline", &[][..])]
 #[tokio::test]
 async fn failed_refresh_keeps_cached_model(
     #[case] kind: &str,
+    #[case] kept: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::serving(b"good-model-v1", "c1"));
@@ -262,7 +282,7 @@ async fn failed_refresh_keeps_cached_model(
 
     assert_matches!(outcome, RefreshOutcome::FallbackToCached { path: ref p, .. } if p == &path);
     assert_eq!(fs::read(&path)?, b"good-model-v1");
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(staging_files(dir.path()), kept);
     Ok(())
 }
 
@@ -285,7 +305,7 @@ async fn enospc_during_refresh_keeps_cached_model() -> Result<(), Box<dyn std::e
             if warning.contains("insufficient disk space")
     );
     assert_eq!(fs::read(&path)?, b"good-model-v1");
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(staging_files(dir.path()), vec![".tmp-s@c2.part".to_owned()]);
     Ok(())
 }
 
@@ -307,32 +327,145 @@ async fn enospc_on_initial_download_reports_the_staging_path()
             if path.parent() == Some(dir.path())
                 && path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".part"))
     );
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(staging_files(dir.path()), vec![".tmp-s@c1.part".to_owned()]);
+    Ok(())
+}
+
+fn revision_of(body: &[u8], commit: &str) -> RemoteRevision {
+    RemoteRevision {
+        commit: commit.into(),
+        sha256: sha256_of(body),
+        size: body.len() as u64,
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_download_resumes_from_its_partial_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let body = b"stalled-model-bytes".to_vec();
+    let source = FakeSource::new(Remote::Stalls {
+        revision: revision_of(&body, "c1"),
+        body: body.clone(),
+    });
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+    let id = ModelId::new("s");
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(50),
+        cache.ensure_model(&id, &no_progress),
+    )
+    .await;
+    let partial = staging_files(dir.path());
+    source.set(Remote::Serves {
+        revision: revision_of(&body, "c1"),
+        body: body.clone(),
+    });
+    let path = cache.ensure_model(&id, &no_progress).await?;
+
+    assert_matches!(cancelled, Err(_));
+    assert_eq!(
+        (
+            partial,
+            source.fetch_offsets(),
+            fs::read(&path)?,
+            staging_files(dir.path())
+        ),
+        (
+            vec![".tmp-s@c1.part".to_owned()],
+            vec![0, 4],
+            body,
+            Vec::new()
+        )
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn cancelled_download_removes_its_staging_file() -> Result<(), Box<dyn std::error::Error>> {
+async fn restarts_the_download_when_the_server_ignores_the_range()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let body = b"stalled-model-bytes".to_vec();
-    let source = FakeSource::new(Remote::Stalls {
-        revision: RemoteRevision {
-            commit: "c1".into(),
-            sha256: sha256_of(&body),
-            size: body.len() as u64,
-        },
-        body,
-    });
+    fs::write(dir.path().join(".tmp-s@c1.part"), b"XXXX")?;
+    let source = FakeSource::new(Remote::serving(b"complete-model", "c1"));
+    source.ignore_ranges();
     let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
 
-    let result = tokio::time::timeout(
-        Duration::from_millis(50),
-        cache.ensure_model(&ModelId::new("s"), &no_progress),
-    )
-    .await;
+    let path = cache.ensure_model(&ModelId::new("s"), &no_progress).await?;
 
-    assert_matches!(result, Err(_));
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(
+        (source.fetch_offsets(), fs::read(&path)?),
+        (vec![4], b"complete-model".to_vec())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_corrupt_partial_download_is_removed_and_the_next_attempt_restarts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(".tmp-s@c1.part"), b"XXXX")?;
+    let source = FakeSource::new(Remote::serving(b"complete-model", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+    let id = ModelId::new("s");
+
+    let first = cache.ensure_model(&id, &no_progress).await;
+    let left_behind = staging_files(dir.path());
+    let path = cache.ensure_model(&id, &no_progress).await?;
+
+    assert_matches!(first, Err(ModelStoreError::ChecksumMismatch { .. }));
+    assert_eq!(
+        (left_behind, source.fetch_offsets(), fs::read(&path)?),
+        (Vec::<String>::new(), vec![4, 0], b"complete-model".to_vec())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removes_the_partial_download_of_an_older_revision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(".tmp-s@old.part"), b"older")?;
+    fs::write(dir.path().join(".tmp-s-stream4@old.part"), b"other model")?;
+    let source = FakeSource::new(Remote::serving(b"complete-model", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+
+    cache.ensure_model(&ModelId::new("s"), &no_progress).await?;
+
+    assert_eq!(
+        (staging_files(dir.path()), source.fetch_offsets()),
+        (vec![".tmp-s-stream4@old.part".to_owned()], vec![0])
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::does_not_fit(None, 5, Err((10, 5)))]
+#[case::rest_of_a_partial_download_fits(Some(&b"0123"[..]), 6, Ok(()))]
+#[tokio::test]
+async fn checks_free_space_before_downloading(
+    #[case] partial: Option<&[u8]>,
+    #[case] free: u64,
+    #[case] expected: Result<(), (u64, u64)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    if let Some(partial) = partial {
+        fs::write(dir.path().join(".tmp-s@c1.part"), partial)?;
+    }
+    let source = FakeSource::new(Remote::serving(b"0123456789", "c1"));
+    let cache = cache_with(dir.path(), &source, EnospcAfterBytes::with_free_space(free));
+
+    let result = cache
+        .ensure_model(&ModelId::new("s"), &no_progress)
+        .await
+        .map(|_| ())
+        .map_err(|err| match err {
+            ModelStoreError::InsufficientSpace {
+                needed, available, ..
+            } => Ok((needed, available)),
+            other => Err(other.to_string()),
+        });
+
+    assert_eq!(result, expected.map_err(Ok));
     Ok(())
 }
 
@@ -362,7 +495,7 @@ async fn removes_stale_staging_files_only() -> Result<(), Box<dyn std::error::Er
     fs::File::options()
         .write(true)
         .open(&stale)?
-        .set_modified(SystemTime::now() - Duration::from_secs(3600))?;
+        .set_modified(SystemTime::now() - Duration::from_hours(8 * 24))?;
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
 

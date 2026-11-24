@@ -62,6 +62,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
   "stream",
 ] }
 rstest = "0.27.0"
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
 rustls = { version = "0.23.46", default-features = false, features = [
   "ring",
   "std",
