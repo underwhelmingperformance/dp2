@@ -5,6 +5,7 @@
 import Gio from "gi://Gio";
 import GObject from "gi://GObject";
 
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
@@ -18,17 +19,28 @@ import {
   populateSourceMenu,
 } from "./menus.js";
 import { ModelMenuController } from "./models.js";
+import { GnomeModelMenuView } from "./modelView.js";
 import { Poller } from "./poller.js";
 import { PreviewMenuItem } from "./preview.js";
 import {
   formatPreviewCaption,
+  isWaitingForModel,
   type DaemonSnapshot,
   type EffectSettings,
+  type ModelJob,
   type SourceDeviceInfo,
 } from "./types.js";
 import { Dp2VarlinkClient } from "./varlink.js";
 
 const PREVIEW_INTERVAL_MS = 250;
+const NOTIFICATION_TITLE = "Depth Pro 2 Camera";
+
+/**
+ * Model jobs that this extension started and has not yet reported. The
+ * module lives as long as GNOME Shell, so the map outlives the indicator,
+ * which locking the screen destroys.
+ */
+const startedModelJobs = new Map<number, ModelJob>();
 
 export const Dp2Indicator = GObject.registerClass(
   class Dp2Indicator extends PanelMenu.Button {
@@ -121,11 +133,20 @@ export const Dp2Indicator = GObject.registerClass(
         "Model",
         "applications-science-symbolic",
       );
-      this.models = new ModelMenuController(this.modelMenu, {
+      const modelView = new GnomeModelMenuView(
+        this.modelMenu,
+        () => this.extensionPath,
+        {
+          select: (id) => this.models.select(id),
+          cancel: (jobId) => this.models.cancel(jobId),
+          refresh: () => this.models.refresh(),
+        },
+      );
+      this.models = new ModelMenuController(modelView, {
         client: this.client,
         cancellable: this.cancellable,
-        extensionPath: () => this.extensionPath,
-        logFailure: (label) => this.logFailure(label),
+        startedJobs: startedModelJobs,
+        notify: (body) => Main.notify(NOTIFICATION_TITLE, body),
         refresh: () => this.refresh(),
       });
       this.sourceMenu = this.addManagedSubMenu(
@@ -184,6 +205,7 @@ export const Dp2Indicator = GObject.registerClass(
         this.effectMenu,
         effects,
         status.active_effect,
+        isWaitingForModel(status),
         (id) => void this.selectEffect(id).catch(this.logFailure("setEffect")),
       );
       populateEffectOptions(

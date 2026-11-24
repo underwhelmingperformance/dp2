@@ -3,19 +3,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Gio from "gi://Gio";
-import GLib from "gi://GLib";
 import St from "gi://St";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import {
   cleanSourceLabel,
-  modelDisplayLabel,
-  modelIconName,
-  modelStatusSuffix,
   type EffectInfo,
   type EffectSettings,
-  type ModelInfo,
-  type ModelJob,
   type SourceDeviceInfo,
 } from "./types.js";
 
@@ -62,15 +56,6 @@ export function chooseVideoWithZenity(): Promise<string> {
   });
 }
 
-function modelGIcon(extensionPath: string, model: ModelInfo): Gio.Icon {
-  const iconPath = GLib.build_filenamev([
-    extensionPath,
-    "icons",
-    `${modelIconName(model)}.svg`,
-  ]);
-  return Gio.icon_new_for_string(iconPath);
-}
-
 function addEffectItem(
   menu: PopupMenu.PopupMenuBase,
   effect: EffectInfo,
@@ -90,13 +75,17 @@ export function populateEffectMenu(
   effectMenu: PopupMenu.PopupSubMenuMenuItem,
   effects: readonly EffectInfo[],
   activeEffect: EffectSettings,
+  waitingForModel: boolean,
   onSelect: (id: string) => void,
 ): void {
   effectMenu.menu.removeAll();
 
   const byId = new Map(effects.map((effect) => [effect.id, effect]));
   const activeInfo = byId.get(activeEffect.id);
-  effectMenu.label.text = activeInfo ? `Effect: ${activeInfo.name}` : "Effect";
+  const waiting = waitingForModel ? " (Waiting for Model)" : "";
+  effectMenu.label.text = activeInfo
+    ? `Effect: ${activeInfo.name}${waiting}`
+    : "Effect";
   effectMenu.icon.icon_name =
     EFFECT_ICONS[activeEffect.id] ?? "preferences-color-symbolic";
 
@@ -126,53 +115,6 @@ export function populateEffectMenu(
   for (const effect of extras) {
     addEffectItem(effectMenu.menu, effect, activeEffect.id, onSelect);
   }
-}
-
-export function populateModelMenu(
-  modelMenu: PopupMenu.PopupSubMenuMenuItem,
-  extensionPath: string,
-  models: readonly ModelInfo[],
-  jobs: readonly ModelJob[],
-  activeModelId: string | null,
-  onSelect: (id: string) => void,
-  onRefreshModels: () => void,
-): void {
-  modelMenu.menu.removeAll();
-  modelMenu.visible = models.length > 0;
-  if (models.length === 0) {
-    return;
-  }
-
-  const activeModel = models.find((model) => model.id === activeModelId);
-  if (activeModel) {
-    modelMenu.label.text = `Model: ${modelDisplayLabel(activeModel)}`;
-    modelMenu.icon.gicon = modelGIcon(extensionPath, activeModel);
-  } else {
-    modelMenu.label.text = "Model";
-    modelMenu.icon.icon_name = "applications-science-symbolic";
-  }
-
-  for (const model of models) {
-    const item = new PopupMenu.PopupImageMenuItem(
-      `${modelDisplayLabel(model)}${modelStatusSuffix(model, jobs)}`,
-      modelGIcon(extensionPath, model),
-    );
-    item.setOrnament(
-      model.id === activeModelId
-        ? PopupMenu.Ornament.CHECK
-        : PopupMenu.Ornament.NONE,
-    );
-    item.connect("activate", () => onSelect(model.id));
-    modelMenu.menu.addMenuItem(item);
-  }
-
-  modelMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-  const refreshItem = new PopupMenu.PopupImageMenuItem(
-    "Refresh Models",
-    "view-refresh-symbolic",
-  );
-  refreshItem.connect("activate", onRefreshModels);
-  modelMenu.menu.addMenuItem(refreshItem);
 }
 
 function updateSourceMenuHeader(

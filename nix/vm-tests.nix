@@ -524,6 +524,7 @@
             assert "dp2-depth" not in nodes, nodes
 
         with subtest("selecting a model shows its download progress and activates it"):
+            set_hub_mode("slow")
             activate_model_item("Small (24M)")
             wait_until(
                 "download progress in the menu",
@@ -533,6 +534,7 @@
                 ),
             )
             machine.screenshot("gnome-models-downloading")
+            set_hub_mode("normal")
             wait_until("model s to become active", lambda: status()["active_model"] == "s", timeout=300)
             wait_until("the menu to show s as local", lambda: model_labels()[0] == "Small (24M)")
             wait_until("published frames", lambda: status()["frames_processed"] > 0)
@@ -551,7 +553,7 @@
             note = next_note(seen)
             assert "checksum mismatch for model 's-stream4'" in note, note
             labels = model_labels()
-            assert labels[1] == "Small · Streaming (24M) · Download", labels
+            assert labels[1] == "Small · Streaming (24M) · Download Failed", labels
             assert status()["active_model"] == "s"
 
         with subtest("an offline refresh keeps the cached model"):
@@ -573,6 +575,28 @@
             machine.log(f"connections queued while the daemon was stopped: {queued}")
             assert queued <= 1, f"{queued} connections queued while the daemon was stopped"
 
+        with subtest("an open menu shows and cancels a job started from the command line"):
+            set_hub_mode("slow")
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            as_alice("systemd-run --user --unit=dp2-cli-set-model --collect dp2 set-model b")
+            wait_until(
+                "download progress in the open menu",
+                lambda: any(
+                    label.startswith("Base (97M) · ") and label.endswith("%")
+                    for label in model_labels()
+                ),
+            )
+            assert "Cancel Base (97M)" in model_labels(), model_labels()
+            activate_model_item("Cancel Base (97M)")
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            wait_until(
+                "the cancelled download to leave the menu",
+                lambda: "Base (97M) · Download" in model_labels(),
+            )
+            assert json.loads(as_alice("dp2 list-jobs")) == []
+            assert status()["active_model"] == "s"
+            set_hub_mode("normal")
+
         with subtest("disabling the extension mid-download leaves the job to the daemon"):
             set_hub_mode("slow")
             since = machine.succeed("date +%s").strip()
@@ -590,7 +614,9 @@
                 timeout=300,
             )
             errors = machine.succeed(
-                f"journalctl --since @{since} -o cat _COMM=gnome-shell | grep 'JS ERROR' || true"
+                f"journalctl --since @{since} -o cat _COMM=gnome-shell "
+                "| grep -E 'JS ERROR|JS WARNING|Gjs-CRITICAL|Gjs-WARNING|already disposed|dp2@orangesquash' "
+                "|| true"
             ).strip()
             assert errors == "", errors
       '';

@@ -179,10 +179,13 @@ provided. Once enabled, turn on the **Depth Pro 2 Camera** extension in GNOME
 Extensions, open the top-bar menu, and choose your webcam or any video file. The
 Model menu marks models that are not downloaded yet. Selecting one downloads it
 from Hugging Face into your user cache, showing the progress in the menu, and
-checks the file against its published SHA-256 before using it. **Refresh
-Models** downloads a cached model again only when Hugging Face publishes a
-different version. If a download fails because you are offline or low on disk
-space, `dp2` keeps the previous version.
+checks the file against its published SHA-256 before using it. The previous
+model keeps running until the new one has loaded, and the menu offers to cancel
+a download in progress. **Refresh Models** downloads a cached model again only
+when Hugging Face publishes a different version. If a download fails because you
+are offline or low on disk space, `dp2` keeps the previous version and the menu
+marks the model as failed. Until a model has loaded, an effect that needs depth
+publishes no frames, and the virtual camera does not appear.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example

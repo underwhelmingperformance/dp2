@@ -5,7 +5,9 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
-export function connectUnix(
+import type { VarlinkConnection } from "./channel.js";
+
+function connectAsync(
   socketPath: string,
   cancellable: Gio.Cancellable | null,
 ): Promise<Gio.SocketConnection> {
@@ -22,7 +24,7 @@ export function connectUnix(
   });
 }
 
-export function writeAllBytes(
+function writeAllBytes(
   outStream: Gio.OutputStream,
   bytes: GLib.Bytes,
   cancellable: Gio.Cancellable | null,
@@ -44,7 +46,7 @@ export function writeAllBytes(
   });
 }
 
-export function readUntilNul(
+function readUntilNul(
   dataIn: Gio.DataInputStream,
   cancellable: Gio.Cancellable | null,
 ): Promise<string | Uint8Array> {
@@ -57,6 +59,9 @@ export function readUntilNul(
       (_src, res) => {
         try {
           const [line] = dataIn.read_upto_finish(res);
+          // read_upto leaves the NUL terminator in the stream. It is already
+          // buffered, so this read does not block.
+          dataIn.read_byte(cancellable);
           resolve(line ?? "");
         } catch (err) {
           reject(err);
@@ -64,4 +69,29 @@ export function readUntilNul(
       },
     );
   });
+}
+
+/**
+ * Connects to the Varlink service on the Unix socket at `socketPath`.
+ */
+export async function connectUnixSocket(
+  socketPath: string,
+  cancellable: Gio.Cancellable | null,
+): Promise<VarlinkConnection> {
+  const connection = await connectAsync(socketPath, cancellable);
+  const dataIn = new Gio.DataInputStream({
+    base_stream: connection.get_input_stream(),
+  });
+  return {
+    send: (bytes) =>
+      writeAllBytes(connection.get_output_stream(), bytes, cancellable),
+    receive: () => readUntilNul(dataIn, cancellable),
+    close: () => {
+      try {
+        connection.close(null);
+      } catch {
+        // Connection already closed.
+      }
+    },
+  };
 }

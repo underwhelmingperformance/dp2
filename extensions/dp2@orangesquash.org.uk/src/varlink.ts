@@ -2,11 +2,16 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Gio from "gi://Gio";
+import type Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
-import { INTERFACE_NAME, decodeReply, encodeCall } from "./protocol.js";
-import { connectUnix, readUntilNul, writeAllBytes } from "./socket.js";
+import {
+  REPLY_TIMEOUT_MS,
+  VarlinkChannel,
+  type VarlinkConnector,
+} from "./channel.js";
+import { INTERFACE_NAME } from "./protocol.js";
+import { connectUnixSocket } from "./socket.js";
 import type {
   DaemonSnapshot,
   EffectInfo,
@@ -36,92 +41,32 @@ export function resolveSocketPath(): string {
  * Pure GJS Varlink-over-Unix-socket client for uk.org.orangesquash.dp2.
  */
 export class Dp2VarlinkClient {
-  private readonly path: string;
+  private readonly channel: VarlinkChannel;
 
-  constructor(socketPath: string = resolveSocketPath()) {
-    this.path = socketPath;
+  constructor(
+    socketPath: string = resolveSocketPath(),
+    connect: VarlinkConnector = connectUnixSocket,
+    replyTimeoutMs: number = REPLY_TIMEOUT_MS,
+  ) {
+    this.channel = new VarlinkChannel(socketPath, connect, replyTimeoutMs);
   }
 
   get socketPath(): string {
-    return this.path;
-  }
-
-  /**
-   * Sends one method call and passes each reply to `onReply`. Without `more`
-   * the daemon sends a single reply. With `more` it keeps sending replies
-   * until one has `continues` unset or false.
-   */
-  private async exchange<T extends object>(
-    method: string,
-    parameters: Record<string, unknown>,
-    more: boolean,
-    onReply: (reply: T) => void,
-    cancellable: Gio.Cancellable | null,
-  ): Promise<void> {
-    const connection = await connectUnix(this.path, cancellable);
-
-    try {
-      await writeAllBytes(
-        connection.get_output_stream(),
-        encodeCall(method, parameters, more),
-        cancellable,
-      );
-
-      const dataIn = new Gio.DataInputStream({
-        base_stream: connection.get_input_stream(),
-      });
-      for (;;) {
-        const raw = await readUntilNul(dataIn, cancellable);
-        const reply = decodeReply<T>(method, raw);
-        onReply(reply.parameters);
-        if (!more || !reply.continues) {
-          return;
-        }
-        // read_upto leaves the NUL terminator in the stream.
-        dataIn.read_byte(cancellable);
-      }
-    } finally {
-      try {
-        connection.close(null);
-      } catch {
-        // Connection already closed.
-      }
-    }
-  }
-
-  async call<T extends object>(
-    method: string,
-    parameters: Record<string, unknown> = {},
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<T> {
-    let reply: T | undefined;
-    await this.exchange<T>(
-      method,
-      parameters,
-      false,
-      (value) => {
-        reply = value;
-      },
-      cancellable,
-    );
-    if (reply === undefined) {
-      throw new Error(`No Varlink reply for ${method}`);
-    }
-    return reply;
+    return this.channel.socketPath;
   }
 
   /**
    * Calls a job-returning method with `more` and `notify_job_changes`, passes
    * every job update to `onUpdate`, and resolves with the finished job.
    */
-  private async followJob(
+  private async followJobReplies(
     method: string,
     parameters: Record<string, unknown>,
     onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null,
   ): Promise<ModelJob> {
     let last: ModelJob | undefined;
-    await this.exchange<{ job: ModelJob }>(
+    await this.channel.exchange<{ job: ModelJob }>(
       method,
       { ...parameters, notify_job_changes: true },
       true,
@@ -140,7 +85,7 @@ export class Dp2VarlinkClient {
   async getStatus(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<StatusSnapshot> {
-    const reply = await this.call<{ status: StatusSnapshot }>(
+    const reply = await this.channel.call<{ status: StatusSnapshot }>(
       "GetStatus",
       {},
       cancellable,
@@ -151,7 +96,7 @@ export class Dp2VarlinkClient {
   async listEffects(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<EffectInfo[]> {
-    const reply = await this.call<{ effects?: EffectInfo[] }>(
+    const reply = await this.channel.call<{ effects?: EffectInfo[] }>(
       "ListEffects",
       {},
       cancellable,
@@ -163,7 +108,7 @@ export class Dp2VarlinkClient {
     effect: EffectSettings,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<EffectSettings> {
-    const reply = await this.call<{ effect: EffectSettings }>(
+    const reply = await this.channel.call<{ effect: EffectSettings }>(
       "SetEffect",
       { effect },
       cancellable,
@@ -174,7 +119,7 @@ export class Dp2VarlinkClient {
   async listSources(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<SourceDeviceInfo[]> {
-    const reply = await this.call<{ sources?: SourceDeviceInfo[] }>(
+    const reply = await this.channel.call<{ sources?: SourceDeviceInfo[] }>(
       "ListSources",
       {},
       cancellable,
@@ -186,7 +131,7 @@ export class Dp2VarlinkClient {
     name: string | null,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<SourceReply> {
-    return this.call<SourceReply>("SetSource", { name }, cancellable);
+    return this.channel.call<SourceReply>("SetSource", { name }, cancellable);
   }
 
   importVideo(
@@ -194,20 +139,28 @@ export class Dp2VarlinkClient {
     select = true,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<SourceReply> {
-    return this.call<SourceReply>("ImportVideo", { path, select }, cancellable);
+    return this.channel.call<SourceReply>(
+      "ImportVideo",
+      { path, select },
+      cancellable,
+    );
   }
 
   async removeVideo(
     name: string,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    await this.call<{ ok: boolean }>("RemoveVideo", { name }, cancellable);
+    await this.channel.call<{ ok: boolean }>(
+      "RemoveVideo",
+      { name },
+      cancellable,
+    );
   }
 
   async listModels(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<ModelInfo[]> {
-    const reply = await this.call<{ models?: ModelInfo[] }>(
+    const reply = await this.channel.call<{ models?: ModelInfo[] }>(
       "ListModels",
       {},
       cancellable,
@@ -224,7 +177,7 @@ export class Dp2VarlinkClient {
     onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<ModelJob> {
-    return this.followJob("SetModel", { id }, onUpdate, cancellable);
+    return this.followJobReplies("SetModel", { id }, onUpdate, cancellable);
   }
 
   /**
@@ -235,13 +188,33 @@ export class Dp2VarlinkClient {
     onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<ModelJob> {
-    return this.followJob("RefreshModels", {}, onUpdate, cancellable);
+    return this.followJobReplies("RefreshModels", {}, onUpdate, cancellable);
+  }
+
+  /**
+   * Follows the unfinished job `id`, which another client or an earlier
+   * indicator may have started, and resolves with the job once it has
+   * finished.
+   */
+  followJob(
+    id: number,
+    onUpdate: (job: ModelJob) => void,
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<ModelJob> {
+    return this.followJobReplies("GetJob", { id }, onUpdate, cancellable);
+  }
+
+  async cancelJob(
+    id: number,
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<void> {
+    await this.channel.call<{ ok: boolean }>("CancelJob", { id }, cancellable);
   }
 
   async listJobs(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<ModelJob[]> {
-    const reply = await this.call<{ jobs?: ModelJob[] }>(
+    const reply = await this.channel.call<{ jobs?: ModelJob[] }>(
       "ListJobs",
       {},
       cancellable,
@@ -253,7 +226,7 @@ export class Dp2VarlinkClient {
     maxWidth = 288,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<PreviewFrameInfo | null> {
-    const reply = await this.call<{ frame?: PreviewFrameInfo | null }>(
+    const reply = await this.channel.call<{ frame?: PreviewFrameInfo | null }>(
       "GetPreview",
       { max_width: maxWidth },
       cancellable,
@@ -264,11 +237,15 @@ export class Dp2VarlinkClient {
   async resetDepthState(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    await this.call<{ ok: boolean }>("ResetDepthState", {}, cancellable);
+    await this.channel.call<{ ok: boolean }>(
+      "ResetDepthState",
+      {},
+      cancellable,
+    );
   }
 
   async shutdown(cancellable: Gio.Cancellable | null = null): Promise<void> {
-    await this.call<{ ok: boolean }>("Shutdown", {}, cancellable);
+    await this.channel.call<{ ok: boolean }>("Shutdown", {}, cancellable);
   }
 
   async fetchSnapshot(

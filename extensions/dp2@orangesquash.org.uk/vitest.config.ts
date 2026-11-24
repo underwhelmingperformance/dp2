@@ -7,6 +7,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   resolve: {
     alias: {
+      "gi://Gio": `${import.meta.dirname}/tests/stubs/gio.ts`,
       "gi://GLib": `${import.meta.dirname}/tests/stubs/glib.ts`,
     },
   },

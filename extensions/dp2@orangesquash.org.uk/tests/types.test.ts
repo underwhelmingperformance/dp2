@@ -23,7 +23,7 @@ function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
     id: "s",
     name: "Depth Pro 2 S",
     description: "Fast model",
-    size_label: "S (24M)",
+    size_label: "24M",
     tier: "small",
     streaming: false,
     state: "local",
@@ -51,12 +51,20 @@ describe("modelDisplayLabel and modelIconName", () => {
   it.each([
     [model(), "Small (24M)", "dp2-model-s-symbolic"],
     [
-      model({ tier: "base", streaming: true }),
+      model({ tier: "base", streaming: true, size_label: "97M" }),
       "Base · Streaming (97M)",
       "dp2-model-stream-symbolic",
     ],
-    [model({ tier: "large" }), "Large (334M)", "dp2-model-l-symbolic"],
-    [model({ tier: "huge" }), "Huge (872M)", "dp2-model-l-symbolic"],
+    [
+      model({ tier: "large", size_label: "334M" }),
+      "Large (334M)",
+      "dp2-model-l-symbolic",
+    ],
+    [
+      model({ tier: "huge", size_label: "872M" }),
+      "Huge (872M)",
+      "dp2-model-l-symbolic",
+    ],
     [
       model({ tier: "custom", name: "My model" }),
       "My model",
@@ -91,6 +99,18 @@ describe("modelStatusSuffix", () => {
       model({ job_id: 7 }),
       [job({ received_bytes: null, total_bytes: null })],
       " · Loading",
+    ],
+    [
+      "a failed download",
+      model({ state: "remote", last_error: "checksum mismatch" }),
+      [],
+      " · Download Failed",
+    ],
+    [
+      "a local model whose last job failed",
+      model({ last_error: "corrupt ONNX graph" }),
+      [],
+      " · Failed",
     ],
     [
       "a job for another model",
