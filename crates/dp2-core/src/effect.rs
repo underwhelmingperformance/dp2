@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr};
 
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,38 @@ impl Colormap {
             Self::Turbo => sample_lut(&TURBO_STOPS, t),
             Self::Viridis => sample_lut(&VIRIDIS_STOPS, t),
             Self::Magma => sample_lut(&MAGMA_STOPS, t),
+        }
+    }
+}
+
+/// Parses a colour palette name. Matching ignores case and accepts
+/// `greyscale` as an alias for `grayscale`.
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::Colormap;
+///
+/// assert_eq!("Viridis".parse::<Colormap>()?, Colormap::Viridis);
+/// assert_eq!("greyscale".parse::<Colormap>()?, Colormap::Grayscale);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for Colormap {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.to_ascii_lowercase().as_str() {
+            "turbo" => Ok(Self::Turbo),
+            "viridis" => Ok(Self::Viridis),
+            "magma" => Ok(Self::Magma),
+            "grayscale" | "greyscale" => Ok(Self::Grayscale),
+            _ => Err(EffectError::InvalidParameter(format!(
+                "unknown colormap '{raw}' (expected turbo, viridis, magma, or grayscale)"
+            ))),
         }
     }
 }

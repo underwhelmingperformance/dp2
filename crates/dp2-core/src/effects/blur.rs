@@ -2,9 +2,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::str::FromStr;
+
 use super::helpers::{
     auto_subject_depth_meters, box_blur_rgb8, custom_params, lerp_rgb, output_frame, parse_hex_rgb,
-    parse_optional_positive_f32, require_depth, resolve_cutoff_and_feather, smoothstep,
+    parse_optional_positive_f32, parse_param, require_depth, resolve_cutoff_and_feather,
+    smoothstep,
 };
 use crate::{
     DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectId, FrameEffect,
@@ -378,33 +381,40 @@ pub enum BackdropStyle {
     Solid([u8; 3]),
 }
 
-impl BackdropStyle {
-    /// Parses a backdrop string (`"gradient"` or `"#RRGGBB"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] if the value is neither
-    /// `"gradient"` nor a valid hexadecimal colour.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::BackdropStyle;
-    ///
-    /// assert_eq!(BackdropStyle::parse("gradient")?, BackdropStyle::Gradient);
-    /// assert_eq!(
-    ///     BackdropStyle::parse("#00b140")?,
-    ///     BackdropStyle::Solid([0, 177, 64])
-    /// );
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a backdrop string (`"gradient"` or `"#RRGGBB"`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] if the value is neither
+/// `"gradient"` nor a valid hexadecimal colour.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::BackdropStyle;
+///
+/// assert_eq!(
+///     "gradient".parse::<BackdropStyle>()?,
+///     BackdropStyle::Gradient
+/// );
+/// assert_eq!(
+///     "#00b140".parse::<BackdropStyle>()?,
+///     BackdropStyle::Solid([0, 177, 64])
+/// );
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for BackdropStyle {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         if raw.eq_ignore_ascii_case("gradient") {
             return Ok(Self::Gradient);
         }
         Ok(Self::Solid(parse_hex_rgb(raw)?))
     }
+}
 
+impl BackdropStyle {
     fn sample(self, x_frac: f32, y_frac: f32) -> [u8; 3] {
         match self {
             Self::Solid(rgb) => rgb,
@@ -574,10 +584,7 @@ impl EffectFactory for BackgroundReplaceEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, BackgroundReplaceEffect::ID)?;
-        let backdrop = match params.get("background") {
-            Some(raw) => BackdropStyle::parse(raw)?,
-            None => BackdropStyle::default(),
-        };
+        let backdrop = parse_param::<BackdropStyle>(params, "background")?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         let effect = BackgroundReplaceEffect::new(&BackgroundReplaceConfig {
             backdrop,

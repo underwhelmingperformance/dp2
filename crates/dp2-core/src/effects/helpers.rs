@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr};
 
 use crate::{DepthMap, Dimensions, EffectConfig, EffectError, VideoFrame};
 
@@ -48,6 +48,17 @@ pub(crate) fn custom_params<'a>(
             "expected configuration for effect '{expected_id}'"
         ))),
     }
+}
+
+/// Parses the parameter `key` with [`FromStr`], or returns the type's default
+/// when the key is absent.
+pub(crate) fn parse_param<T>(params: &BTreeMap<String, String>, key: &str) -> Result<T, EffectError>
+where
+    T: FromStr<Err = EffectError> + Default,
+{
+    params
+        .get(key)
+        .map_or_else(|| Ok(T::default()), |raw| raw.parse())
 }
 
 /// Parses an optional positive finite floating-point parameter, treating

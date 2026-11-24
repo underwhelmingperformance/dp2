@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::str::FromStr;
+
 use super::helpers::{
     auto_subject_depth_meters, custom_params, lerp_rgb, output_frame, parse_optional_positive_f32,
-    require_depth, resolve_cutoff_and_feather, smoothstep,
+    parse_param, require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
     Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectId,
@@ -32,22 +34,24 @@ pub enum ColourPopStyle {
     Dimmed,
 }
 
-impl ColourPopStyle {
-    /// Parses a colour-pop background style name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unrecognised names.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::ColourPopStyle;
-    ///
-    /// assert_eq!(ColourPopStyle::parse("sepia")?, ColourPopStyle::Sepia);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a colour-pop background style name.
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unrecognised names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::ColourPopStyle;
+///
+/// assert_eq!("sepia".parse::<ColourPopStyle>()?, ColourPopStyle::Sepia);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for ColourPopStyle {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "monochrome" | "bw" | "greyscale" | "grayscale" => Ok(Self::Monochrome),
             "sepia" => Ok(Self::Sepia),
@@ -57,7 +61,9 @@ impl ColourPopStyle {
             ))),
         }
     }
+}
 
+impl ColourPopStyle {
     fn transform(self, rgb: [u8; 3]) -> [u8; 3] {
         let r = f32::from(rgb[0]);
         let g = f32::from(rgb[1]);
@@ -224,10 +230,7 @@ impl EffectFactory for ColourPopEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, ColourPopEffect::ID)?;
-        let style = match params.get("style") {
-            Some(raw) => ColourPopStyle::parse(raw)?,
-            None => ColourPopStyle::default(),
-        };
+        let style = parse_param::<ColourPopStyle>(params, "style")?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         Ok(Box::new(ColourPopEffect::new(&ColourPopConfig {
             style,
@@ -248,22 +251,24 @@ pub enum FogDensity {
     Heavy,
 }
 
-impl FogDensity {
-    /// Parses a fog density preset (`light`, `medium`, or `heavy`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown values.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::FogDensity;
-    ///
-    /// assert_eq!(FogDensity::parse("heavy")?, FogDensity::Heavy);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a fog density preset (`light`, `medium`, or `heavy`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown values.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::FogDensity;
+///
+/// assert_eq!("heavy".parse::<FogDensity>()?, FogDensity::Heavy);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for FogDensity {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "light" => Ok(Self::Light),
             "medium" => Ok(Self::Medium),
@@ -273,7 +278,9 @@ impl FogDensity {
             ))),
         }
     }
+}
 
+impl FogDensity {
     const fn strength(self) -> f32 {
         match self {
             Self::Light => 1.2,
@@ -295,22 +302,24 @@ pub enum FogTint {
     Cyber,
 }
 
-impl FogTint {
-    /// Parses a fog tint preset (`mist`, `golden`, or `cyber`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown values.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::FogTint;
-    ///
-    /// assert_eq!(FogTint::parse("golden")?, FogTint::Golden);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a fog tint preset (`mist`, `golden`, or `cyber`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown values.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::FogTint;
+///
+/// assert_eq!("golden".parse::<FogTint>()?, FogTint::Golden);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for FogTint {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "mist" => Ok(Self::Mist),
             "golden" => Ok(Self::Golden),
@@ -320,7 +329,9 @@ impl FogTint {
             ))),
         }
     }
+}
 
+impl FogTint {
     const fn rgb(self) -> [u8; 3] {
         match self {
             Self::Mist => [206, 218, 232],
@@ -452,14 +463,8 @@ impl EffectFactory for DepthFogEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, DepthFogEffect::ID)?;
-        let density = match params.get("density") {
-            Some(raw) => FogDensity::parse(raw)?,
-            None => FogDensity::default(),
-        };
-        let tint = match params.get("tint") {
-            Some(raw) => FogTint::parse(raw)?,
-            None => FogTint::default(),
-        };
+        let density = parse_param::<FogDensity>(params, "density")?;
+        let tint = parse_param::<FogTint>(params, "tint")?;
         Ok(Box::new(DepthFogEffect::new(DepthFogConfig {
             density,
             tint,
@@ -479,22 +484,24 @@ pub enum ContourStyle {
     Blueprint,
 }
 
-impl ContourStyle {
-    /// Parses a contour style name (`overlay`, `lidar`, or `blueprint`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown names.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::ContourStyle;
-    ///
-    /// assert_eq!(ContourStyle::parse("lidar")?, ContourStyle::Lidar);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a contour style name (`overlay`, `lidar`, or `blueprint`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::ContourStyle;
+///
+/// assert_eq!("lidar".parse::<ContourStyle>()?, ContourStyle::Lidar);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for ContourStyle {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "overlay" => Ok(Self::Overlay),
             "lidar" => Ok(Self::Lidar),
@@ -518,22 +525,24 @@ pub enum ContourSpacing {
     Wide,
 }
 
-impl ContourSpacing {
-    /// Parses a contour spacing preset (`fine`, `medium`, or `wide`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown names.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::ContourSpacing;
-    ///
-    /// assert_eq!(ContourSpacing::parse("fine")?, ContourSpacing::Fine);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a contour spacing preset (`fine`, `medium`, or `wide`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::ContourSpacing;
+///
+/// assert_eq!("fine".parse::<ContourSpacing>()?, ContourSpacing::Fine);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for ContourSpacing {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "fine" => Ok(Self::Fine),
             "medium" => Ok(Self::Medium),
@@ -543,7 +552,9 @@ impl ContourSpacing {
             ))),
         }
     }
+}
 
+impl ContourSpacing {
     const fn bands(self) -> f32 {
         match self {
             Self::Fine => 22.0,
@@ -699,14 +710,8 @@ impl EffectFactory for DepthContoursEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, DepthContoursEffect::ID)?;
-        let style = match params.get("style") {
-            Some(raw) => ContourStyle::parse(raw)?,
-            None => ContourStyle::default(),
-        };
-        let spacing = match params.get("spacing") {
-            Some(raw) => ContourSpacing::parse(raw)?,
-            None => ContourSpacing::default(),
-        };
+        let style = parse_param::<ContourStyle>(params, "style")?;
+        let spacing = parse_param::<ContourSpacing>(params, "spacing")?;
         Ok(Box::new(DepthContoursEffect::new(DepthContoursConfig {
             style,
             spacing,
@@ -728,22 +733,24 @@ pub enum RelightPreset {
     Noir,
 }
 
-impl RelightPreset {
-    /// Parses a relighting preset (`studio`, `warm-rim`, `neon`, or `noir`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown names.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::RelightPreset;
-    ///
-    /// assert_eq!(RelightPreset::parse("noir")?, RelightPreset::Noir);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a relighting preset (`studio`, `warm-rim`, `neon`, or `noir`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::RelightPreset;
+///
+/// assert_eq!("noir".parse::<RelightPreset>()?, RelightPreset::Noir);
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for RelightPreset {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "studio" => Ok(Self::Studio),
             "warm-rim" | "warm" => Ok(Self::WarmRim),
@@ -754,7 +761,9 @@ impl RelightPreset {
             ))),
         }
     }
+}
 
+impl RelightPreset {
     fn shade(self, src: [u8; 3], normal: [f32; 3], depth_t: f32) -> [u8; 3] {
         let r = f32::from(src[0]);
         let g = f32::from(src[1]);
@@ -937,10 +946,7 @@ impl EffectFactory for DepthRelightEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, DepthRelightEffect::ID)?;
-        let preset = match params.get("preset") {
-            Some(raw) => RelightPreset::parse(raw)?,
-            None => RelightPreset::default(),
-        };
+        let preset = parse_param::<RelightPreset>(params, "preset")?;
         Ok(Box::new(DepthRelightEffect::new(DepthRelightConfig {
             preset,
         })))
@@ -959,22 +965,27 @@ pub enum AnaglyphStrength {
     Strong,
 }
 
-impl AnaglyphStrength {
-    /// Parses a stereo strength preset (`subtle`, `medium`, or `strong`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] for unknown names.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::AnaglyphStrength;
-    ///
-    /// assert_eq!(AnaglyphStrength::parse("strong")?, AnaglyphStrength::Strong);
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn parse(raw: &str) -> Result<Self, EffectError> {
+/// Parses a stereo strength preset (`subtle`, `medium`, or `strong`).
+///
+/// # Errors
+///
+/// Returns [`EffectError::InvalidParameter`] for unknown names.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::AnaglyphStrength;
+///
+/// assert_eq!(
+///     "strong".parse::<AnaglyphStrength>()?,
+///     AnaglyphStrength::Strong
+/// );
+/// # Ok::<(), dp2_core::EffectError>(())
+/// ```
+impl FromStr for AnaglyphStrength {
+    type Err = EffectError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "subtle" => Ok(Self::Subtle),
             "medium" => Ok(Self::Medium),
@@ -984,7 +995,9 @@ impl AnaglyphStrength {
             ))),
         }
     }
+}
 
+impl AnaglyphStrength {
     const fn max_shift_fraction(self) -> f32 {
         match self {
             Self::Subtle => 0.012,
@@ -1128,10 +1141,7 @@ impl EffectFactory for Anaglyph3dEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, Anaglyph3dEffect::ID)?;
-        let strength = match params.get("strength") {
-            Some(raw) => AnaglyphStrength::parse(raw)?,
-            None => AnaglyphStrength::default(),
-        };
+        let strength = parse_param::<AnaglyphStrength>(params, "strength")?;
         Ok(Box::new(Anaglyph3dEffect::new(Anaglyph3dConfig {
             strength,
         })))
@@ -1262,20 +1272,7 @@ impl EffectFactory for SplitViewEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, SplitViewEffect::ID)?;
-        let colormap = match params.get("colormap") {
-            Some(raw) => match raw.to_ascii_lowercase().as_str() {
-                "turbo" => Colormap::Turbo,
-                "viridis" => Colormap::Viridis,
-                "magma" => Colormap::Magma,
-                "grayscale" | "greyscale" => Colormap::Grayscale,
-                _ => {
-                    return Err(EffectError::InvalidParameter(format!(
-                        "unknown colormap '{raw}' (expected turbo, viridis, magma, or grayscale)"
-                    )));
-                }
-            },
-            None => Colormap::Turbo,
-        };
+        let colormap = parse_param::<Colormap>(params, "colormap")?;
         Ok(Box::new(SplitViewEffect::new(SplitViewConfig { colormap })))
     }
 }
