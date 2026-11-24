@@ -40,11 +40,12 @@ pub use error::{
 };
 pub use frame::{Dimensions, PixelFormat, VideoFrame};
 pub use jobs::{
-    JobBoard, JobId, JobKind, JobProgress, JobResult, JobState, ModelJob, ModelsSnapshot,
+    JobBoard, JobId, JobKind, JobProgress, JobResult, JobState, JobSubscription, ModelJob,
+    ModelsSnapshot, QueuedJob,
 };
 pub use pipeline::{Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome};
 pub use ports::{
-    Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelObserver,
+    Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, SinkInfo, SourceFactory,
     SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
 };

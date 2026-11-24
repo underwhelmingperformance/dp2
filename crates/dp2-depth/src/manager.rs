@@ -4,13 +4,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use dp2_core::{
     DepthError, DepthEstimator, EstimatorSink, JobBoard, JobId, JobKind, JobProgress, JobResult,
-    JobState, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelObserver,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
+    JobState, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelsSnapshot, QueuedJob,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
@@ -67,14 +67,13 @@ struct Inner<S> {
     sink: Arc<dyn EstimatorSink>,
     board: Mutex<JobBoard>,
     cancels: Mutex<HashMap<JobId, Arc<Notify>>>,
-    observer: RwLock<Option<Arc<dyn ModelObserver>>>,
     commands: mpsc::UnboundedSender<Command>,
 }
 
 /// Owns the model catalogue and cache and runs model jobs in the background.
 ///
-/// The handle implements [`ModelControl`]: requests return a queued
-/// [`ModelJob`] at once, and the paired [`ModelManagerTask`] downloads, loads
+/// The handle implements [`ModelControl`]: each request returns a
+/// [`QueuedJob`] at once, and the paired [`ModelManagerTask`] downloads, loads
 /// and installs models one job at a time. Clones share the same state.
 pub struct ModelManager<S> {
     inner: Arc<Inner<S>>,
@@ -149,7 +148,6 @@ impl<S: ModelSource> ModelManager<S> {
             sink,
             board: Mutex::new(JobBoard::new()),
             cancels: Mutex::new(HashMap::new()),
-            observer: RwLock::new(None),
             commands: commands_tx,
         });
         let task = ModelManagerTask {
@@ -165,7 +163,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         self.inner.snapshot()
     }
 
-    fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError> {
+    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
         let inner = &self.inner;
         let entry = inner
             .catalog
@@ -179,25 +177,25 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         for job in superseded {
             inner.cancel(job, "replaced by a newer model selection");
         }
-        let job = inner.queue(JobKind::SelectModel, Some(id.clone()), |job| {
+        let queued = inner.queue(JobKind::SelectModel, Some(id.clone()), |job| {
             Command::Select {
                 job,
                 model: id.clone(),
             }
         })?;
-        info!(model = %id, job = %job.id, "queued model selection");
-        Ok(job)
+        info!(model = %id, job = %queued.job.id, "queued model selection");
+        Ok(queued)
     }
 
-    fn refresh_models(&self) -> Result<ModelJob, ModelControlError> {
+    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
         if self.inner.cache.is_none() {
             return Err(ModelControlError::RefreshDisabled);
         }
-        let job = self
+        let queued = self
             .inner
             .queue(JobKind::RefreshModels, None, |job| Command::Refresh { job })?;
-        info!(job = %job.id, "queued model refresh");
-        Ok(job)
+        info!(job = %queued.job.id, "queued model refresh");
+        Ok(queued)
     }
 
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError> {
@@ -206,14 +204,6 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         } else {
             Err(ModelControlError::NoSuchJob(id))
         }
-    }
-
-    fn set_observer(&self, observer: Arc<dyn ModelObserver>) {
-        *self
-            .inner
-            .observer
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
     }
 }
 
@@ -306,37 +296,26 @@ impl<S> Inner<S> {
         }
     }
 
-    fn notify(&self) {
-        let observer = self
-            .observer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(observer) = observer {
-            observer.on_models_changed(&self.snapshot());
-        }
-    }
-
     fn queue(
         &self,
         kind: JobKind,
         model: Option<ModelId>,
         command: impl FnOnce(JobId) -> Command,
-    ) -> Result<ModelJob, ModelControlError> {
-        let job = lock(&self.board).create(kind, model);
-        lock(&self.cancels).insert(job.id, Arc::new(Notify::new()));
-        if self.commands.send(command(job.id)).is_err() {
+    ) -> Result<QueuedJob, ModelControlError> {
+        let queued = lock(&self.board).create(kind, model);
+        let id = queued.job.id;
+        lock(&self.cancels).insert(id, Arc::new(Notify::new()));
+        if self.commands.send(command(id)).is_err() {
             lock(&self.board).finish(
-                job.id,
+                id,
                 JobResult::Failed,
                 Some(ModelControlError::Stopped.to_string()),
                 Vec::new(),
             );
-            lock(&self.cancels).remove(&job.id);
+            lock(&self.cancels).remove(&id);
             return Err(ModelControlError::Stopped);
         }
-        self.notify();
-        Ok(job)
+        Ok(queued)
     }
 
     /// Cancels an unfinished job and returns whether there was one. A waiting
@@ -348,7 +327,6 @@ impl<S> Inner<S> {
             Some(JobState::Waiting) => {
                 lock(&self.board).finish(id, JobResult::Canceled, Some(reason.into()), Vec::new());
                 lock(&self.cancels).remove(&id);
-                self.notify();
                 true
             }
             Some(JobState::Running) => {
@@ -361,34 +339,27 @@ impl<S> Inner<S> {
         }
     }
 
-    /// Records download progress, notifying the observer at most once per
-    /// percent of the download so that a large file produces about a hundred
-    /// updates.
+    /// Records download progress at most once per percent of the download,
+    /// so a large file publishes about a hundred updates.
     fn report_progress(&self, job: JobId, received: u64, total: u64) {
         let step = (total / 100).max(1);
-        let changed = {
-            let mut board = lock(&self.board);
-            let previous = board
-                .get(job)
-                .and_then(|j| j.progress)
-                .map(|p| p.received_bytes);
-            let due = match previous {
-                None => true,
-                Some(previous) => received == total || received >= previous + step,
-            };
-            if due {
-                board.set_progress(
-                    job,
-                    Some(JobProgress {
-                        received_bytes: received,
-                        total_bytes: Some(total),
-                    }),
-                );
-            }
-            due
+        let mut board = lock(&self.board);
+        let previous = board
+            .get(job)
+            .and_then(|j| j.progress)
+            .map(|p| p.received_bytes);
+        let due = match previous {
+            None => true,
+            Some(previous) => received == total || received >= previous + step,
         };
-        if changed {
-            self.notify();
+        if due {
+            board.set_progress(
+                job,
+                Some(JobProgress {
+                    received_bytes: received,
+                    total_bytes: Some(total),
+                }),
+            );
         }
     }
 }
@@ -403,7 +374,6 @@ impl<S: ModelSource> Inner<S> {
         if lock(&self.board).start(id).is_none() {
             return;
         }
-        self.notify();
 
         let outcome = tokio::select! {
             biased;
@@ -425,7 +395,6 @@ impl<S: ModelSource> Inner<S> {
         if let Some(job) = finished {
             info!(job = %job.id, result = ?job.result, "model job finished");
         }
-        self.notify();
     }
 
     async fn execute(&self, command: &Command) -> Result<Vec<ModelRefreshReport>, JobFailure> {
@@ -448,7 +417,6 @@ impl<S: ModelSource> Inner<S> {
                 .await
                 .map_err(|err| JobFailure::Failed(err.to_string()))?;
             lock(&self.board).set_progress(job, None);
-            self.notify();
         }
         if !config.model_path.is_file() {
             return Err(JobFailure::Failed(format!(

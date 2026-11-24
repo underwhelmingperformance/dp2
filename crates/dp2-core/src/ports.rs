@@ -4,7 +4,6 @@
 
 use std::{
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,7 +11,7 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DepthError, DepthMap, JobId, ModelControlError, ModelJob, ModelsSnapshot, SinkError,
+    DepthError, DepthMap, JobId, ModelControlError, ModelsSnapshot, QueuedJob, SinkError,
     SourceError, VideoFrame,
 };
 
@@ -248,12 +247,6 @@ pub struct ModelRefreshReport {
     pub message: Option<String>,
 }
 
-/// Receives the models snapshot whenever a model or model job changes.
-pub trait ModelObserver: Send + Sync {
-    /// Called with the current models and jobs after every change.
-    fn on_models_changed(&self, snapshot: &ModelsSnapshot);
-}
-
 /// Accepts model requests and reports model state. Implementations run the
 /// requested work in the background, so every method returns without waiting
 /// for downloads or model loads.
@@ -262,21 +255,23 @@ pub trait ModelControl: Send + Sync {
     fn snapshot(&self) -> ModelsSnapshot;
 
     /// Queues a job that downloads `id` if necessary, loads it, and makes it
-    /// the active model. Any unfinished selection job is cancelled.
+    /// the active model. Any unfinished selection job is cancelled. Returns
+    /// the job with a subscription to its later states.
     ///
     /// # Errors
     ///
     /// Returns [`ModelControlError`] if `id` is unknown or cannot be
     /// downloaded.
-    fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError>;
+    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError>;
 
     /// Queues a job that refreshes every cached model from its remote source.
+    /// Returns the job with a subscription to its later states.
     ///
     /// # Errors
     ///
     /// Returns [`ModelControlError::RefreshDisabled`] when this controller
     /// cannot download models.
-    fn refresh_models(&self) -> Result<ModelJob, ModelControlError>;
+    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError>;
 
     /// Cancels an unfinished job.
     ///
@@ -285,9 +280,6 @@ pub trait ModelControl: Send + Sync {
     /// Returns [`ModelControlError::NoSuchJob`] if no unfinished job has
     /// `id`.
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError>;
-
-    /// Replaces the observer that receives model and job changes.
-    fn set_observer(&self, observer: Arc<dyn ModelObserver>);
 }
 
 /// Receives a loaded depth estimator and makes it active before the next

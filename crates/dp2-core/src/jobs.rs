@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
+};
 
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
@@ -95,29 +99,149 @@ pub struct ModelJob {
     pub refresh_results: Vec<ModelRefreshReport>,
 }
 
-/// The selectable models of a daemon and its model jobs.
-///
-/// `jobs` lists unfinished jobs followed by recently finished ones, so a client
-/// that subscribes just after a job finishes can still read its result.
+/// The selectable models of a daemon and its unfinished model jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsSnapshot {
     /// Selectable models.
     pub models: Vec<ModelDescriptor>,
-    /// Unfinished and recently finished jobs.
+    /// Unfinished jobs in creation order.
     pub jobs: Vec<ModelJob>,
 }
 
-/// Number of finished jobs that [`JobBoard`] keeps for late subscribers.
-const FINISHED_HISTORY: usize = 32;
+/// The latest state of one job, shared between the board and subscribers.
+#[derive(Debug)]
+struct JobCell {
+    state: Mutex<CellState>,
+}
 
-/// Assigns job identifiers and tracks job state for a model controller.
+#[derive(Debug)]
+struct CellState {
+    job: ModelJob,
+    version: u64,
+    wakers: Vec<Waker>,
+}
+
+impl JobCell {
+    fn new(job: ModelJob) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CellState {
+                job,
+                version: 0,
+                wakers: Vec::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CellState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn job(&self) -> ModelJob {
+        self.lock().job.clone()
+    }
+
+    fn version(&self) -> u64 {
+        self.lock().version
+    }
+
+    /// Applies `change` to the job, wakes every waiting subscriber, and
+    /// returns the new state.
+    fn publish(&self, change: impl FnOnce(&mut ModelJob)) -> ModelJob {
+        let (job, wakers) = {
+            let mut state = self.lock();
+            change(&mut state.job);
+            state.version += 1;
+            (state.job.clone(), std::mem::take(&mut state.wakers))
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        job
+    }
+}
+
+/// Receives the states of one model job, ending with its finished state.
 ///
-/// The board only records state. Callers run the work and notify observers.
+/// Each call to [`JobSubscription::next`] returns the job's latest state once
+/// it differs from the state returned before, so a slow reader skips
+/// intermediate progress but never misses the finished state. The
+/// subscription keeps the job's state alive after the job leaves the
+/// [`JobBoard`].
+#[derive(Debug, Clone)]
+pub struct JobSubscription {
+    cell: Arc<JobCell>,
+    seen: u64,
+    done: bool,
+}
+
+impl JobSubscription {
+    fn new(cell: Arc<JobCell>) -> Self {
+        let seen = cell.version();
+        Self {
+            cell,
+            seen,
+            done: false,
+        }
+    }
+
+    /// Waits for the job to change and returns its new state. Returns `None`
+    /// after the finished state has been returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobBoard, JobKind, JobResult, JobState};
+    ///
+    /// # futures_executor::block_on(async {
+    /// let mut board = JobBoard::new();
+    /// let queued = board.create(JobKind::RefreshModels, None);
+    /// let mut updates = queued.updates;
+    /// board.finish(queued.job.id, JobResult::Done, None, Vec::new());
+    ///
+    /// let last = updates.next().await.map(|job| job.state);
+    /// assert_eq!(last, Some(JobState::Finished));
+    /// assert_eq!(updates.next().await, None);
+    /// # });
+    /// ```
+    pub async fn next(&mut self) -> Option<ModelJob> {
+        std::future::poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<ModelJob>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        let mut state = self.cell.lock();
+        if state.version == self.seen {
+            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                state.wakers.push(cx.waker().clone());
+            }
+            return Poll::Pending;
+        }
+        self.seen = state.version;
+        self.done = state.job.state == JobState::Finished;
+        Poll::Ready(Some(state.job.clone()))
+    }
+}
+
+/// A newly queued job and a subscription to its later states.
+#[derive(Debug)]
+pub struct QueuedJob {
+    /// The job as queued.
+    pub job: ModelJob,
+    /// Later states of the job, ending with its finished state.
+    pub updates: JobSubscription,
+}
+
+/// Assigns job identifiers and tracks unfinished jobs for a model controller.
+/// Each change is published to the job's subscribers, and a finished job
+/// leaves the board.
 #[derive(Debug, Default)]
 pub struct JobBoard {
     next_id: u64,
-    active: BTreeMap<JobId, ModelJob>,
-    finished: VecDeque<ModelJob>,
+    active: BTreeMap<JobId, Arc<JobCell>>,
 }
 
 impl JobBoard {
@@ -136,7 +260,8 @@ impl JobBoard {
         Self::default()
     }
 
-    /// Records a new [`JobState::Waiting`] job and returns it.
+    /// Records a new [`JobState::Waiting`] job and returns it with a
+    /// subscription to its later states.
     ///
     /// # Examples
     ///
@@ -144,10 +269,10 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind, JobState, ModelId};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::SelectModel, Some(ModelId::new("s")));
-    /// assert_eq!(job.state, JobState::Waiting);
+    /// let queued = board.create(JobKind::SelectModel, Some(ModelId::new("s")));
+    /// assert_eq!(queued.job.state, JobState::Waiting);
     /// ```
-    pub fn create(&mut self, kind: JobKind, model: Option<ModelId>) -> ModelJob {
+    pub fn create(&mut self, kind: JobKind, model: Option<ModelId>) -> QueuedJob {
         self.next_id += 1;
         let job = ModelJob {
             id: JobId(self.next_id),
@@ -159,11 +284,15 @@ impl JobBoard {
             message: None,
             refresh_results: Vec::new(),
         };
-        self.active.insert(job.id, job.clone());
-        job
+        let cell = JobCell::new(job.clone());
+        self.active.insert(job.id, Arc::clone(&cell));
+        QueuedJob {
+            job,
+            updates: JobSubscription::new(cell),
+        }
     }
 
-    /// Returns the job with `id`, whether unfinished or recently finished.
+    /// Returns the unfinished job with `id`.
     ///
     /// # Examples
     ///
@@ -171,14 +300,28 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::RefreshModels, None);
-    /// assert_eq!(board.get(job.id), Some(&job));
+    /// let queued = board.create(JobKind::RefreshModels, None);
+    /// assert_eq!(board.get(queued.job.id), Some(queued.job));
     /// ```
     #[must_use]
-    pub fn get(&self, id: JobId) -> Option<&ModelJob> {
+    pub fn get(&self, id: JobId) -> Option<ModelJob> {
+        self.active.get(&id).map(|cell| cell.job())
+    }
+
+    /// Returns a subscription to the later states of the unfinished job `id`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobBoard, JobId};
+    ///
+    /// assert!(JobBoard::new().subscribe(JobId::from(1)).is_none());
+    /// ```
+    #[must_use]
+    pub fn subscribe(&self, id: JobId) -> Option<JobSubscription> {
         self.active
             .get(&id)
-            .or_else(|| self.finished.iter().find(|job| job.id == id))
+            .map(|cell| JobSubscription::new(Arc::clone(cell)))
     }
 
     /// Marks an unfinished job as [`JobState::Running`] and returns it.
@@ -189,16 +332,15 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind, JobState};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::RefreshModels, None);
+    /// let queued = board.create(JobKind::RefreshModels, None);
     /// assert_eq!(
-    ///     board.start(job.id).map(|j| j.state),
+    ///     board.start(queued.job.id).map(|j| j.state),
     ///     Some(JobState::Running)
     /// );
     /// ```
     pub fn start(&mut self, id: JobId) -> Option<ModelJob> {
-        let job = self.active.get_mut(&id)?;
-        job.state = JobState::Running;
-        Some(job.clone())
+        let cell = self.active.get(&id)?;
+        Some(cell.publish(|job| job.state = JobState::Running))
     }
 
     /// Records download progress for an unfinished job and returns it.
@@ -209,26 +351,25 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind, JobProgress};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::RefreshModels, None);
+    /// let queued = board.create(JobKind::RefreshModels, None);
     /// let progress = JobProgress {
     ///     received_bytes: 10,
     ///     total_bytes: Some(100),
     /// };
     /// assert_eq!(
     ///     board
-    ///         .set_progress(job.id, Some(progress))
+    ///         .set_progress(queued.job.id, Some(progress))
     ///         .and_then(|j| j.progress),
     ///     Some(progress)
     /// );
     /// ```
     pub fn set_progress(&mut self, id: JobId, progress: Option<JobProgress>) -> Option<ModelJob> {
-        let job = self.active.get_mut(&id)?;
-        job.progress = progress;
-        Some(job.clone())
+        let cell = self.active.get(&id)?;
+        Some(cell.publish(|job| job.progress = progress))
     }
 
-    /// Finishes an unfinished job with `result` and returns it. The job moves
-    /// to the history of recently finished jobs.
+    /// Finishes an unfinished job with `result`, removes it from the board,
+    /// and returns its final state. Subscribers still receive that state.
     ///
     /// # Examples
     ///
@@ -236,9 +377,9 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind, JobResult, JobState};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::RefreshModels, None);
+    /// let queued = board.create(JobKind::RefreshModels, None);
     /// let finished = board.finish(
-    ///     job.id,
+    ///     queued.job.id,
     ///     JobResult::Failed,
     ///     Some("offline".into()),
     ///     Vec::new(),
@@ -247,6 +388,7 @@ impl JobBoard {
     ///     finished.map(|j| (j.state, j.result)),
     ///     Some((JobState::Finished, Some(JobResult::Failed)))
     /// );
+    /// assert!(board.jobs().is_empty());
     /// ```
     pub fn finish(
         &mut self,
@@ -255,17 +397,14 @@ impl JobBoard {
         message: Option<String>,
         refresh_results: Vec<ModelRefreshReport>,
     ) -> Option<ModelJob> {
-        let mut job = self.active.remove(&id)?;
-        job.state = JobState::Finished;
-        job.result = Some(result);
-        job.progress = None;
-        job.message = message;
-        job.refresh_results = refresh_results;
-        if self.finished.len() == FINISHED_HISTORY {
-            self.finished.pop_front();
-        }
-        self.finished.push_back(job.clone());
-        Some(job)
+        let cell = self.active.remove(&id)?;
+        Some(cell.publish(|job| {
+            job.state = JobState::Finished;
+            job.result = Some(result);
+            job.progress = None;
+            job.message = message;
+            job.refresh_results = refresh_results;
+        }))
     }
 
     /// Returns the unfinished job that selects `model`, if there is one.
@@ -276,13 +415,16 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind, ModelId};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::SelectModel, Some(ModelId::new("b")));
-    /// assert_eq!(board.active_job_for(&ModelId::new("b")), Some(job.id));
+    /// let queued = board.create(JobKind::SelectModel, Some(ModelId::new("b")));
+    /// assert_eq!(
+    ///     board.active_job_for(&ModelId::new("b")),
+    ///     Some(queued.job.id)
+    /// );
     /// ```
     #[must_use]
     pub fn active_job_for(&self, model: &ModelId) -> Option<JobId> {
-        self.active
-            .values()
+        self.jobs()
+            .into_iter()
             .find(|job| job.model.as_ref() == Some(model))
             .map(|job| job.id)
     }
@@ -300,15 +442,14 @@ impl JobBoard {
     /// ```
     #[must_use]
     pub fn active_of_kind(&self, kind: JobKind) -> Vec<JobId> {
-        self.active
-            .values()
+        self.jobs()
+            .into_iter()
             .filter(|job| job.kind == kind)
             .map(|job| job.id)
             .collect()
     }
 
-    /// Returns unfinished jobs in creation order, followed by recently
-    /// finished jobs in order of completion.
+    /// Returns the unfinished jobs in creation order.
     ///
     /// # Examples
     ///
@@ -316,16 +457,12 @@ impl JobBoard {
     /// use dp2_core::{JobBoard, JobKind};
     ///
     /// let mut board = JobBoard::new();
-    /// let job = board.create(JobKind::RefreshModels, None);
-    /// assert_eq!(board.jobs(), vec![job]);
+    /// let queued = board.create(JobKind::RefreshModels, None);
+    /// assert_eq!(board.jobs(), vec![queued.job]);
     /// ```
     #[must_use]
     pub fn jobs(&self) -> Vec<ModelJob> {
-        self.active
-            .values()
-            .chain(self.finished.iter())
-            .cloned()
-            .collect()
+        self.active.values().map(|cell| cell.job()).collect()
     }
 }
 
@@ -336,23 +473,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finished_jobs_move_to_bounded_history() {
-        let mut board = JobBoard::new();
-        let first = board.create(JobKind::RefreshModels, None);
-        for _ in 0..FINISHED_HISTORY {
-            let job = board.create(JobKind::RefreshModels, None);
-            board.finish(job.id, JobResult::Done, None, Vec::new());
-        }
-        let pending = board.create(JobKind::SelectModel, Some(ModelId::new("s")));
-        board.finish(first.id, JobResult::Canceled, None, Vec::new());
+    fn subscribers_skip_to_the_latest_state_and_end_after_finishing() {
+        futures_executor::block_on(async {
+            let mut board = JobBoard::new();
+            let queued = board.create(JobKind::RefreshModels, None);
+            let id = queued.job.id;
+            let mut updates = queued.updates;
 
-        let jobs = board.jobs();
-        let ids: Vec<u64> = jobs.iter().map(|job| job.id.into()).collect();
-        let expected: Vec<u64> = std::iter::once(34)
-            .chain(3..=33)
-            .chain(std::iter::once(1))
-            .collect();
-        assert_eq!(ids, expected);
-        assert_eq!(board.get(pending.id), Some(&pending));
+            board.start(id);
+            let running = updates.next().await;
+            board.set_progress(
+                id,
+                Some(JobProgress {
+                    received_bytes: 1,
+                    total_bytes: Some(4),
+                }),
+            );
+            board.set_progress(
+                id,
+                Some(JobProgress {
+                    received_bytes: 4,
+                    total_bytes: Some(4),
+                }),
+            );
+            let latest = updates.next().await.and_then(|job| job.progress);
+            let finished = board.finish(id, JobResult::Done, None, Vec::new());
+
+            assert_eq!(
+                (
+                    running.map(|job| job.state),
+                    latest,
+                    updates.next().await,
+                    updates.next().await,
+                    board.jobs(),
+                ),
+                (
+                    Some(JobState::Running),
+                    Some(JobProgress {
+                        received_bytes: 4,
+                        total_bytes: Some(4),
+                    }),
+                    finished,
+                    None,
+                    Vec::new(),
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn waiting_subscriber_is_woken_by_a_change_from_another_thread() {
+        let mut board = JobBoard::new();
+        let queued = board.create(JobKind::RefreshModels, None);
+        let id = queued.job.id;
+        let mut updates = queued.updates;
+
+        let reader = std::thread::spawn(move || futures_executor::block_on(updates.next()));
+        board.finish(id, JobResult::Canceled, None, Vec::new());
+        let seen = reader
+            .join()
+            .expect("subscriber thread panicked")
+            .map(|job| job.result);
+
+        assert_eq!(seen, Some(Some(JobResult::Canceled)));
     }
 }

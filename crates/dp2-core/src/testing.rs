@@ -17,8 +17,8 @@ use std::{
 use crate::{
     Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink, JobBoard, JobId, JobKind,
     JobProgress, JobResult, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
-    ModelObserver, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
-    PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
+    QueuedJob, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
@@ -699,7 +699,6 @@ pub struct FakeModelControl {
     models: Mutex<BTreeMap<ModelId, RegisteredModel>>,
     board: Mutex<JobBoard>,
     sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
-    observer: RwLock<Option<Arc<dyn ModelObserver>>>,
     manual: AtomicBool,
 }
 
@@ -802,16 +801,15 @@ impl FakeModelControl {
     ///
     /// let control = FakeModelControl::new();
     /// control.set_manual(true);
-    /// let job = control.refresh_models()?;
-    /// assert_eq!(job.state, JobState::Waiting);
+    /// let queued = control.refresh_models()?;
+    /// assert_eq!(queued.job.state, JobState::Waiting);
     /// # Ok::<(), dp2_core::ModelControlError>(())
     /// ```
     pub fn set_manual(&self, manual: bool) {
         self.manual.store(manual, Ordering::Release);
     }
 
-    /// Marks job `id` as running with the given download progress and
-    /// notifies the observer.
+    /// Marks job `id` as running with the given download progress.
     ///
     /// # Examples
     ///
@@ -820,8 +818,8 @@ impl FakeModelControl {
     ///
     /// let control = FakeModelControl::new();
     /// control.set_manual(true);
-    /// let job = control.refresh_models()?;
-    /// control.report_progress(job.id, 5, Some(10));
+    /// let queued = control.refresh_models()?;
+    /// control.report_progress(queued.job.id, 5, Some(10));
     /// assert_eq!(
     ///     control.snapshot().jobs[0].progress,
     ///     Some(JobProgress {
@@ -832,18 +830,15 @@ impl FakeModelControl {
     /// # Ok::<(), dp2_core::ModelControlError>(())
     /// ```
     pub fn report_progress(&self, id: JobId, received_bytes: u64, total_bytes: Option<u64>) {
-        {
-            let mut board = lock(&self.board);
-            board.start(id);
-            board.set_progress(
-                id,
-                Some(JobProgress {
-                    received_bytes,
-                    total_bytes,
-                }),
-            );
-        }
-        self.notify();
+        let mut board = lock(&self.board);
+        board.start(id);
+        board.set_progress(
+            id,
+            Some(JobProgress {
+                received_bytes,
+                total_bytes,
+            }),
+        );
     }
 
     /// Finishes job `id` successfully, installing the selected model's
@@ -856,13 +851,13 @@ impl FakeModelControl {
     ///
     /// let control = FakeModelControl::new();
     /// control.set_manual(true);
-    /// let job = control.refresh_models()?;
-    /// let finished = control.complete_job(job.id).map(|j| j.result);
+    /// let queued = control.refresh_models()?;
+    /// let finished = control.complete_job(queued.job.id).map(|j| j.result);
     /// assert_eq!(finished, Some(Some(JobResult::Done)));
     /// # Ok::<(), dp2_core::ModelControlError>(())
     /// ```
     pub fn complete_job(&self, id: JobId) -> Option<ModelJob> {
-        let job = lock(&self.board).get(id).cloned()?;
+        let job = lock(&self.board).get(id)?;
         let refresh_results = match job.kind {
             JobKind::SelectModel => {
                 self.install(job.model.as_ref()?);
@@ -877,9 +872,7 @@ impl FakeModelControl {
                 })
                 .collect(),
         };
-        let finished = lock(&self.board).finish(id, JobResult::Done, None, refresh_results);
-        self.notify();
-        finished
+        lock(&self.board).finish(id, JobResult::Done, None, refresh_results)
     }
 
     /// Finishes job `id` as failed with `message` and returns the finished
@@ -892,16 +885,13 @@ impl FakeModelControl {
     ///
     /// let control = FakeModelControl::new();
     /// control.set_manual(true);
-    /// let job = control.refresh_models()?;
-    /// let failed = control.fail_job(job.id, "offline").map(|j| j.result);
+    /// let queued = control.refresh_models()?;
+    /// let failed = control.fail_job(queued.job.id, "offline").map(|j| j.result);
     /// assert_eq!(failed, Some(Some(JobResult::Failed)));
     /// # Ok::<(), dp2_core::ModelControlError>(())
     /// ```
     pub fn fail_job(&self, id: JobId, message: &str) -> Option<ModelJob> {
-        let finished =
-            lock(&self.board).finish(id, JobResult::Failed, Some(message.into()), Vec::new());
-        self.notify();
-        finished
+        lock(&self.board).finish(id, JobResult::Failed, Some(message.into()), Vec::new())
     }
 
     fn install(&self, model: &ModelId) {
@@ -921,23 +911,17 @@ impl FakeModelControl {
         }
     }
 
-    fn queue(&self, kind: JobKind, model: Option<ModelId>) -> ModelJob {
-        let job = lock(&self.board).create(kind, model);
-        self.notify();
+    fn queue(&self, kind: JobKind, model: Option<ModelId>) -> QueuedJob {
+        let queued = lock(&self.board).create(kind, model);
         if self.manual.load(Ordering::Acquire) {
-            return job;
+            return queued;
         }
-        self.complete_job(job.id).unwrap_or(job)
-    }
-
-    fn notify(&self) {
-        let observer = self
-            .observer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(observer) = observer {
-            observer.on_models_changed(&self.snapshot());
+        match self.complete_job(queued.job.id) {
+            Some(job) => QueuedJob {
+                job,
+                updates: queued.updates,
+            },
+            None => queued,
         }
     }
 }
@@ -958,7 +942,7 @@ impl ModelControl for FakeModelControl {
         }
     }
 
-    fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError> {
+    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
         if !lock(&self.models).contains_key(id) {
             return Err(ModelControlError::UnknownModel(id.clone()));
         }
@@ -974,7 +958,7 @@ impl ModelControl for FakeModelControl {
         Ok(self.queue(JobKind::SelectModel, Some(id.clone())))
     }
 
-    fn refresh_models(&self) -> Result<ModelJob, ModelControlError> {
+    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
         Ok(self.queue(JobKind::RefreshModels, None))
     }
 
@@ -988,15 +972,7 @@ impl ModelControl for FakeModelControl {
         if finished.is_none() {
             return Err(ModelControlError::NoSuchJob(id));
         }
-        self.notify();
         Ok(())
-    }
-
-    fn set_observer(&self, observer: Arc<dyn ModelObserver>) {
-        *self
-            .observer
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
     }
 }
 

@@ -31,6 +31,7 @@ dp2-core = { path = "crates/dp2-core" }
 dp2-depth = { path = "crates/dp2-depth" }
 dp2-pipewire = { path = "crates/dp2-pipewire" }
 dp2-varlink = { path = "crates/dp2-varlink" }
+futures-executor = "0.3.34"
 futures-util = "0.3.32"
 half = "2.7.1"
 headers = "0.4.2"
