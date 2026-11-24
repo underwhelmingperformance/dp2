@@ -1038,15 +1038,14 @@ impl PipelineController {
 
     /// Validates `config` and makes it the requested frame effect.
     ///
-    /// The pipeline cuts over to the new effect between two frames. An effect
-    /// that requires depth waits until a depth model is installed, and the
-    /// previous effect produces the frames until then. Requesting the effect
-    /// that is already requested changes nothing.
+    /// The pipeline cuts over to the new effect between two frames.
+    /// Requesting the effect that is already requested changes nothing.
     ///
     /// # Errors
     ///
-    /// Returns an [`EffectError`] if `config` is unknown or invalid; the
-    /// previous effect remains requested.
+    /// Returns an [`EffectError`] if `config` is unknown or invalid, or
+    /// [`EffectError::ModelRequired`] if the effect needs depth and no depth
+    /// model is installed. The previous effect remains requested.
     ///
     /// # Examples
     ///
@@ -1080,6 +1079,11 @@ impl PipelineController {
             effect: Arc::from(self.inner.registry.build(&config)?),
             config: config.clone(),
         };
+        // An installed model is never removed, so the effect can still run
+        // when `change_output` applies the request.
+        if !lock(&self.inner.output).can_run(&built) {
+            return Err(EffectError::ModelRequired(config.id()));
+        }
         self.change_output(|state| state.requested = built);
         info!(effect = %config.id(), "requested effect");
         Ok(config)

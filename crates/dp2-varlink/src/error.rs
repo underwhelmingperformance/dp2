@@ -16,6 +16,12 @@ pub enum Dp2ServiceError {
         id: String,
     },
 
+    /// The requested effect needs depth, and no depth model is loaded.
+    ModelRequired {
+        /// The effect that needs a model.
+        effect: String,
+    },
+
     /// One or more effect parameters failed validation.
     InvalidParameter {
         /// Explanation of the validation failure.
@@ -57,6 +63,12 @@ impl std::fmt::Display for Dp2ServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownEffect { id } => write!(f, "unknown effect: {id}"),
+            Self::ModelRequired { effect } => {
+                write!(
+                    f,
+                    "effect {effect} needs a depth model, and no model is loaded"
+                )
+            }
             Self::InvalidParameter { message } => write!(f, "invalid parameter: {message}"),
             Self::SourceFailed { message } => write!(f, "source error: {message}"),
             Self::ModelNotFound { id } => write!(f, "unknown model: {id}"),

@@ -120,8 +120,13 @@
 
         with subtest("model catalog exposes multiple Depth Pro 2 ONNX models"):
             models = json.loads(as_alice("dp2 list-models"))
-            model_ids = [m["id"] for m in models]
-            assert model_ids == ["s", "s-stream4", "b"], f"unexpected model catalog: {models}"
+            listed = [(m["id"], m["state"]) for m in models]
+            assert listed == [
+                ("s", "local"),
+                ("s-stream4", "local"),
+                ("b", "local"),
+                ("b-stream4", "remote"),
+            ], f"unexpected model catalog: {models}"
 
         with subtest("import looping video as PipeWire device and produce real depth map frames"):
             nodes = pipewire_nodes()

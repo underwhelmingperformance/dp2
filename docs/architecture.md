@@ -59,10 +59,10 @@ varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash
 
 `SetEffect` changes the requested effect, which `GetStatus` reports as
 `active_effect`. The pipeline switches to it between two frames. An effect that
-needs depth waits until a model is installed, and the previous effect keeps
-producing frames meanwhile. `output_effect` in `GetStatus` is the effect that
-produces the published frames. It is absent until some effect can produce
-output.
+needs depth fails with `ModelRequired` until a model is installed. At start-up
+the daemon installs its first model in the background, so the initial effect can
+wait for it. `output_effect` in `GetStatus` is the effect that produces the
+published frames. It is absent until some effect can produce output.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame. If the requested effect needs depth and no model has been loaded yet, the
@@ -91,6 +91,10 @@ model and returns a job that is already finished. `RefreshModels` likewise
 returns the unfinished refresh job if there is one. The previous model keeps
 producing depth until the new one has loaded. Refreshing the active model loads
 the new version and switches to it in the same way.
+
+`ListModels` lists every known model, including the ones that are not
+downloaded. Its `downloads_enabled` is false under `--no-auto-download`, and
+then a `remote` model cannot be selected and `RefreshModels` fails.
 
 `ListJobs` lists unfinished jobs, `GetJob` returns one (and follows it when
 called with `more` and `notify_job_changes`), and `CancelJob` cancels one. In

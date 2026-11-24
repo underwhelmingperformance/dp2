@@ -527,6 +527,7 @@ impl<S> Inner<S> {
         ModelsSnapshot {
             models,
             jobs: state.board.jobs(),
+            downloads_enabled: self.cache.is_some(),
         }
     }
 

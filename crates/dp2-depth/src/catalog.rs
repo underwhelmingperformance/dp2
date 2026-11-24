@@ -207,10 +207,11 @@ impl ModelCatalog {
 
     /// Adds the built-in models of `cache` that are not already registered.
     ///
-    /// Each entry copies the ONNX Runtime settings from `template` and points
-    /// at the model's file in the cache directory. A model whose file is
-    /// missing is added only when `include_remote` is `true`, and is then
-    /// marked as downloadable.
+    /// Each entry copies the ONNX Runtime settings from `template`, points at
+    /// the model's file in the cache directory, and is marked as
+    /// downloadable. A model whose file is missing is added as
+    /// [`ModelState::Remote`]. Whether it can actually be downloaded depends
+    /// on whether the model manager has a cache.
     ///
     /// # Examples
     ///
@@ -230,19 +231,8 @@ impl ModelCatalog {
     ///     Arc::new(OsStagingStorage),
     /// );
     /// let template = DepthPro2Config::new("unused.onnx");
-    /// assert_eq!(
-    ///     ModelCatalog::new()
-    ///         .with_cached_models(&cache, &template, true)
-    ///         .models()
-    ///         .len(),
-    ///     4
-    /// );
-    /// assert!(
-    ///     ModelCatalog::new()
-    ///         .with_cached_models(&cache, &template, false)
-    ///         .models()
-    ///         .is_empty()
-    /// );
+    /// let catalog = ModelCatalog::new().with_cached_models(&cache, &template);
+    /// assert_eq!(catalog.models().len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
@@ -250,7 +240,6 @@ impl ModelCatalog {
         mut self,
         cache: &ModelCache<S>,
         template: &DepthPro2Config,
-        include_remote: bool,
     ) -> Self {
         for spec in cache.known_specs() {
             if self.entries.contains_key(&spec.id) {
@@ -261,9 +250,6 @@ impl ModelCatalog {
             } else {
                 ModelState::Remote
             };
-            if state == ModelState::Remote && !include_remote {
-                continue;
-            }
             let config = DepthPro2Config {
                 model_path: cache.cache_dir().join(&spec.filename),
                 ..template.clone()
@@ -273,7 +259,7 @@ impl ModelCatalog {
                 ModelEntry {
                     descriptor: spec.descriptor(state),
                     config,
-                    downloadable: include_remote,
+                    downloadable: true,
                 },
             );
         }

@@ -2,15 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 
-import {
-  ModelMenuController,
-  modelMenuState,
-  type ModelMenuHost,
-  type ModelMenuState,
-} from "../src/models.js";
-import type { ModelInfo, ModelJob } from "../src/types.js";
+import { ModelMenuController, type ModelMenuHost } from "../src/models.js";
+import { modelMenuState, type ModelMenuState } from "../src/modelState.js";
+import type { ModelCatalogInfo, ModelInfo, ModelJob } from "../src/types.js";
 import { flushMicrotasks } from "./fakes.js";
 
 function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
@@ -43,6 +39,13 @@ function job(overrides: Partial<ModelJob> = {}): ModelJob {
   };
 }
 
+function catalog(
+  models: ModelInfo[],
+  downloadsEnabled = true,
+): ModelCatalogInfo {
+  return { models, downloads_enabled: downloadsEnabled };
+}
+
 type JobFollower = (onUpdate: (job: ModelJob) => void) => Promise<ModelJob>;
 
 /** A model menu controller wired to a recording view and a scripted client. */
@@ -73,7 +76,7 @@ class Harness {
           return this.followExisting(onUpdate);
         },
         cancelJob: () => Promise.resolve(),
-        listModels: () => Promise.resolve([]),
+        listModels: () => Promise.resolve(catalog([])),
         listJobs: () => Promise.resolve([]),
       },
       cancellable: { cancel: () => {}, is_cancelled: () => false },
@@ -92,42 +95,82 @@ class Harness {
   }
 }
 
-describe("modelMenuState", () => {
-  it("lists models with their status, the active model and job cancellation", () => {
-    const state = modelMenuState(
+it("lists models with their status, the active model and job cancellation", () => {
+  const state = modelMenuState(
+    catalog([
+      model({ state: "local" }),
+      model({ id: "b", tier: "base", size_label: "97M", job_id: 4 }),
+    ]),
+    [
+      job({ model: "b", received_bytes: 25, total_bytes: 100 }),
+      job({ id: 5, kind: "refresh_models", model: null, state: "waiting" }),
+    ],
+    "s",
+  );
+
+  expect(state).toStrictEqual({
+    title: "Model: Small (24M)",
+    activeIconName: "dp2-model-s-symbolic",
+    rows: [
+      {
+        id: "s",
+        label: "Small (24M)",
+        iconName: "dp2-model-s-symbolic",
+        active: true,
+        sensitive: true,
+      },
+      {
+        id: "b",
+        label: "Base (97M) · 25%",
+        iconName: "dp2-model-b-symbolic",
+        active: false,
+        sensitive: true,
+      },
+    ],
+    cancels: [
+      { jobId: 4, label: "Cancel Base (97M)" },
+      { jobId: 5, label: "Cancel Refresh" },
+    ],
+    refreshSensitive: true,
+    notice: null,
+  });
+});
+
+it("disables what needs a download when downloads are disabled", () => {
+  const state = modelMenuState(
+    catalog(
       [
         model({ state: "local" }),
-        model({ id: "b", tier: "base", size_label: "97M", job_id: 4 }),
+        model({ id: "b", tier: "base", size_label: "97M" }),
       ],
-      [
-        job({ model: "b", received_bytes: 25, total_bytes: 100 }),
-        job({ id: 5, kind: "refresh_models", model: null, state: "waiting" }),
-      ],
-      "s",
-    );
+      false,
+    ),
+    [],
+    null,
+  );
 
-    expect(state).toStrictEqual({
-      title: "Model: Small (24M)",
-      activeIconName: "dp2-model-s-symbolic",
-      rows: [
-        {
-          id: "s",
-          label: "Small (24M)",
-          iconName: "dp2-model-s-symbolic",
-          active: true,
-        },
-        {
-          id: "b",
-          label: "Base (97M) · 25%",
-          iconName: "dp2-model-b-symbolic",
-          active: false,
-        },
-      ],
-      cancels: [
-        { jobId: 4, label: "Cancel Base (97M)" },
-        { jobId: 5, label: "Cancel Refresh" },
-      ],
-    });
+  expect(state).toStrictEqual({
+    title: "Model",
+    activeIconName: null,
+    rows: [
+      {
+        id: "s",
+        label: "Small (24M)",
+        iconName: "dp2-model-s-symbolic",
+        active: false,
+        sensitive: true,
+      },
+      {
+        id: "b",
+        label: "Base (97M) · Not Downloaded",
+        iconName: "dp2-model-b-symbolic",
+        active: false,
+        sensitive: false,
+      },
+    ],
+    cancels: [],
+    refreshSensitive: false,
+    notice: "Downloads are disabled (--no-auto-download)",
   });
 });
 
@@ -144,7 +187,7 @@ it("shows a selection job's progress and reports its failure", async () => {
     return Promise.resolve(failed);
   };
   const controller = h.controller();
-  controller.update([model()], [], null);
+  controller.update(catalog([model()]), [], null);
 
   controller.select("s");
   await flushMicrotasks();
@@ -185,8 +228,8 @@ it("follows a job that an earlier indicator started and reports how it ended", a
     );
   const controller = h.controller();
 
-  controller.update([model({ job_id: 4 })], [running], null);
-  controller.update([model({ job_id: 4 })], [running], null);
+  controller.update(catalog([model({ job_id: 4 })]), [running], null);
+  controller.update(catalog([model({ job_id: 4 })]), [running], null);
   await flushMicrotasks();
 
   expect([h.followed, h.notes, h.startedJobs]).toStrictEqual([
@@ -200,7 +243,11 @@ it("reports the error of a started job that finished while nothing followed it",
   const h = new Harness(new Map([[4, job()]]));
   const controller = h.controller();
 
-  controller.update([model({ last_error: "checksum mismatch" })], [], null);
+  controller.update(
+    catalog([model({ last_error: "checksum mismatch" })]),
+    [],
+    null,
+  );
 
   expect([h.followed, h.notes, h.startedJobs]).toStrictEqual([
     [],
@@ -212,7 +259,7 @@ it("reports the error of a started job that finished while nothing followed it",
 it("redraws when the active model changes, and only then", () => {
   const h = new Harness();
   const controller = h.controller();
-  controller.update([model({ state: "local" })], [], null);
+  controller.update(catalog([model({ state: "local" })]), [], null);
 
   controller.setActiveModel(null);
   controller.setActiveModel("s");
