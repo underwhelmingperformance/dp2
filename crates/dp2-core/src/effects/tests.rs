@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::BTreeMap;
+
+use assert_matches::assert_matches;
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+use crate::{
+    Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
+    BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, Colormap,
+    ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
+    DepthContoursConfig, DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthMap,
+    DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions,
+    EffectConfig, EffectError, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
+    PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+};
+
+fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
+    let dims = Dimensions::new(8, 6)?;
+    let mut rgb = Vec::with_capacity(8 * 6 * 3);
+    let mut depth_vals = Vec::with_capacity(8 * 6);
+    for y in 0..6_u32 {
+        for x in 0..8_u32 {
+            // Left half is near foreground (1.0 m, bright red/orange);
+            // right half is far background (5.0 m, alternating blue/green
+            // pattern).
+            if x < 4 {
+                rgb.extend_from_slice(&[240, 80, 30]);
+                depth_vals.push(1.0);
+            } else if (x + y) % 2 == 0 {
+                rgb.extend_from_slice(&[20, 40, 220]);
+                depth_vals.push(5.0);
+            } else {
+                rgb.extend_from_slice(&[20, 200, 40]);
+                depth_vals.push(5.0);
+            }
+        }
+    }
+    let frame = VideoFrame::from_rgb8(dims, PixelFormat::Rgba8, 100, 7, &rgb)?;
+    let depth = DepthMap::new(dims, depth_vals, 500.0)?;
+    Ok((frame, depth))
+}
+
+#[test]
+fn background_blur_keeps_foreground_sharp_and_blurs_background()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let effect = BackgroundBlurEffect::new(&BackgroundBlurConfig {
+        blur_radius: 2,
+        threshold_meters: Some(2.5),
+    })?;
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    // Near foreground pixel (x=1, y=2) stays vivid red-orange.
+    let fg_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
+
+    // Far background pixel (x=6, y=3) blends the blue/green checkerboard.
+    let bg_idx = (3 * 8 + 6) * 3;
+    assert!(out_rgb[bg_idx + 1] > 60 && out_rgb[bg_idx + 1] < 190);
+    assert!(out_rgb[bg_idx + 2] > 60 && out_rgb[bg_idx + 2] < 200);
+    Ok(())
+}
+
+#[test]
+fn depth_of_field_keeps_focused_plane_sharp() -> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let effect = DepthOfFieldEffect::new(&DepthOfFieldConfig {
+        blur_radius: 2,
+        focus_meters: Some(1.0),
+    })?;
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    let fg_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
+
+    let bg_idx = (3 * 8 + 6) * 3;
+    assert_ne!(&out_rgb[bg_idx..bg_idx + 3], &[20, 200, 40]);
+    Ok(())
+}
+
+#[test]
+fn background_replace_swaps_far_pixels_with_chroma_colour() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (frame, depth) = test_scene()?;
+    let effect = BackgroundReplaceEffect::new(&BackgroundReplaceConfig {
+        backdrop: BackdropStyle::Solid([0, 177, 64]),
+        threshold_meters: Some(2.5),
+    })?;
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    let fg_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
+
+    let bg_idx = (2 * 8 + 6) * 3;
+    assert_eq!(&out_rgb[bg_idx..bg_idx + 3], &[0, 177, 64]);
+    Ok(())
+}
+
+#[test]
+fn colour_pop_keeps_foreground_colour_and_desaturates_background()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let effect = ColourPopEffect::new(&ColourPopConfig {
+        style: ColourPopStyle::Monochrome,
+        threshold_meters: Some(2.5),
+    })?;
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    let fg_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
+
+    let bg_idx = (2 * 8 + 6) * 3;
+    assert_eq!(out_rgb[bg_idx], out_rgb[bg_idx + 1]);
+    assert_eq!(out_rgb[bg_idx + 1], out_rgb[bg_idx + 2]);
+    Ok(())
+}
+
+#[test]
+fn depth_fog_fades_distant_pixels_toward_fog_tint() -> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let effect = DepthFogEffect::new(DepthFogConfig {
+        density: FogDensity::Heavy,
+        tint: FogTint::Mist,
+    });
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    let fg_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
+
+    // Distant blue/green pixel should pull strongly toward light mist [206,
+    // 218, 232].
+    let bg_idx = (2 * 8 + 6) * 3;
+    assert!(out_rgb[bg_idx] > 150);
+    Ok(())
+}
+
+#[test]
+fn split_view_preserves_left_half_and_renders_depth_on_right()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let effect = SplitViewEffect::new(SplitViewConfig {
+        colormap: Colormap::Grayscale,
+    });
+    let out = effect.apply(&frame, Some(&depth))?;
+    let out_rgb = out.to_rgb8();
+
+    let left_idx = (2 * 8 + 1) * 3;
+    assert_eq!(&out_rgb[left_idx..left_idx + 3], &[240, 80, 30]);
+
+    let divider_idx = (2 * 8 + 4) * 3;
+    assert_eq!(&out_rgb[divider_idx..divider_idx + 3], &[245, 248, 255]);
+
+    let right_idx = (2 * 8 + 6) * 3;
+    assert_eq!(out_rgb[right_idx], out_rgb[right_idx + 1]);
+    assert_eq!(out_rgb[right_idx + 1], out_rgb[right_idx + 2]);
+    Ok(())
+}
+
+#[test]
+fn contours_relight_and_anaglyph_produce_valid_frames() -> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let contours = DepthContoursEffect::new(DepthContoursConfig {
+        style: ContourStyle::Lidar,
+        spacing: ContourSpacing::Fine,
+    });
+    let relight = DepthRelightEffect::new(DepthRelightConfig {
+        preset: RelightPreset::Neon,
+    });
+    let anaglyph = Anaglyph3dEffect::new(Anaglyph3dConfig {
+        strength: AnaglyphStrength::Strong,
+    });
+
+    for effect in [
+        Box::new(contours) as Box<dyn FrameEffect>,
+        Box::new(relight),
+        Box::new(anaglyph),
+    ] {
+        let out = effect.apply(&frame, Some(&depth))?;
+        assert_eq!(out.dimensions(), frame.dimensions());
+        assert_eq!(out.format(), frame.format());
+        assert_eq!(out.sequence(), frame.sequence());
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::dof("depth-of-field")]
+#[case::bg_blur("background-blur")]
+#[case::bg_replace("background-replace")]
+#[case::colour_pop("colour-pop")]
+#[case::fog("depth-fog")]
+#[case::contours("depth-contours")]
+#[case::relight("depth-relight")]
+#[case::anaglyph("anaglyph-3d")]
+#[case::split("split-view")]
+fn registry_builds_and_applies_each_builtin_effect(
+    #[case] id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (frame, depth) = test_scene()?;
+    let registry = EffectRegistry::with_builtin_effects();
+    let effect = registry.build(&EffectConfig::Custom {
+        id: EffectId::new(id),
+        parameters: BTreeMap::new(),
+    })?;
+    assert!(effect.requires_depth());
+    assert_matches!(
+        effect.apply(&frame, None),
+        Err(EffectError::MissingDepthMap)
+    );
+    let out = effect.apply(&frame, Some(&depth))?;
+    assert_eq!(out.dimensions(), frame.dimensions());
+    Ok(())
+}

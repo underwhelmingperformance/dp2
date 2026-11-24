@@ -17,13 +17,24 @@ import {
 } from "./types.js";
 
 export const EFFECT_ICONS: Readonly<Record<string, string>> = {
-  "depth-map": "preferences-color-symbolic",
-  "depth-of-field": "camera-photo-symbolic",
   "background-blur": "view-reveal-symbolic",
+  "depth-of-field": "camera-photo-symbolic",
   "background-replace": "image-x-generic-symbolic",
+  "colour-pop": "applications-graphics-symbolic",
+  "depth-fog": "weather-fog-symbolic",
+  "depth-contours": "find-location-symbolic",
+  "depth-relight": "display-brightness-symbolic",
+  "anaglyph-3d": "video-display-symbolic",
+  "depth-map": "preferences-color-symbolic",
   "split-view": "view-dual-symbolic",
   passthrough: "camera-web-symbolic",
 };
+
+const EFFECT_GROUPS: readonly (readonly string[])[] = [
+  ["background-blur", "depth-of-field", "background-replace", "colour-pop"],
+  ["depth-fog", "depth-contours", "depth-relight", "anaglyph-3d"],
+  ["depth-map", "split-view", "passthrough"],
+];
 
 export function chooseVideoWithZenity(): Promise<string> {
   const proc = Gio.Subprocess.new(
@@ -57,6 +68,21 @@ function modelGIcon(extensionPath: string, model: ModelInfo): Gio.Icon {
   return Gio.icon_new_for_string(iconPath);
 }
 
+function addEffectItem(
+  menu: PopupMenu.PopupMenuBase,
+  effect: EffectInfo,
+  activeId: string,
+  onSelect: (id: string) => void,
+): void {
+  const iconName = EFFECT_ICONS[effect.id] ?? "applications-graphics-symbolic";
+  const item = new PopupMenu.PopupImageMenuItem(effect.name, iconName);
+  item.setOrnament(
+    activeId === effect.id ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
+  );
+  item.connect("activate", () => onSelect(effect.id));
+  menu.addMenuItem(item);
+}
+
 export function populateEffectMenu(
   effectMenu: PopupMenu.PopupSubMenuMenuItem,
   effects: readonly EffectInfo[],
@@ -65,22 +91,37 @@ export function populateEffectMenu(
 ): void {
   effectMenu.menu.removeAll();
 
-  const activeInfo = effects.find((effect) => effect.id === activeEffect.id);
+  const byId = new Map(effects.map((effect) => [effect.id, effect]));
+  const activeInfo = byId.get(activeEffect.id);
   effectMenu.label.text = activeInfo ? `Effect: ${activeInfo.name}` : "Effect";
   effectMenu.icon.icon_name =
     EFFECT_ICONS[activeEffect.id] ?? "preferences-color-symbolic";
 
-  for (const effect of effects) {
-    const iconName =
-      EFFECT_ICONS[effect.id] ?? "applications-graphics-symbolic";
-    const item = new PopupMenu.PopupImageMenuItem(effect.name, iconName);
-    item.setOrnament(
-      activeEffect.id === effect.id
-        ? PopupMenu.Ornament.CHECK
-        : PopupMenu.Ornament.NONE,
-    );
-    item.connect("activate", () => onSelect(effect.id));
-    effectMenu.menu.addMenuItem(item);
+  const seen = new Set<string>();
+  let addedAny = false;
+  for (const group of EFFECT_GROUPS) {
+    const items = group
+      .map((id) => byId.get(id))
+      .filter((item): item is EffectInfo => item !== undefined);
+    if (items.length === 0) {
+      continue;
+    }
+    if (addedAny) {
+      effectMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+    }
+    for (const effect of items) {
+      seen.add(effect.id);
+      addEffectItem(effectMenu.menu, effect, activeEffect.id, onSelect);
+    }
+    addedAny = true;
+  }
+
+  const extras = effects.filter((effect) => !seen.has(effect.id));
+  if (extras.length > 0 && addedAny) {
+    effectMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+  }
+  for (const effect of extras) {
+    addEffectItem(effectMenu.menu, effect, activeEffect.id, onSelect);
   }
 }
 

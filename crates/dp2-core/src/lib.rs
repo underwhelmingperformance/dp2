@@ -8,6 +8,7 @@
 mod depth;
 mod dynamic;
 mod effect;
+mod effects;
 mod error;
 mod frame;
 mod pipeline;
@@ -21,6 +22,17 @@ pub use dynamic::{DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
     Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDescriptor, EffectFactory,
     EffectId, EffectRegistry, FrameEffect, PassthroughEffect,
+};
+pub use effects::{
+    Anaglyph3dConfig, Anaglyph3dEffect, Anaglyph3dEffectFactory, AnaglyphStrength, BackdropStyle,
+    BackgroundBlurConfig, BackgroundBlurEffect, BackgroundBlurEffectFactory,
+    BackgroundReplaceConfig, BackgroundReplaceEffect, BackgroundReplaceEffectFactory,
+    ColourPopConfig, ColourPopEffect, ColourPopEffectFactory, ColourPopStyle, ContourSpacing,
+    ContourStyle, DepthContoursConfig, DepthContoursEffect, DepthContoursEffectFactory,
+    DepthFogConfig, DepthFogEffect, DepthFogEffectFactory, DepthOfFieldConfig, DepthOfFieldEffect,
+    DepthOfFieldEffectFactory, DepthRelightConfig, DepthRelightEffect, DepthRelightEffectFactory,
+    FogDensity, FogTint, RelightPreset, SplitViewConfig, SplitViewEffect, SplitViewEffectFactory,
+    auto_subject_depth_meters, box_blur_rgb8, parse_hex_rgb,
 };
 pub use error::{DepthError, EffectError, FrameError, PipelineError, SinkError, SourceError};
 pub use frame::{Dimensions, PixelFormat, VideoFrame};

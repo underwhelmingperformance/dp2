@@ -817,7 +817,7 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// assert_eq!(controller.list_effects().len(), 2);
+    /// assert_eq!(controller.list_effects().len(), 11);
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     #[must_use]

@@ -297,8 +297,7 @@ impl EffectRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with the built-in `depth-map` and
-    /// `passthrough` effects.
+    /// Creates a registry pre-populated with all built-in effects.
     ///
     /// # Examples
     ///
@@ -307,15 +306,31 @@ impl EffectRegistry {
     ///
     /// let registry = EffectRegistry::with_builtin_effects();
     /// let ids: Vec<EffectId> = registry.descriptors().into_iter().map(|d| d.id).collect();
-    /// assert_eq!(
-    ///     ids,
-    ///     vec![EffectId::new("depth-map"), EffectId::new("passthrough")]
-    /// );
+    /// assert!(ids.contains(&EffectId::new("depth-map")));
+    /// assert!(ids.contains(&EffectId::new("depth-of-field")));
+    /// assert!(ids.contains(&EffectId::new("background-blur")));
+    /// assert!(ids.contains(&EffectId::new("background-replace")));
+    /// assert!(ids.contains(&EffectId::new("colour-pop")));
+    /// assert!(ids.contains(&EffectId::new("depth-fog")));
+    /// assert!(ids.contains(&EffectId::new("depth-contours")));
+    /// assert!(ids.contains(&EffectId::new("depth-relight")));
+    /// assert!(ids.contains(&EffectId::new("anaglyph-3d")));
+    /// assert!(ids.contains(&EffectId::new("split-view")));
+    /// assert!(ids.contains(&EffectId::new("passthrough")));
     /// ```
     #[must_use]
     pub fn with_builtin_effects() -> Self {
         let mut registry = Self::empty();
         registry.register(Box::new(DepthMapEffectFactory));
+        registry.register(Box::new(crate::effects::DepthOfFieldEffectFactory));
+        registry.register(Box::new(crate::effects::BackgroundBlurEffectFactory));
+        registry.register(Box::new(crate::effects::BackgroundReplaceEffectFactory));
+        registry.register(Box::new(crate::effects::ColourPopEffectFactory));
+        registry.register(Box::new(crate::effects::DepthFogEffectFactory));
+        registry.register(Box::new(crate::effects::DepthContoursEffectFactory));
+        registry.register(Box::new(crate::effects::DepthRelightEffectFactory));
+        registry.register(Box::new(crate::effects::Anaglyph3dEffectFactory));
+        registry.register(Box::new(crate::effects::SplitViewEffectFactory));
         registry.register(Box::new(PassthroughEffectFactory));
         registry
     }
@@ -347,7 +362,7 @@ impl EffectRegistry {
     /// use dp2_core::EffectRegistry;
     ///
     /// let registry = EffectRegistry::with_builtin_effects();
-    /// assert_eq!(registry.descriptors().len(), 2);
+    /// assert_eq!(registry.descriptors().len(), 11);
     /// ```
     #[must_use]
     pub fn descriptors(&self) -> Vec<EffectDescriptor> {
@@ -716,12 +731,12 @@ mod tests {
     fn registry_rejects_unknown_effect() {
         let registry = EffectRegistry::with_builtin_effects();
         let cfg = EffectConfig::Custom {
-            id: EffectId::new("depth-of-field"),
+            id: EffectId::new("nonexistent-effect"),
             parameters: BTreeMap::new(),
         };
         assert_matches!(
             registry.build(&cfg).err(),
-            Some(EffectError::UnknownEffect(id)) if id == "depth-of-field"
+            Some(EffectError::UnknownEffect(id)) if id == "nonexistent-effect"
         );
     }
 
