@@ -43,6 +43,12 @@ export interface ModelInfo {
   available: boolean;
 }
 
+export interface ModelRefreshInfo {
+  id: string;
+  status: string;
+  message?: string | null;
+}
+
 export interface PreviewFrameInfo {
   width: number;
   height: number;

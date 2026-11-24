@@ -5,12 +5,16 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use dp2_core::{DepthError, DepthEstimator, ModelDescriptor, ModelFactory, ModelId};
+use dp2_core::{
+    DepthError, DepthEstimator, ModelDescriptor, ModelFactory, ModelId, ModelRefreshReport,
+};
 
 use crate::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCache,
+    OnnxDepthPro2Estimator, RefreshOutcome,
 };
 
 /// A configured Depth Pro 2 ONNX model entry stored in [`ModelCatalog`].
@@ -24,9 +28,19 @@ pub struct ModelEntry {
 
 /// Catalog of Depth Pro 2 ONNX models implementing [`ModelFactory`] for runtime
 /// model-size switching.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ModelCatalog {
     entries: BTreeMap<ModelId, ModelEntry>,
+    cache: Option<Arc<ModelCache>>,
+}
+
+impl std::fmt::Debug for ModelCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelCatalog")
+            .field("entries", &self.entries)
+            .field("has_cache", &self.cache.is_some())
+            .finish()
+    }
 }
 
 impl ModelCatalog {
@@ -204,6 +218,66 @@ impl ModelCatalog {
         self
     }
 
+    /// Attaches a [`ModelCache`] for automatic on-demand downloading and safe
+    /// refreshing of Depth Pro 2 ONNX models.
+    ///
+    /// Any built-in model from `cache` that is not already registered locally
+    /// is added so users can switch to it and download it into the cache on
+    /// demand.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::ModelFactory;
+    /// use dp2_depth::{ExecutionProviderPreference, FocalLengthPolicy, ModelCache, ModelCatalog};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let cache = Arc::new(ModelCache::new(dir.path()));
+    /// let catalog = ModelCatalog::new().with_auto_cache(
+    ///     cache,
+    ///     None,
+    ///     &FocalLengthPolicy::default(),
+    ///     None,
+    ///     ExecutionProviderPreference::Auto,
+    /// );
+    /// assert!(!catalog.list_models().is_empty());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_auto_cache(
+        mut self,
+        cache: Arc<ModelCache>,
+        ort_dylib_path: Option<&Path>,
+        focal_length: &FocalLengthPolicy,
+        intra_threads: Option<usize>,
+        execution_provider: ExecutionProviderPreference,
+    ) -> Self {
+        for spec in cache.known_specs() {
+            if self.entries.contains_key(&spec.id) {
+                continue;
+            }
+            let target_path = cache.cache_dir().join(&spec.filename);
+            let config = DepthPro2Config {
+                model_path: target_path,
+                ort_dylib_path: ort_dylib_path.map(Path::to_path_buf),
+                focal_length: focal_length.clone(),
+                intra_threads,
+                execution_provider,
+            };
+            self.entries.insert(
+                spec.id.clone(),
+                ModelEntry {
+                    descriptor: spec.descriptor(true),
+                    config,
+                },
+            );
+        }
+        self.cache = Some(cache);
+        self
+    }
+
     /// Returns the first available model identifier in deterministic order, if
     /// any.
     ///
@@ -244,8 +318,47 @@ impl ModelFactory for ModelCatalog {
             .entries
             .get(id)
             .ok_or_else(|| DepthError::Inference(format!("unknown Depth Pro 2 model '{id}'")))?;
-        let estimator = OnnxDepthPro2Estimator::from_config(&entry.config)?;
+        let mut config = entry.config.clone();
+        if !config.model_path.is_file()
+            && let Some(ref cache) = self.cache
+        {
+            config.model_path = cache.ensure_model(id)?;
+        }
+        let estimator = OnnxDepthPro2Estimator::from_config(&config)?;
         Ok(Box::new(estimator))
+    }
+
+    fn refresh_models(&self) -> Vec<ModelRefreshReport> {
+        let Some(ref cache) = self.cache else {
+            return Vec::new();
+        };
+
+        cache
+            .refresh_cached_models()
+            .into_iter()
+            .map(|(id, result)| match result {
+                Ok(RefreshOutcome::Updated { .. }) => ModelRefreshReport {
+                    id,
+                    status: "updated".into(),
+                    message: None,
+                },
+                Ok(RefreshOutcome::UpToDate { .. }) => ModelRefreshReport {
+                    id,
+                    status: "up-to-date".into(),
+                    message: None,
+                },
+                Ok(RefreshOutcome::FallbackToCached { warning, .. }) => ModelRefreshReport {
+                    id,
+                    status: "fallback-cached".into(),
+                    message: Some(warning),
+                },
+                Err(err) => ModelRefreshReport {
+                    id,
+                    status: "failed".into(),
+                    message: Some(err.to_string()),
+                },
+            })
+            .collect()
     }
 }
 

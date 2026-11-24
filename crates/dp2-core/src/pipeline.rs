@@ -16,9 +16,9 @@ use tracing::{debug, info, info_span};
 
 use crate::{
     Clock, DepthError, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError,
-    EffectRegistry, FrameEffect, FrameError, ModelDescriptor, ModelFactory, ModelId, PipelineError,
-    PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource, downsample_preview,
+    EffectRegistry, FrameEffect, FrameError, ModelDescriptor, ModelFactory, ModelId,
+    ModelRefreshReport, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
 };
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
@@ -613,6 +613,40 @@ impl PipelineController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         factory.map_or_else(Vec::new, |f| f.list_models())
+    }
+
+    /// Refreshes cached models via the configured [`ModelFactory`], returning
+    /// per-model refresh outcomes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// assert!(controller.refresh_models().is_empty());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn refresh_models(&self) -> Vec<ModelRefreshReport> {
+        let factory = self
+            .inner
+            .model_factory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        factory.map_or_else(Vec::new, |f| f.refresh_models())
     }
 
     /// Loads a replacement Depth Pro 2 model via the configured
