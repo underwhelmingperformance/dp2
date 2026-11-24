@@ -142,7 +142,8 @@ pub enum ModelStoreError {
     /// Requested model identifier is not present in the store's known specs.
     #[error("unknown downloadable Depth Pro 2 model '{0}'")]
     UnknownModel(String),
-    /// Disk ran out of space (`ENOSPC` / `EDQUOT`) while writing to the cache.
+    /// The disk ran out of space, or a quota was exceeded, while writing to
+    /// the cache.
     #[error("insufficient disk space while writing '{}': {source}", path.display())]
     DiskFull {
         /// Path that could not be written.
@@ -191,7 +192,9 @@ impl From<ModelStoreError> for DepthError {
 }
 
 /// Returns `true` when `err` indicates that the destination filesystem ran out
-/// of space (`StorageFull`, `ENOSPC`, or `EDQUOT`).
+/// of space or that a disk quota was exceeded. The standard library maps
+/// `ENOSPC` to [`io::ErrorKind::StorageFull`] and `EDQUOT` to
+/// [`io::ErrorKind::QuotaExceeded`] on every Unix platform.
 ///
 /// # Examples
 ///
@@ -209,12 +212,10 @@ impl From<ModelStoreError> for DepthError {
 /// ```
 #[must_use]
 pub fn is_disk_full_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::StorageFull {
-        return true;
-    }
-    // Raw errno values for ENOSPC (28 on Linux and macOS) and EDQUOT (122 on
-    // Linux, 69 on macOS).
-    matches!(err.raw_os_error(), Some(28 | 69 | 122))
+    matches!(
+        err.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 fn classify_io_error(path: PathBuf, source: io::Error) -> ModelStoreError {
@@ -980,6 +981,7 @@ mod tests {
     use assert_matches::assert_matches;
     use dp2_core::ModelId;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::{
         DownloadResponse, KnownModelSpec, ModelCache, ModelDownloader, ModelStoreError,
@@ -1147,6 +1149,19 @@ mod tests {
                     .then(|| e.file_name().to_string_lossy().into_owned())
             })
             .collect()
+    }
+
+    #[rstest]
+    #[case::storage_full(io::Error::from(io::ErrorKind::StorageFull), true)]
+    #[case::quota_exceeded(io::Error::from(io::ErrorKind::QuotaExceeded), true)]
+    #[case::enospc(io::Error::from_raw_os_error(28), true)]
+    #[case::not_found(io::Error::from(io::ErrorKind::NotFound), false)]
+    #[cfg_attr(
+        target_os = "linux",
+        case::esrmnt(io::Error::from_raw_os_error(69), false)
+    )]
+    fn classifies_disk_full_errors(#[case] err: io::Error, #[case] expected: bool) {
+        assert_eq!(super::is_disk_full_error(&err), expected);
     }
 
     #[test]
