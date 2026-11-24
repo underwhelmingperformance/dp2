@@ -9,7 +9,9 @@ use std::{
 
 use dp2_core::{DepthError, DepthEstimator, ModelDescriptor, ModelFactory, ModelId};
 
-use crate::{DepthPro2Config, FocalLengthPolicy, OnnxDepthPro2Estimator};
+use crate::{
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
+};
 
 /// A configured Depth Pro 2 ONNX model entry stored in [`ModelCatalog`].
 #[derive(Debug, Clone, PartialEq)]
@@ -176,11 +178,30 @@ impl ModelCatalog {
                 ort_dylib_path: ort_dylib_path.map(Path::to_path_buf),
                 focal_length: focal_length.clone(),
                 intra_threads,
+                execution_provider: ExecutionProviderPreference::Auto,
             };
             catalog.register(Self::entry_from_config(None, config));
         }
 
         catalog
+    }
+
+    /// Applies `preference` to every model currently registered in the catalog.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::{ExecutionProviderPreference, ModelCatalog};
+    ///
+    /// let catalog = ModelCatalog::new().with_execution_provider(ExecutionProviderPreference::Cuda);
+    /// assert_eq!(catalog.first_available_id(), None);
+    /// ```
+    #[must_use]
+    pub fn with_execution_provider(mut self, preference: ExecutionProviderPreference) -> Self {
+        for entry in self.entries.values_mut() {
+            entry.config.execution_provider = preference;
+        }
+        self
     }
 
     /// Returns the first available model identifier in deterministic order, if

@@ -15,8 +15,8 @@ use ort::{
 use tracing::{debug, info, info_span};
 
 use crate::{
-    DepthPro2Config, FocalLengthPolicy, default_ort_dylib_name, focal_length_from_fov,
-    frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, default_ort_dylib_name,
+    focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -219,6 +219,7 @@ pub struct OnnxDepthPro2Estimator {
     _env: Environment,
     session: Session,
     spec: GraphSpec,
+    execution_provider: &'static str,
     focal_policy: FocalLengthPolicy,
     focal_session: Option<FocalSession>,
     cached_focal_px: Option<f32>,
@@ -252,13 +253,21 @@ impl OnnxDepthPro2Estimator {
 
         let env = shared_ort_environment(dylib_path)?;
 
-        let session = build_session(&env, &config.model_path, config.intra_threads)?;
+        let (session, execution_provider) = build_session(
+            &env,
+            &config.model_path,
+            config.intra_threads,
+            config.execution_provider,
+        )?;
         let spec = parse_session_spec(&session)?;
 
         let focal_session = match &config.focal_length {
-            FocalLengthPolicy::EstimateWithModel(path) => {
-                Some(load_focal_session(&env, path, config.intra_threads)?)
-            }
+            FocalLengthPolicy::EstimateWithModel(path) => Some(load_focal_session(
+                &env,
+                path,
+                config.intra_threads,
+                config.execution_provider,
+            )?),
             FocalLengthPolicy::FixedPx(_) | FocalLengthPolicy::HorizontalFovDegrees(_) => None,
         };
 
@@ -270,6 +279,7 @@ impl OnnxDepthPro2Estimator {
             model_height = spec.input_dimensions.height(),
             streaming = spec.is_streaming(),
             state_tensors = spec.state_specs.len(),
+            execution_provider,
             "loaded Depth Pro 2 ONNX model"
         );
 
@@ -277,11 +287,29 @@ impl OnnxDepthPro2Estimator {
             _env: env,
             session,
             spec,
+            execution_provider,
             focal_policy: config.focal_length.clone(),
             focal_session,
             cached_focal_px: None,
             state,
         })
+    }
+
+    /// Returns the active ONNX Runtime execution provider name for this
+    /// session (for example `"CUDA"`, `"ROCm"`, or `"CPU"`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
+    /// let _provider = estimator.active_execution_provider();
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub const fn active_execution_provider(&self) -> &'static str {
+        self.execution_provider
     }
 
     /// Returns the parsed ONNX graph specification for the loaded model.
@@ -485,17 +513,154 @@ fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> 
     Ok(env)
 }
 
+fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> &'static str {
+    use ort::ep::{self, ExecutionProvider};
+
+    let candidates: [(&str, bool, ep::ExecutionProviderDispatch); 6] = [
+        (
+            "CUDA",
+            ep::CUDA::is_available().unwrap_or(false),
+            ep::CUDA::default().build(),
+        ),
+        (
+            "ROCm",
+            ep::ROCm::is_available().unwrap_or(false),
+            ep::ROCm::default().build(),
+        ),
+        (
+            "MIGraphX",
+            ep::MIGraphX::is_available().unwrap_or(false),
+            ep::MIGraphX::default().build(),
+        ),
+        (
+            "OpenVINO",
+            ep::OpenVINO::is_available().unwrap_or(false),
+            ep::OpenVINO::default().build(),
+        ),
+        (
+            "WebGPU",
+            ep::WebGPU::is_available().unwrap_or(false),
+            ep::WebGPU::default().build(),
+        ),
+        (
+            "CoreML",
+            ep::CoreML::is_available().unwrap_or(false),
+            ep::CoreML::default().build(),
+        ),
+    ];
+
+    for (label, available, dispatch) in candidates {
+        if !available {
+            continue;
+        }
+        match dispatch.register(builder) {
+            Ok(()) => {
+                info!(
+                    execution_provider = label,
+                    "registered GPU execution provider"
+                );
+                return label;
+            }
+            Err(err) => {
+                debug!(
+                    execution_provider = label,
+                    error = %err,
+                    "GPU execution provider unavailable, trying next candidate"
+                );
+            }
+        }
+    }
+
+    "CPU"
+}
+
+fn configure_execution_providers(
+    mut builder: ort::session::builder::SessionBuilder,
+    preference: ExecutionProviderPreference,
+) -> Result<(ort::session::builder::SessionBuilder, &'static str), DepthError> {
+    use ort::ep;
+
+    let cpu = ep::CPU::default().with_arena_allocator(true).build();
+
+    let active = match preference {
+        ExecutionProviderPreference::Auto => {
+            let gpu = try_register_auto_gpu(&mut builder);
+            builder = builder.with_execution_providers([cpu]).map_err(|e| {
+                DepthError::Inference(format!("failed to configure CPU fallback: {e}"))
+            })?;
+            gpu
+        }
+        ExecutionProviderPreference::Cpu => {
+            builder = builder.with_execution_providers([cpu]).map_err(|e| {
+                DepthError::Inference(format!("failed to configure CPU provider: {e}"))
+            })?;
+            "CPU"
+        }
+        ExecutionProviderPreference::Cuda => {
+            builder = builder
+                .with_execution_providers([ep::CUDA::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable CUDA provider: {e}"))
+                })?;
+            "CUDA"
+        }
+        ExecutionProviderPreference::Rocm => {
+            builder = builder
+                .with_execution_providers([ep::ROCm::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable ROCm provider: {e}"))
+                })?;
+            "ROCm"
+        }
+        ExecutionProviderPreference::Migraphx => {
+            builder = builder
+                .with_execution_providers([ep::MIGraphX::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable MIGraphX provider: {e}"))
+                })?;
+            "MIGraphX"
+        }
+        ExecutionProviderPreference::OpenVino => {
+            builder = builder
+                .with_execution_providers([ep::OpenVINO::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable OpenVINO provider: {e}"))
+                })?;
+            "OpenVINO"
+        }
+        ExecutionProviderPreference::WebGpu => {
+            builder = builder
+                .with_execution_providers([ep::WebGPU::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable WebGPU provider: {e}"))
+                })?;
+            "WebGPU"
+        }
+        ExecutionProviderPreference::CoreMl => {
+            builder = builder
+                .with_execution_providers([ep::CoreML::default().build().error_on_failure(), cpu])
+                .map_err(|e| {
+                    DepthError::Inference(format!("failed to enable CoreML provider: {e}"))
+                })?;
+            "CoreML"
+        }
+    };
+
+    Ok((builder, active))
+}
+
 fn build_session(
     env: &Environment,
     model_path: &Path,
     intra_threads: Option<usize>,
-) -> Result<Session, DepthError> {
-    let mut builder = Session::builder(env)
+    preference: ExecutionProviderPreference,
+) -> Result<(Session, &'static str), DepthError> {
+    let builder = Session::builder(env)
         .map_err(|e| DepthError::Inference(format!("failed to create session builder: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::All)
-        .map_err(|e| DepthError::Inference(format!("failed to set optimisation level: {e}")))?
-        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(true).build()])
-        .map_err(|e| DepthError::Inference(format!("failed to configure CPU provider: {e}")))?;
+        .map_err(|e| DepthError::Inference(format!("failed to set optimisation level: {e}")))?;
+
+    let (mut builder, active_provider) = configure_execution_providers(builder, preference)?;
 
     if let Some(threads) = intra_threads {
         builder = builder
@@ -503,12 +668,13 @@ fn build_session(
             .map_err(|e| DepthError::Inference(format!("failed to set intra threads: {e}")))?;
     }
 
-    builder.commit_from_file(model_path).map_err(|e| {
+    let session = builder.commit_from_file(model_path).map_err(|e| {
         DepthError::Inference(format!(
             "failed to load ONNX model '{}': {e}",
             model_path.display()
         ))
-    })
+    })?;
+    Ok((session, active_provider))
 }
 
 fn parse_session_spec(session: &Session) -> Result<GraphSpec, DepthError> {
@@ -539,8 +705,9 @@ fn load_focal_session(
     env: &Environment,
     path: &Path,
     intra_threads: Option<usize>,
+    preference: ExecutionProviderPreference,
 ) -> Result<FocalSession, DepthError> {
-    let session = build_session(env, path, intra_threads)?;
+    let (session, _) = build_session(env, path, intra_threads, preference)?;
     let spec = parse_session_spec(&session)?;
     let output_name = spec.focal_output_name.unwrap_or(spec.depth_output_name);
 

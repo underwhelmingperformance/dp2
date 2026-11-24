@@ -8,6 +8,7 @@ use std::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ pub struct PipelineStatus {
     pub active_model: Option<ModelId>,
     /// Total frames successfully processed and published.
     pub frames_processed: u64,
+    /// Smoothed output frame rate in frames per second.
+    pub current_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
     /// Most recent frame effect duration in milliseconds.
@@ -123,6 +126,7 @@ impl PipelineController {
             active_effect: initial_effect.clone(),
             active_model: None,
             frames_processed: 0,
+            current_fps: None,
             last_inference_ms: None,
             last_effect_ms: None,
             last_focal_length_px: None,
@@ -1065,6 +1069,7 @@ impl PipelineController {
     fn record_frame(
         &self,
         output: VideoFrame,
+        fps: Option<f64>,
         inference_ms: Option<f64>,
         effect_ms: f64,
         focal_length_px: Option<f32>,
@@ -1087,6 +1092,12 @@ impl PipelineController {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let changed = status.frame_dimensions != Some(dimensions);
             status.frames_processed += 1;
+            if let Some(sample_fps) = fps {
+                status.current_fps = Some(match status.current_fps {
+                    Some(prev) => prev * 0.65 + sample_fps * 0.35,
+                    None => sample_fps,
+                });
+            }
             status.last_inference_ms = inference_ms;
             status.last_effect_ms = Some(effect_ms);
             status.last_focal_length_px = focal_length_px;
@@ -1132,6 +1143,7 @@ pub struct Pipeline<S, K, D, C> {
     clock: C,
     controller: PipelineController,
     depth_was_skipped: bool,
+    last_frame_at: Option<Duration>,
 }
 
 impl<S, K, D, C> Pipeline<S, K, D, C>
@@ -1186,6 +1198,7 @@ where
             clock,
             controller,
             depth_was_skipped: false,
+            last_frame_at: None,
         }
     }
 
@@ -1336,11 +1349,21 @@ where
 
         let t0 = self.clock.now();
         let output = effect.apply(&frame, depth.as_ref())?;
-        let effect_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
+        let now = self.clock.now();
+        let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
+
+        let fps = if let Some(prev) = self.last_frame_at {
+            let dt = now.saturating_sub(prev).as_secs_f64();
+            (dt > 0.0).then_some(1.0 / dt)
+        } else {
+            let total_ms = inference_ms.unwrap_or(0.0) + effect_ms;
+            (total_ms > 0.0).then_some(1_000.0 / total_ms)
+        };
+        self.last_frame_at = Some(now);
 
         self.sink.publish_frame(&output)?;
         self.controller
-            .record_frame(output, inference_ms, effect_ms, focal_length_px);
+            .record_frame(output, fps, inference_ms, effect_ms, focal_length_px);
 
         Ok(StepOutcome::Processed)
     }
@@ -1507,6 +1530,7 @@ mod tests {
                 }),
                 active_model: None,
                 frames_processed: 3,
+                current_fps: Some(82.5),
                 last_inference_ms: Some(5.0),
                 last_effect_ms: Some(5.0),
                 last_focal_length_px: Some(600.0),
