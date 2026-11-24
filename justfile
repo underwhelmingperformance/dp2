@@ -36,13 +36,16 @@ ts-test:
     npm test --prefix extensions/dp2@orangesquash.org.uk
 
 vm-test:
-    nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-pipeline .#checks.x86_64-linux.vm-gnome-extension
+    nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-pipeline .#checks.x86_64-linux.vm-gnome-extension .#checks.x86_64-linux.vm-gnome-models
 
 vm-test-pipeline:
     nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-pipeline
 
 vm-test-gnome:
     nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-gnome-extension
+
+vm-test-gnome-models:
+    nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-gnome-models
 
 record-demo:
     scripts/record-demo
