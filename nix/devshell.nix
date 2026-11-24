@@ -35,7 +35,9 @@ _: {
             pkgs.cargo-deny
             pkgs.just
             pkgs.onnxruntime
+            pkgs.oxlint
             pkgs.reuse
+            pkgs.typescript
           ]
           ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.pipewire

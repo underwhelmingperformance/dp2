@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+interface CoglContext {
+  readonly __brand: "CoglContext";
+}
+
+declare const global: {
+  stage: {
+    context: {
+      get_backend(): {
+        get_cogl_context(): CoglContext;
+      };
+    };
+  };
+};
+
+declare function logError(error: unknown, prefix?: string): void;
+
+declare class TextEncoder {
+  encode(input?: string): Uint8Array;
+}
+
+declare class TextDecoder {
+  constructor(label?: string);
+  decode(input?: Uint8Array): string;
+}
+
+declare module "gi://GLib" {
+  namespace GLib {
+    export class Bytes {
+      static new(data: Uint8Array): Bytes;
+    }
+
+    export const PRIORITY_DEFAULT: number;
+    export const SOURCE_CONTINUE: boolean;
+
+    export function getenv(variable: string): string | null;
+    export function get_user_runtime_dir(): string;
+    export function build_filenamev(args: string[]): string;
+    export function base64_decode(text: string): Uint8Array;
+    export function timeout_add(
+      priority: number,
+      interval: number,
+      callback: () => boolean,
+    ): number;
+    export function source_remove(tag: number): boolean;
+  }
+
+  export default GLib;
+}
+
+declare module "gi://Gio" {
+  import type GLib from "gi://GLib";
+
+  namespace Gio {
+    export interface AsyncResult {}
+    export class Cancellable {}
+    export interface Icon {}
+    export function icon_new_for_string(str: string): Icon;
+
+    export class UnixSocketAddress {
+      static new(path: string): UnixSocketAddress;
+    }
+
+    export class InputStream {}
+
+    export class OutputStream {
+      write_bytes_async(
+        bytes: GLib.Bytes,
+        ioPriority: number,
+        cancellable: Cancellable | null,
+        callback: (src: OutputStream, res: AsyncResult) => void,
+      ): void;
+      write_bytes_finish(res: AsyncResult): number;
+    }
+
+    export class DataInputStream {
+      constructor(params: { base_stream: InputStream });
+      read_upto_async(
+        stopChars: string,
+        stopCharsLen: number,
+        ioPriority: number,
+        cancellable: Cancellable | null,
+        callback: (src: DataInputStream, res: AsyncResult) => void,
+      ): void;
+      read_upto_finish(res: AsyncResult): [string | Uint8Array | null, number];
+    }
+
+    export class SocketConnection {
+      get_input_stream(): InputStream;
+      get_output_stream(): OutputStream;
+      close(cancellable: Cancellable | null): boolean;
+    }
+
+    export class SocketClient {
+      connect_async(
+        connectable: UnixSocketAddress,
+        cancellable: Cancellable | null,
+        callback: (src: SocketClient, res: AsyncResult) => void,
+      ): void;
+      connect_finish(res: AsyncResult): SocketConnection;
+    }
+
+    export const SubprocessFlags: {
+      STDOUT_PIPE: number;
+      STDERR_PIPE: number;
+    };
+
+    export class Subprocess {
+      static new(argv: string[], flags: number): Subprocess;
+      communicate_utf8_async(
+        stdinBuf: string | null,
+        cancellable: Cancellable | null,
+        callback: (sub: Subprocess, res: AsyncResult) => void,
+      ): void;
+      communicate_utf8_finish(
+        res: AsyncResult,
+      ): [boolean, string | null, string | null];
+      get_successful(): boolean;
+    }
+  }
+
+  export default Gio;
+}
+
+declare module "gi://GObject" {
+  namespace GObject {
+    export class Object {}
+    export function registerClass<
+      T extends abstract new (...args: never[]) => object,
+    >(klass: T): T;
+  }
+
+  export default GObject;
+}
+
+declare module "gi://Cogl" {
+  namespace Cogl {
+    export const PixelFormat: {
+      RGBA_8888: number;
+    };
+  }
+
+  export default Cogl;
+}
+
+declare module "gi://Clutter" {
+  namespace Clutter {
+    export const Orientation: {
+      HORIZONTAL: number;
+      VERTICAL: number;
+    };
+
+    export const ActorAlign: {
+      FILL: number;
+      START: number;
+      CENTER: number;
+      END: number;
+    };
+
+    export const ContentGravity: {
+      RESIZE_ASPECT: number;
+    };
+
+    export class Actor {
+      visible: boolean;
+      constructor(params?: {
+        width?: number;
+        height?: number;
+        content?: unknown;
+        content_gravity?: number;
+        visible?: boolean;
+        x_align?: number;
+        y_align?: number;
+        x_expand?: boolean;
+      });
+      set_size(width: number, height: number): void;
+      add_child(child: Actor): void;
+      destroy(): void;
+    }
+  }
+
+  export default Clutter;
+}
+
+declare module "gi://St" {
+  import type Clutter from "gi://Clutter";
+  import type Gio from "gi://Gio";
+  import type GLib from "gi://GLib";
+
+  namespace St {
+    export class Widget extends Clutter.Actor {
+      add_style_class_name(name: string): void;
+    }
+
+    export class BoxLayout extends Widget {
+      constructor(params?: {
+        orientation?: number;
+        x_expand?: boolean;
+        x_align?: number;
+        y_align?: number;
+        style_class?: string;
+      });
+    }
+
+    export class Bin extends Widget {
+      constructor(params?: {
+        width?: number;
+        height?: number;
+        x_align?: number;
+        y_align?: number;
+        style_class?: string;
+        child?: Clutter.Actor;
+      });
+      get_child(): Clutter.Actor | null;
+      set_child(child: Clutter.Actor | null): void;
+    }
+
+    export class Label extends Widget {
+      text: string;
+      constructor(params?: {
+        text?: string;
+        x_align?: number;
+        y_align?: number;
+        style_class?: string;
+      });
+    }
+
+    export class Icon extends Widget {
+      icon_name: string;
+      gicon: Gio.Icon | null;
+      constructor(params?: {
+        icon_name?: string;
+        gicon?: Gio.Icon;
+        icon_size?: number;
+        style_class?: string;
+      });
+    }
+
+    export class Button extends Widget {
+      constructor(params?: {
+        label?: string;
+        child?: Clutter.Actor;
+        can_focus?: boolean;
+        reactive?: boolean;
+        x_expand?: boolean;
+        style_class?: string;
+      });
+      connect(signal: "clicked", callback: () => void): number;
+    }
+
+    export class ImageContent {
+      static new_with_preferred_size(
+        width: number,
+        height: number,
+      ): ImageContent;
+      set_bytes(
+        coglContext: CoglContext,
+        data: GLib.Bytes,
+        pixelFormat: number,
+        width: number,
+        height: number,
+        rowStride: number,
+      ): boolean;
+    }
+  }
+
+  export default St;
+}
+
+declare module "resource:///org/gnome/shell/extensions/extension.js" {
+  export class Extension {
+    readonly path: string;
+    enable(): void;
+    disable(): void;
+  }
+}
+
+declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
+  import type St from "gi://St";
+
+  export const Ornament: {
+    NONE: number;
+    DOT: number;
+    CHECK: number;
+    HIDDEN: number;
+    NO_DOT: number;
+  };
+
+  export class PopupBaseMenuItem extends St.Widget {
+    constructor(params?: {
+      reactive?: boolean;
+      can_focus?: boolean;
+      style_class?: string;
+    });
+    _init(params?: {
+      reactive?: boolean;
+      can_focus?: boolean;
+      style_class?: string;
+    }): void;
+    setOrnament(ornament: number): void;
+    connect(signal: "activate", callback: () => void): number;
+  }
+
+  export class PopupMenuItem extends PopupBaseMenuItem {
+    label: St.Label;
+    constructor(
+      text: string,
+      params?: {
+        reactive?: boolean;
+        can_focus?: boolean;
+        style_class?: string;
+      },
+    );
+  }
+
+  export class PopupImageMenuItem extends PopupBaseMenuItem {
+    label: St.Label;
+    constructor(text: string, icon: string);
+  }
+
+  export class PopupSwitchMenuItem extends PopupBaseMenuItem {
+    constructor(text: string, active: boolean);
+    override connect(signal: "activate", callback: () => void): number;
+    connect(
+      signal: "toggled",
+      callback: (item: PopupSwitchMenuItem, state: boolean) => void,
+    ): number;
+  }
+
+  export class PopupSeparatorMenuItem extends PopupBaseMenuItem {
+    constructor(text?: string);
+  }
+
+  export class PopupMenuBase {
+    box: St.BoxLayout;
+    isOpen: boolean;
+    addMenuItem(item: PopupBaseMenuItem | PopupMenuSection): void;
+    removeAll(): void;
+    open(animate?: boolean): void;
+    close(animate?: boolean): void;
+    connect(
+      signal: "open-state-changed",
+      callback: (menu: PopupMenuBase, isOpen: boolean) => void,
+    ): number;
+  }
+
+  export class PopupMenuSection extends PopupMenuBase {
+    constructor();
+  }
+
+  export class PopupSubMenuMenuItem extends PopupBaseMenuItem {
+    label: St.Label;
+    icon: St.Icon;
+    menu: PopupMenuBase;
+    constructor(text: string, wantIcon?: boolean);
+  }
+}
+
+declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
+  import type Clutter from "gi://Clutter";
+  import type { PopupMenuBase } from "resource:///org/gnome/shell/ui/popupMenu.js";
+
+  export class Button extends Clutter.Actor {
+    menu: PopupMenuBase;
+    constructor(
+      menuAlignment?: number,
+      nameText?: string,
+      dontCreateMenu?: boolean,
+    );
+    _init(
+      menuAlignment: number,
+      nameText: string,
+      dontCreateMenu?: boolean,
+    ): void;
+    destroy(): void;
+  }
+}
+
+declare module "resource:///org/gnome/shell/ui/main.js" {
+  import type PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
+
+  export const panel: {
+    addToStatusArea(role: string, indicator: PanelMenu.Button): void;
+    statusArea: Record<string, PanelMenu.Button | undefined>;
+  };
+}

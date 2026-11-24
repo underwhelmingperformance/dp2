@@ -26,6 +26,10 @@ audit:
 reuse:
     reuse lint
 
+ts-check:
+    tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.json --noEmit
+    oxlint --config extensions/dp2@orangesquash.org.uk/oxlint.json --deny-warnings extensions/dp2@orangesquash.org.uk/src
+
 vm-test:
     nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-pipeline .#checks.x86_64-linux.vm-gnome-extension
 
@@ -38,5 +42,5 @@ vm-test-gnome:
 record-demo:
     scripts/record-demo
 
-check: clippy test doc deny audit reuse
+check: clippy test doc deny audit reuse ts-check
     nix flake check

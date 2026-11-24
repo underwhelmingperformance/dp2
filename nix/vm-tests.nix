@@ -260,11 +260,17 @@
             shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
 
             machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval \"Main.panel.statusArea[\\\"dp2-camera\\\"]._lastPreviewSeq > 0\"' | grep -q 'true,..true'",
+                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval \"Main.panel.statusArea[\\\"dp2-camera\\\"].lastPreviewSeq > 0\"' | grep -q 'true,..true'",
                 timeout=60,
             )
             machine.sleep(1)
-            machine.screenshot("gnome-extension-depth-map")
+            shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(false); 'ok'")
+            machine.sleep(1)
+            machine.screenshot("gnome-extension-effects-open")
+            shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.open(false); 'ok'")
+            machine.sleep(1)
+            machine.screenshot("gnome-extension-sources-open")
+            shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.close(false); 'ok'")
 
             shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'viridis'}); 'ok'")
             machine.sleep(3)
@@ -443,7 +449,7 @@
                 if frame_count() >= start + delta:
                     break
                 machine.sleep(1)
-            shell_eval("Main.panel.statusArea['dp2-camera']._pollPreviewOnce(); 'ok'")
+            shell_eval("Main.panel.statusArea['dp2-camera'].pollPreviewOnce(); 'ok'")
             machine.sleep(1)
 
         seq = [0]
