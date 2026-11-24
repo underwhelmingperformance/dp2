@@ -84,10 +84,20 @@ varlinkctl call --more "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" \
   uk.org.orangesquash.dp2.SetModel '{"id": "b", "notify_job_changes": true}'
 ```
 
-`ListJobs` lists unfinished jobs and `CancelJob` cancels one. In `ListModels`,
-each model has a `state` of `local` or `remote` and the `job_id` of an
-unfinished job that selects it. A job keeps running if the client that started
-it disconnects, and other clients can find it with `ListJobs`.
+`SetModel` states which model should be active, so repeating it changes nothing.
+If a job is already switching to that model, the daemon returns that job. If the
+model is already active, the daemon cancels any job that is switching to another
+model and returns a job that is already finished. `RefreshModels` likewise
+returns the unfinished refresh job if there is one. The previous model keeps
+producing depth until the new one has loaded. Refreshing the active model loads
+the new version and switches to it in the same way.
+
+`ListJobs` lists unfinished jobs, `GetJob` returns one (and follows it when
+called with `more` and `notify_job_changes`), and `CancelJob` cancels one. In
+`ListModels`, each model has a `state` of `local` or `remote`, the `job_id` of
+an unfinished job that selects it, and the `last_error` of its most recent
+failed job. A job keeps running if the client that started it disconnects, and
+any client can follow it with `GetJob`.
 
 ## Development commands
 

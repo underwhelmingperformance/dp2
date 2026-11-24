@@ -12,8 +12,8 @@ use std::{
 };
 
 use dp2_core::{
-    EffectConfig, EffectError, JobId, JobState, ModelControlError, ModelId, ModelJob,
-    PipelineController, PipelineStatus, QueuedJob, StateObserver,
+    EffectConfig, EffectError, JobHandle, JobId, JobState, ModelControlError, ModelId, ModelJob,
+    PipelineController, PipelineStatus, StateObserver,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tokio::sync::watch;
@@ -111,13 +111,13 @@ impl Stream for StatusWatchStream {
 type JobItem = Result<Reply<JobReply>, Dp2ServiceError>;
 
 /// Builds the reply stream for a model request. Without `follow` it sends the
-/// queued job and ends. With `follow` it then sends each later state of the
-/// job and ends after the reply that reports the job as finished.
+/// job's current state and ends. With `follow` it then sends each later state
+/// of the job and ends after the reply that reports the job as finished.
 fn job_stream(
-    queued: Result<QueuedJob, ModelControlError>,
+    handle: Result<JobHandle, ModelControlError>,
     follow: bool,
 ) -> Pin<Box<dyn Stream<Item = JobItem> + Send>> {
-    let QueuedJob { job, updates } = match queued {
+    let JobHandle { job, updates } = match handle {
         Ok(queued) => queued,
         Err(err) => return Box::pin(stream::once(future::ready(Err(map_model_error(err))))),
     };
@@ -301,6 +301,17 @@ impl Dp2Interface {
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
         let queued = self.controller.refresh_models();
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
+    }
+
+    #[zlink(more)]
+    async fn get_job(
+        &mut self,
+        more: bool,
+        id: u64,
+        notify_job_changes: Option<bool>,
+    ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
+        let watched = self.controller.watch_model_job(JobId::from(id));
+        job_stream(watched, more && notify_job_changes.unwrap_or(false))
     }
 
     async fn list_jobs(&self, id: Option<u64>, model: Option<String>) -> JobsReply {

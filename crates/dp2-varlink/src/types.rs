@@ -215,6 +215,9 @@ pub struct ModelInfo {
     pub state: ModelStateInfo,
     /// The unfinished job that selects this model, if there is one.
     pub job_id: Option<u64>,
+    /// Why the most recent job for this model failed, until a later job for
+    /// it starts.
+    pub last_error: Option<String>,
 }
 
 /// Varlink wire representation of a [`ModelState`].
@@ -248,6 +251,7 @@ impl From<ModelDescriptor> for ModelInfo {
             streaming: value.streaming,
             state: value.state.into(),
             job_id: value.job_id.map(u64::from),
+            last_error: value.last_error,
         }
     }
 }

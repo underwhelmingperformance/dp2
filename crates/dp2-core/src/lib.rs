@@ -40,8 +40,8 @@ pub use error::{
 };
 pub use frame::{Dimensions, PixelFormat, VideoFrame};
 pub use jobs::{
-    JobBoard, JobId, JobKind, JobProgress, JobResult, JobState, JobSubscription, ModelJob,
-    ModelsSnapshot, QueuedJob,
+    JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, JobSubscription,
+    ModelJob, ModelsSnapshot,
 };
 pub use pipeline::{Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome};
 pub use ports::{

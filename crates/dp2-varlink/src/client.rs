@@ -73,6 +73,19 @@ trait Dp2Proxy {
         id: Option<u64>,
         model: Option<&str>,
     ) -> zlink::Result<Result<JobsReply, ()>>;
+    async fn get_job(
+        &mut self,
+        id: u64,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<Result<JobReply, Dp2ServiceError>>;
+    #[zlink(more, rename = "GetJob")]
+    async fn follow_job(
+        &mut self,
+        id: u64,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
+    >;
     async fn cancel_job(&mut self, id: u64) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn get_preview(
         &mut self,
@@ -389,7 +402,7 @@ impl Dp2VarlinkClient {
         on_update: impl FnMut(&ModelJobInfo),
     ) -> Result<ModelJobInfo, VarlinkError> {
         let replies = self.connection.follow_set_model(id, Some(true)).await?;
-        follow_job(replies, on_update).await
+        read_job_updates(replies, on_update).await
     }
 
     /// Queues a job that refreshes every cached model and returns the queued
@@ -442,7 +455,7 @@ impl Dp2VarlinkClient {
         on_update: impl FnMut(&ModelJobInfo),
     ) -> Result<ModelJobInfo, VarlinkError> {
         let replies = self.connection.follow_refresh_models(Some(true)).await?;
-        follow_job(replies, on_update).await
+        read_job_updates(replies, on_update).await
     }
 
     /// Lists unfinished model jobs.
@@ -469,6 +482,59 @@ impl Dp2VarlinkClient {
             .await?
             .map_err(|()| unexpected_unit_error())?;
         Ok(reply.jobs)
+    }
+
+    /// Returns the current state of the unfinished model job `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if no unfinished job has `id` or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.get_job(3).await?;
+    /// println!("{:?}", job.state);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_job(&mut self, id: u64) -> Result<ModelJobInfo, VarlinkError> {
+        let reply = self.connection.get_job(id, None).await??;
+        Ok(reply.job)
+    }
+
+    /// Follows the unfinished model job `id`, which another client may have
+    /// started, calls `on_update` with each state of the job, and returns the
+    /// finished job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if no unfinished job has `id`, the reply
+    /// stream ends before the job finishes, or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.follow_job(3, |_| {}).await?;
+    /// println!("finished with {:?}", job.result);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn follow_job(
+        &mut self,
+        id: u64,
+        on_update: impl FnMut(&ModelJobInfo),
+    ) -> Result<ModelJobInfo, VarlinkError> {
+        let replies = self.connection.follow_job(id, Some(true)).await?;
+        read_job_updates(replies, on_update).await
     }
 
     /// Cancels the unfinished model job `id`.
@@ -572,7 +638,7 @@ impl Dp2VarlinkClient {
 }
 
 /// Reads job replies until one reports the job as finished.
-async fn follow_job(
+async fn read_job_updates(
     replies: impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
     mut on_update: impl FnMut(&ModelJobInfo),
 ) -> Result<ModelJobInfo, VarlinkError> {
@@ -805,6 +871,74 @@ mod tests {
             ]
         );
         assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_can_follow_a_job_that_it_did_not_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.set_manual(true);
+        controller.set_model_control(model_control.clone());
+        let started = controller.refresh_models()?.job.id;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+
+        let following = tokio::sync::Notify::new();
+        let follower = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut states = Vec::new();
+            let finished = client
+                .follow_job(u64::from(started), |job| {
+                    following.notify_one();
+                    states.push(job.state);
+                })
+                .await?;
+            Ok::<_, VarlinkError>((finished.result, states))
+        };
+        let driver = async {
+            following.notified().await;
+            model_control.complete_job(started);
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            Ok::<_, VarlinkError>(client.get_job(u64::from(started)).await)
+        };
+        let clients = async {
+            let result = tokio::try_join!(follower, driver);
+            let _ = shutdown_tx.send(());
+            result
+        };
+        let (server_res, client_res) = tokio::join!(server_fut, clients);
+        server_res?;
+        let ((result, states), after) = client_res?;
+
+        assert_eq!(
+            (result, states),
+            (
+                Some(JobResultInfo::Done),
+                vec![JobStateInfo::Waiting, JobStateInfo::Finished]
+            )
+        );
+        assert_matches!(
+            after,
+            Err(VarlinkError::Service(Dp2ServiceError::NoSuchJob { id })) if id == u64::from(started)
+        );
         Ok(())
     }
 

@@ -113,6 +113,7 @@ impl ModelCatalog {
                 streaming,
                 state,
                 job_id: None,
+                last_error: None,
             },
             config,
             downloadable: false,
