@@ -7,6 +7,7 @@ import St from "gi://St";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import { cleanSourceLabel } from "./format.js";
+import { PreviewMenuItem } from "./preview.js";
 import type { EffectInfo, EffectSettings, SourceDeviceInfo } from "./types.js";
 
 export const EFFECT_ICONS: Readonly<Record<string, string>> = {
@@ -201,27 +202,62 @@ export function createSubMenu(
   return item;
 }
 
+/** The items of the indicator's menu that the indicator updates. */
+export interface IndicatorMenuItems {
+  previewItem: InstanceType<typeof PreviewMenuItem>;
+  effectMenu: PopupMenu.PopupSubMenuMenuItem;
+  optionsSection: PopupMenu.PopupMenuSection;
+  modelMenu: PopupMenu.PopupSubMenuMenuItem;
+  sourceMenu: PopupMenu.PopupSubMenuMenuItem;
+  /** The camera switch, whose state follows the daemon's `stopped` flag. */
+  cameraSwitch: PopupMenu.PopupSwitchMenuItem;
+}
+
 /**
- * Adds the camera switch and the depth reset action to `menu` and returns the
- * switch, whose state follows the daemon's `stopped` flag.
+ * Lays out the indicator's menu: the preview, the effect, model and source
+ * submenus, the camera switch and the depth reset action.
  */
-export function addActionMenuItems(
+export function buildIndicatorMenu(
   menu: PopupMenu.PopupMenuBase,
-  onResetDepth: () => void,
   onCameraToggled: (on: boolean) => void,
-): PopupMenu.PopupSwitchMenuItem {
+  onResetDepth: () => void,
+): IndicatorMenuItems {
+  menu.box.add_style_class_name("dp2-menu");
+  const previewItem = new PreviewMenuItem();
+  menu.addMenuItem(previewItem);
+  menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+  const effectMenu = createSubMenu("Effect", "preferences-color-symbolic");
+  menu.addMenuItem(effectMenu);
+  const optionsSection = new PopupMenu.PopupMenuSection();
+  menu.addMenuItem(optionsSection);
+  menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+  const modelMenu = createSubMenu("Model", "applications-science-symbolic");
+  menu.addMenuItem(modelMenu);
+  const sourceMenu = createSubMenu("Input Source", "camera-web-symbolic");
+  menu.addMenuItem(sourceMenu);
+  menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
   const cameraSwitch = new PopupMenu.PopupSwitchMenuItem(
     "Virtual Camera",
     true,
   );
   cameraSwitch.connect("toggled", (_item, on) => onCameraToggled(on));
   menu.addMenuItem(cameraSwitch);
-
   const resetItem = new PopupMenu.PopupImageMenuItem(
     "Reset Depth State",
     "view-refresh-symbolic",
   );
   resetItem.connect("activate", onResetDepth);
   menu.addMenuItem(resetItem);
-  return cameraSwitch;
+
+  return {
+    previewItem,
+    effectMenu,
+    optionsSection,
+    modelMenu,
+    sourceMenu,
+    cameraSwitch,
+  };
 }

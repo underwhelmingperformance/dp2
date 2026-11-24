@@ -57,6 +57,9 @@ class Harness {
   readonly followed: number[];
   setModel: JobFollower;
   followExisting: JobFollower;
+  watchModels: (
+    onUpdate: (catalog: ModelCatalogInfo, jobs: ModelJob[]) => void,
+  ) => Promise<void>;
 
   constructor(startedJobs = new Map<number, ModelJob>()) {
     this.rendered = [];
@@ -65,6 +68,8 @@ class Harness {
     this.followed = [];
     this.setModel = () => Promise.reject(new Error("unexpected SetModel"));
     this.followExisting = () => Promise.reject(new Error("unexpected GetJob"));
+    this.watchModels = () =>
+      Promise.reject(new Error("unexpected WatchModels"));
   }
 
   controller(): ModelMenuController {
@@ -78,8 +83,7 @@ class Harness {
         },
         cancelJob: () => Promise.resolve(),
         removeModel: () => Promise.resolve(),
-        listModels: () => Promise.resolve(catalog([])),
-        listJobs: () => Promise.resolve([]),
+        watchModels: (onUpdate) => this.watchModels(onUpdate),
       },
       cancellable: { cancel: () => {}, is_cancelled: () => false },
       startedJobs: this.startedJobs,
@@ -271,5 +275,24 @@ it("redraws when the active model changes, and only then", () => {
   expect(h.rendered.map((state) => state.title)).toStrictEqual([
     "Model",
     "Model: Small (24M)",
+  ]);
+});
+
+it("shows every state from the model stream", async () => {
+  const h = new Harness();
+  h.watchModels = (onUpdate) => {
+    onUpdate(catalog([model()]), []);
+    onUpdate(catalog([model({ job_id: 4 })]), [
+      job({ received_bytes: 3, total_bytes: 4 }),
+    ]);
+    return Promise.resolve();
+  };
+  const controller = h.controller();
+
+  await controller.watch({ cancel: () => {}, is_cancelled: () => false });
+
+  expect(h.rendered.map((state) => state.rows[0]?.label)).toStrictEqual([
+    "Small (24M) · Download",
+    "Small (24M) · 75%",
   ]);
 });

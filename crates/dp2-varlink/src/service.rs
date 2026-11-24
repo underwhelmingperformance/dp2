@@ -26,9 +26,9 @@ use zlink::{
 use crate::{
     AckReply, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings,
     EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo,
-    ModelJobInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, PreviewFrameInfo,
-    PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
-    StatusSnapshot, VarlinkError,
+    ModelJobInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
+    PreviewFrameInfo, PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
+    StatusReply, StatusSnapshot, VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -133,6 +133,32 @@ fn job_stream(
         Some((Ok(reply), updates))
     });
     Box::pin(first.chain(changes))
+}
+
+/// Builds the reply stream for `WatchModels`. It sends the current models and
+/// jobs, and with `more` it sends them again after every change. Changes that
+/// arrive while a reply is being sent are combined into the next reply.
+fn models_stream(
+    controller: PipelineController,
+    more: bool,
+) -> Pin<Box<dyn Stream<Item = Reply<ModelsStateReply>> + Send>> {
+    let changes = controller.subscribe_models();
+    let reply = move |controller: &PipelineController| {
+        Reply::new(Some(ModelsStateReply::from(controller.models_snapshot())))
+            .set_continues(Some(more))
+    };
+    let first = stream::once(future::ready(reply(&controller)));
+    if !more {
+        return Box::pin(first);
+    }
+    let later = stream::unfold(
+        (controller, changes),
+        move |(controller, mut changes)| async move {
+            changes.changed().await;
+            Some((reply(&controller), (controller, changes)))
+        },
+    );
+    Box::pin(first.chain(later))
 }
 
 fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
@@ -385,6 +411,14 @@ impl Dp2Interface {
     }
 
     #[zlink(more)]
+    async fn watch_models(
+        &self,
+        more: bool,
+    ) -> impl Stream<Item = Reply<ModelsStateReply>> + Unpin {
+        models_stream(self.controller.clone(), more)
+    }
+
+    #[zlink(more)]
     async fn watch_status(&self, more: bool) -> impl Stream<Item = Reply<StatusReply>> + Unpin {
         StatusWatchStream::new(self.status_rx.clone(), more)
     }
@@ -633,4 +667,52 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), std::io::Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dp2_core::{EffectRegistry, SinkInfo, SourceInfo, testing::FakeModelControl};
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn watch_models_sends_the_state_and_then_each_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let control = Arc::new(FakeModelControl::new());
+        control.set_manual(true);
+        controller.set_model_control(control);
+        let mut replies = models_stream(controller.clone(), true);
+
+        let jobs_in = |reply: Option<Reply<ModelsStateReply>>| {
+            reply
+                .and_then(Reply::into_parameters)
+                .map(|state| state.jobs.len())
+        };
+        let initial = jobs_in(replies.next().await);
+        let queued = controller.refresh_models()?.job.id;
+        let after_queue = jobs_in(replies.next().await);
+        controller.cancel_model_job(queued)?;
+        let after_cancel = jobs_in(replies.next().await);
+
+        assert_eq!(
+            (initial, after_queue, after_cancel),
+            (Some(0), Some(1), Some(0))
+        );
+        Ok(())
+    }
 }

@@ -8,8 +8,8 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig, EffectDescriptor,
     EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor, ModelJob,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, PassthroughEffect,
-    PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
+    PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -382,6 +382,28 @@ pub struct SourceReply {
     pub name: String,
     /// Human-readable description of the source.
     pub description: String,
+}
+
+/// Reply payload for `WatchModels`: the models, the unfinished jobs, and
+/// whether downloads are enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct ModelsStateReply {
+    /// Configured Depth Pro 2 model variants.
+    pub models: Vec<ModelInfo>,
+    /// Unfinished model jobs in creation order.
+    pub jobs: Vec<ModelJobInfo>,
+    /// Whether the daemon can download models.
+    pub downloads_enabled: bool,
+}
+
+impl From<ModelsSnapshot> for ModelsStateReply {
+    fn from(value: ModelsSnapshot) -> Self {
+        Self {
+            models: value.models.into_iter().map(ModelInfo::from).collect(),
+            jobs: value.jobs.into_iter().map(ModelJobInfo::from).collect(),
+            downloads_enabled: value.downloads_enabled,
+        }
+    }
 }
 
 /// Reply payload for `ListModels`.

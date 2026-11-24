@@ -4,6 +4,7 @@
 
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import type {
@@ -12,6 +13,16 @@ import type {
   ModelMenuView,
 } from "./modelState.js";
 import { ModelMenuController, type ModelMenuHost } from "./models.js";
+import type { ModelJob } from "./types.js";
+
+const NOTIFICATION_TITLE = "Depth Pro 2 Camera";
+
+/**
+ * Model jobs that this extension started and has not yet reported. The
+ * module lives as long as GNOME Shell, so the map outlives the indicator,
+ * which locking the screen destroys.
+ */
+const startedJobs = new Map<number, ModelJob>();
 
 function modelGIcon(extensionPath: string, iconName: string): Gio.Icon {
   const iconPath = GLib.build_filenamev([
@@ -136,12 +147,13 @@ export class GnomeModelMenuView implements ModelMenuView {
 
 /**
  * Creates the controller of `modelMenu`, which draws the submenu with a
- * {@link GnomeModelMenuView} and handles its items.
+ * {@link GnomeModelMenuView}, handles its items, and reports job results as
+ * GNOME Shell notifications.
  */
 export function createModelMenuController(
   modelMenu: PopupMenu.PopupSubMenuMenuItem,
   extensionPath: () => string,
-  host: ModelMenuHost,
+  services: Omit<ModelMenuHost, "startedJobs" | "notify">,
 ): ModelMenuController {
   const actions: ModelMenuActions = {
     select: (id) => controller.select(id),
@@ -151,7 +163,11 @@ export function createModelMenuController(
   };
   const controller = new ModelMenuController(
     new GnomeModelMenuView(modelMenu, extensionPath, actions),
-    host,
+    {
+      ...services,
+      startedJobs,
+      notify: (body) => Main.notify(NOTIFICATION_TITLE, body),
+    },
   );
   return controller;
 }
