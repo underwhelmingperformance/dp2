@@ -91,6 +91,7 @@ export interface PreviewFrameInfo {
 
 export interface StatusSnapshot {
   running: boolean;
+  stopped: boolean;
   source_name: string;
   source_description: string;
   sink_name: string;

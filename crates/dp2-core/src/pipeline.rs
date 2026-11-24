@@ -17,9 +17,9 @@ use tracing::{debug, info, info_span};
 use crate::{
     Clock, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectRegistry,
     EstimatorSink, FrameEffect, FrameError, JobHandle, JobId, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelsSnapshot, PipelineError, PreviewFrame, SinkInfo, SourceError,
-    SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
-    downsample_preview,
+    ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, SinkInfo,
+    SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
 };
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
@@ -27,6 +27,9 @@ use crate::{
 pub struct PipelineStatus {
     /// Whether the processing loop is currently active.
     pub running: bool,
+    /// Whether the camera is stopped. While it is stopped, the pipeline
+    /// releases the input source and closes the virtual camera.
+    pub stopped: bool,
     /// Input video source metadata.
     pub source: SourceInfo,
     /// Output video sink metadata.
@@ -135,6 +138,10 @@ struct ControllerInner {
     status: RwLock<PipelineStatus>,
     observer: RwLock<Option<Arc<dyn StateObserver>>>,
     source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
+    output_device: RwLock<Option<Arc<dyn OutputDevice>>>,
+    /// The source to read, as last chosen with `switch_source`.
+    selected_source: Mutex<Option<String>>,
+    stopped: AtomicBool,
     model_control: RwLock<Option<Arc<dyn ModelControl>>>,
     pending_source: Mutex<Option<Box<dyn VideoSource>>>,
     source_live: AtomicBool,
@@ -194,6 +201,7 @@ impl PipelineController {
         };
         let status = PipelineStatus {
             running: false,
+            stopped: false,
             source,
             sink,
             active_effect: initial_effect.clone(),
@@ -219,6 +227,9 @@ impl PipelineController {
                 status: RwLock::new(status),
                 observer: RwLock::new(None),
                 source_factory: RwLock::new(None),
+                output_device: RwLock::new(None),
+                selected_source: Mutex::new(None),
+                stopped: AtomicBool::new(false),
                 model_control: RwLock::new(None),
                 pending_source: Mutex::new(None),
                 source_live: AtomicBool::new(false),
@@ -446,7 +457,9 @@ impl PipelineController {
     /// Opens a replacement video source via the configured [`SourceFactory`]
     /// and queues it for immediate activation in the pipeline loop. When
     /// `target` is the source that the pipeline is reading from or is about to
-    /// switch to, this returns that source and leaves it open.
+    /// switch to, this returns that source and leaves it open. While the
+    /// camera is stopped, this records `target` without opening it, and
+    /// [`PipelineController::start`] opens it.
     ///
     /// # Errors
     ///
@@ -483,15 +496,7 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn switch_source(&self, target: Option<&str>) -> Result<SourceInfo, SourceError> {
-        let factory = self
-            .inner
-            .source_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| {
-                SourceError::Backend("runtime source switching is not configured".into())
-            })?;
+        let factory = self.source_factory()?;
 
         if let Some(name) = target {
             let current = self.status().source;
@@ -503,6 +508,32 @@ impl PipelineController {
             }
         }
 
+        if self.is_stopped() {
+            let info = describe_source(factory.as_ref(), target)?;
+            self.select_source(&info);
+            info!(source = %info.name, "recorded the video source to open when the camera starts");
+            return Ok(info);
+        }
+        self.open_source(factory.as_ref(), target)
+    }
+
+    fn source_factory(&self) -> Result<Arc<dyn SourceFactory>, SourceError> {
+        self.inner
+            .source_factory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                SourceError::Backend("runtime source switching is not configured".into())
+            })
+    }
+
+    /// Opens `target` and queues it for the pipeline loop.
+    fn open_source(
+        &self,
+        factory: &dyn SourceFactory,
+        target: Option<&str>,
+    ) -> Result<SourceInfo, SourceError> {
         let next_gen = self.inner.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop_ctrl = self.clone();
         let should_stop = Box::new(move || {
@@ -522,6 +553,14 @@ impl PipelineController {
             self.inner.source_condvar.notify_all();
         }
 
+        self.select_source(&info);
+        info!(source = %info.name, "queued runtime video source switch");
+        Ok(info)
+    }
+
+    /// Records `info` as the source to read and publishes it in the status.
+    fn select_source(&self, info: &SourceInfo) {
+        *lock(&self.inner.selected_source) = Some(info.name.clone());
         let snapshot = {
             let mut status = self
                 .inner
@@ -531,10 +570,7 @@ impl PipelineController {
             status.source = info.clone();
             status.clone()
         };
-
-        info!(source = %info.name, "queued runtime video source switch");
         self.notify(&snapshot);
-        Ok(info)
     }
 
     /// Imports a video file as a looping PipeWire source device and optionally
@@ -1116,6 +1152,208 @@ impl PipelineController {
         self.inner.reset_depth.store(true, Ordering::Release);
     }
 
+    /// Attaches the [`OutputDevice`] that [`PipelineController::stop`] closes
+    /// and [`PipelineController::start`] enables again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     DeferredVideoSink, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::SpyVideoSink,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let sink = DeferredVideoSink::new(controller.status().sink, || {
+    ///     Ok(SpyVideoSink::new("out", "Out"))
+    /// });
+    /// controller.set_output_device(sink.device());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_output_device(&self, device: Arc<dyn OutputDevice>) {
+        *self
+            .inner
+            .output_device
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(device);
+    }
+
+    /// Stops the camera: the pipeline releases the input source, the virtual
+    /// camera is closed, and the preview is cleared. The effect, the model and
+    /// the selected source are kept for [`PipelineController::start`].
+    /// Stopping a stopped camera changes nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.stop();
+    /// assert!(controller.status().stopped);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn stop(&self) {
+        if !self.set_stopped(true) {
+            return;
+        }
+        // Make a source that is waiting for a frame return at once.
+        self.inner.source_generation.fetch_add(1, Ordering::AcqRel);
+        drop(self.take_pending_source());
+        if let Some(device) = self.output_device() {
+            device.set_enabled(false);
+        }
+        *self
+            .inner
+            .latest_output
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        info!("stopped the camera");
+    }
+
+    /// Starts a stopped camera: the selected source is opened again, and the
+    /// virtual camera appears with the next frame. Starting a running camera
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the selected source cannot be opened. The
+    /// camera is started regardless, and a source can be chosen with
+    /// [`PipelineController::switch_source`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.stop();
+    /// controller.start()?;
+    /// assert!(!controller.status().stopped);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn start(&self) -> Result<(), SourceError> {
+        if !self.set_stopped(false) {
+            return Ok(());
+        }
+        if let Some(device) = self.output_device() {
+            device.set_enabled(true);
+        }
+        info!("started the camera");
+        let Some(selected) = lock(&self.inner.selected_source).clone() else {
+            return Ok(());
+        };
+        let factory = self.source_factory()?;
+        self.open_source(factory.as_ref(), Some(&selected))?;
+        Ok(())
+    }
+
+    /// Returns whether the camera is stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// assert!(!controller.is_stopped());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Sets the stopped flag, wakes a pipeline waiting for it, and returns
+    /// whether the flag changed.
+    fn set_stopped(&self, stopped: bool) -> bool {
+        {
+            let _guard = lock(&self.inner.pending_source);
+            if self.inner.stopped.swap(stopped, Ordering::AcqRel) == stopped {
+                return false;
+            }
+            self.inner.source_condvar.notify_all();
+        }
+        let snapshot = {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.stopped = stopped;
+            status.current_fps = None;
+            status.clone()
+        };
+        self.notify(&snapshot);
+        true
+    }
+
+    fn output_device(&self) -> Option<Arc<dyn OutputDevice>> {
+        self.inner
+            .output_device
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Waits while the camera is stopped. Returns `false` if shutdown was
+    /// requested meanwhile.
+    pub(crate) fn wait_while_stopped(&self) -> bool {
+        let mut guard = lock(&self.inner.pending_source);
+        while self.is_stopped() && !self.is_shutdown_requested() {
+            guard = self
+                .inner
+                .source_condvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        !self.is_shutdown_requested()
+    }
+
     /// Requests that the pipeline stop cleanly after the current frame.
     ///
     /// # Examples
@@ -1667,6 +1905,30 @@ where
     }
 }
 
+/// Looks up the description of `target`, or of the first source when
+/// `target` is `None`, without opening it.
+fn describe_source(
+    factory: &dyn SourceFactory,
+    target: Option<&str>,
+) -> Result<SourceInfo, SourceError> {
+    let sources = factory.list_sources()?;
+    let found = match target {
+        Some(name) => sources.into_iter().find(|source| source.name == name),
+        None => sources.into_iter().next(),
+    };
+    found
+        .map(|source| SourceInfo {
+            name: source.name,
+            description: source.description,
+        })
+        .ok_or_else(|| {
+            SourceError::Backend(format!(
+                "no video source named '{}'",
+                target.unwrap_or("default")
+            ))
+        })
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1769,6 +2031,7 @@ mod tests {
             controller.status(),
             PipelineStatus {
                 running: false,
+                stopped: false,
                 source: SourceInfo {
                     name: "cam0".into(),
                     description: "Test Camera".into(),

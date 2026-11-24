@@ -187,7 +187,9 @@ are offline or low on disk space, `dp2` keeps the previous version and the menu
 marks the model as failed. Effects that need depth can be chosen once a model
 has loaded. Until then, the start-up effect publishes no frames and the virtual
 camera does not appear. With `--no-auto-download`, the menu lists the models
-that are not downloaded but disables them.
+that are not downloaded but disables them. The **Virtual Camera** switch
+releases your webcam and removes the virtual camera without stopping `dp2`, so
+the effect and model stay as they are when you switch it back on.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
@@ -218,6 +220,8 @@ dp2 set-model s-stream4
 dp2 refresh-models
 dp2 list-jobs
 dp2 cancel-job 3
+dp2 stop     # release the camera and remove the virtual camera
+dp2 start    # open the camera again
 ```
 
 ## Performance notes

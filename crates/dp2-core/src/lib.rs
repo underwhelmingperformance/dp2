@@ -46,7 +46,7 @@ pub use jobs::{
 pub use pipeline::{Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome};
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, SinkInfo, SourceFactory,
-    SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice, SinkInfo,
+    SourceFactory, SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{PreviewFrame, downsample_preview};

@@ -357,6 +357,20 @@ impl Dp2Interface {
         AckReply { ok: true }
     }
 
+    async fn stop(&mut self) -> AckReply {
+        self.controller.stop();
+        AckReply { ok: true }
+    }
+
+    async fn start(&mut self) -> Result<AckReply, Dp2ServiceError> {
+        self.controller
+            .start()
+            .map_err(|e| Dp2ServiceError::SourceFailed {
+                message: e.to_string(),
+            })?;
+        Ok(AckReply { ok: true })
+    }
+
     async fn shutdown(&mut self) -> AckReply {
         info!("shutdown requested over Varlink");
         self.controller.request_shutdown();

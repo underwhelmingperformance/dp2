@@ -285,6 +285,9 @@ impl From<PreviewFrame> for PreviewFrameInfo {
 pub struct StatusSnapshot {
     /// Whether the processing loop is running.
     pub running: bool,
+    /// Whether the camera is stopped: the input source is released and the
+    /// virtual camera is closed until `Start`.
+    pub stopped: bool,
     /// Input PipeWire node name.
     pub source_name: String,
     /// Input PipeWire node description.
@@ -319,6 +322,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
     fn from(value: &PipelineStatus) -> Self {
         Self {
             running: value.running,
+            stopped: value.stopped,
             source_name: value.source.name.clone(),
             source_description: value.source.description.clone(),
             sink_name: value.sink.name.clone(),

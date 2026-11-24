@@ -92,6 +92,8 @@ trait Dp2Proxy {
         max_width: Option<u32>,
     ) -> zlink::Result<Result<PreviewReply, Dp2ServiceError>>;
     async fn reset_depth_state(&mut self) -> zlink::Result<Result<AckReply, ()>>;
+    async fn stop(&mut self) -> zlink::Result<Result<AckReply, ()>>;
+    async fn start(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn shutdown(&mut self) -> zlink::Result<Result<AckReply, ()>>;
 }
 
@@ -607,6 +609,56 @@ impl Dp2VarlinkClient {
             .reset_depth_state()
             .await?
             .map_err(|()| unexpected_unit_error())?;
+        Ok(())
+    }
+
+    /// Stops the camera: the daemon releases the input source and closes the
+    /// virtual camera, and keeps running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the RPC call fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.stop().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stop(&mut self) -> Result<(), VarlinkError> {
+        let _ = self
+            .connection
+            .stop()
+            .await?
+            .map_err(|()| unexpected_unit_error())?;
+        Ok(())
+    }
+
+    /// Starts a stopped camera: the daemon opens the selected source again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the source cannot be opened or the RPC
+    /// call fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.start().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn start(&mut self) -> Result<(), VarlinkError> {
+        self.connection.start().await??;
         Ok(())
     }
 

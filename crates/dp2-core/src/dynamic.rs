@@ -2,11 +2,13 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::{Arc, Mutex};
+
 use tracing::{debug, info};
 
 use crate::{
-    DepthError, DepthEstimator, DepthMap, PipelineController, SinkError, SinkInfo, SourceError,
-    SourceInfo, VideoFrame, VideoSink, VideoSource,
+    DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
+    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`VideoSource`] decorator that supports runtime source switching and idle
@@ -67,6 +69,18 @@ impl VideoSource for DynamicVideoSource {
                 return Ok(None);
             }
 
+            if self.controller.is_stopped() {
+                if self.current.take().is_some() {
+                    info!("released the video source while the camera is stopped");
+                    self.controller.set_source_live(false);
+                    self.controller.interrupt_frame_stream();
+                }
+                if !self.controller.wait_while_stopped() {
+                    return Ok(None);
+                }
+                continue;
+            }
+
             if let Some(replacement) = self.controller.take_pending_source() {
                 info!(source = %replacement.info().name, "activated switched video source");
                 self.current = Some(replacement);
@@ -80,6 +94,9 @@ impl VideoSource for DynamicVideoSource {
                     return Ok(Some(frame));
                 }
                 self.controller.set_source_live(false);
+                if self.controller.is_stopped() {
+                    continue;
+                }
                 if self.controller.is_shutdown_requested() {
                     return Ok(None);
                 }
@@ -173,16 +190,36 @@ impl DepthEstimator for DynamicDepthEstimator {
 
 /// [`VideoSink`] that opens its underlying sink when the first frame is
 /// published. The pipeline publishes a frame only once an effect can produce
-/// output, so the output device does not exist before then.
+/// output, so the output device does not exist before then. Through
+/// [`DeferredVideoSink::device`], another thread can close the device and keep
+/// it closed, for example while the camera is stopped.
 pub struct DeferredVideoSink<K, F> {
     info: SinkInfo,
     open: F,
+    slot: Arc<Mutex<OutputSlot<K>>>,
+}
+
+/// The underlying sink, if it is open, and whether it may be opened.
+struct OutputSlot<K> {
     sink: Option<K>,
+    enabled: bool,
+}
+
+impl<K: VideoSink> OutputDevice for Mutex<OutputSlot<K>> {
+    fn set_enabled(&self, enabled: bool) {
+        let mut slot = self
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.enabled = enabled;
+        if !enabled && slot.sink.take().is_some() {
+            info!("closed the output device");
+        }
+    }
 }
 
 impl<K, F> DeferredVideoSink<K, F>
 where
-    K: VideoSink,
+    K: VideoSink + 'static,
     F: FnMut() -> Result<K, SinkError> + Send,
 {
     /// Creates a sink that reports `info` and calls `open` to create the
@@ -209,15 +246,18 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub const fn new(info: SinkInfo, open: F) -> Self {
+    pub fn new(info: SinkInfo, open: F) -> Self {
         Self {
             info,
             open,
-            sink: None,
+            slot: Arc::new(Mutex::new(OutputSlot {
+                sink: None,
+                enabled: true,
+            })),
         }
     }
 
-    /// Returns whether the underlying sink has been opened.
+    /// Returns whether the underlying sink is open.
     ///
     /// # Examples
     ///
@@ -232,14 +272,50 @@ where
     /// assert!(!sink.is_open());
     /// ```
     #[must_use]
-    pub const fn is_open(&self) -> bool {
-        self.sink.is_some()
+    pub fn is_open(&self) -> bool {
+        self.lock().sink.is_some()
+    }
+
+    /// Returns a handle that closes and reopens the underlying device from
+    /// another thread. While the device is disabled, published frames are
+    /// dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     DeferredVideoSink, Dimensions, PixelFormat, SinkInfo, VideoFrame, VideoSink,
+    ///     testing::SpyVideoSink,
+    /// };
+    ///
+    /// let info = SinkInfo {
+    ///     name: "out".into(),
+    ///     description: "Output".into(),
+    /// };
+    /// let mut sink = DeferredVideoSink::new(info, || Ok(SpyVideoSink::new("out", "Output")));
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 3])?;
+    /// sink.publish_frame(&frame)?;
+    ///
+    /// sink.device().set_enabled(false);
+    /// sink.publish_frame(&frame)?;
+    /// assert!(!sink.is_open());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn device(&self) -> Arc<dyn OutputDevice> {
+        Arc::clone(&self.slot) as Arc<dyn OutputDevice>
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, OutputSlot<K>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 impl<K, F> VideoSink for DeferredVideoSink<K, F>
 where
-    K: VideoSink,
+    K: VideoSink + 'static,
     F: FnMut() -> Result<K, SinkError> + Send,
 {
     fn info(&self) -> SinkInfo {
@@ -247,19 +323,32 @@ where
     }
 
     fn publish_frame(&mut self, frame: &VideoFrame) -> Result<(), SinkError> {
-        let sink = if let Some(sink) = self.sink.take() {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.enabled {
+            return Ok(());
+        }
+        let sink = if let Some(sink) = slot.sink.take() {
             sink
         } else {
             info!(sink = %self.info.name, "opening the output device for the first frame");
             (self.open)()?
         };
-        self.sink.insert(sink).publish_frame(frame)
+        slot.sink.insert(sink).publish_frame(frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
@@ -522,6 +611,141 @@ mod tests {
         assert_eq!(
             (queued, while_queued, controller.source_generation()),
             (1, 1, 1)
+        );
+        Ok(())
+    }
+
+    type CountingSink = DeferredVideoSink<
+        SpyVideoSink,
+        Box<dyn FnMut() -> Result<SpyVideoSink, crate::SinkError> + Send>,
+    >;
+
+    /// A controller with a factory serving frames from "cam0" and "cam1", and
+    /// a deferred sink that counts how often it opens its device.
+    struct Stoppable {
+        controller: PipelineController,
+        factory: Arc<FakeSourceFactory>,
+        opens: Arc<AtomicUsize>,
+        sink: CountingSink,
+    }
+
+    fn stoppable_pipeline(frames: usize) -> Result<Stoppable, Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let factory = Arc::new(FakeSourceFactory::new());
+        for name in ["cam0", "cam1"] {
+            let frames = (0..frames as u64)
+                .map(|seq| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq, vec![0; 6]))
+                .collect::<Result<Vec<_>, _>>()?;
+            factory.register_frames(name, name, frames);
+        }
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "No source".into(),
+            },
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        controller.set_source_factory(factory.clone());
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&opens);
+        let open: Box<dyn FnMut() -> Result<SpyVideoSink, crate::SinkError> + Send> =
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+                Ok(SpyVideoSink::new("dp2", "Depth"))
+            });
+        let sink = DeferredVideoSink::new(controller.status().sink, open);
+        controller.set_output_device(sink.device());
+        Ok(Stoppable {
+            controller,
+            factory,
+            opens,
+            sink,
+        })
+    }
+
+    #[test]
+    fn stopping_releases_the_source_and_device_and_starting_reopens_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            opens,
+            sink,
+        } = stoppable_pipeline(4)?;
+        controller.switch_source(Some("cam0"))?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+
+        controller.stop();
+        let stopped = (controller.status().stopped, controller.preview_frame(2)?);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outcome = pipeline.step();
+            let _ = done_tx.send(());
+            (outcome, pipeline)
+        });
+        let stepped_while_stopped = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        let open_while_stopped = factory.open_sources();
+        controller.start()?;
+        let (outcome, pipeline) = worker.join().expect("pipeline thread panicked");
+        let (_source, sink, _estimator) = pipeline.into_parts();
+
+        assert_eq!(
+            (
+                stopped,
+                stepped_while_stopped,
+                open_while_stopped,
+                outcome?,
+                opens.load(Ordering::Acquire),
+                sink.is_open(),
+                controller.status().stopped,
+            ),
+            (
+                (true, None),
+                false,
+                0,
+                StepOutcome::Processed,
+                2,
+                true,
+                false
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_chosen_while_stopped_opens_when_the_camera_starts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            ..
+        } = stoppable_pipeline(1)?;
+        controller.stop();
+
+        let chosen = controller.switch_source(Some("cam1"))?;
+        let while_stopped = (controller.source_generation(), factory.open_sources());
+        controller.start()?;
+
+        assert_eq!(
+            (
+                chosen.name,
+                while_stopped,
+                (controller.source_generation(), factory.open_sources()),
+                controller.status().source.name,
+            ),
+            ("cam1".to_owned(), (1, 0), (2, 1), "cam1".to_owned())
         );
         Ok(())
     }

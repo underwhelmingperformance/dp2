@@ -17,8 +17,8 @@ use std::{
 use clap::Parser;
 use dp2_core::{
     Clock, DeferredVideoSink, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource,
-    EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus, SinkInfo, SourceFactory,
-    SourceInfo, SystemClock, VideoSink, VideoSource,
+    EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus, SinkInfo, SourceInfo,
+    SystemClock, VideoSink, VideoSource,
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
@@ -211,6 +211,8 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::RefreshModels(args)
         | Command::ListJobs(args)
         | Command::ResetDepth(args)
+        | Command::Stop(args)
+        | Command::Start(args)
         | Command::Shutdown(args) => args.socket.as_deref(),
         Command::SetEffect { socket, .. }
         | Command::SetSource { socket, .. }
@@ -277,6 +279,16 @@ async fn run_control_command<W: Write>(
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
+        Command::Stop(_) => {
+            client.stop().await?;
+            writeln!(writer, "{{\"ok\":true}}")?;
+            Ok(())
+        }
+        Command::Start(_) => {
+            client.start().await?;
+            writeln!(writer, "{{\"ok\":true}}")?;
+            Ok(())
+        }
         Command::Shutdown(_) => {
             client.shutdown().await?;
             writeln!(writer, "{{\"ok\":true}}")?;
@@ -323,6 +335,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         sink.info(),
     )?;
     controller.set_source_factory(source_manager.clone());
+    controller.set_output_device(sink.device());
     controller.set_stay_alive_when_idle(args.idle || args.source.is_none());
 
     let downloads = if args.no_auto_download { None } else { cache };
@@ -342,25 +355,17 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         warn!("starting without a Depth Pro 2 model; select one via Varlink");
     }
 
-    let initial_source = if args.idle {
-        None
-    } else {
-        let stop_ctrl = controller.clone();
-        let initial_gen = controller.source_generation();
-        let should_stop = Box::new(move || {
-            stop_ctrl.is_shutdown_requested() || stop_ctrl.source_generation() != initial_gen
-        });
-        match source_manager.open_source(args.source.as_deref(), should_stop) {
-            Ok(source) => Some(source),
+    if !args.idle {
+        match controller.switch_source(args.source.as_deref()) {
+            Ok(_) => {}
             Err(err) if args.source.is_none() => {
                 warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
-                None
             }
             Err(err) => return Err(AppError::Pipeline(err.into())),
         }
-    };
+    }
 
-    let source = DynamicVideoSource::new(initial_source, controller.clone());
+    let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = DynamicDepthEstimator::new(None, controller.clone());
 
     let status = run_pipeline_with_varlink_opt(
