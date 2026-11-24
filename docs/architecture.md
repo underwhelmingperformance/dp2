@@ -16,13 +16,15 @@ learning, and IPC adapters through dependency-injection traits:
 
 - `crates/dp2-core`: video frame and depth map domain types, traits
   (`VideoSource`, `VideoSink`, `DepthEstimator`, `FrameEffect`, `EffectFactory`,
-  `SourceFactory`, `ModelFactory`, `Clock`, `StateObserver`), built-in effects,
-  preview downsampling, and the runtime pipeline engine. It has no OS, PipeWire,
-  ONNX, or IPC dependencies.
+  `SourceFactory`, `ModelControl`, `EstimatorSink`, `Clock`, `StateObserver`),
+  built-in effects, model job types, preview downsampling, and the runtime
+  pipeline engine. It has no OS, PipeWire, ONNX, or IPC dependencies.
 - `crates/dp2-depth`: [Depth Pro 2][depth-pro-2] ONNX Runtime estimator via
   `ort` dynamic loading, supporting single-frame and temporally consistent
-  streaming graphs (`past_*` / `present_*`), optional focal-length estimation,
-  and `ModelCatalog` for runtime model switching.
+  streaming graphs (`past_*` / `present_*`) and optional focal-length
+  estimation. It also contains the model cache, which downloads from Hugging
+  Face with `reqwest` and verifies each file's SHA-256, and `ModelManager`,
+  which runs model downloads and loads as background jobs.
 - `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink
   (`Video/Source`, `node.virtual=true`, `node.driver=true`), PipeWire source
   discovery, and looping video file import via FFmpeg. Non-Linux hosts compile
@@ -48,6 +50,25 @@ Standard `varlinkctl` works directly against the socket:
 varlinkctl introspect "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2
 varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2.GetStatus '{}'
 ```
+
+### Model jobs
+
+Selecting a model and refreshing the cache can take minutes, so the daemon runs
+them as jobs. `SetModel` and `RefreshModels` queue a job and return it at once.
+The job has a numeric `id`, a `state` (`waiting`, `running` or `finished`) and,
+once finished, a `result` (`done`, `failed` or `canceled`). Called with `more`
+and `notify_job_changes`, the methods keep sending the job's state and download
+progress until it finishes:
+
+```sh
+varlinkctl call --more "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" \
+  uk.org.orangesquash.dp2.SetModel '{"id": "b", "notify_job_changes": true}'
+```
+
+`ListJobs` lists unfinished jobs and `CancelJob` cancels one. In `ListModels`,
+each model has a `state` of `local` or `remote` and the `job_id` of an
+unfinished job that selects it. A job keeps running if the client that started
+it disconnects, and other clients can find it with `ListJobs`.
 
 ## Development commands
 

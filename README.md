@@ -176,10 +176,13 @@ camera service and the GNOME Shell extension together:
 
 A Home Manager module (`inputs.dp2.homeManagerModules.default`) is also
 provided. Once enabled, turn on the **Depth Pro 2 Camera** extension in GNOME
-Extensions, open the top-bar menu, and choose your webcam or any video file.
-Depth Pro 2 models download automatically into your user cache when you select
-them for the first time, and **Refresh Models** updates cached models safely
-while keeping the previous version if you are offline or low on disk space.
+Extensions, open the top-bar menu, and choose your webcam or any video file. The
+Model menu marks models that are not downloaded yet. Selecting one downloads it
+from Hugging Face into your user cache, showing the progress in the menu, and
+checks the file against its published SHA-256 before using it. **Refresh
+Models** downloads a cached model again only when Hugging Face publishes a
+different version. If a download fails because you are offline or low on disk
+space, `dp2` keeps the previous version.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
@@ -208,6 +211,8 @@ dp2 import-video /path/to/clip.webm
 dp2 list-models
 dp2 set-model s-stream4
 dp2 refresh-models
+dp2 list-jobs
+dp2 cancel-job 3
 ```
 
 ## Performance notes
