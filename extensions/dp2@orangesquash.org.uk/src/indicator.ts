@@ -22,8 +22,8 @@ import type { ModelMenuController } from "./models.js";
 import { createModelMenuController } from "./modelView.js";
 import { Poller } from "./poller.js";
 import { PreviewMenuItem } from "./preview.js";
+import { formatPreviewCaption } from "./format.js";
 import {
-  formatPreviewCaption,
   effectWaitNote,
   type DaemonSnapshot,
   type EffectSettings,

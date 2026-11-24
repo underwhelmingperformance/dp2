@@ -62,7 +62,10 @@ varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash
 needs depth fails with `ModelRequired` until a model is installed. At start-up
 the daemon installs its first model in the background, so the initial effect can
 wait for it. `output_effect` in `GetStatus` is the effect that produces the
-published frames. It is absent until some effect can produce output.
+published frames. It is absent until some effect can produce output. If depth
+estimation or the effect fails for a frame, the pipeline drops that frame,
+reports the reason as `frame_error` until a frame is published again, and
+continues with the next frame.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame. If the requested effect needs depth and no model has been loaded yet, the

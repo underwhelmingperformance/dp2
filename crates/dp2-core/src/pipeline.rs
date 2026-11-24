@@ -12,7 +12,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, info_span};
+use tracing::{debug, info, info_span, warn};
 
 use crate::{
     Clock, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectRegistry,
@@ -55,6 +55,10 @@ pub struct PipelineStatus {
     pub last_focal_length_px: Option<f32>,
     /// Dimensions of the most recently processed frame.
     pub frame_dimensions: Option<Dimensions>,
+    /// Why the most recent frame was dropped, until a frame is published
+    /// again. Depth estimation and effects can fail for a single frame, and
+    /// the pipeline drops that frame and continues.
+    pub frame_error: Option<String>,
 }
 
 /// Receives notifications whenever the pipeline's observable status changes.
@@ -213,6 +217,7 @@ impl PipelineController {
             last_effect_ms: None,
             last_focal_length_px: None,
             frame_dimensions: None,
+            frame_error: None,
         };
 
         Ok(Self {
@@ -1546,7 +1551,9 @@ impl PipelineController {
                 .status
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = status.frame_dimensions != Some(dimensions);
+            let changed =
+                status.frame_dimensions != Some(dimensions) || status.frame_error.is_some();
+            status.frame_error = None;
             status.frames_processed += 1;
             if let Some(sample_fps) = fps {
                 status.current_fps = Some(match status.current_fps {
@@ -1564,6 +1571,25 @@ impl PipelineController {
         if dimensions_changed {
             self.notify(&snapshot);
         }
+    }
+
+    /// Records why a frame was dropped and returns whether the reason differs
+    /// from the previous frame's.
+    fn record_frame_error(&self, error: String) -> bool {
+        let snapshot = {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if status.frame_error.as_ref() == Some(&error) {
+                return false;
+            }
+            status.frame_error = Some(error);
+            status.clone()
+        };
+        self.notify(&snapshot);
+        true
     }
 
     fn notify(&self, snapshot: &PipelineStatus) {
@@ -1595,7 +1621,7 @@ pub enum StepOutcome {
     /// One frame was read, processed, and published.
     Processed,
     /// One frame was read and dropped, because no effect can produce output
-    /// yet.
+    /// yet, or because depth estimation or the effect failed for it.
     Dropped,
     /// The video source reached end-of-stream.
     EndOfStream,
@@ -1816,7 +1842,10 @@ where
             }
 
             let t0 = self.clock.now();
-            let depth_map = self.estimator.estimate(&frame)?;
+            let depth_map = match self.estimator.estimate(&frame) {
+                Ok(depth_map) => depth_map,
+                Err(err) => return Ok(self.drop_frame(&err)),
+            };
             let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
             let focal = depth_map.focal_length_px();
             (Some(depth_map), Some(elapsed_ms), Some(focal))
@@ -1829,7 +1858,10 @@ where
         };
 
         let t0 = self.clock.now();
-        let output = effect.apply(&frame, depth.as_ref())?;
+        let output = match effect.apply(&frame, depth.as_ref()) {
+            Ok(output) => output,
+            Err(err) => return Ok(self.drop_frame(&err)),
+        };
         let now = self.clock.now();
         let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
 
@@ -1853,6 +1885,18 @@ where
             .record_frame(output, fps, inference_ms, effect_ms, focal_length_px);
 
         Ok(StepOutcome::Processed)
+    }
+
+    /// Drops a frame that could not be processed. The depth estimator's
+    /// temporal state is reset before the next frame, because it no longer
+    /// matches the frames that were published.
+    fn drop_frame(&mut self, err: &dyn std::fmt::Display) -> StepOutcome {
+        self.depth_was_skipped = true;
+        let message = err.to_string();
+        if self.controller.record_frame_error(message.clone()) {
+            warn!(error = %message, "dropping frames that could not be processed");
+        }
+        StepOutcome::Dropped
     }
 
     /// Runs [`Pipeline::step`] until the source ends or shutdown is requested.
@@ -2059,9 +2103,91 @@ mod tests {
                 last_effect_ms: Some(5.0),
                 last_focal_length_px: Some(600.0),
                 frame_dimensions: Some(Dimensions::new(2, 1)?),
+                frame_error: None,
             }
         );
         assert_eq!(observer.snapshots().len(), 3);
+        Ok(())
+    }
+
+    /// Fails the first `failures` estimates, then delegates to `inner`.
+    struct FlakyEstimator {
+        failures: usize,
+        inner: FakeDepthEstimator,
+    }
+
+    impl DepthEstimator for FlakyEstimator {
+        fn estimate(&mut self, frame: &VideoFrame) -> Result<crate::DepthMap, crate::DepthError> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(crate::DepthError::Inference("GPU reset".into()));
+            }
+            self.inner.estimate(frame)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    #[test]
+    fn a_failed_inference_drops_the_frame_and_the_pipeline_continues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![test_frame(1, [1, 2, 3])?, test_frame(2, [4, 5, 6])?],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::DepthMap(DepthMapConfig {
+                colormap: Colormap::Grayscale,
+                min_depth_meters: Some(1.0),
+                max_depth_meters: Some(4.0),
+                invert: false,
+            }),
+            source.info(),
+            sink.info(),
+        )?;
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FlakyEstimator {
+                failures: 1,
+                inner: FakeDepthEstimator::constant(1.0, 500.0),
+            },
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller.clone(),
+        );
+
+        let failed = (pipeline.step()?, controller.status().frame_error);
+        let recovered = (pipeline.step()?, controller.status().frame_error);
+
+        let (_source, sink, estimator) = pipeline.into_parts();
+        assert_eq!(
+            (
+                failed,
+                recovered,
+                sink.frames(),
+                estimator.inner.reset_calls()
+            ),
+            (
+                (
+                    StepOutcome::Dropped,
+                    Some("depth estimation failed: GPU reset".to_owned())
+                ),
+                (StepOutcome::Processed, None),
+                &[VideoFrame::packed(
+                    Dimensions::new(2, 1)?,
+                    PixelFormat::Rgb8,
+                    66_000_000,
+                    2,
+                    vec![255; 6],
+                )?][..],
+                1,
+            )
+        );
         Ok(())
     }
 

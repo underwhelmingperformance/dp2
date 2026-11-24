@@ -316,6 +316,9 @@ pub struct StatusSnapshot {
     pub last_focal_length_px: Option<f64>,
     /// Most recent frame dimensions.
     pub frame_dimensions: Option<DimensionsInfo>,
+    /// Why the most recent frame was dropped, until a frame is published
+    /// again.
+    pub frame_error: Option<String>,
 }
 
 impl From<&PipelineStatus> for StatusSnapshot {
@@ -336,6 +339,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             last_effect_ms: value.last_effect_ms,
             last_focal_length_px: value.last_focal_length_px.map(f64::from),
             frame_dimensions: value.frame_dimensions.map(DimensionsInfo::from),
+            frame_error: value.frame_error.clone(),
         }
     }
 }
