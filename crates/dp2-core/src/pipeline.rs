@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, info_span};
 
 use crate::{
-    Clock, DepthError, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError,
-    EffectRegistry, EstimatorSink, FrameEffect, FrameError, JobId, ModelControl, ModelControlError,
+    Clock, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectRegistry,
+    EstimatorSink, FrameEffect, FrameError, JobId, ModelControl, ModelControlError,
     ModelDescriptor, ModelId, ModelsSnapshot, PipelineError, PreviewFrame, QueuedJob, SinkInfo,
     SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
     VideoSource, downsample_preview,
@@ -31,8 +31,13 @@ pub struct PipelineStatus {
     pub source: SourceInfo,
     /// Output video sink metadata.
     pub sink: SinkInfo,
-    /// Active frame effect configuration.
+    /// The requested frame effect configuration.
     pub active_effect: EffectConfig,
+    /// The effect that produces the published frames. It differs from
+    /// `active_effect` while the requested effect waits for a depth model, and
+    /// it is `None` until an effect can produce output, so no frames are
+    /// published.
+    pub output_effect: Option<EffectConfig>,
     /// Currently loaded Depth Pro 2 model identifier, if known.
     pub active_model: Option<ModelId>,
     /// Total frames successfully processed and published.
@@ -56,20 +61,83 @@ pub trait StateObserver: Send + Sync {
     fn on_status_changed(&self, status: &PipelineStatus);
 }
 
-struct ActiveEffectState {
+/// An effect and the configuration that it was built from.
+#[derive(Clone)]
+struct BuiltEffect {
     config: EffectConfig,
     effect: Arc<dyn FrameEffect>,
 }
 
+/// Where the pipeline's depth maps come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DepthSupply {
+    /// The pipeline's estimator is always ready.
+    Fixed,
+    /// A [`ModelControl`] installs models. The value is the installed model,
+    /// which is `None` until the first model is installed.
+    Models(Option<ModelId>),
+}
+
+/// The effect that was requested, the effect that produces output, and the
+/// depth supply that decides whether a depth effect can run.
+struct OutputState {
+    requested: BuiltEffect,
+    output: Option<BuiltEffect>,
+    depth: DepthSupply,
+    /// An installed estimator that the pipeline loop has not yet taken.
+    pending_estimator: Option<Box<dyn DepthEstimator>>,
+}
+
+impl OutputState {
+    fn can_run(&self, effect: &BuiltEffect) -> bool {
+        !effect.effect.requires_depth() || self.depth != DepthSupply::Models(None)
+    }
+
+    /// Cuts over to the requested effect once it can run. Until then the
+    /// previous output effect continues if it can still run, and otherwise
+    /// the pipeline produces no output.
+    fn reconcile(&mut self) {
+        if self.can_run(&self.requested) {
+            self.output = Some(self.requested.clone());
+            return;
+        }
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| !self.can_run(output))
+        {
+            self.output = None;
+        }
+    }
+
+    /// Copies the effects and the installed model into `status` and returns
+    /// whether anything changed.
+    fn publish(&self, status: &mut PipelineStatus) -> bool {
+        let active_effect = self.requested.config.clone();
+        let output_effect = self.output.as_ref().map(|output| output.config.clone());
+        let active_model = match &self.depth {
+            DepthSupply::Models(model) => model.clone(),
+            DepthSupply::Fixed => None,
+        };
+        let changed = status.active_effect != active_effect
+            || status.output_effect != output_effect
+            || status.active_model != active_model;
+        status.active_effect = active_effect;
+        status.output_effect = output_effect;
+        status.active_model = active_model;
+        changed
+    }
+}
+
 struct ControllerInner {
     registry: EffectRegistry,
-    active: RwLock<ActiveEffectState>,
+    output: Mutex<OutputState>,
     status: RwLock<PipelineStatus>,
     observer: RwLock<Option<Arc<dyn StateObserver>>>,
     source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
     model_control: RwLock<Option<Arc<dyn ModelControl>>>,
     pending_source: Mutex<Option<Box<dyn VideoSource>>>,
-    pending_estimator: Mutex<Option<Box<dyn DepthEstimator>>>,
+    source_live: AtomicBool,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
     source_condvar: Condvar,
     source_generation: AtomicU64,
@@ -120,12 +188,16 @@ impl PipelineController {
         source: SourceInfo,
         sink: SinkInfo,
     ) -> Result<Self, EffectError> {
-        let effect: Arc<dyn FrameEffect> = Arc::from(registry.build(&initial_effect)?);
+        let initial = BuiltEffect {
+            effect: Arc::from(registry.build(&initial_effect)?),
+            config: initial_effect.clone(),
+        };
         let status = PipelineStatus {
             running: false,
             source,
             sink,
             active_effect: initial_effect.clone(),
+            output_effect: Some(initial_effect),
             active_model: None,
             frames_processed: 0,
             current_fps: None,
@@ -138,16 +210,18 @@ impl PipelineController {
         Ok(Self {
             inner: Arc::new(ControllerInner {
                 registry,
-                active: RwLock::new(ActiveEffectState {
-                    config: initial_effect,
-                    effect,
+                output: Mutex::new(OutputState {
+                    requested: initial.clone(),
+                    output: Some(initial),
+                    depth: DepthSupply::Fixed,
+                    pending_estimator: None,
                 }),
                 status: RwLock::new(status),
                 observer: RwLock::new(None),
                 source_factory: RwLock::new(None),
                 model_control: RwLock::new(None),
                 pending_source: Mutex::new(None),
-                pending_estimator: Mutex::new(None),
+                source_live: AtomicBool::new(false),
                 latest_output: RwLock::new(None),
                 source_condvar: Condvar::new(),
                 source_generation: AtomicU64::new(0),
@@ -198,6 +272,9 @@ impl PipelineController {
     }
 
     /// Attaches the [`ModelControl`] that lists models and runs model jobs.
+    /// From then on depth comes from the models that the control installs,
+    /// and an effect that requires depth produces no output until the first
+    /// model is installed.
     ///
     /// # Examples
     ///
@@ -232,6 +309,13 @@ impl PipelineController {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(control);
+        drop(guard);
+
+        self.change_output(|state| {
+            if state.depth == DepthSupply::Fixed {
+                state.depth = DepthSupply::Models(None);
+            }
+        });
     }
 
     /// Configures whether [`crate::DynamicVideoSource`] stays alive waiting for
@@ -360,7 +444,9 @@ impl PipelineController {
     }
 
     /// Opens a replacement video source via the configured [`SourceFactory`]
-    /// and queues it for immediate activation in the pipeline loop.
+    /// and queues it for immediate activation in the pipeline loop. When
+    /// `target` is the source that the pipeline is reading from or is about to
+    /// switch to, this returns that source and leaves it open.
     ///
     /// # Errors
     ///
@@ -406,6 +492,16 @@ impl PipelineController {
             .ok_or_else(|| {
                 SourceError::Backend("runtime source switching is not configured".into())
             })?;
+
+        if let Some(name) = target {
+            let current = self.status().source;
+            let selected =
+                self.has_pending_source() || self.inner.source_live.load(Ordering::Acquire);
+            if selected && current.name == name {
+                debug!(source = %name, "video source is already selected");
+                return Ok(current);
+            }
+        }
 
         let next_gen = self.inner.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop_ctrl = self.clone();
@@ -894,20 +990,20 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn active_effect(&self) -> EffectConfig {
-        self.inner
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .config
-            .clone()
+        lock(&self.inner.output).requested.config.clone()
     }
 
-    /// Validates and atomically replaces the active frame effect at runtime.
+    /// Validates `config` and makes it the requested frame effect.
+    ///
+    /// The pipeline cuts over to the new effect between two frames. An effect
+    /// that requires depth waits until a depth model is installed, and the
+    /// previous effect produces the frames until then. Requesting the effect
+    /// that is already requested changes nothing.
     ///
     /// # Errors
     ///
     /// Returns an [`EffectError`] if `config` is unknown or invalid; the
-    /// previous active effect remains unchanged.
+    /// previous effect remains requested.
     ///
     /// # Examples
     ///
@@ -932,29 +1028,17 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn set_effect(&self, config: EffectConfig) -> Result<EffectConfig, EffectError> {
-        let built: Arc<dyn FrameEffect> = Arc::from(self.inner.registry.build(&config)?);
-        {
-            let mut active = self
-                .inner
-                .active
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.config = config.clone();
-            active.effect = built;
+        if self.active_effect() == config {
+            debug!(effect = %config.id(), "effect is already requested");
+            return Ok(config);
         }
 
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            status.active_effect = config.clone();
-            status.clone()
+        let built = BuiltEffect {
+            effect: Arc::from(self.inner.registry.build(&config)?),
+            config: config.clone(),
         };
-
-        info!(effect = %config.id(), "switched active effect");
-        self.notify(&snapshot);
+        self.change_output(|state| state.requested = built);
+        info!(effect = %config.id(), "requested effect");
         Ok(config)
     }
 
@@ -1074,20 +1158,39 @@ impl PipelineController {
     }
 
     pub(crate) fn take_pending_estimator(&self) -> Option<Box<dyn DepthEstimator>> {
-        self.inner
-            .pending_estimator
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        lock(&self.inner.output).pending_estimator.take()
     }
 
-    fn current_effect(&self) -> Arc<dyn FrameEffect> {
-        self.inner
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .effect
-            .clone()
+    /// Records whether [`crate::DynamicVideoSource`] is reading from the
+    /// source in [`PipelineStatus::source`].
+    pub(crate) fn set_source_live(&self, live: bool) {
+        self.inner.source_live.store(live, Ordering::Release);
+    }
+
+    fn output_effect(&self) -> Option<Arc<dyn FrameEffect>> {
+        lock(&self.inner.output)
+            .output
+            .as_ref()
+            .map(|output| Arc::clone(&output.effect))
+    }
+
+    /// Applies `change` to the output state, cuts over to the requested effect
+    /// if it can now run, and notifies the observer if the status changed.
+    fn change_output(&self, change: impl FnOnce(&mut OutputState)) {
+        let snapshot = {
+            let mut output = lock(&self.inner.output);
+            change(&mut output);
+            output.reconcile();
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            output.publish(&mut status).then(|| status.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.notify(&snapshot);
+        }
     }
 
     fn take_depth_reset(&self) -> bool {
@@ -1193,27 +1296,11 @@ impl PipelineController {
 
 impl EstimatorSink for PipelineController {
     fn install_estimator(&self, id: ModelId, estimator: Box<dyn DepthEstimator>) {
-        {
-            let mut pending = self
-                .inner
-                .pending_estimator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *pending = Some(estimator);
-        }
-
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            status.active_model = Some(id.clone());
-            status.clone()
-        };
-
-        info!(model = %id, "queued Depth Pro 2 model for activation");
-        self.notify(&snapshot);
+        info!(model = %id, "installed Depth Pro 2 model");
+        self.change_output(|state| {
+            state.pending_estimator = Some(estimator);
+            state.depth = DepthSupply::Models(Some(id));
+        });
     }
 }
 
@@ -1222,6 +1309,9 @@ impl EstimatorSink for PipelineController {
 pub enum StepOutcome {
     /// One frame was read, processed, and published.
     Processed,
+    /// One frame was read and dropped, because no effect can produce output
+    /// yet.
+    Dropped,
     /// The video source reached end-of-stream.
     EndOfStream,
     /// Shutdown was requested via [`PipelineController`].
@@ -1427,10 +1517,12 @@ where
         )
         .entered();
 
-        let effect = self.controller.current_effect();
+        let Some(effect) = self.controller.output_effect() else {
+            debug!("no effect can produce output yet; dropping the frame");
+            return Ok(StepOutcome::Dropped);
+        };
         let needs_reset = self.controller.take_depth_reset();
 
-        let mut model_missing = false;
         let (depth, inference_ms, focal_length_px) = if effect.requires_depth() {
             if needs_reset || self.depth_was_skipped {
                 debug!("resetting depth estimator temporal state");
@@ -1439,18 +1531,10 @@ where
             }
 
             let t0 = self.clock.now();
-            match self.estimator.estimate(&frame) {
-                Ok(depth_map) => {
-                    let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
-                    let focal = depth_map.focal_length_px();
-                    (Some(depth_map), Some(elapsed_ms), Some(focal))
-                }
-                Err(DepthError::NoModelLoaded) => {
-                    model_missing = true;
-                    (None, None, None)
-                }
-                Err(err) => return Err(err.into()),
-            }
+            let depth_map = self.estimator.estimate(&frame)?;
+            let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
+            let focal = depth_map.focal_length_px();
+            (Some(depth_map), Some(elapsed_ms), Some(focal))
         } else {
             self.depth_was_skipped = true;
             if needs_reset {
@@ -1460,11 +1544,7 @@ where
         };
 
         let t0 = self.clock.now();
-        let output = if model_missing {
-            frame.clone()
-        } else {
-            effect.apply(&frame, depth.as_ref())?
-        };
+        let output = effect.apply(&frame, depth.as_ref())?;
         let now = self.clock.now();
         let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
 
@@ -1527,7 +1607,7 @@ where
         self.controller.set_running(true);
         let result = loop {
             match self.step() {
-                Ok(StepOutcome::Processed) => {}
+                Ok(StepOutcome::Processed | StepOutcome::Dropped) => {}
                 Ok(StepOutcome::EndOfStream | StepOutcome::Shutdown) => {
                     break Ok(());
                 }
@@ -1538,6 +1618,12 @@ where
         result?;
         Ok(self.controller.status())
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1650,6 +1736,12 @@ mod tests {
                     max_depth_meters: Some(4.0),
                     invert: true,
                 }),
+                output_effect: Some(EffectConfig::DepthMap(DepthMapConfig {
+                    colormap: Colormap::Grayscale,
+                    min_depth_meters: Some(1.0),
+                    max_depth_meters: Some(4.0),
+                    invert: true,
+                })),
                 active_model: None,
                 frames_processed: 3,
                 current_fps: Some(82.5),
@@ -1686,6 +1778,32 @@ mod tests {
         assert_eq!(pipeline.step()?, StepOutcome::Shutdown);
         let (_src, sink, _est) = pipeline.into_parts();
         assert_eq!(sink.frames(), &[]);
+        Ok(())
+    }
+
+    #[test]
+    fn requesting_the_requested_effect_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "in".into(),
+                description: "In".into(),
+            },
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        let observer = Arc::new(SpyObserver::new());
+        controller.set_observer(observer.clone());
+
+        let applied = controller.set_effect(EffectConfig::Passthrough)?;
+
+        assert_eq!(
+            (applied, observer.snapshots()),
+            (EffectConfig::Passthrough, Vec::new())
+        );
         Ok(())
     }
 
