@@ -48,6 +48,7 @@ export interface ModelInfo {
   streaming: boolean;
   state: ModelState;
   job_id?: number | null;
+  last_error?: string | null;
 }
 
 export type RefreshStatus =
@@ -89,6 +90,7 @@ export interface StatusSnapshot {
   sink_name: string;
   sink_description: string;
   active_effect: EffectSettings;
+  output_effect?: EffectSettings | null;
   active_model?: string | null;
   frames_processed: number;
   current_fps?: number | null;
@@ -112,9 +114,21 @@ export interface DaemonSnapshot {
 }
 
 /**
+ * Returns whether the requested effect is waiting for a depth model, so the
+ * published frames come from another effect or there are none.
+ */
+export function isWaitingForModel(status: StatusSnapshot): boolean {
+  return (
+    JSON.stringify(status.output_effect ?? null) !==
+    JSON.stringify(status.active_effect)
+  );
+}
+
+/**
  * Returns the suffix for a model's menu label: download progress while a job
- * for the model runs, "Download" for a model that is not on disk yet, and
- * nothing for a local model.
+ * for the model runs, "Download" for a model that is not on disk yet,
+ * "Failed" when the most recent job for the model failed, and nothing for a
+ * local model.
  */
 export function modelStatusSuffix(
   model: ModelInfo,
@@ -128,6 +142,9 @@ export function modelStatusSuffix(
       return ` · ${Math.floor((received / total) * 100)}%`;
     }
     return job.state === "waiting" ? " · Queued" : " · Loading";
+  }
+  if (model.last_error) {
+    return model.state === "remote" ? " · Download Failed" : " · Failed";
   }
   return model.state === "remote" ? " · Download" : "";
 }
@@ -170,20 +187,23 @@ export function describeFinishedJob(job: ModelJob): string | null {
   return [parts.join(", "), ...problems].join("\n");
 }
 
-const TIER_LABELS: Record<Exclude<ModelTier, "custom">, [string, string]> = {
-  small: ["Small", "24M"],
-  base: ["Base", "97M"],
-  large: ["Large", "334M"],
-  huge: ["Huge", "872M"],
+const TIER_NAMES: Record<Exclude<ModelTier, "custom">, string> = {
+  small: "Small",
+  base: "Base",
+  large: "Large",
+  huge: "Huge",
 };
 
+/**
+ * Returns a model's menu label: its tier name, whether it streams, and the
+ * parameter count that the daemon reports in `size_label`.
+ */
 export function modelDisplayLabel(model: ModelInfo): string {
   if (model.tier === "custom") {
     return model.name;
   }
-  const [label, params] = TIER_LABELS[model.tier];
   const suffix = model.streaming ? " · Streaming" : "";
-  return `${label}${suffix} (${params})`;
+  return `${TIER_NAMES[model.tier]}${suffix} (${model.size_label})`;
 }
 
 export function modelIconName(model: ModelInfo): string {

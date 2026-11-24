@@ -5,6 +5,7 @@
 import { afterEach, expect, it } from "vitest";
 
 import { Poller } from "../src/poller.js";
+import { flushMicrotasks } from "./fakes.js";
 import { activeTimers, fireTimers } from "./stubs/glib.js";
 
 interface Deferred {
@@ -18,13 +19,6 @@ function deferred(): Deferred {
     handle.resolve = done;
   });
   return handle;
-}
-
-/** Lets the promise callbacks queued by a finished poll run. */
-async function flushMicrotasks(): Promise<void> {
-  for (let turn = 0; turn < 10; turn += 1) {
-    await Promise.resolve();
-  }
 }
 
 const pollers: Poller[] = [];

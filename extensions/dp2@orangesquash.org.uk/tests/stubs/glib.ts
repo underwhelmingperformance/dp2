@@ -13,6 +13,7 @@ let nextTimerId = 1;
 
 export const PRIORITY_DEFAULT = 0;
 export const SOURCE_CONTINUE = true;
+export const SOURCE_REMOVE = false;
 
 export const Bytes = {
   new(data: Uint8Array): Uint8Array {
@@ -57,6 +58,7 @@ export function activeTimers(): number {
 export default {
   PRIORITY_DEFAULT,
   SOURCE_CONTINUE,
+  SOURCE_REMOVE,
   Bytes,
   timeout_add,
   source_remove,

@@ -35,6 +35,7 @@ declare module "gi://GLib" {
 
     export const PRIORITY_DEFAULT: number;
     export const SOURCE_CONTINUE: boolean;
+    export const SOURCE_REMOVE: boolean;
 
     export function getenv(variable: string): string | null;
     export function get_user_runtime_dir(): string;
