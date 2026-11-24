@@ -137,6 +137,7 @@ function finished(overrides: Partial<ModelJob>): ModelJob {
 function status(overrides: Partial<StatusSnapshot>): StatusSnapshot {
   return {
     running: true,
+    stopped: false,
     source_name: "none",
     source_description: "No video source selected",
     sink_name: "dp2-depth",

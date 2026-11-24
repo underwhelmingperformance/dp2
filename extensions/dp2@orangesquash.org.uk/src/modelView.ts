@@ -11,6 +11,7 @@ import type {
   ModelMenuState,
   ModelMenuView,
 } from "./modelState.js";
+import { ModelMenuController, type ModelMenuHost } from "./models.js";
 
 function modelGIcon(extensionPath: string, iconName: string): Gio.Icon {
   const iconPath = GLib.build_filenamev([
@@ -122,4 +123,25 @@ export class GnomeModelMenuView implements ModelMenuView {
     this.refreshItem.connect("activate", () => this.actions.refresh());
     menu.addMenuItem(this.refreshItem);
   }
+}
+
+/**
+ * Creates the controller of `modelMenu`, which draws the submenu with a
+ * {@link GnomeModelMenuView} and handles its items.
+ */
+export function createModelMenuController(
+  modelMenu: PopupMenu.PopupSubMenuMenuItem,
+  extensionPath: () => string,
+  host: ModelMenuHost,
+): ModelMenuController {
+  const actions: ModelMenuActions = {
+    select: (id) => controller.select(id),
+    cancel: (jobId) => controller.cancel(jobId),
+    refresh: () => controller.refresh(),
+  };
+  const controller = new ModelMenuController(
+    new GnomeModelMenuView(modelMenu, extensionPath, actions),
+    host,
+  );
+  return controller;
 }

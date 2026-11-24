@@ -182,6 +182,27 @@
             assert status["active_model"] == "s-stream4"
             assert status["frames_processed"] >= 2
 
+        with subtest("stopping the camera removes the virtual camera until it starts again"):
+            as_alice("dp2 stop")
+            status = json.loads(as_alice("dp2 status"))
+            assert status["stopped"], status
+            nodes = pipewire_nodes()
+            assert "dp2-depth" not in nodes, nodes
+            stopped_frames = status["frames_processed"]
+            machine.sleep(2)
+            assert json.loads(as_alice("dp2 status"))["frames_processed"] == stopped_frames
+
+            as_alice("dp2 start")
+            for _ in range(40):
+                status = json.loads(as_alice("dp2 status"))
+                if status["frames_processed"] > stopped_frames:
+                    break
+                machine.sleep(1)
+            assert not status["stopped"], status
+            assert status["frames_processed"] > stopped_frames, status
+            assert status["source_name"] == "dp2-video-flower", status
+            assert "dp2-depth" in pipewire_nodes()
+
         with subtest("clean Varlink shutdown keeps socket listening"):
             as_alice("dp2 shutdown")
             machine.wait_until_succeeds(

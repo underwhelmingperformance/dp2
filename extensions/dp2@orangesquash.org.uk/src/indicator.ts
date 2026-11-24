@@ -18,8 +18,8 @@ import {
   populateEffectMenu,
   populateSourceMenu,
 } from "./menus.js";
-import { ModelMenuController } from "./models.js";
-import { GnomeModelMenuView } from "./modelView.js";
+import type { ModelMenuController } from "./models.js";
+import { createModelMenuController } from "./modelView.js";
 import { Poller } from "./poller.js";
 import { PreviewMenuItem } from "./preview.js";
 import {
@@ -29,6 +29,7 @@ import {
   type EffectSettings,
   type ModelJob,
   type SourceDeviceInfo,
+  type StatusSnapshot,
 } from "./types.js";
 import { Dp2VarlinkClient } from "./varlink.js";
 
@@ -52,6 +53,7 @@ export const Dp2Indicator = GObject.registerClass(
     private refreshPending!: boolean;
     private lastSources!: SourceDeviceInfo[];
     private models!: ModelMenuController;
+    private cameraSwitch!: PopupMenu.PopupSwitchMenuItem;
 
     lastPreviewSeq!: number;
     effectMenu!: PopupMenu.PopupSubMenuMenuItem;
@@ -133,41 +135,47 @@ export const Dp2Indicator = GObject.registerClass(
         "Model",
         "applications-science-symbolic",
       );
-      const modelView = new GnomeModelMenuView(
+      this.models = createModelMenuController(
         this.modelMenu,
         () => this.extensionPath,
         {
-          select: (id) => this.models.select(id),
-          cancel: (jobId) => this.models.cancel(jobId),
-          refresh: () => this.models.refresh(),
+          client: this.client,
+          cancellable: this.cancellable,
+          startedJobs: startedModelJobs,
+          notify: (body) => Main.notify(NOTIFICATION_TITLE, body),
+          refresh: () => this.refresh(),
         },
       );
-      this.models = new ModelMenuController(modelView, {
-        client: this.client,
-        cancellable: this.cancellable,
-        startedJobs: startedModelJobs,
-        notify: (body) => Main.notify(NOTIFICATION_TITLE, body),
-        refresh: () => this.refresh(),
-      });
       this.sourceMenu = this.addManagedSubMenu(
         "Input Source",
         "camera-web-symbolic",
       );
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-      addActionMenuItems(
+      this.cameraSwitch = addActionMenuItems(
         this.menu,
         () =>
           void this.client
             .resetDepthState(this.cancellable)
             .catch(this.logFailure("reset")),
-        () => void this.stopService().catch(this.logFailure("shutdown")),
+        (on) => void this.setCameraOn(on).catch(this.logFailure("camera")),
       );
     }
 
-    private async stopService(): Promise<void> {
-      await this.client.shutdown(this.cancellable);
-      this.previewItem.showPlaceholder("Service stopped");
-      this.previewItem.setCaption("Open menu to reconnect");
+    private setCameraOn(on: boolean): Promise<void> {
+      return this.runAndRefresh(() =>
+        on
+          ? this.client.start(this.cancellable)
+          : this.client.stop(this.cancellable),
+      );
+    }
+
+    /** Shows whether the camera is stopped in the switch and the preview. */
+    private showCameraState(status: StatusSnapshot): void {
+      this.cameraSwitch.setToggleState(!status.stopped);
+      if (status.stopped) {
+        this.lastPreviewSeq = -1;
+        this.previewItem.showPlaceholder("Camera stopped");
+      }
     }
 
     async refresh(): Promise<void> {
@@ -199,6 +207,7 @@ export const Dp2Indicator = GObject.registerClass(
     private applySnapshot(snapshot: DaemonSnapshot): void {
       const { status, effects, sources, catalog, jobs } = snapshot;
       this.lastSources = sources;
+      this.showCameraState(status);
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
 
       populateEffectMenu(
@@ -273,6 +282,7 @@ export const Dp2Indicator = GObject.registerClass(
       }
 
       const status = await this.client.getStatus(this.cancellable);
+      this.showCameraState(status);
       this.models.setActiveModel(status.active_model ?? null);
       this.previewItem.setCaption(
         formatPreviewCaption(status, this.lastSources),

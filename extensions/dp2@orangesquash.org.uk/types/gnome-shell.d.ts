@@ -330,6 +330,7 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
 
   export class PopupSwitchMenuItem extends PopupBaseMenuItem {
     constructor(text: string, active: boolean);
+    setToggleState(state: boolean): void;
     override connect(signal: "activate", callback: () => void): number;
     connect(
       signal: "toggled",

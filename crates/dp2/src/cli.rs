@@ -127,6 +127,11 @@ pub enum Command {
     },
     /// Reset Depth Pro 2 temporal streaming state over Varlink.
     ResetDepth(SocketArgs),
+    /// Stop the camera: release the input source and close the virtual
+    /// camera, keeping the daemon running.
+    Stop(SocketArgs),
+    /// Start a stopped camera, opening the selected source again.
+    Start(SocketArgs),
     /// Request clean shutdown of a running daemon over Varlink.
     Shutdown(SocketArgs),
 }

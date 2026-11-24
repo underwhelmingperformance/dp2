@@ -205,22 +205,27 @@ export function createSubMenu(
   return item;
 }
 
+/**
+ * Adds the camera switch and the depth reset action to `menu` and returns the
+ * switch, whose state follows the daemon's `stopped` flag.
+ */
 export function addActionMenuItems(
   menu: PopupMenu.PopupMenuBase,
   onResetDepth: () => void,
-  onStopService: () => void,
-): void {
+  onCameraToggled: (on: boolean) => void,
+): PopupMenu.PopupSwitchMenuItem {
+  const cameraSwitch = new PopupMenu.PopupSwitchMenuItem(
+    "Virtual Camera",
+    true,
+  );
+  cameraSwitch.connect("toggled", (_item, on) => onCameraToggled(on));
+  menu.addMenuItem(cameraSwitch);
+
   const resetItem = new PopupMenu.PopupImageMenuItem(
     "Reset Depth State",
     "view-refresh-symbolic",
   );
   resetItem.connect("activate", onResetDepth);
   menu.addMenuItem(resetItem);
-
-  const stopItem = new PopupMenu.PopupImageMenuItem(
-    "Stop Virtual Camera",
-    "media-playback-stop-symbolic",
-  );
-  stopItem.connect("activate", onStopService);
-  menu.addMenuItem(stopItem);
+  return cameraSwitch;
 }

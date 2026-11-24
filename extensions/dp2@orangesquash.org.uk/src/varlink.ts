@@ -247,8 +247,14 @@ export class Dp2VarlinkClient {
     );
   }
 
-  async shutdown(cancellable: Gio.Cancellable | null = null): Promise<void> {
-    await this.channel.call<{ ok: boolean }>("Shutdown", {}, cancellable);
+  /** Stops the camera: the daemon releases its input and closes the virtual camera. */
+  async stop(cancellable: Gio.Cancellable | null = null): Promise<void> {
+    await this.channel.call<{ ok: boolean }>("Stop", {}, cancellable);
+  }
+
+  /** Starts a stopped camera, opening the selected source again. */
+  async start(cancellable: Gio.Cancellable | null = null): Promise<void> {
+    await this.channel.call<{ ok: boolean }>("Start", {}, cancellable);
   }
 
   async fetchSnapshot(

@@ -70,6 +70,15 @@ camera does not exist, so an application cannot receive the unprocessed input.
 Requesting the effect or the source that is already selected leaves the pipeline
 unchanged.
 
+### Stopping and starting
+
+`Stop` releases the input source, closes the virtual camera and clears the
+preview, and the daemon keeps running with its effect, model and selected
+source. `GetStatus` reports `stopped`. `Start` opens the selected source again,
+and the virtual camera reappears with the next frame. A source chosen while the
+camera is stopped is opened by `Start`. Both methods change nothing when the
+camera is already in the requested state. `Shutdown` exits the daemon.
+
 ### Model jobs
 
 Selecting a model and refreshing the cache can take minutes, so the daemon runs

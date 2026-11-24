@@ -172,6 +172,15 @@ pub trait VideoSink: Send {
     fn publish_frame(&mut self, frame: &VideoFrame) -> Result<(), SinkError>;
 }
 
+/// Opens and closes the device behind a [`VideoSink`] at another thread's
+/// request.
+pub trait OutputDevice: Send + Sync {
+    /// Closes the device and keeps it closed while `enabled` is `false`. When
+    /// `enabled` is `true`, the sink creates the device again for the next
+    /// frame.
+    fn set_enabled(&self, enabled: bool);
+}
+
 /// Estimates metric depth from decoded video frames.
 pub trait DepthEstimator: Send {
     /// Estimates a [`DepthMap`] matching the dimensions of `frame`.

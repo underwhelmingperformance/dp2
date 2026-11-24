@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -538,6 +538,29 @@ struct RegisteredSource {
 #[derive(Default)]
 pub struct FakeSourceFactory {
     sources: Mutex<BTreeMap<String, RegisteredSource>>,
+    open: Arc<AtomicUsize>,
+}
+
+/// A [`FakeVideoSource`] that counts itself as open until it is dropped.
+struct CountedSource {
+    inner: FakeVideoSource,
+    open: Arc<AtomicUsize>,
+}
+
+impl VideoSource for CountedSource {
+    fn info(&self) -> SourceInfo {
+        self.inner.info()
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
+        self.inner.next_frame()
+    }
+}
+
+impl Drop for CountedSource {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl FakeSourceFactory {
@@ -603,6 +626,26 @@ impl FakeSourceFactory {
     pub fn register_empty(&self, name: impl Into<String>, description: impl Into<String>) {
         self.register_frames(name, description, Vec::new());
     }
+
+    /// Returns how many opened sources have not been dropped yet.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SourceFactory, testing::FakeSourceFactory};
+    ///
+    /// let factory = FakeSourceFactory::new();
+    /// factory.register_empty("cam0", "Camera");
+    /// let source = factory.open_source(Some("cam0"), Box::new(|| false))?;
+    /// assert_eq!(factory.open_sources(), 1);
+    /// drop(source);
+    /// assert_eq!(factory.open_sources(), 0);
+    /// # Ok::<(), dp2_core::SourceError>(())
+    /// ```
+    #[must_use]
+    pub fn open_sources(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
 }
 
 impl SourceFactory for FakeSourceFactory {
@@ -634,11 +677,15 @@ impl SourceFactory for FakeSourceFactory {
                 .next()
                 .ok_or_else(|| SourceError::Backend("no fake sources registered".into()))?,
         };
-        Ok(Box::new(FakeVideoSource::from_frames(
-            entry.descriptor.name.clone(),
-            entry.descriptor.description.clone(),
-            entry.frames.clone(),
-        )))
+        self.open.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(CountedSource {
+            inner: FakeVideoSource::from_frames(
+                entry.descriptor.name.clone(),
+                entry.descriptor.description.clone(),
+                entry.frames.clone(),
+            ),
+            open: Arc::clone(&self.open),
+        }))
     }
 
     fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
