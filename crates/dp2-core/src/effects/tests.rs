@@ -184,9 +184,10 @@ fn contours_relight_and_anaglyph_produce_valid_frames() -> Result<(), Box<dyn st
         Box::new(anaglyph),
     ] {
         let out = effect.apply(&frame, Some(&depth))?;
-        assert_eq!(out.dimensions(), frame.dimensions());
-        assert_eq!(out.format(), frame.format());
-        assert_eq!(out.sequence(), frame.sequence());
+        assert_eq!(
+            (out.dimensions(), out.format(), out.sequence()),
+            (frame.dimensions(), frame.format(), frame.sequence())
+        );
     }
     Ok(())
 }
