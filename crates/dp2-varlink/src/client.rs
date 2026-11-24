@@ -465,7 +465,7 @@ mod tests {
             let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
 
             let effects = client.list_effects().await?;
-            assert_eq!(effects.len(), 2);
+            assert_eq!(effects.len(), 11);
 
             let sources = client.list_sources().await?;
             assert_eq!(sources.len(), 2);

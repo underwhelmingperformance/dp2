@@ -6,6 +6,14 @@ import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import type { ChoiceOption, EffectSettings } from "./types.js";
 
+interface ParamMenuSpec {
+  title: string;
+  iconName: string;
+  key: string;
+  defaultId: string;
+  options: readonly ChoiceOption[];
+}
+
 const COLORMAPS: readonly ChoiceOption[] = [
   { id: "turbo", label: "Turbo" },
   { id: "viridis", label: "Viridis" },
@@ -13,31 +21,183 @@ const COLORMAPS: readonly ChoiceOption[] = [
   { id: "grayscale", label: "Greyscale" },
 ];
 
-const DOF_BLUR_OPTIONS: readonly ChoiceOption[] = [
-  { id: "4", label: "Soft" },
-  { id: "8", label: "Medium" },
-  { id: "14", label: "Strong" },
+const BLUR_STRENGTHS: readonly ChoiceOption[] = [
+  { id: "5", label: "Soft" },
+  { id: "10", label: "Medium" },
+  { id: "16", label: "Strong" },
 ];
 
-const DOF_FOCUS_OPTIONS: readonly ChoiceOption[] = [
+const CUTOFF_DISTANCES: readonly ChoiceOption[] = [
   { id: "auto", label: "Auto" },
-  { id: "1.0", label: "Near" },
-  { id: "2.5", label: "Mid" },
-  { id: "5.0", label: "Far" },
-];
-
-const BG_BLUR_CUTOFFS: readonly ChoiceOption[] = [
   { id: "1.5", label: "1.5 m" },
   { id: "2.5", label: "2.5 m" },
   { id: "4.0", label: "4.0 m" },
 ];
 
-const BG_BACKDROPS: readonly ChoiceOption[] = [
-  { id: "gradient", label: "Sunset" },
-  { id: "#1b3a57", label: "Studio" },
-  { id: "#1f2428", label: "Dark" },
-  { id: "#00b140", label: "Chroma" },
-];
+const EFFECT_PARAM_SPECS: Readonly<Record<string, readonly ParamMenuSpec[]>> = {
+  "depth-of-field": [
+    {
+      title: "Blur Strength",
+      iconName: "camera-photo-symbolic",
+      key: "blur_radius",
+      defaultId: "10",
+      options: BLUR_STRENGTHS,
+    },
+    {
+      title: "Focus Distance",
+      iconName: "find-location-symbolic",
+      key: "focus_meters",
+      defaultId: "auto",
+      options: [
+        { id: "auto", label: "Auto" },
+        { id: "1.0", label: "Near" },
+        { id: "2.5", label: "Mid" },
+        { id: "5.0", label: "Far" },
+      ],
+    },
+  ],
+  "background-blur": [
+    {
+      title: "Depth Cutoff",
+      iconName: "view-reveal-symbolic",
+      key: "threshold_meters",
+      defaultId: "auto",
+      options: CUTOFF_DISTANCES,
+    },
+    {
+      title: "Blur Strength",
+      iconName: "camera-photo-symbolic",
+      key: "blur_radius",
+      defaultId: "10",
+      options: BLUR_STRENGTHS,
+    },
+  ],
+  "background-replace": [
+    {
+      title: "Backdrop",
+      iconName: "image-x-generic-symbolic",
+      key: "background",
+      defaultId: "gradient",
+      options: [
+        { id: "gradient", label: "Sunset" },
+        { id: "#1b3a57", label: "Studio" },
+        { id: "#1f2428", label: "Dark" },
+        { id: "#00b140", label: "Chroma Key" },
+      ],
+    },
+    {
+      title: "Depth Cutoff",
+      iconName: "view-reveal-symbolic",
+      key: "threshold_meters",
+      defaultId: "auto",
+      options: CUTOFF_DISTANCES,
+    },
+  ],
+  "colour-pop": [
+    {
+      title: "Background",
+      iconName: "applications-graphics-symbolic",
+      key: "style",
+      defaultId: "monochrome",
+      options: [
+        { id: "monochrome", label: "Monochrome" },
+        { id: "sepia", label: "Sepia" },
+        { id: "dimmed", label: "Dimmed" },
+      ],
+    },
+    {
+      title: "Depth Cutoff",
+      iconName: "view-reveal-symbolic",
+      key: "threshold_meters",
+      defaultId: "auto",
+      options: CUTOFF_DISTANCES,
+    },
+  ],
+  "depth-fog": [
+    {
+      title: "Fog Tint",
+      iconName: "weather-fog-symbolic",
+      key: "tint",
+      defaultId: "mist",
+      options: [
+        { id: "mist", label: "Mist" },
+        { id: "golden", label: "Golden Hour" },
+        { id: "cyber", label: "Cyber" },
+      ],
+    },
+    {
+      title: "Density",
+      iconName: "view-reveal-symbolic",
+      key: "density",
+      defaultId: "medium",
+      options: [
+        { id: "light", label: "Light" },
+        { id: "medium", label: "Medium" },
+        { id: "heavy", label: "Heavy" },
+      ],
+    },
+  ],
+  "depth-contours": [
+    {
+      title: "Style",
+      iconName: "find-location-symbolic",
+      key: "style",
+      defaultId: "overlay",
+      options: [
+        { id: "overlay", label: "Overlay" },
+        { id: "lidar", label: "Lidar Dark" },
+        { id: "blueprint", label: "Blueprint" },
+      ],
+    },
+    {
+      title: "Spacing",
+      iconName: "view-grid-symbolic",
+      key: "spacing",
+      defaultId: "medium",
+      options: [
+        { id: "fine", label: "Fine" },
+        { id: "medium", label: "Medium" },
+        { id: "wide", label: "Wide" },
+      ],
+    },
+  ],
+  "depth-relight": [
+    {
+      title: "Lighting",
+      iconName: "display-brightness-symbolic",
+      key: "preset",
+      defaultId: "neon",
+      options: [
+        { id: "neon", label: "Neon" },
+        { id: "studio", label: "Studio" },
+        { id: "warm-rim", label: "Warm Rim" },
+        { id: "noir", label: "Noir" },
+      ],
+    },
+  ],
+  "anaglyph-3d": [
+    {
+      title: "3D Depth",
+      iconName: "video-display-symbolic",
+      key: "strength",
+      defaultId: "medium",
+      options: [
+        { id: "subtle", label: "Subtle" },
+        { id: "medium", label: "Medium" },
+        { id: "strong", label: "Strong" },
+      ],
+    },
+  ],
+  "split-view": [
+    {
+      title: "Colour Map",
+      iconName: "color-select-symbolic",
+      key: "colormap",
+      defaultId: "turbo",
+      options: COLORMAPS,
+    },
+  ],
+};
 
 function buildChoiceSubMenu(
   title: string,
@@ -63,29 +223,17 @@ function buildChoiceSubMenu(
   return subMenu;
 }
 
-function withParam(
-  active: EffectSettings,
-  key: string,
-  value: string,
-): EffectSettings {
-  return {
-    ...active,
-    parameters: { ...active.parameters, [key]: value },
-  };
-}
-
 function addDepthMapOptions(
   section: PopupMenu.PopupMenuSection,
   active: EffectSettings,
   onApply: (next: EffectSettings) => void,
   registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
-  const colormap = active.colormap ?? "turbo";
   const colormapMenu = buildChoiceSubMenu(
     "Colour Map",
     "color-select-symbolic",
     COLORMAPS,
-    colormap,
+    active.colormap ?? "turbo",
     (id) => onApply({ ...active, id: "depth-map", colormap: id }),
   );
   registerSubMenu(colormapMenu);
@@ -101,64 +249,6 @@ function addDepthMapOptions(
   section.addMenuItem(invertItem);
 }
 
-function addDofOptions(
-  section: PopupMenu.PopupMenuSection,
-  active: EffectSettings,
-  params: Record<string, string>,
-  onApply: (next: EffectSettings) => void,
-  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
-): void {
-  const blurMenu = buildChoiceSubMenu(
-    "Blur Strength",
-    "camera-photo-symbolic",
-    DOF_BLUR_OPTIONS,
-    params.blur_radius ?? "8",
-    (id) => onApply(withParam(active, "blur_radius", id)),
-  );
-  registerSubMenu(blurMenu);
-  section.addMenuItem(blurMenu);
-
-  const focusMenu = buildChoiceSubMenu(
-    "Focus Distance",
-    "find-location-symbolic",
-    DOF_FOCUS_OPTIONS,
-    params.focus_meters ?? "auto",
-    (id) => onApply(withParam(active, "focus_meters", id)),
-  );
-  registerSubMenu(focusMenu);
-  section.addMenuItem(focusMenu);
-}
-
-function addBackgroundOptions(
-  section: PopupMenu.PopupMenuSection,
-  active: EffectSettings,
-  params: Record<string, string>,
-  onApply: (next: EffectSettings) => void,
-  registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
-): void {
-  const cutoffMenu = buildChoiceSubMenu(
-    "Depth Cutoff",
-    "view-reveal-symbolic",
-    BG_BLUR_CUTOFFS,
-    params.threshold_meters ?? "2.5",
-    (id) => onApply(withParam(active, "threshold_meters", id)),
-  );
-  registerSubMenu(cutoffMenu);
-  section.addMenuItem(cutoffMenu);
-
-  if (active.id === "background-replace") {
-    const backdropMenu = buildChoiceSubMenu(
-      "Backdrop",
-      "image-x-generic-symbolic",
-      BG_BACKDROPS,
-      params.background ?? "gradient",
-      (id) => onApply(withParam(active, "background", id)),
-    );
-    registerSubMenu(backdropMenu);
-    section.addMenuItem(backdropMenu);
-  }
-}
-
 export function populateEffectOptions(
   section: PopupMenu.PopupMenuSection,
   activeEffect: EffectSettings,
@@ -166,32 +256,30 @@ export function populateEffectOptions(
   registerSubMenu: (menu: PopupMenu.PopupSubMenuMenuItem) => void,
 ): void {
   section.removeAll();
-  const params = activeEffect.parameters ?? {};
-
   if (activeEffect.id === "depth-map") {
     addDepthMapOptions(section, activeEffect, onApply, registerSubMenu);
-  } else if (activeEffect.id === "depth-of-field") {
-    addDofOptions(section, activeEffect, params, onApply, registerSubMenu);
-  } else if (
-    activeEffect.id === "background-blur" ||
-    activeEffect.id === "background-replace"
-  ) {
-    addBackgroundOptions(
-      section,
-      activeEffect,
-      params,
-      onApply,
-      registerSubMenu,
+    return;
+  }
+
+  const specs = EFFECT_PARAM_SPECS[activeEffect.id];
+  if (!specs) {
+    return;
+  }
+
+  const params = activeEffect.parameters ?? {};
+  for (const spec of specs) {
+    const subMenu = buildChoiceSubMenu(
+      spec.title,
+      spec.iconName,
+      spec.options,
+      params[spec.key] ?? spec.defaultId,
+      (id) =>
+        onApply({
+          ...activeEffect,
+          parameters: { ...activeEffect.parameters, [spec.key]: id },
+        }),
     );
-  } else if (activeEffect.id === "split-view") {
-    const colormapMenu = buildChoiceSubMenu(
-      "Colour Map",
-      "color-select-symbolic",
-      COLORMAPS,
-      params.colormap ?? "turbo",
-      (id) => onApply(withParam(activeEffect, "colormap", id)),
-    );
-    registerSubMenu(colormapMenu);
-    section.addMenuItem(colormapMenu);
+    registerSubMenu(subMenu);
+    section.addMenuItem(subMenu);
   }
 }
