@@ -71,6 +71,7 @@ impl VideoSource for DynamicVideoSource {
                 info!(source = %replacement.info().name, "activated switched video source");
                 self.current = Some(replacement);
                 self.controller.request_depth_reset();
+                self.controller.interrupt_frame_stream();
             }
 
             if let Some(ref mut source) = self.current {
@@ -90,6 +91,7 @@ impl VideoSource for DynamicVideoSource {
                 }
                 debug!("video source reached end-of-stream; waiting for new source");
                 self.current = None;
+                self.controller.interrupt_frame_stream();
             } else if !self.controller.wait_for_source_or_shutdown() {
                 return Ok(None);
             }
@@ -173,13 +175,17 @@ impl DepthEstimator for DynamicDepthEstimator {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::{
         Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId, Pipeline,
         PixelFormat, SinkInfo, StepOutcome,
-        testing::{FakeClock, FakeModelFactory, FakeSourceFactory, SpyVideoSink},
+        testing::{
+            FakeClock, FakeDepthEstimator, FakeModelFactory, FakeSourceFactory, SpyObserver,
+            SpyVideoSink,
+        },
     };
 
     #[test]
@@ -245,6 +251,90 @@ mod tests {
         assert_eq!(preview2.rgba, vec![0, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(controller.status().source.name, "cam1");
         assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+        Ok(())
+    }
+
+    fn passthrough_controller(
+        frames_per_source: usize,
+    ) -> Result<PipelineController, Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let frames = |seq_base: u64| -> Result<Vec<VideoFrame>, crate::FrameError> {
+            (0..frames_per_source as u64)
+                .map(|i| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq_base + i, vec![0; 6]))
+                .collect()
+        };
+        let source_factory = Arc::new(FakeSourceFactory::new());
+        source_factory.register_frames("cam0", "Camera 0", frames(0)?);
+        source_factory.register_frames("cam1", "Camera 1", frames(100)?);
+
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "No source".into(),
+            },
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        controller.set_source_factory(source_factory);
+        Ok(controller)
+    }
+
+    #[test]
+    fn switching_source_restarts_frame_rate_measurement() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let controller = passthrough_controller(2)?;
+        let clock = FakeClock::with_step(Duration::from_millis(5));
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            FakeDepthEstimator::constant(2.0, 500.0),
+            clock.clone(),
+            controller.clone(),
+        );
+
+        controller.switch_source(Some("cam0"))?;
+        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+
+        controller.switch_source(Some("cam1"))?;
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+
+        // Each passthrough frame reads the clock twice, 5 ms apart, so the
+        // first frame of a measurement reports 1000 / 5 = 200 FPS.
+        assert_eq!(controller.status().current_fps, Some(200.0));
+        Ok(())
+    }
+
+    #[test]
+    fn idle_source_clears_frame_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let controller = passthrough_controller(1)?;
+        controller.set_stay_alive_when_idle(true);
+        let observer = Arc::new(SpyObserver::new());
+        controller.set_observer(observer.clone());
+        controller.switch_source(Some("cam0"))?;
+
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        let worker = std::thread::spawn(move || pipeline.run());
+
+        let idle = observer.wait_for(Duration::from_secs(5), |status| {
+            status.running && status.frames_processed == 1 && status.current_fps.is_none()
+        });
+        controller.request_shutdown();
+        worker.join().expect("pipeline thread panicked")?;
+
+        assert_matches!(idle, Some(_));
+        assert_eq!(controller.status().current_fps, None);
         Ok(())
     }
 }
