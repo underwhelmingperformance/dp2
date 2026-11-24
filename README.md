@@ -6,65 +6,164 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # dp2
 
-`dp2` reads frames from an existing PipeWire video device on Linux, estimates
-metric depth with [Depth Pro 2][depth-pro-2], applies a runtime-swappable
-effect, and publishes the result as a new PipeWire virtual camera device. A
-Varlink IPC service (`uk.org.orangesquash.dp2`) and a GNOME Shell top-bar
-extension control effects, models, input cameras, looping video files, and a
-live inline preview at runtime.
+Turn any webcam (or looping video file) on Linux into a depth-aware virtual
+camera.
+
+`dp2` estimates real 3D distance for every pixel in your camera feed using
+[Depth Pro 2][depth-pro-2], applies live visual effects, and publishes the
+result as a standard virtual camera that works in Firefox, Chrome, OBS, Zoom,
+Discord, and any other PipeWire-compatible application.
+
+Control everything from the GNOME top bar: preview your virtual camera live,
+switch effects and options on the fly, pick a camera or video clip, and change
+model sizes without restarting your call.
 
 [depth-pro-2]: https://github.com/apple-aiml-research/ml-depth-pro-2
 
-## Demo
+## Live demo
 
-Recorded in a NixOS GNOME 50 Wayland session running `dp2` via systemd user
-socket activation with Depth Pro 2 ONNX models (`Small`, `Small · Streaming`,
-and `Base`) and a looping CC0 video imported as a PipeWire camera device:
+Watch `dp2` running in a GNOME 50 desktop session, switching through the
+built-in effects with the live virtual camera window alongside the top-bar menu
+(select the preview below to open [the 60 fps MP4 screencast][demo-video]):
 
-![GNOME Shell extension live demo switching depth palettes, models, and passthrough][demo-gif]
+[![Watch the 60 fps GNOME desktop demo][demo-poster]][demo-video]
 
-|               Depth Map (Turbo)               |               Model Selection                |               Depth Map (Magma, Base)               |                     Passthrough                      |
-| :-------------------------------------------: | :------------------------------------------: | :-------------------------------------------------: | :--------------------------------------------------: |
-| ![Turbo depth map in GNOME Shell][shot-turbo] | ![Model submenu in GNOME Shell][shot-models] | ![Magma depth map with Base model][shot-magma-base] | ![Passthrough feed in GNOME Shell][shot-passthrough] |
+[demo-poster]: docs/demos/gnome-effect-depth-map.png
+[demo-video]: docs/demos/gnome-demo.mp4
 
-[demo-gif]: docs/demos/gnome-depth-map-demo.gif
-[shot-turbo]: docs/demos/gnome-depth-turbo.png
-[shot-models]: docs/demos/gnome-models-menu.png
-[shot-magma-base]: docs/demos/gnome-depth-magma-base.png
-[shot-passthrough]: docs/demos/gnome-passthrough.png
+## Controlling dp2 from GNOME
 
-## Architecture
+Click the camera icon in the GNOME top bar to open a live preview of your
+virtual camera and switch effects, models, or input sources at any time. The
+background service starts automatically when you open the menu and stops cleanly
+whenever you click **Stop Virtual Camera**.
 
-The workspace separates domain logic from OS, ML, and IPC adapters through
-dependency-injection traits:
+|              Grouped effect menu               |              Depth Pro 2 model sizes              |
+| :--------------------------------------------: | :-----------------------------------------------: |
+| ![Effect menu in GNOME Shell][shot-effect-nav] | ![Model picker in GNOME Shell][shot-model-picker] |
 
-- `crates/dp2-core`: video frame and depth map types, DI traits (`VideoSource`,
-  `VideoSink`, `DepthEstimator`, `FrameEffect`, `EffectFactory`,
-  `SourceFactory`, `ModelFactory`, `Clock`, `StateObserver`), built-in effects,
-  preview downsampling, and the pipeline engine.
-- `crates/dp2-depth`: Depth Pro 2 ONNX Runtime estimator supporting single-frame
-  and temporally consistent streaming graphs, optional focal-length estimation,
-  and a `ModelCatalog` for runtime model-size switching.
-- `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink,
-  PipeWire `Video/Source` discovery, and looping video file import via FFmpeg.
-- `crates/dp2-varlink`: Varlink control server (with systemd `LISTEN_FDS` socket
-  activation) and typed client for `uk.org.orangesquash.dp2`.
-- `crates/dp2`: command-line daemon and Varlink control client.
-- `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 47–50 top-bar
-  extension with an inline `St.ImageContent` preview and native expanding
-  submenus for effects, effect options, Depth Pro 2 models, input sources, and
-  looping video file import.
+[shot-effect-nav]: docs/demos/gnome-effects-menu.png
+[shot-model-picker]: docs/demos/gnome-models-menu.png
 
-## Installing with Nix
+## Effects
 
-Run directly from the flake:
+Every effect below adapts to your scene automatically, and each one exposes
+tuning options directly in the GNOME menu or from the command line.
 
-```sh
-nix run github:underwhelmingperformance/dp2 -- --help
-```
+### Background Blur
 
-Install declaratively on NixOS with systemd user socket activation and the GNOME
-Shell extension:
+Keeps you sharp while softly blurring everything behind you. The depth cutoff
+adapts automatically to the foreground subject, or you can pick a fixed distance
+(`1.5 m`, `2.5 m`, or `4.0 m`) and blur strength (`Soft`, `Medium`, or
+`Strong`).
+
+![Background Blur effect in GNOME Shell][shot-bg-blur]
+
+[shot-bg-blur]: docs/demos/gnome-effect-background-blur.png
+
+### Portrait Bokeh
+
+Simulates a shallow-depth-of-field camera lens: objects near the focus plane
+stay crisp, while anything closer or farther fades progressively into smooth
+bokeh. Leave **Focus Distance** on `Auto` to track the central subject, or lock
+it to `Near`, `Mid`, or `Far`.
+
+![Portrait Bokeh effect in GNOME Shell][shot-bokeh]
+
+[shot-bokeh]: docs/demos/gnome-effect-portrait-bokeh.png
+
+### Virtual Background
+
+Replaces everything behind the subject with a soft-edged backdrop: a warm
+`Sunset` gradient, `Studio` blue, `Dark` slate, or `Chroma Key` green for
+compositing in OBS without a physical green screen.
+
+![Virtual Background effect in GNOME Shell][shot-virtual-bg]
+
+[shot-virtual-bg]: docs/demos/gnome-effect-virtual-background.png
+
+### Colour Pop
+
+Keeps the foreground subject in full colour while turning the background into
+high-contrast `Monochrome`, warm `Sepia`, or a subtly `Dimmed` backdrop.
+
+![Colour Pop effect in GNOME Shell][shot-colour-pop]
+
+[shot-colour-pop]: docs/demos/gnome-effect-colour-pop.png
+
+### Atmospheric Fog
+
+Fades distant parts of your room or scene into exponential haze based on true
+distance. Choose between `Mist`, `Golden Hour`, and `Cyber` tints with `Light`,
+`Medium`, or `Heavy` density.
+
+![Atmospheric Fog effect in GNOME Shell][shot-fog]
+
+[shot-fog]: docs/demos/gnome-effect-atmospheric-fog.png
+
+### Lidar Contours
+
+Draws glowing topographic elevation rings across the 3D scene like a lidar
+scanner. Switch between `Overlay` (rings over your live camera), `Lidar Dark`,
+and `Blueprint` with `Fine`, `Medium`, or `Wide` ring spacing.
+
+![Lidar Contours effect in GNOME Shell][shot-contours]
+
+[shot-contours]: docs/demos/gnome-effect-lidar-contours.png
+
+### Depth Relighting
+
+Computes 3D surface orientation from the depth map and lights your scene with
+virtual directional lights. Pick from `Neon` (dual magenta and cyan side
+lights), `Studio` key light, `Warm Rim`, or high-contrast `Noir`.
+
+![Depth Relighting effect in GNOME Shell][shot-relight]
+
+[shot-relight]: docs/demos/gnome-effect-depth-relighting.png
+
+### 3D Anaglyph
+
+Turns a single ordinary webcam into a stereoscopic red-cyan 3D camera using
+depth-based horizontal disparity. Put on a pair of classic red-cyan 3D glasses
+and tune **3D Depth** between `Subtle`, `Medium`, and `Strong`.
+
+![3D Anaglyph effect in GNOME Shell][shot-anaglyph]
+
+[shot-anaglyph]: docs/demos/gnome-effect-anaglyph-3d.png
+
+### Depth Map
+
+Visualises the live metric depth estimate directly using `Turbo`, `Viridis`,
+`Magma`, or `Greyscale` palettes, with an **Invert Depth** toggle.
+
+![Depth Map effect in GNOME Shell][shot-depth-map]
+
+[shot-depth-map]: docs/demos/gnome-effect-depth-map.png
+
+### Split View
+
+Shows your original camera on the left and the live colour-mapped depth view on
+the right, separated by a crisp centre divider.
+
+![Split View effect in GNOME Shell][shot-split-view]
+
+[shot-split-view]: docs/demos/gnome-effect-split-view.png
+
+### Passthrough
+
+Sends your original camera feed straight through untouched and skips depth
+estimation altogether, dropping CPU and GPU usage when you want a normal camera.
+
+![Passthrough effect in GNOME Shell][shot-passthrough]
+
+[shot-passthrough]: docs/demos/gnome-effect-passthrough.png
+
+## Getting started
+
+### On NixOS
+
+Add `dp2` to your flake inputs and enable the module to install the virtual
+camera service and the GNOME Shell extension together:
 
 ```nix
 {
@@ -77,63 +176,51 @@ Shell extension:
 }
 ```
 
-A matching `homeManagerModules.default` module is also exported by the flake.
-When enabled, `dp2.socket` listens on `$XDG_RUNTIME_DIR/uk.org.orangesquash.dp2`
-and starts `dp2.service` on demand when the GNOME Shell extension or CLI
-connects.
+A Home Manager module (`inputs.dp2.homeManagerModules.default`) is also
+provided. Once enabled, enable the **Depth Pro 2 Camera** extension in GNOME
+Extensions, open the top-bar menu, and choose your webcam or any video file.
 
-## Running manually
+### From the command line
 
-Start the daemon directly against an existing PipeWire camera or in `--idle`
-mode waiting for a source over Varlink:
+You can also run and control `dp2` from a terminal:
 
 ```sh
-dp2 run \
-  --source my-camera \
-  --sink-name dp2-depth \
-  --model-dir "${HOME}/.local/share/dp2/models"
+nix run github:underwhelmingperformance/dp2 -- --help
 ```
 
-Inspect status, switch effects, change models, or import a looping video over
-Varlink:
+Common commands while `dp2` is running:
 
 ```sh
 dp2 status
 dp2 list-effects
+dp2 set-effect custom background-blur --param blur_radius=10
+dp2 set-effect custom colour-pop --param style=monochrome
 dp2 set-effect depth-map --colormap viridis
 dp2 set-effect passthrough
-dp2 list-sources
 dp2 import-video /path/to/clip.webm
 dp2 list-models
 dp2 set-model s-stream4
 ```
 
-Standard `varlinkctl` works against the same socket:
+## Performance notes
 
-```sh
-varlinkctl introspect "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2
-varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2.GetStatus '{}'
-```
+Frame rate depends on your hardware and chosen Depth Pro 2 model size:
 
-## Development, testing, and recording demos
+| Hardware and mode                     | Typical frame rate | Notes                                                           |
+| ------------------------------------- | ------------------ | --------------------------------------------------------------- |
+| CPU only (Depth Pro 2 Small, 640×480) | 2 to 4 FPS         | Around 2 FPS in a software VM, 3 to 4 FPS on a fast desktop CPU |
+| NVIDIA GPU (ONNX Runtime CUDA FP16)   | 85 to 114 FPS      | Around 87 FPS in streaming mode on an RTX 3090                  |
+| Passthrough                           | Native camera FPS  | Skips depth estimation completely                               |
 
-Run unit tests, clippy, rustdoc, licence checks, and Nix flake checks:
+## Contributing and internals
 
-```sh
-just check
-```
+For crate layout, architecture, Varlink protocol details, test suites, and
+development workflows, see [docs/architecture.md][arch-doc].
 
-Run the NixOS VM integration tests (systemd socket activation, PipeWire looping
-video import, real Depth Pro 2 ONNX inference, Varlink hot-swapping, and the
-GNOME Shell 50 extension):
+[arch-doc]: docs/architecture.md
 
-```sh
-just vm-test
-```
+## Licence
 
-Re-record and update the GNOME desktop screenshots and screencast in
-`docs/demos/`:
-
-```sh
-just record-demo
-```
+`dp2` is free software distributed under the GNU General Public License v3.0 or
+later (`GPL-3.0-or-later`). Depth Pro 2 ONNX model weights are distributed
+separately under Apple's Machine Learning Research Model License.
