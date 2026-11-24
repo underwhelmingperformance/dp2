@@ -201,6 +201,31 @@ fn contours_relight_and_anaglyph_produce_valid_frames() -> Result<(), Box<dyn st
 #[case::relight("depth-relight")]
 #[case::anaglyph("anaglyph-3d")]
 #[case::split("split-view")]
+fn registry_rejects_unknown_parameter_keys(#[case] id: &str) {
+    let registry = EffectRegistry::with_builtin_effects();
+    let result = registry
+        .build(&EffectConfig::Custom {
+            id: EffectId::new(id),
+            parameters: BTreeMap::from([("blur_raduis".to_owned(), "30".to_owned())]),
+        })
+        .map(|_| ());
+
+    assert_matches!(
+        result,
+        Err(EffectError::InvalidParameter(message)) if message.contains("blur_raduis")
+    );
+}
+
+#[rstest]
+#[case::dof("depth-of-field")]
+#[case::bg_blur("background-blur")]
+#[case::bg_replace("background-replace")]
+#[case::colour_pop("colour-pop")]
+#[case::fog("depth-fog")]
+#[case::contours("depth-contours")]
+#[case::relight("depth-relight")]
+#[case::anaglyph("anaglyph-3d")]
+#[case::split("split-view")]
 fn registry_builds_and_applies_each_builtin_effect(
     #[case] id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
