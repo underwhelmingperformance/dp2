@@ -16,6 +16,7 @@ use crate::{
     DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions,
     EffectConfig, EffectError, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
     PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+    auto_subject_depth_meters,
 };
 
 fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
@@ -161,6 +162,17 @@ fn split_view_preserves_left_half_and_renders_depth_on_right()
     ]
     .concat();
     assert_eq!(&out_rgb[2 * 8 * 3..3 * 8 * 3], expected_row.as_slice());
+    Ok(())
+}
+
+#[test]
+fn auto_subject_depth_uses_centre_and_whole_frame_percentiles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dims = Dimensions::new(4, 4)?;
+    let values: Vec<f32> = (1..=16_u8).map(f32::from).collect();
+    let depth = DepthMap::new(dims, values, 500.0)?;
+
+    assert_eq!(auto_subject_depth_meters(&depth), (7.0, 13.0));
     Ok(())
 }
 
