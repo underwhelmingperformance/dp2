@@ -13,8 +13,9 @@ use dp2_core::{
     Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectId, ModelId, PixelFormat,
 };
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HfModelSource, ModelCache,
-    ModelCatalog, OsStagingStorage, RemoteError, builtin_model_specs,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HUGGING_FACE_ENDPOINT,
+    HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError, Url,
+    builtin_model_specs,
 };
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
@@ -111,6 +112,9 @@ pub enum Command {
         /// Override local model cache directory.
         #[arg(long, env = "DP2_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
+        /// Base URL of the Hugging Face Hub or a compatible mirror.
+        #[arg(long, env = "DP2_HUB_ENDPOINT", default_value = HUGGING_FACE_ENDPOINT)]
+        hub_endpoint: Url,
     },
     /// Fetch a downsampled RGBA8 preview frame (JSON with base64 payload).
     Preview {
@@ -195,6 +199,11 @@ pub struct RunArgs {
     /// in the cache directory remain selectable.
     #[arg(long, default_value_t = false)]
     pub no_auto_download: bool,
+
+    /// Base URL of the Hugging Face Hub or a compatible mirror, used for
+    /// model downloads.
+    #[arg(long, env = "DP2_HUB_ENDPOINT", default_value = HUGGING_FACE_ENDPOINT)]
+    pub hub_endpoint: Url,
 
     /// Additional selectable model entries in `ID=PATH` format.
     #[arg(long = "extra-model", value_parser = parse_model_spec)]
@@ -477,7 +486,7 @@ impl RunArgs {
         Ok(Some(ModelCache::new(
             cache_dir,
             builtin_model_specs(),
-            HfModelSource::new()?,
+            HfModelSource::with_endpoint(&self.hub_endpoint)?,
             Arc::new(OsStagingStorage),
         )))
     }
@@ -837,6 +846,21 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    #[rstest]
+    #[case::default(&[][..], Ok("https://huggingface.co/"))]
+    #[case::override_(&["--hub-endpoint", "http://127.0.0.1:8088"][..], Ok("http://127.0.0.1:8088/"))]
+    #[case::invalid(&["--hub-endpoint", "not a url"][..], Err(()))]
+    fn parses_the_hub_endpoint(#[case] flags: &[&str], #[case] expected: Result<&str, ()>) {
+        let mut argv = vec!["dp2", "run"];
+        argv.extend_from_slice(flags);
+        let parsed = Cli::try_parse_from(argv).map(|cli| match cli.command {
+            Command::Run(args) => args.hub_endpoint.to_string(),
+            other => panic!("expected run, got {other:?}"),
+        });
+
+        assert_eq!(parsed.as_deref().map_err(|_| ()), expected);
     }
 
     #[test]

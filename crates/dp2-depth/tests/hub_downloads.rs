@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Downloads through the real HTTP client from a local Hub stand-in.
+
+use std::{net::SocketAddr, path::Path, sync::Arc};
+
+use assert_matches::assert_matches;
+use dp2_core::{ModelId, ModelTier};
+use dp2_depth::{
+    HfModelSource, KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, RefreshOutcome,
+    RemoteError, RemoteFile, Url,
+};
+use dp2_test_hub::{COMMIT, HostedFile, HubMode, TestHub};
+use pretty_assertions::assert_eq;
+use tokio::net::TcpListener;
+
+const MODEL_PATH: &str = "/owner/repo/resolve/main/onnx/model.onnx";
+
+fn spec() -> KnownModelSpec {
+    KnownModelSpec {
+        id: ModelId::new("s"),
+        filename: "depthpro2-s.onnx".into(),
+        name: "Depth Pro 2 S".into(),
+        size_label: "S (24M)".into(),
+        tier: ModelTier::Small,
+        streaming: false,
+        description: "Test model".into(),
+        remote: RemoteFile {
+            repository: "owner/repo".into(),
+            path: "onnx/model.onnx".into(),
+        },
+    }
+}
+
+/// Starts a hub that serves `contents` as the test model and returns it with
+/// its address.
+async fn start_hub(
+    dir: &Path,
+    contents: &[u8],
+) -> Result<(Arc<TestHub>, SocketAddr), Box<dyn std::error::Error>> {
+    let file = dir.join("hosted.onnx");
+    std::fs::write(&file, contents)?;
+    let mut hub = TestHub::new(64 * 1024 * 1024, 1024);
+    hub.host("owner/repo", "onnx/model.onnx", HostedFile::open(&file)?);
+    let hub = Arc::new(hub);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(Arc::clone(&hub).serve(listener));
+    Ok((hub, address))
+}
+
+fn cache(
+    dir: &Path,
+    address: SocketAddr,
+) -> Result<ModelCache<HfModelSource>, Box<dyn std::error::Error>> {
+    let endpoint = Url::parse(&format!("http://{address}"))?;
+    Ok(ModelCache::new(
+        dir,
+        vec![spec()],
+        HfModelSource::with_endpoint(&endpoint)?,
+        Arc::new(OsStagingStorage),
+    ))
+}
+
+#[tokio::test]
+async fn downloads_once_and_refreshes_with_a_single_head_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    let cache = cache(cache_dir.path(), address)?;
+    let id = ModelId::new("s");
+
+    let path = cache.ensure_model(&id, &|_, _| {}).await?;
+    let refreshed = cache.refresh_model(&id, &|_, _| {}).await?;
+
+    assert_eq!(
+        (std::fs::read(&path)?, refreshed, hub.requests()),
+        (
+            b"depth model bytes".to_vec(),
+            RefreshOutcome::UpToDate { path: path.clone() },
+            vec![
+                format!("HEAD {MODEL_PATH}"),
+                format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx"),
+                format!("HEAD {MODEL_PATH}"),
+            ]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_a_corrupted_download() -> Result<(), Box<dyn std::error::Error>> {
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    hub.set_mode(HubMode::Corrupt);
+    let cache = cache(cache_dir.path(), address)?;
+
+    let result = cache.ensure_model(&ModelId::new("s"), &|_, _| {}).await;
+
+    assert_matches!(result, Err(ModelStoreError::ChecksumMismatch { .. }));
+    assert_eq!(cache.cached_path(&ModelId::new("s")), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn keeps_the_cached_model_while_the_hub_is_offline() -> Result<(), Box<dyn std::error::Error>>
+{
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    let cache = cache(cache_dir.path(), address)?;
+    let id = ModelId::new("s");
+    let path = cache.ensure_model(&id, &|_, _| {}).await?;
+
+    hub.set_mode(HubMode::Offline);
+    let refreshed = cache.refresh_model(&id, &|_, _| {}).await?;
+    let fresh = cache_dir.path().join("fresh");
+    let uncached = self::cache(&fresh, address)?
+        .ensure_model(&id, &|_, _| {})
+        .await;
+
+    assert_matches!(refreshed, RefreshOutcome::FallbackToCached { path: ref p, .. } if p == &path);
+    assert_matches!(
+        uncached,
+        Err(ModelStoreError::Remote(RemoteError::Status {
+            status: 503,
+            ..
+        }))
+    );
+    Ok(())
+}

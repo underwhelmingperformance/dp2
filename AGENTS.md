@@ -33,6 +33,9 @@ Use British English for project-owned prose.
   `zlink` over a Unix domain socket, plus a typed client proxy.
 - `dp2` is the CLI binary that parses arguments with `clap`, configures
   `tracing` observability, and wires the adapters together.
+- `dp2-test-hub` is a stand-in for the Hugging Face Hub that serves local model
+  files over HTTP. `dp2-depth` uses it in tests, and the GNOME VM tests run its
+  binary.
 
 ## Licensing and provenance
 
