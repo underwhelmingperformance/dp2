@@ -283,7 +283,7 @@ async fn a_newer_selection_cancels_a_waiting_one() -> Result<(), Box<dyn std::er
 }
 
 #[tokio::test]
-async fn cancelling_a_running_download_removes_the_partial_file()
+async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let body = b"stalled-model-bytes".to_vec();
@@ -311,7 +311,7 @@ async fn cancelling_a_running_download_removes_the_partial_file()
         ended,
         finished(&job, JobResult::Canceled, Some("cancelled on request"))
     );
-    assert_eq!(staging_files(dir.path()), Vec::<String>::new());
+    assert_eq!(staging_files(dir.path()), vec![".tmp-s@c1.part".to_owned()]);
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
     Ok(())
 }

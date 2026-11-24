@@ -111,6 +111,15 @@ pub enum RemoteError {
 /// Stream of response body chunks returned by [`ModelSource::fetch`].
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, RemoteError>> + Send>>;
 
+/// The body of a download and the position of its first byte in the file.
+pub struct Download {
+    /// Offset of the body's first byte. It is the requested offset when the
+    /// server honoured the range, and `0` when it sent the whole file.
+    pub offset: u64,
+    /// The bytes of the file from `offset`.
+    pub body: ByteStream,
+}
+
 /// Dependency-injection port for resolving and downloading model files.
 pub trait ModelSource: Send + Sync + 'static {
     /// Resolves the current version of `file` on the `main` branch without
@@ -125,8 +134,9 @@ pub trait ModelSource: Send + Sync + 'static {
         file: &RemoteFile,
     ) -> impl Future<Output = Result<RemoteRevision, RemoteError>> + Send;
 
-    /// Starts downloading `file` at `revision.commit` and returns the body as
-    /// a stream of chunks.
+    /// Starts downloading `file` at `revision.commit` from byte `offset` and
+    /// returns the body as a stream of chunks. A server that does not support
+    /// ranges sends the whole file, which [`Download::offset`] reports as `0`.
     ///
     /// # Errors
     ///
@@ -136,7 +146,8 @@ pub trait ModelSource: Send + Sync + 'static {
         &self,
         file: &RemoteFile,
         revision: &RemoteRevision,
-    ) -> impl Future<Output = Result<ByteStream, RemoteError>> + Send;
+        offset: u64,
+    ) -> impl Future<Output = Result<Download, RemoteError>> + Send;
 }
 
 /// [`ModelSource`] backed by the Hugging Face Hub.
@@ -247,31 +258,56 @@ impl ModelSource for HfModelSource {
         &self,
         file: &RemoteFile,
         revision: &RemoteRevision,
-    ) -> Result<ByteStream, RemoteError> {
+        offset: u64,
+    ) -> Result<Download, RemoteError> {
         let url = self.url(file, &revision.commit);
-        let response =
-            self.download
-                .get(&url)
-                .send()
-                .await
-                .map_err(|source| RemoteError::Request {
-                    url: url.clone(),
-                    source,
-                })?;
+        let mut range = HeaderMap::new();
+        if offset > 0
+            && let Ok(header) = headers::Range::bytes(offset..)
+        {
+            range.typed_insert(header);
+        }
+        let response = self
+            .download
+            .get(&url)
+            .headers(range)
+            .send()
+            .await
+            .map_err(|source| RemoteError::Request {
+                url: url.clone(),
+                source,
+            })?;
         let status = response.status();
-        if !status.is_success() {
+        let start = if status == StatusCode::PARTIAL_CONTENT {
+            let content_range: headers::ContentRange = required_header(&url, response.headers())?;
+            match content_range.bytes_range() {
+                Some((start, _)) if start == offset => offset,
+                _ => {
+                    return Err(RemoteError::InvalidHeader {
+                        url,
+                        header: "content-range",
+                        value: format!("{content_range:?}"),
+                    });
+                }
+            }
+        } else if status.is_success() {
+            0
+        } else {
             return Err(RemoteError::Status {
                 url,
                 status: status.as_u16(),
             });
-        }
+        };
         let stream = response.bytes_stream().map(move |chunk| {
             chunk.map_err(|source| RemoteError::Request {
                 url: url.clone(),
                 source,
             })
         });
-        Ok(Box::pin(stream))
+        Ok(Download {
+            offset: start,
+            body: Box::pin(stream),
+        })
     }
 }
 

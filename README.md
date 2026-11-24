@@ -184,12 +184,14 @@ model keeps running until the new one has loaded, and the menu offers to cancel
 a download in progress. **Refresh Models** downloads a cached model again only
 when Hugging Face publishes a different version. If a download fails because you
 are offline or low on disk space, `dp2` keeps the previous version and the menu
-marks the model as failed. Effects that need depth can be chosen once a model
-has loaded. Until then, the start-up effect publishes no frames and the virtual
-camera does not appear. With `--no-auto-download`, the menu lists the models
-that are not downloaded but disables them. The **Virtual Camera** switch
-releases your webcam and removes the virtual camera without stopping `dp2`, so
-the effect and model stay as they are when you switch it back on.
+marks the model as failed. An interrupted download continues where it stopped
+the next time you select the model, and `dp2` checks for enough free disk space
+before it starts. Effects that need depth can be chosen once a model has loaded.
+Until then, the start-up effect publishes no frames and the virtual camera does
+not appear. With `--no-auto-download`, the menu lists the models that are not
+downloaded but disables them. The **Virtual Camera** switch releases your webcam
+and removes the virtual camera without stopping `dp2`, so the effect and model
+stay as they are when you switch it back on.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example

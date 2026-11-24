@@ -27,6 +27,7 @@ headers.workspace = true
 ndarray.workspace = true
 ort.workspace = true
 reqwest.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

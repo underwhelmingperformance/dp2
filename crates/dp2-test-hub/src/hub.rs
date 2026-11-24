@@ -8,6 +8,7 @@ use std::{
     fmt::Write as _,
     fs::File,
     io::{self, Read},
+    ops::Bound,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex, RwLock},
@@ -16,6 +17,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::stream;
+use headers::HeaderMapExt;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, body::Frame, header, server::conn::http1,
@@ -24,7 +26,10 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{io::AsyncReadExt, net::TcpListener};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    net::TcpListener,
+};
 use tracing::{debug, warn};
 
 /// Commit that the `main` branch of every hosted repository resolves to.
@@ -147,9 +152,11 @@ impl HostedFile {
 enum Route {
     /// Redirect from `main` to the commit, with the version headers.
     Redirect { location: String, file: HostedFile },
-    /// Stream the file. `corrupt` flips its first byte.
+    /// Stream the file from byte `start`. `corrupt` flips the first byte
+    /// sent.
     Body {
         file: HostedFile,
+        start: u64,
         corrupt: bool,
         bytes_per_sec: u64,
     },
@@ -165,8 +172,9 @@ enum Route {
 /// For `HEAD` or `GET` on revision `main` it answers like the Hub does for a
 /// file stored in LFS: a `302` redirect to [`COMMIT`] that has the
 /// `X-Repo-Commit`, `X-Linked-Size` and `X-Linked-ETag` headers. For
-/// revision [`COMMIT`] it streams the file at a limited rate. Every request is
-/// recorded so tests can check which ones a client made.
+/// revision [`COMMIT`] it streams the file at a limited rate, from the start
+/// of a `Range: bytes=<n>-` request if there is one. Every request is recorded
+/// so tests can check which ones a client made.
 #[derive(Debug)]
 pub struct TestHub {
     files: BTreeMap<(String, String), HostedFile>,
@@ -347,14 +355,19 @@ impl TestHub {
 
     async fn handle<B>(&self, request: &Request<B>) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
         let path = request.uri().path();
+        let range = request.headers().typed_get::<headers::Range>();
+        let mut record = format!("{} {path}", request.method());
+        if let Some(value) = request.headers().get(header::RANGE) {
+            let _ = write!(record, " ({})", String::from_utf8_lossy(value.as_bytes()));
+        }
         self.requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(format!("{} {path}", request.method()));
-        respond(self.route(request.method(), path)).await
+            .push(record);
+        respond(self.route(request.method(), path, range.as_ref())).await
     }
 
-    fn route(&self, method: &Method, path: &str) -> Route {
+    fn route(&self, method: &Method, path: &str, range: Option<&headers::Range>) -> Route {
         let mode = self.mode();
         if mode == HubMode::Offline {
             return Route::Status(StatusCode::SERVICE_UNAVAILABLE);
@@ -385,6 +398,7 @@ impl TestHub {
             },
             COMMIT if method == Method::HEAD => Route::Head { file },
             COMMIT => Route::Body {
+                start: range.map_or(0, |range| range_start(range, file.size)),
                 file,
                 corrupt: mode == HubMode::Corrupt,
                 bytes_per_sec: if mode == HubMode::Slow {
@@ -395,6 +409,15 @@ impl TestHub {
             },
             _ => Route::Status(StatusCode::NOT_FOUND),
         }
+    }
+}
+
+/// Returns the first byte of the first satisfiable range in `range`, or `0`
+/// to send the whole file.
+fn range_start(range: &headers::Range, size: u64) -> u64 {
+    match range.satisfiable_ranges(size).next() {
+        Some((Bound::Included(start), Bound::Unbounded)) if start < size => start,
+        _ => 0,
     }
 }
 
@@ -425,18 +448,35 @@ async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
             .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
         Route::Body {
             file,
+            start,
             corrupt,
             bytes_per_sec,
-        } => match tokio::fs::File::open(&file.path).await {
-            Ok(handle) => Response::builder()
-                .header(header::CONTENT_LENGTH, file.size)
-                .body(throttled_body(handle, corrupt, bytes_per_sec))
-                .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
-            Err(err) => {
-                warn!(path = %file.path.display(), error = %err, "cannot open hosted file");
-                with_status(StatusCode::INTERNAL_SERVER_ERROR)
+        } => {
+            let opened = async {
+                let mut handle = tokio::fs::File::open(&file.path).await?;
+                handle.seek(io::SeekFrom::Start(start)).await?;
+                Ok::<_, io::Error>(handle)
+            };
+            match opened.await {
+                Ok(handle) => {
+                    let mut response = Response::builder()
+                        .header(header::CONTENT_LENGTH, file.size - start)
+                        .body(throttled_body(handle, corrupt, bytes_per_sec))
+                        .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR));
+                    if start > 0
+                        && let Ok(range) = headers::ContentRange::bytes(start..file.size, file.size)
+                    {
+                        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        response.headers_mut().typed_insert(range);
+                    }
+                    response
+                }
+                Err(err) => {
+                    warn!(path = %file.path.display(), error = %err, "cannot open hosted file");
+                    with_status(StatusCode::INTERNAL_SERVER_ERROR)
+                }
             }
-        },
+        }
     }
 }
 
@@ -587,12 +627,26 @@ mod tests {
             (_, "HEAD", p) if p == commit_path => Route::Head { file: file.clone() },
             (_, "GET", p) if p == commit_path => Route::Body {
                 file: file.clone(),
+                start: 0,
                 corrupt: mode == HubMode::Corrupt,
                 bytes_per_sec: if mode == HubMode::Slow { 10 } else { 1000 },
             },
             _ => Route::Status(StatusCode::NOT_FOUND),
         };
-        assert_eq!(hub.route(&method, path), expected);
+        assert_eq!(hub.route(&method, path, None), expected);
+    }
+
+    #[rstest]
+    #[case::from_an_offset(4.., 4)]
+    #[case::past_the_end(10.., 0)]
+    #[case::bounded(2..6, 0)]
+    fn starts_a_body_at_the_requested_offset(
+        #[case] requested: impl std::ops::RangeBounds<u64>,
+        #[case] expected: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let range = headers::Range::bytes(requested)?;
+        assert_eq!(range_start(&range, 10), expected);
+        Ok(())
     }
 
     #[rstest]
