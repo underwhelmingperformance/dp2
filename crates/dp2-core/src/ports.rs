@@ -57,6 +57,24 @@ impl ModelId {
     }
 }
 
+/// Size tier of a Depth Pro 2 model variant, ordered from smallest to largest.
+/// Models that do not follow the Depth Pro 2 naming convention are
+/// [`ModelTier::Custom`] and sort last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    /// Depth Pro 2 S, about 24M parameters.
+    Small,
+    /// Depth Pro 2 B, about 97M parameters.
+    Base,
+    /// Depth Pro 2 L, about 334M parameters.
+    Large,
+    /// Depth Pro 2 H+, about 872M parameters.
+    Huge,
+    /// A model whose size is unknown.
+    Custom,
+}
+
 /// Static metadata describing a selectable Depth Pro 2 model variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
@@ -68,6 +86,11 @@ pub struct ModelDescriptor {
     pub description: String,
     /// Short size label (for example `"S (24M)"` or `"B (97M)"`).
     pub size_label: String,
+    /// Size tier of the model.
+    pub tier: ModelTier,
+    /// Whether the model keeps temporal state between frames (the `stream4`
+    /// exports).
+    pub streaming: bool,
     /// Whether the model weights are currently present locally and ready to
     /// load.
     pub available: bool,
@@ -184,14 +207,27 @@ pub trait SourceFactory: Send + Sync {
     fn remove_video(&self, name: &str) -> Result<(), SourceError>;
 }
 
+/// Outcome of refreshing one cached model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRefreshStatus {
+    /// A newer version was downloaded and installed.
+    Updated,
+    /// The cached file already matches the remote version.
+    UpToDate,
+    /// The refresh failed and the previously cached file remains in use.
+    FallbackCached,
+    /// The refresh failed and no usable cached file exists.
+    Failed,
+}
+
 /// Result of refreshing one cached Depth Pro 2 model against its remote source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRefreshReport {
     /// Model identifier that was checked.
     pub id: ModelId,
-    /// Outcome status (`"updated"`, `"up-to-date"`, `"fallback-cached"`, or
-    /// `"failed"`).
-    pub status: String,
+    /// Outcome of the refresh.
+    pub status: ModelRefreshStatus,
     /// Optional human-readable warning or error message (for example when
     /// falling back to a cached version after `ENOSPC` or network loss).
     pub message: Option<String>,

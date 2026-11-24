@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dp2_core::{DepthError, ModelDescriptor, ModelId};
+use dp2_core::{DepthError, ModelDescriptor, ModelId, ModelTier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -32,6 +32,10 @@ pub struct KnownModelSpec {
     pub name: String,
     /// Concise model size label (for example `"S (24M)"`).
     pub size_label: String,
+    /// Size tier of the model.
+    pub tier: ModelTier,
+    /// Whether the model keeps temporal state between frames.
+    pub streaming: bool,
     /// Short description of speed and quality trade-offs.
     pub description: String,
     /// HTTPS download URL for the ONNX graph.
@@ -60,6 +64,8 @@ impl KnownModelSpec {
             name: self.name.clone(),
             description: self.description.clone(),
             size_label: self.size_label.clone(),
+            tier: self.tier,
+            streaming: self.streaming,
             available,
         }
     }
@@ -84,6 +90,8 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             filename: "depthpro2-s.onnx".into(),
             name: "Depth Pro 2 S".into(),
             size_label: "S (24M)".into(),
+            tier: ModelTier::Small,
+            streaming: false,
             description: "Fast 24M-parameter Depth Pro 2 model".into(),
             url: "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model.onnx".into(),
             expected_sha256: None,
@@ -93,6 +101,8 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             filename: "depthpro2-s-stream4.onnx".into(),
             name: "Depth Pro 2 S (Streaming)".into(),
             size_label: "S (24M)".into(),
+            tier: ModelTier::Small,
+            streaming: true,
             description: "Temporally consistent streaming 24M Depth Pro 2 model".into(),
             url: "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model_stream4.onnx".into(),
             expected_sha256: None,
@@ -102,6 +112,8 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             filename: "depthpro2-b.onnx".into(),
             name: "Depth Pro 2 B".into(),
             size_label: "B (97M)".into(),
+            tier: ModelTier::Base,
+            streaming: false,
             description: "Balanced 97M-parameter Depth Pro 2 model".into(),
             url: "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx".into(),
             expected_sha256: None,
@@ -111,6 +123,8 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             filename: "depthpro2-b-stream4.onnx".into(),
             name: "Depth Pro 2 B (Streaming)".into(),
             size_label: "B (97M)".into(),
+            tier: ModelTier::Base,
+            streaming: true,
             description: "Temporally consistent streaming 97M Depth Pro 2 model".into(),
             url: "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model_stream4.onnx".into(),
             expected_sha256: None,
@@ -961,7 +975,7 @@ mod tests {
     };
 
     use assert_matches::assert_matches;
-    use dp2_core::ModelId;
+    use dp2_core::{ModelId, ModelTier};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -976,6 +990,8 @@ mod tests {
             filename: "depthpro2-s.onnx".into(),
             name: "Depth Pro 2 S".into(),
             size_label: "S (24M)".into(),
+            tier: ModelTier::Small,
+            streaming: false,
             description: "Fast 24M model".into(),
             url: "https://example.invalid/depthpro2-s.onnx".into(),
             expected_sha256: expected_sha256.map(ToOwned::to_owned),

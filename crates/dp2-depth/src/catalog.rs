@@ -10,6 +10,7 @@ use std::{
 
 use dp2_core::{
     DepthError, DepthEstimator, ModelDescriptor, ModelFactory, ModelId, ModelRefreshReport,
+    ModelRefreshStatus, ModelTier,
 };
 
 use crate::{
@@ -65,7 +66,7 @@ impl ModelCatalog {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{ModelDescriptor, ModelFactory, ModelId};
+    /// use dp2_core::{ModelDescriptor, ModelFactory, ModelId, ModelTier};
     /// use dp2_depth::{DepthPro2Config, ModelCatalog, ModelEntry};
     ///
     /// let mut catalog = ModelCatalog::new();
@@ -75,6 +76,8 @@ impl ModelCatalog {
     ///         name: "Depth Pro 2 S (Streaming)".into(),
     ///         description: "Temporally consistent 24M parameter model".into(),
     ///         size_label: "S (24M)".into(),
+    ///         tier: ModelTier::Small,
+    ///         streaming: true,
     ///         available: true,
     ///     },
     ///     config: DepthPro2Config::new("models/depthpro2-s-stream4.onnx"),
@@ -118,7 +121,8 @@ impl ModelCatalog {
             ModelId::new(trimmed)
         });
 
-        let (name, size_label, description) = classify_model_stem(&lower, inferred_id.as_str());
+        let (tier, streaming) = classify_model_stem(&lower);
+        let (name, size_label, description) = tier_text(tier, streaming, inferred_id.as_str());
         let available = config.model_path.is_file();
 
         ModelEntry {
@@ -127,6 +131,8 @@ impl ModelCatalog {
                 name,
                 description,
                 size_label,
+                tier,
+                streaming,
                 available,
             },
             config,
@@ -305,11 +311,7 @@ impl ModelFactory for ModelCatalog {
             .values()
             .map(|e| e.descriptor.clone())
             .collect();
-        models.sort_by(|a, b| {
-            model_sort_key(a.id.as_str())
-                .cmp(&model_sort_key(b.id.as_str()))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        models.sort_by(|a, b| (a.tier, a.streaming, &a.id).cmp(&(b.tier, b.streaming, &b.id)));
         models
     }
 
@@ -339,22 +341,22 @@ impl ModelFactory for ModelCatalog {
             .map(|(id, result)| match result {
                 Ok(RefreshOutcome::Updated { .. }) => ModelRefreshReport {
                     id,
-                    status: "updated".into(),
+                    status: ModelRefreshStatus::Updated,
                     message: None,
                 },
                 Ok(RefreshOutcome::UpToDate { .. }) => ModelRefreshReport {
                     id,
-                    status: "up-to-date".into(),
+                    status: ModelRefreshStatus::UpToDate,
                     message: None,
                 },
                 Ok(RefreshOutcome::FallbackToCached { warning, .. }) => ModelRefreshReport {
                     id,
-                    status: "fallback-cached".into(),
+                    status: ModelRefreshStatus::FallbackCached,
                     message: Some(warning),
                 },
                 Err(err) => ModelRefreshReport {
                     id,
-                    status: "failed".into(),
+                    status: ModelRefreshStatus::Failed,
                     message: Some(err.to_string()),
                 },
             })
@@ -362,67 +364,74 @@ impl ModelFactory for ModelCatalog {
     }
 }
 
-fn model_sort_key(id: &str) -> (u8, u8) {
-    let lower = id.to_ascii_lowercase();
+/// Infers the tier and streaming flag from a lower-case model file stem such
+/// as `depthpro2-b-stream4`, using the hyphen- or underscore-separated tokens.
+fn classify_model_stem(lower: &str) -> (ModelTier, bool) {
     let tokens: Vec<&str> = lower.split(['-', '_']).collect();
-    let tier = if tokens.contains(&"s") {
-        0
-    } else if tokens.contains(&"b") {
-        1
-    } else if tokens.contains(&"l") {
-        2
-    } else if tokens.contains(&"h") {
-        3
-    } else {
-        4
-    };
-    let streaming = u8::from(tokens.iter().any(|t| t.starts_with("stream")));
+    let streaming = tokens.iter().any(|t| t.starts_with("stream"));
+    let tier = [
+        ("s", ModelTier::Small),
+        ("b", ModelTier::Base),
+        ("l", ModelTier::Large),
+        ("h", ModelTier::Huge),
+    ]
+    .into_iter()
+    .find_map(|(token, tier)| tokens.contains(&token).then_some(tier))
+    .unwrap_or(ModelTier::Custom);
     (tier, streaming)
 }
 
-fn classify_model_stem(lower: &str, id: &str) -> (String, String, String) {
-    let tokens: Vec<&str> = lower.split(['-', '_']).collect();
-    let streaming = tokens.iter().any(|t| t.starts_with("stream"));
+/// Returns the display name, size label and description for a tier.
+fn tier_text(tier: ModelTier, streaming: bool, id: &str) -> (String, String, String) {
     let suffix = if streaming { " (Streaming)" } else { "" };
-
-    if tokens.contains(&"s") {
-        (
-            format!("Depth Pro 2 S{suffix}"),
-            "S (24M)".into(),
-            "Fast 24M-parameter Depth Pro 2 model".into(),
-        )
-    } else if tokens.contains(&"b") {
-        (
-            format!("Depth Pro 2 B{suffix}"),
-            "B (97M)".into(),
-            "Balanced 97M-parameter Depth Pro 2 model".into(),
-        )
-    } else if tokens.contains(&"l") {
-        (
-            format!("Depth Pro 2 L{suffix}"),
-            "L (334M)".into(),
-            "High-detail 334M-parameter Depth Pro 2 model".into(),
-        )
-    } else if tokens.contains(&"h") {
-        (
-            format!("Depth Pro 2 H+{suffix}"),
-            "H+ (872M)".into(),
-            "Highest-accuracy 872M-parameter Depth Pro 2 model".into(),
-        )
-    } else {
-        (
-            format!("Depth Pro 2 ({id})"),
-            "Custom".into(),
-            "Custom Depth Pro 2 ONNX model".into(),
-        )
-    }
+    let (letter, size_label, description) = match tier {
+        ModelTier::Small => ("S", "S (24M)", "Fast 24M-parameter Depth Pro 2 model"),
+        ModelTier::Base => ("B", "B (97M)", "Balanced 97M-parameter Depth Pro 2 model"),
+        ModelTier::Large => (
+            "L",
+            "L (334M)",
+            "High-detail 334M-parameter Depth Pro 2 model",
+        ),
+        ModelTier::Huge => (
+            "H+",
+            "H+ (872M)",
+            "Highest-accuracy 872M-parameter Depth Pro 2 model",
+        ),
+        ModelTier::Custom => {
+            return (
+                format!("Depth Pro 2 ({id})"),
+                "Custom".into(),
+                "Custom Depth Pro 2 ONNX model".into(),
+            );
+        }
+    };
+    (
+        format!("Depth Pro 2 {letter}{suffix}"),
+        size_label.into(),
+        description.into(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::small("depthpro2-s", ModelTier::Small, false)]
+    #[case::small_stream("depthpro2-s-stream4", ModelTier::Small, true)]
+    #[case::base_underscore("depth_pro_2_b", ModelTier::Base, false)]
+    #[case::huge("depth-pro-2-h-stream4", ModelTier::Huge, true)]
+    #[case::custom("my-model", ModelTier::Custom, false)]
+    fn classifies_model_stems(
+        #[case] stem: &str,
+        #[case] tier: ModelTier,
+        #[case] streaming: bool,
+    ) {
+        assert_eq!(classify_model_stem(stem), (tier, streaming));
+    }
 
     #[test]
     fn from_directory_discovers_models_and_skips_standalone_focal() -> Result<(), std::io::Error> {
