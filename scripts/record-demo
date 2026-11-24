@@ -14,12 +14,13 @@ mkdir -p "${OUT_DIR}"
 echo "Building GNOME desktop demo capture VM for ${SYSTEM}..."
 STORE_PATH="$(nix build --no-link --print-out-paths --print-build-logs ".#packages.${SYSTEM}.demo-capture")"
 
-rm -f "${OUT_DIR}"/*.png "${OUT_DIR}"/*.gif "${OUT_DIR}"/*.webm
+rm -f "${OUT_DIR}"/*.png "${OUT_DIR}"/*.gif "${OUT_DIR}"/*.mp4 "${OUT_DIR}"/*.webm
 cp "${STORE_PATH}"/*.png "${OUT_DIR}/"
-cp "${STORE_PATH}"/*.gif "${OUT_DIR}/"
-if compgen -G "${STORE_PATH}/*.webm" > /dev/null; then
-  cp "${STORE_PATH}"/*.webm "${OUT_DIR}/"
-fi
+for ext in mp4 webm gif; do
+  if compgen -G "${STORE_PATH}/*.${ext}" > /dev/null; then
+    cp "${STORE_PATH}"/*.${ext} "${OUT_DIR}/"
+  fi
+done
 chmod 0644 "${OUT_DIR}"/*
 
 echo "Updated demo assets in ${OUT_DIR}:"

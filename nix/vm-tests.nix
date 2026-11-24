@@ -390,6 +390,81 @@
       '';
     };
 
+    demoRecorderScript = pkgs.writeScript "dp2-demo-recorder.py" ''
+      #!${pkgs.python3.withPackages (p: [p.pygobject3])}/bin/python3
+      import pathlib
+      import signal
+      import sys
+      import gi
+      gi.require_version("Gio", "2.0")
+      gi.require_version("GLib", "2.0")
+      from gi.repository import Gio, GLib
+
+      stem = sys.argv[1]
+      ready_file = pathlib.Path(sys.argv[2])
+      bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+      proxy = Gio.DBusProxy.new_sync(
+          bus,
+          Gio.DBusProxyFlags.NONE,
+          None,
+          "org.gnome.Shell.Screencast",
+          "/org/gnome/Shell/Screencast",
+          "org.gnome.Shell.Screencast",
+          None,
+      )
+      ok, out_path = proxy.call_sync(
+          "Screencast",
+          GLib.Variant(
+              "(sa{sv})",
+              (
+                  stem,
+                  {
+                      "framerate": GLib.Variant("i", 60),
+                      "draw-cursor": GLib.Variant("b", False),
+                  },
+              ),
+          ),
+          Gio.DBusCallFlags.NONE,
+          30000,
+          None,
+      ).unpack()
+      if not ok:
+          raise RuntimeError("org.gnome.Shell.Screencast refused to start")
+
+      ready_file.write_text(out_path + "\n", encoding="utf-8")
+      loop = GLib.MainLoop()
+
+      def on_stop():
+          try:
+              proxy.call_sync(
+                  "StopScreencast",
+                  None,
+                  Gio.DBusCallFlags.NONE,
+                  30000,
+                  None,
+              )
+          finally:
+              loop.quit()
+          return GLib.SOURCE_REMOVE
+
+      GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_stop)
+      GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_stop)
+      loop.run()
+    '';
+
+    demoRecorder = pkgs.stdenvNoCC.mkDerivation {
+      name = "dp2-demo-recorder";
+      dontUnpack = true;
+      nativeBuildInputs = [
+        pkgs.wrapGAppsNoGuiHook
+        pkgs.gobject-introspection
+      ];
+      buildInputs = [pkgs.glib];
+      installPhase = ''
+        install -Dm755 ${demoRecorderScript} "$out/bin/dp2-demo-recorder"
+      '';
+    };
+
     demoCaptureRaw = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-demo-capture";
 
@@ -437,10 +512,12 @@
         ];
 
         environment.systemPackages = [
+          demoRecorder
           demoViewer
           pkgs.gst_all_1.gstreamer
           pkgs.gst_all_1.gst-plugins-base
           pkgs.gst_all_1.gst-plugins-good
+          pkgs.gst_all_1.gst-plugins-bad
           pkgs.gtk4
           pkgs.jq
           pkgs.libadwaita
@@ -480,12 +557,18 @@
             shell_eval("Main.panel.statusArea['dp2-camera'].pollPreviewOnce(); 'ok'")
             machine.sleep(1)
 
-        seq = [0]
-        def snap_frames(count=4):
-            for _ in range(count):
-                seq[0] += 1
-                machine.screenshot(f"frame-{seq[0]:04d}")
-                machine.sleep(1)
+        def switch_effect(effect_id, extra=None, settle=2):
+            payload = json.dumps(extra or {})
+            shell_eval(
+                f"Main.panel.statusArea['dp2-camera'].selectEffect({json.dumps(effect_id)}, {payload}); 'ok'"
+            )
+            machine.wait_until_succeeds(
+                f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"id\":\"{effect_id}\"'",
+                timeout=30,
+            )
+            wait_new_frames(settle)
+            shell_eval("Main.panel.statusArea['dp2-camera'].refresh(); 'ok'")
+            machine.sleep(1)
 
         machine.wait_for_unit("display-manager.service")
         machine.wait_for_file("/run/user/1000/wayland-0")
@@ -533,58 +616,77 @@
         wait_new_frames(2)
         machine.sleep(1)
 
-        # 1. Depth Map (Turbo), collapsed native GNOME Shell menu
-        machine.screenshot("gnome-depth-turbo")
-        snap_frames(4)
-
-        # 2. Expanding Effect menu (native checkmarks, accordion auto-collapse)
-        shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(false); 'ok'")
-        machine.sleep(1)
-        machine.screenshot("gnome-effects-menu")
-        snap_frames(3)
-
-        # 3. Expanding Model menu (auto-collapses Effect, full Depth Pro 2 model names)
-        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.open(false); 'ok'")
-        machine.sleep(1)
-        machine.screenshot("gnome-models-menu")
-        snap_frames(3)
-
-        # 4. Expanding Input Source menu (auto-collapses Model, Choose Video...)
-        shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.open(false); 'ok'")
-        machine.sleep(1)
-        machine.screenshot("gnome-sources-menu")
-        snap_frames(3)
-        shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.close(false); 'ok'")
-
-        # 5. Depth Map (Viridis)
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'viridis'}); 'ok'")
-        wait_new_frames(2)
-        machine.sleep(1)
-        machine.screenshot("gnome-depth-viridis")
-        snap_frames(4)
-
-        # 6. Switch model to Base (97M) + Magma palette
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectModel('b'); 'ok'")
-        machine.wait_until_succeeds(
-            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"active_model\":\"b\"'",
-            timeout=60,
+        # Start native 60fps GNOME Shell Wayland compositor screencast.
+        as_alice(
+            "systemd-run --user --unit=dp2-demo-recorder --collect "
+            "--setenv=WAYLAND_DISPLAY=wayland-0 "
+            "dp2-demo-recorder /tmp/dp2-screencast /tmp/dp2-recorder-ready"
         )
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'magma'}); 'ok'")
+        machine.wait_for_file("/tmp/dp2-recorder-ready")
+        recorded_path = machine.succeed("cat /tmp/dp2-recorder-ready").strip()
+
+        # 1. Depth Map (Turbo) and grouped menus
+        machine.screenshot("gnome-effect-depth-map")
+        machine.sleep(2)
+
+        shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(true); 'ok'")
+        machine.sleep(2)
+        machine.screenshot("gnome-effects-menu")
+
+        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.open(true); 'ok'")
+        machine.sleep(2)
+        machine.screenshot("gnome-models-menu")
+        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.close(true); 'ok'")
+        machine.sleep(1)
+
+        # 2. Background Blur
+        switch_effect("background-blur", {"parameters": {"blur_radius": "16"}})
+        machine.screenshot("gnome-effect-background-blur")
+
+        # 3. Portrait Bokeh (Depth of Field)
+        switch_effect("depth-of-field", {"parameters": {"blur_radius": "16"}})
+        machine.screenshot("gnome-effect-portrait-bokeh")
+
+        # 4. Virtual Background (Sunset gradient)
+        switch_effect("background-replace", {"parameters": {"background": "gradient"}})
+        machine.screenshot("gnome-effect-virtual-background")
+
+        # 5. Colour Pop (Monochrome background)
+        switch_effect("colour-pop", {"parameters": {"style": "monochrome"}})
+        machine.screenshot("gnome-effect-colour-pop")
+
+        # 6. Atmospheric Fog (Golden Hour)
+        switch_effect("depth-fog", {"parameters": {"tint": "golden", "density": "heavy"}})
+        machine.screenshot("gnome-effect-atmospheric-fog")
+
+        # 7. Lidar Contours (Lidar Dark)
+        switch_effect("depth-contours", {"parameters": {"style": "lidar", "spacing": "medium"}})
+        machine.screenshot("gnome-effect-lidar-contours")
+
+        # 8. Depth Relighting (Neon)
+        switch_effect("depth-relight", {"parameters": {"preset": "neon"}})
+        machine.screenshot("gnome-effect-depth-relighting")
+
+        # 9. 3D Anaglyph (Strong red-cyan stereo)
+        switch_effect("anaglyph-3d", {"parameters": {"strength": "strong"}})
+        machine.screenshot("gnome-effect-anaglyph-3d")
+
+        # 10. Split View (original left, depth map right)
+        switch_effect("split-view", {"parameters": {"colormap": "turbo"}})
+        machine.screenshot("gnome-effect-split-view")
+
+        # 11. Passthrough (original feed)
+        switch_effect("passthrough")
+        machine.screenshot("gnome-effect-passthrough")
+        machine.sleep(2)
+
+        # Stop screencast cleanly and export the recorded video into $out.
+        as_alice("systemctl --user stop dp2-demo-recorder")
         machine.wait_until_succeeds(
-            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"colormap\":\"magma\"'",
+            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2-demo-recorder || true)\" = \"inactive\" ]'",
             timeout=30,
         )
-        wait_new_frames(2)
-        machine.sleep(1)
-        machine.screenshot("gnome-depth-magma-base")
-        snap_frames(4)
-
-        # 7. Passthrough (original video feed)
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('passthrough'); 'ok'")
-        wait_new_frames(2)
-        machine.sleep(1)
-        machine.screenshot("gnome-passthrough")
-        snap_frames(4)
+        machine.copy_from_machine(recorded_path)
       '';
     };
 
@@ -595,9 +697,17 @@
         mkdir -p "$out"
         cp ${demoCaptureRaw}/gnome-*.png "$out/"
 
-        ffmpeg -y -framerate 2 -i "${demoCaptureRaw}/frame-%04d.png" \
-          -vf "scale=960:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3" \
-          "$out/gnome-depth-map-demo.gif"
+        raw_video="$(find ${demoCaptureRaw} -maxdepth 1 -type f \( -name 'dp2-screencast.*' \) | head -n 1)"
+        test -n "$raw_video"
+
+        ffmpeg -y -i "$raw_video" \
+          -r 60 \
+          -c:v libx264 \
+          -preset slow \
+          -crf 26 \
+          -pix_fmt yuv420p \
+          -movflags +faststart \
+          "$out/gnome-demo.mp4"
       '';
   in {
     checks = lib.optionalAttrs isLinux {
