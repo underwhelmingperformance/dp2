@@ -6,12 +6,8 @@ import Gio from "gi://Gio";
 import St from "gi://St";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
-import {
-  cleanSourceLabel,
-  type EffectInfo,
-  type EffectSettings,
-  type SourceDeviceInfo,
-} from "./types.js";
+import { cleanSourceLabel } from "./format.js";
+import type { EffectInfo, EffectSettings, SourceDeviceInfo } from "./types.js";
 
 export const EFFECT_ICONS: Readonly<Record<string, string>> = {
   "background-blur": "view-reveal-symbolic",

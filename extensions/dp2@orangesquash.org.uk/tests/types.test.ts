@@ -5,12 +5,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  cleanSourceLabel,
   describeFinishedJob,
   effectWaitNote,
-  formatFps,
-  formatLatency,
-  formatPreviewCaption,
   modelDisplayLabel,
   modelIconName,
   modelStatusSuffix,
@@ -18,6 +14,12 @@ import {
   type ModelJob,
   type StatusSnapshot,
 } from "../src/types.js";
+import {
+  cleanSourceLabel,
+  formatFps,
+  formatLatency,
+  formatPreviewCaption,
+} from "../src/format.js";
 
 function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
   return {
@@ -236,6 +238,15 @@ describe("formatPreviewCaption", () => {
         last_inference_ms: 380,
       }),
       "380 ms · Front Camera",
+    ],
+    [
+      "a camera whose frames fail",
+      status({
+        source_name: "cam0",
+        frame_dimensions: { width: 640, height: 480 },
+        frame_error: "depth estimation failed: GPU reset",
+      }),
+      "Frames dropped: depth estimation failed: GPU reset",
     ],
   ])("captions %s", (_case, snapshot, expected) => {
     const sources = [
