@@ -4,7 +4,9 @@ version = 1
 path = [
   "extensions/dp2@orangesquash.org.uk/metadata.json",
   "extensions/dp2@orangesquash.org.uk/oxlint.json",
+  "extensions/dp2@orangesquash.org.uk/package.json",
   "extensions/dp2@orangesquash.org.uk/tsconfig.json",
+  "extensions/dp2@orangesquash.org.uk/tsconfig.test.json",
 ]
 SPDX-FileCopyrightText = "2026 Iain Lane <iain@orangesquash.org.uk>"
 SPDX-License-Identifier = "GPL-3.0-or-later"
@@ -17,6 +19,7 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 [[annotations]]
 path = [
   "Cargo.lock",
+  "extensions/dp2@orangesquash.org.uk/package-lock.json",
   "flake.lock",
   "nix/wrapscallion/sources.json",
 ]
