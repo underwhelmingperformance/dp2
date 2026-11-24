@@ -49,6 +49,15 @@
           always_run = true;
         };
 
+        gnome-extension-check = {
+          enable = true;
+          name = "extension typecheck & lint";
+          entry = "${pkgs.bash}/bin/bash -c 'if [ \"$DP2_DEV_SHELL\" = \"$(${lib.getExe config.dp2.devShellDigest})\" ]; then just ts-check; else nix develop --command just ts-check; fi'";
+          language = "system";
+          pass_filenames = false;
+          always_run = true;
+        };
+
         flake-check = {
           enable = true;
           name = "nix flake check";

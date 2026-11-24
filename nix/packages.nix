@@ -83,10 +83,21 @@ _: {
         path = ../extensions + "/dp2@orangesquash.org.uk";
       };
 
+      nativeBuildInputs = [pkgs.typescript];
+
+      buildPhase = ''
+        runHook preBuild
+        tsc --project tsconfig.json --outDir dist
+        runHook postBuild
+      '';
+
       installPhase = ''
         runHook preInstall
-        mkdir -p "$out/share/gnome-shell/extensions/dp2@orangesquash.org.uk"
-        cp -r ./* "$out/share/gnome-shell/extensions/dp2@orangesquash.org.uk/"
+        extDir="$out/share/gnome-shell/extensions/dp2@orangesquash.org.uk"
+        mkdir -p "$extDir"
+        cp metadata.json stylesheet.css "$extDir/"
+        cp -r icons "$extDir/"
+        cp dist/*.js "$extDir/"
         runHook postInstall
       '';
 
