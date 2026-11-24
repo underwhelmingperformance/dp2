@@ -293,6 +293,282 @@
             assert status["source_name"] == "dp2-video-flower"
       '';
     };
+    testHubMode = "/run/dp2-test-hub/mode";
+
+    vmGnomeModelsTest = pkgs.testers.runNixOSTest {
+      name = "dp2-gnome-models";
+
+      nodes.machine = {pkgs, ...}: {
+        imports = [self.nixosModules.default];
+
+        virtualisation = {
+          memorySize = 6144;
+          cores = 4;
+          resolution = {
+            x = 1280;
+            y = 800;
+          };
+        };
+
+        users.users.alice = {
+          isNormalUser = true;
+          uid = 1000;
+          extraGroups = ["audio" "video" "wheel"];
+        };
+
+        services.displayManager.gdm.enable = true;
+        services.displayManager.autoLogin = {
+          enable = true;
+          user = "alice";
+        };
+        services.desktopManager.gnome.enable = true;
+
+        services.pipewire = {
+          enable = true;
+          wireplumber.enable = true;
+        };
+
+        systemd.services.dp2-test-hub = {
+          description = "Hugging Face Hub stand-in for the dp2 model tests";
+          wantedBy = ["multi-user.target"];
+          serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectory = "dp2-test-hub";
+            ExecStart = lib.escapeShellArgs [
+              (lib.getExe config.packages.dp2-test-hub)
+              "--mode-file"
+              testHubMode
+              "--rate"
+              "16777216"
+              "--slow-rate"
+              "2097152"
+              "--file"
+              "christianengel/DepthPro2-S-ONNX:onnx/model.onnx=${modelSingle}"
+              "--file"
+              "christianengel/DepthPro2-S-ONNX:onnx/model_stream4.onnx=${modelStream4}"
+              "--file"
+              "christianengel/DepthPro2-B-ONNX:onnx/model.onnx=${modelBase}"
+            ];
+          };
+        };
+
+        services.dp2 = {
+          enable = true;
+          package = config.packages.dp2;
+          extensionPackage = config.packages.gnome-shell-extension;
+          installGnomeExtension = true;
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088"];
+        };
+
+        systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
+          ""
+          "${pkgs.gnome-shell}/bin/gnome-shell --unsafe-mode"
+        ];
+
+        environment.systemPackages = [pkgs.iproute2];
+      };
+
+      testScript = ''
+        import ast
+        import json
+        import shlex
+        from typing import Any, Callable
+
+        INDICATOR = "Main.panel.statusArea['dp2-camera']"
+        MODEL_ITEMS = f"{INDICATOR}.modelMenu.menu._getMenuItems().filter((i) => i.label && i.label.text)"
+
+
+        def as_alice(cmd: str) -> str:
+            env_cmd = (
+                "export XDG_RUNTIME_DIR=/run/user/1000 "
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
+                f"{cmd}"
+            )
+            return machine.succeed(f"su - alice -c {shlex.quote(env_cmd)}")
+
+
+        def shell_eval(js: str) -> str:
+            out = as_alice(
+                "gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell "
+                f"-m org.gnome.Shell.Eval {shlex.quote(js)}"
+            ).strip()
+            assert out.startswith("(true,"), f"GNOME Shell eval failed: {out}"
+            return out
+
+
+        def shell_json(js: str) -> Any:
+            # Shell.Eval returns the JSON encoding of the expression's value,
+            # which gdbus prints as a quoted GVariant string with Python-style
+            # escapes.
+            out = shell_eval(js)
+            prefix = "(true, "
+            assert out.startswith(prefix) and out.endswith(")"), out
+            return json.loads(ast.literal_eval(out[len(prefix) : -1]))
+
+
+        def wait_until(description: str, check: Callable[[], Any], timeout: int = 120) -> Any:
+            for _ in range(timeout):
+                value = check()
+                if value:
+                    return value
+                machine.sleep(1)
+            raise AssertionError(f"timed out waiting for {description}")
+
+
+        def model_labels() -> list[str]:
+            return shell_json(f"{MODEL_ITEMS}.map((i) => i.label.text)")
+
+
+        def activate_model_item(prefix: str) -> None:
+            shell_eval(
+                f"{MODEL_ITEMS}.find((i) => i.label.text.startsWith({json.dumps(prefix)}))"
+                ".activate(null); 'ok'"
+            )
+
+
+        def status() -> dict[str, Any]:
+            return json.loads(as_alice("dp2 status"))
+
+
+        def notes() -> list[str]:
+            return shell_json("globalThis.dp2Notes")
+
+
+        def next_note(seen: int) -> str:
+            new = wait_until("a notification", lambda: notes()[seen:])
+            return new[0]
+
+
+        def set_hub_mode(mode: str) -> None:
+            machine.succeed(f"echo {mode} > ${testHubMode}")
+
+
+        def accept_queue() -> int:
+            for line in machine.succeed("ss -xlH").splitlines():
+                if "uk.org.orangesquash.dp2" in line:
+                    return int(line.split()[2])
+            raise AssertionError("dp2 socket is not listening")
+
+
+        machine.wait_for_unit("dp2-test-hub.service")
+        machine.wait_for_unit("display-manager.service")
+        machine.wait_for_file("/run/user/1000/wayland-0")
+        machine.wait_for_unit("default.target", "alice")
+        machine.wait_until_succeeds(
+            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
+            "gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell "
+            "-m org.gnome.Shell.Eval Main.layoutManager._startingUp' | grep -q 'true,..false'"
+        )
+        machine.send_key("esc")
+
+        with subtest("enable the extension and record its notifications"):
+            as_alice("gsettings set org.gnome.shell disable-user-extensions false")
+            as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
+            wait_until(
+                "the extension to be active",
+                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
+            )
+            shell_eval(
+                "import('resource:///org/gnome/shell/ui/messageTray.js').then((tray) => {"
+                " globalThis.dp2Notes = [];"
+                " tray.getSystemSource().connect('notification-added', (_source, n) =>"
+                " globalThis.dp2Notes.push(n.title + ': ' + n.body.split(String.fromCharCode(10)).join(' | ')));"
+                " }); 'ok'"
+            )
+            wait_until("the notification recorder", lambda: shell_json("Array.isArray(globalThis.dp2Notes)"))
+
+        with subtest("models that need a download are marked and nothing downloads at start"):
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            labels = wait_until("the model menu", lambda: model_labels())
+            assert labels == [
+                "Small (24M) · Download",
+                "Small · Streaming (24M) · Download",
+                "Base (97M) · Download",
+                "Base · Streaming (97M) · Download",
+                "Refresh Models",
+            ], labels
+            cached = as_alice("ls -A ~/.cache/dp2/models 2>/dev/null || true").split()
+            assert cached == [], cached
+
+        with subtest("frames pass through before any model is loaded"):
+            shell_eval(f"{INDICATOR}.importVideoPath('${testVideo}'); 'ok'")
+            wait_until("a preview frame", lambda: shell_json(f"{INDICATOR}.lastPreviewSeq > 0"))
+            current = status()
+            assert current["active_model"] is None, current
+            assert current["frames_processed"] > 0, current
+
+        with subtest("selecting a model shows its download progress and activates it"):
+            activate_model_item("Small (24M)")
+            wait_until(
+                "download progress in the menu",
+                lambda: any(
+                    label.startswith("Small (24M) · ") and label.endswith("%")
+                    for label in model_labels()
+                ),
+            )
+            machine.screenshot("gnome-models-downloading")
+            wait_until("model s to become active", lambda: status()["active_model"] == "s", timeout=300)
+            wait_until("the menu to show s as local", lambda: model_labels()[0] == "Small (24M)")
+
+        with subtest("refreshing an unchanged model reports that it is up to date"):
+            seen = len(notes())
+            activate_model_item("Refresh Models")
+            note = next_note(seen)
+            assert note == "Depth Pro 2 Camera: All cached models are up to date.", note
+
+        with subtest("a corrupted download is rejected and reported"):
+            set_hub_mode("corrupt")
+            seen = len(notes())
+            activate_model_item("Small · Streaming (24M)")
+            note = next_note(seen)
+            assert "checksum mismatch for model 's-stream4'" in note, note
+            labels = model_labels()
+            assert labels[1] == "Small · Streaming (24M) · Download", labels
+            assert status()["active_model"] == "s"
+
+        with subtest("an offline refresh keeps the cached model"):
+            set_hub_mode("offline")
+            seen = len(notes())
+            activate_model_item("Refresh Models")
+            note = next_note(seen)
+            assert "1 kept the cached copy" in note, note
+            set_hub_mode("normal")
+
+        with subtest("a stopped daemon does not accumulate preview connections"):
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            machine.sleep(3)
+            pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
+            machine.succeed(f"kill -STOP {pid}")
+            machine.sleep(5)
+            queued = accept_queue()
+            machine.succeed(f"kill -CONT {pid}")
+            machine.log(f"connections queued while the daemon was stopped: {queued}")
+            assert queued <= 1, f"{queued} connections queued while the daemon was stopped"
+
+        with subtest("disabling the extension mid-download leaves the job to the daemon"):
+            set_hub_mode("slow")
+            since = machine.succeed("date +%s").strip()
+            activate_model_item("Small · Streaming (24M)")
+            wait_until(
+                "download progress in the menu",
+                lambda: any(label.endswith("%") for label in model_labels()),
+            )
+            as_alice("gnome-extensions disable dp2@orangesquash.org.uk")
+            jobs = json.loads(as_alice("dp2 list-jobs"))
+            assert [job["model"] for job in jobs] == ["s-stream4"], jobs
+            wait_until(
+                "model s-stream4 to become active",
+                lambda: status()["active_model"] == "s-stream4",
+                timeout=300,
+            )
+            errors = machine.succeed(
+                f"journalctl --since @{since} -o cat _COMM=gnome-shell | grep 'JS ERROR' || true"
+            ).strip()
+            assert errors == "", errors
+      '';
+    };
+
     demoViewerScript = pkgs.writeScript "dp2-demo-viewer.py" ''
       #!${pkgs.python3.withPackages (p: [p.pygobject3])}/bin/python3
       import gi
@@ -717,6 +993,7 @@
     checks = lib.optionalAttrs isLinux {
       vm-pipeline = vmPipelineTest;
       vm-gnome-extension = vmGnomeExtensionTest;
+      vm-gnome-models = vmGnomeModelsTest;
     };
 
     packages = lib.optionalAttrs isLinux {
