@@ -270,7 +270,8 @@ impl Dp2Interface {
     }
 
     async fn list_models(&self, id: Option<String>) -> Result<ModelsReply, Dp2ServiceError> {
-        let mut models = self.controller.list_models();
+        let snapshot = self.controller.models_snapshot();
+        let mut models = snapshot.models;
         if let Some(id) = id {
             models.retain(|model| model.id.as_str() == id);
             if models.is_empty() {
@@ -279,6 +280,7 @@ impl Dp2Interface {
         }
         Ok(ModelsReply {
             models: models.into_iter().map(ModelInfo::from).collect(),
+            downloads_enabled: snapshot.downloads_enabled,
         })
     }
 
@@ -379,6 +381,7 @@ struct Dp2Service(Dp2Interface);
 fn map_effect_error(err: EffectError) -> Dp2ServiceError {
     match err {
         EffectError::UnknownEffect(id) => Dp2ServiceError::UnknownEffect { id },
+        EffectError::ModelRequired(id) => Dp2ServiceError::ModelRequired { effect: id.into() },
         other => Dp2ServiceError::InvalidParameter {
             message: other.to_string(),
         },

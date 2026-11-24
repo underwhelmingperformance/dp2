@@ -942,6 +942,7 @@ impl ModelControl for FakeModelControl {
         ModelsSnapshot {
             models,
             jobs: board.jobs(),
+            downloads_enabled: true,
         }
     }
 

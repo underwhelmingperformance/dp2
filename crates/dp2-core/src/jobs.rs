@@ -106,6 +106,10 @@ pub struct ModelsSnapshot {
     pub models: Vec<ModelDescriptor>,
     /// Unfinished jobs in creation order.
     pub jobs: Vec<ModelJob>,
+    /// Whether the daemon can download models. When it cannot, a
+    /// [`crate::ModelState::Remote`] model cannot be selected and the cache
+    /// cannot be refreshed.
+    pub downloads_enabled: bool,
 }
 
 /// The latest state of one job, shared between the board and subscribers.

@@ -158,11 +158,8 @@ fn manager_with(
         Arc::clone(source),
         Arc::new(OsStagingStorage),
     );
-    let catalog = ModelCatalog::new().with_cached_models(
-        &cache,
-        &DepthPro2Config::new("unused.onnx"),
-        downloads,
-    );
+    let catalog =
+        ModelCatalog::new().with_cached_models(&cache, &DepthPro2Config::new("unused.onnx"));
     let sink = Arc::new(SpySink::default());
     let (manager, task) =
         ModelManager::new(catalog, downloads.then_some(cache), loader, sink.clone());
@@ -408,44 +405,30 @@ async fn refresh_reports_each_cached_model() -> Result<(), Box<dyn std::error::E
 }
 
 #[tokio::test]
-async fn rejects_requests_that_cannot_run() -> Result<(), Box<dyn std::error::Error>> {
+async fn rejects_requests_that_need_downloads_when_they_are_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let offline = harness(dir.path(), &source, &["s"], false);
-    let catalog = ModelCatalog::new().with_cached_models(
-        &ModelCache::new(
-            dir.path(),
-            vec![spec("s")],
-            Arc::clone(&source),
-            Arc::new(OsStagingStorage),
-        ),
-        &DepthPro2Config::new("unused.onnx"),
-        true,
-    );
-    let (no_cache, _task) = ModelManager::<Arc<FakeSource>>::new(
-        catalog,
-        None,
-        Arc::new(FakeLoader::default()),
-        Arc::new(SpySink::default()),
-    );
+    let snapshot = offline.manager.snapshot();
 
     assert_eq!(
         (
-            offline.manager.snapshot().models,
+            snapshot.downloads_enabled,
+            snapshot.models.iter().map(|m| m.state).collect::<Vec<_>>(),
             offline
                 .manager
                 .select_model(&ModelId::new("s"))
                 .map(|q| q.job),
             offline.manager.refresh_models().map(|q| q.job),
             offline.manager.cancel_job(JobId::from(9)),
-            no_cache.select_model(&ModelId::new("s")).map(|q| q.job),
         ),
         (
-            Vec::new(),
-            Err(ModelControlError::UnknownModel(ModelId::new("s"))),
+            false,
+            vec![ModelState::Remote],
+            Err(ModelControlError::DownloadDisabled(ModelId::new("s"))),
             Err(ModelControlError::RefreshDisabled),
             Err(ModelControlError::NoSuchJob(JobId::from(9))),
-            Err(ModelControlError::DownloadDisabled(ModelId::new("s"))),
         )
     );
     Ok(())

@@ -5,50 +5,17 @@
 import type Gio from "gi://Gio";
 
 import {
+  modelMenuState,
+  type ModelMenuActions,
+  type ModelMenuView,
+} from "./modelState.js";
+import {
   describeFinishedJob,
-  modelDisplayLabel,
-  modelIconName,
-  modelStatusSuffix,
+  type ModelCatalogInfo,
   type ModelInfo,
   type ModelJob,
 } from "./types.js";
 import type { Dp2VarlinkClient } from "./varlink.js";
-
-/** One model in the Model submenu. */
-export interface ModelRow {
-  id: string;
-  label: string;
-  iconName: string;
-  active: boolean;
-}
-
-/** A menu item that cancels an unfinished job. */
-export interface CancelRow {
-  jobId: number;
-  label: string;
-}
-
-/** Everything that the Model submenu shows. */
-export interface ModelMenuState {
-  /** The submenu's own label. */
-  title: string;
-  /** The icon of the active model, or null when no model is active. */
-  activeIconName: string | null;
-  rows: ModelRow[];
-  cancels: CancelRow[];
-}
-
-/** Draws the Model submenu. */
-export interface ModelMenuView {
-  render(state: ModelMenuState): void;
-}
-
-/** What the user can do in the Model submenu. */
-export interface ModelMenuActions {
-  select(id: string): void;
-  cancel(jobId: number): void;
-  refresh(): void;
-}
 
 /** Services that the model menu borrows from its indicator. */
 export interface ModelMenuHost {
@@ -75,39 +42,6 @@ export interface ModelMenuHost {
 }
 
 /**
- * Given the daemon's models and unfinished jobs, returns what the Model
- * submenu shows.
- */
-export function modelMenuState(
-  models: readonly ModelInfo[],
-  jobs: readonly ModelJob[],
-  activeModelId: string | null,
-): ModelMenuState {
-  const active = models.find((model) => model.id === activeModelId);
-  const cancels = jobs.map((job) => {
-    const target = models.find((model) => model.id === job.model);
-    return {
-      jobId: job.id,
-      label:
-        job.kind === "refresh_models"
-          ? "Cancel Refresh"
-          : `Cancel ${target ? modelDisplayLabel(target) : (job.model ?? "Model Switch")}`,
-    };
-  });
-  return {
-    title: active ? `Model: ${modelDisplayLabel(active)}` : "Model",
-    activeIconName: active ? modelIconName(active) : null,
-    rows: models.map((model) => ({
-      id: model.id,
-      label: `${modelDisplayLabel(model)}${modelStatusSuffix(model, jobs)}`,
-      iconName: modelIconName(model),
-      active: model.id === activeModelId,
-    })),
-    cancels,
-  };
-}
-
-/**
  * Keeps the Model submenu in step with the daemon. Selecting a model or
  * refreshing the cache starts a job that the daemon owns. The controller
  * follows the job's reply stream, shows its progress in the menu, and reports
@@ -117,7 +51,7 @@ export class ModelMenuController implements ModelMenuActions {
   private readonly view: ModelMenuView;
   private readonly host: ModelMenuHost;
   private readonly following: Set<number>;
-  private models: ModelInfo[];
+  private catalog: ModelCatalogInfo;
   private jobs: ModelJob[];
   private activeModel: string | null;
 
@@ -125,18 +59,18 @@ export class ModelMenuController implements ModelMenuActions {
     this.view = view;
     this.host = host;
     this.following = new Set();
-    this.models = [];
+    this.catalog = { models: [], downloads_enabled: false };
     this.jobs = [];
     this.activeModel = null;
   }
 
   /** Replaces the known models and jobs and redraws the menu. */
   update(
-    models: ModelInfo[],
+    catalog: ModelCatalogInfo,
     jobs: ModelJob[],
     activeModel: string | null,
   ): void {
-    this.models = models;
+    this.catalog = catalog;
     this.jobs = jobs;
     this.activeModel = activeModel;
     this.reconcileStartedJobs();
@@ -158,11 +92,11 @@ export class ModelMenuController implements ModelMenuActions {
    */
   async pollJobs(): Promise<void> {
     const { client, cancellable } = this.host;
-    const [models, jobs] = await Promise.all([
+    const [catalog, jobs] = await Promise.all([
       client.listModels(cancellable),
       client.listJobs(cancellable),
     ]);
-    this.update(models, jobs, this.activeModel);
+    this.update(catalog, jobs, this.activeModel);
   }
 
   select(id: string): void {
@@ -187,7 +121,7 @@ export class ModelMenuController implements ModelMenuActions {
   }
 
   private render(): void {
-    this.view.render(modelMenuState(this.models, this.jobs, this.activeModel));
+    this.view.render(modelMenuState(this.catalog, this.jobs, this.activeModel));
   }
 
   /**
@@ -207,7 +141,9 @@ export class ModelMenuController implements ModelMenuActions {
         continue;
       }
       startedJobs.delete(id);
-      const model = this.models.find((candidate) => candidate.id === job.model);
+      const model = this.catalog.models.find(
+        (candidate) => candidate.id === job.model,
+      );
       if (job.kind === "select_model" && model?.last_error) {
         this.host.notify(model.last_error);
       }
@@ -250,11 +186,12 @@ export class ModelMenuController implements ModelMenuActions {
       ...this.jobs.filter((known) => known.id !== job.id),
       ...(finished ? [] : [job]),
     ];
-    this.models = this.models.map((model) =>
+    const models = this.catalog.models.map((model: ModelInfo) =>
       model.id === job.model
         ? { ...model, job_id: finished ? null : job.id }
         : model,
     );
+    this.catalog = { ...this.catalog, models };
     this.render();
   }
 

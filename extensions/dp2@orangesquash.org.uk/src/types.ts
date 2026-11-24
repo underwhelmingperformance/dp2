@@ -51,6 +51,12 @@ export interface ModelInfo {
   last_error?: string | null;
 }
 
+/** The models that `ListModels` returns, and whether downloads are possible. */
+export interface ModelCatalogInfo {
+  models: ModelInfo[];
+  downloads_enabled: boolean;
+}
+
 export type RefreshStatus =
   "updated" | "up_to_date" | "fallback_cached" | "failed";
 
@@ -109,30 +115,40 @@ export interface DaemonSnapshot {
   status: StatusSnapshot;
   effects: EffectInfo[];
   sources: SourceDeviceInfo[];
-  models: ModelInfo[];
+  catalog: ModelCatalogInfo;
   jobs: ModelJob[];
 }
 
 /**
- * Returns whether the requested effect is waiting for a depth model, so the
- * published frames come from another effect or there are none.
+ * Returns a note for the Effect submenu's label while the requested effect
+ * cannot produce frames: "Waiting for Model" while a model is being loaded,
+ * "Needs a Model" when none is, and null once the effect produces frames.
  */
-export function isWaitingForModel(status: StatusSnapshot): boolean {
-  return (
-    JSON.stringify(status.output_effect ?? null) !==
-    JSON.stringify(status.active_effect)
-  );
+export function effectWaitNote(
+  status: StatusSnapshot,
+  jobs: readonly ModelJob[],
+): string | null {
+  const producing =
+    JSON.stringify(status.output_effect ?? null) ===
+    JSON.stringify(status.active_effect);
+  if (producing) {
+    return null;
+  }
+  return jobs.some((job) => job.kind === "select_model")
+    ? "Waiting for Model"
+    : "Needs a Model";
 }
 
 /**
  * Returns the suffix for a model's menu label: download progress while a job
- * for the model runs, "Download" for a model that is not on disk yet,
- * "Failed" when the most recent job for the model failed, and nothing for a
- * local model.
+ * for the model runs, "Download" for a model that is not on disk yet ("Not
+ * Downloaded" when downloads are disabled), "Failed" when the most recent job
+ * for the model failed, and nothing for a local model.
  */
 export function modelStatusSuffix(
   model: ModelInfo,
   jobs: readonly ModelJob[],
+  downloadsEnabled: boolean,
 ): string {
   const job = jobs.find((candidate) => candidate.id === model.job_id);
   if (job) {
@@ -142,6 +158,9 @@ export function modelStatusSuffix(
       return ` · ${Math.floor((received / total) * 100)}%`;
     }
     return job.state === "waiting" ? " · Queued" : " · Loading";
+  }
+  if (model.state === "remote" && !downloadsEnabled) {
+    return " · Not Downloaded";
   }
   if (model.last_error) {
     return model.state === "remote" ? " · Download Failed" : " · Failed";

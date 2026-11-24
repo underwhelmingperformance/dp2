@@ -378,6 +378,9 @@ pub struct SourceReply {
 pub struct ModelsReply {
     /// Configured Depth Pro 2 model variants.
     pub models: Vec<ModelInfo>,
+    /// Whether the daemon can download models. When it cannot, a `remote`
+    /// model cannot be selected and `RefreshModels` fails.
+    pub downloads_enabled: bool,
 }
 
 /// Varlink wire representation of a [`ModelRefreshStatus`].

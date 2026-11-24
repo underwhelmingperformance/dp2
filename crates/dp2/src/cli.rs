@@ -519,8 +519,7 @@ impl RunArgs {
     ) -> (ModelCatalog, Option<ModelId>) {
         let (mut catalog, mut primary_id) = self.model_catalog();
         if let Some(cache) = cache {
-            catalog =
-                catalog.with_cached_models(cache, &self.depth_template(), !self.no_auto_download);
+            catalog = catalog.with_cached_models(cache, &self.depth_template());
             if primary_id.is_none() {
                 primary_id = catalog.first_local_id();
             }
@@ -816,11 +815,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::downloads_enabled(&[][..], &["s", "s-stream4", "b", "b-stream4"][..])]
-    #[case::downloads_disabled(&["--no-auto-download"][..], &["s"][..])]
-    fn catalogue_lists_cached_models_and_downloadable_ones_when_enabled(
+    #[case::downloads_enabled(&[][..])]
+    #[case::downloads_disabled(&["--no-auto-download"][..])]
+    fn catalogue_lists_every_known_model_and_prefers_a_cached_one(
         #[case] flags: &[&str],
-        #[case] expected: &[&str],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("depthpro2-s.onnx"), b"cached")?;
@@ -838,10 +836,9 @@ mod tests {
         assert_eq!(
             (ids, primary),
             (
-                expected
-                    .iter()
-                    .map(|id| (*id).to_owned())
-                    .collect::<Vec<_>>(),
+                ["s", "s-stream4", "b", "b-stream4"]
+                    .map(ToOwned::to_owned)
+                    .to_vec(),
                 Some(ModelId::new("s"))
             )
         );

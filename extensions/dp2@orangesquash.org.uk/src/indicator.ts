@@ -24,7 +24,7 @@ import { Poller } from "./poller.js";
 import { PreviewMenuItem } from "./preview.js";
 import {
   formatPreviewCaption,
-  isWaitingForModel,
+  effectWaitNote,
   type DaemonSnapshot,
   type EffectSettings,
   type ModelJob,
@@ -197,15 +197,18 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     private applySnapshot(snapshot: DaemonSnapshot): void {
-      const { status, effects, sources, models, jobs } = snapshot;
+      const { status, effects, sources, catalog, jobs } = snapshot;
       this.lastSources = sources;
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
 
       populateEffectMenu(
         this.effectMenu,
         effects,
-        status.active_effect,
-        isWaitingForModel(status),
+        {
+          active: status.active_effect,
+          waitNote: effectWaitNote(status, jobs),
+          modelLoaded: Boolean(status.active_model),
+        },
         (id) => void this.selectEffect(id).catch(this.logFailure("setEffect")),
       );
       populateEffectOptions(
@@ -213,7 +216,7 @@ export const Dp2Indicator = GObject.registerClass(
         status.active_effect,
         (next) => void this.applyEffect(next).catch(this.logFailure("option")),
       );
-      this.models.update(models, jobs, status.active_model ?? null);
+      this.models.update(catalog, jobs, status.active_model ?? null);
       populateSourceMenu(
         this.sourceMenu,
         sources,

@@ -16,7 +16,7 @@ import type {
   DaemonSnapshot,
   EffectInfo,
   EffectSettings,
-  ModelInfo,
+  ModelCatalogInfo,
   ModelJob,
   PreviewFrameInfo,
   SourceDeviceInfo,
@@ -159,13 +159,16 @@ export class Dp2VarlinkClient {
 
   async listModels(
     cancellable: Gio.Cancellable | null = null,
-  ): Promise<ModelInfo[]> {
-    const reply = await this.channel.call<{ models?: ModelInfo[] }>(
+  ): Promise<ModelCatalogInfo> {
+    const reply = await this.channel.call<Partial<ModelCatalogInfo>>(
       "ListModels",
       {},
       cancellable,
     );
-    return reply.models ?? [];
+    return {
+      models: reply.models ?? [],
+      downloads_enabled: reply.downloads_enabled ?? false,
+    };
   }
 
   /**
@@ -251,13 +254,13 @@ export class Dp2VarlinkClient {
   async fetchSnapshot(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<DaemonSnapshot> {
-    const [status, effects, sources, models, jobs] = await Promise.all([
+    const [status, effects, sources, catalog, jobs] = await Promise.all([
       this.getStatus(cancellable),
       this.listEffects(cancellable),
       this.listSources(cancellable),
       this.listModels(cancellable),
       this.listJobs(cancellable),
     ]);
-    return { status, effects, sources, models, jobs };
+    return { status, effects, sources, catalog, jobs };
   }
 }

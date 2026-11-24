@@ -56,17 +56,29 @@ export function chooseVideoWithZenity(): Promise<string> {
   });
 }
 
+/** What the Effect submenu shows besides the list of effects. */
+export interface EffectMenuState {
+  active: EffectSettings;
+  /** A note for the submenu's label while the active effect cannot run. */
+  waitNote: string | null;
+  /** Whether a depth model is loaded, which depth effects need. */
+  modelLoaded: boolean;
+}
+
 function addEffectItem(
   menu: PopupMenu.PopupMenuBase,
   effect: EffectInfo,
-  activeId: string,
+  state: EffectMenuState,
   onSelect: (id: string) => void,
 ): void {
   const iconName = EFFECT_ICONS[effect.id] ?? "applications-graphics-symbolic";
   const item = new PopupMenu.PopupImageMenuItem(effect.name, iconName);
   item.setOrnament(
-    activeId === effect.id ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
+    state.active.id === effect.id
+      ? PopupMenu.Ornament.CHECK
+      : PopupMenu.Ornament.NONE,
   );
+  item.setSensitive(!effect.requires_depth || state.modelLoaded);
   item.connect("activate", () => onSelect(effect.id));
   menu.addMenuItem(item);
 }
@@ -74,20 +86,19 @@ function addEffectItem(
 export function populateEffectMenu(
   effectMenu: PopupMenu.PopupSubMenuMenuItem,
   effects: readonly EffectInfo[],
-  activeEffect: EffectSettings,
-  waitingForModel: boolean,
+  state: EffectMenuState,
   onSelect: (id: string) => void,
 ): void {
   effectMenu.menu.removeAll();
 
   const byId = new Map(effects.map((effect) => [effect.id, effect]));
-  const activeInfo = byId.get(activeEffect.id);
-  const waiting = waitingForModel ? " (Waiting for Model)" : "";
+  const activeInfo = byId.get(state.active.id);
+  const note = state.waitNote ? ` (${state.waitNote})` : "";
   effectMenu.label.text = activeInfo
-    ? `Effect: ${activeInfo.name}${waiting}`
+    ? `Effect: ${activeInfo.name}${note}`
     : "Effect";
   effectMenu.icon.icon_name =
-    EFFECT_ICONS[activeEffect.id] ?? "preferences-color-symbolic";
+    EFFECT_ICONS[state.active.id] ?? "preferences-color-symbolic";
 
   const seen = new Set<string>();
   let addedAny = false;
@@ -103,7 +114,7 @@ export function populateEffectMenu(
     }
     for (const effect of items) {
       seen.add(effect.id);
-      addEffectItem(effectMenu.menu, effect, activeEffect.id, onSelect);
+      addEffectItem(effectMenu.menu, effect, state, onSelect);
     }
     addedAny = true;
   }
@@ -113,7 +124,7 @@ export function populateEffectMenu(
     effectMenu.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
   }
   for (const effect of extras) {
-    addEffectItem(effectMenu.menu, effect, activeEffect.id, onSelect);
+    addEffectItem(effectMenu.menu, effect, state, onSelect);
   }
 }
 

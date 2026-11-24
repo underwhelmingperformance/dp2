@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   cleanSourceLabel,
   describeFinishedJob,
+  effectWaitNote,
   formatFps,
   formatLatency,
   formatPreviewCaption,
@@ -119,8 +120,14 @@ describe("modelStatusSuffix", () => {
       " · Download",
     ],
   ])("describes %s", (_case, info, jobs, expected) => {
-    expect(modelStatusSuffix(info, jobs)).toBe(expected);
+    expect(modelStatusSuffix(info, jobs, true)).toBe(expected);
   });
+});
+
+it("marks a remote model as not downloaded when downloads are disabled", () => {
+  expect(modelStatusSuffix(model({ state: "remote" }), [], false)).toBe(
+    " · Not Downloaded",
+  );
 });
 
 function finished(overrides: Partial<ModelJob>): ModelJob {
@@ -238,5 +245,28 @@ describe("formatPreviewCaption", () => {
       },
     ];
     expect(formatPreviewCaption(snapshot, sources)).toBe(expected);
+  });
+});
+
+describe("effectWaitNote", () => {
+  const depthMap = { id: "depth-map", colormap: "turbo" };
+  it.each([
+    ["an effect producing frames", { output_effect: depthMap }, [], null],
+    [
+      "an effect waiting for a model being loaded",
+      { output_effect: null },
+      [job({ state: "waiting" })],
+      "Waiting for Model",
+    ],
+    [
+      "an effect with no model being loaded",
+      { output_effect: null },
+      [],
+      "Needs a Model",
+    ],
+  ])("describes %s", (_case, overrides, jobs, expected) => {
+    expect(
+      effectWaitNote(status({ active_effect: depthMap, ...overrides }), jobs),
+    ).toBe(expected);
   });
 });

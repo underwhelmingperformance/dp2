@@ -472,43 +472,31 @@ mod tests {
     }
 
     #[test]
-    fn requested_depth_effect_waits_for_a_model_while_the_previous_effect_continues()
+    fn a_depth_effect_is_rejected_until_a_model_is_installed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dims = Dimensions::new(2, 1)?;
-        let first = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 1, vec![9; 6])?;
-        let second = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 2, vec![9; 6])?;
-        let controller =
-            controller_without_model(EffectConfig::Passthrough, vec![first.clone(), second])?;
-        let mut pipeline = Pipeline::new(
-            DynamicVideoSource::new(None, controller.clone()),
-            SpyVideoSink::new("dp2", "Depth"),
-            DynamicDepthEstimator::new(None, controller.clone()),
-            FakeClock::with_step(Duration::from_millis(5)),
-            controller.clone(),
-        );
+        let controller = controller_without_model(EffectConfig::Passthrough, Vec::new())?;
 
-        controller.set_effect(grey_depth_map())?;
-        let waiting = controller.status();
-        pipeline.step()?;
+        let rejected = controller.set_effect(grey_depth_map());
+        let unchanged = controller.status();
         controller.select_model(&ModelId::new("s"))?;
-        pipeline.step()?;
+        let accepted = controller.set_effect(grey_depth_map());
 
-        let (_source, sink, _estimator) = pipeline.into_parts();
+        assert_matches!(
+            rejected,
+            Err(crate::EffectError::ModelRequired(id)) if id.as_ref() == "depth-map"
+        );
         assert_eq!(
             (
-                waiting.active_effect,
-                waiting.output_effect,
+                unchanged.active_effect,
+                unchanged.output_effect,
+                accepted?,
                 controller.status().output_effect,
-                sink.frames(),
             ),
             (
-                grey_depth_map(),
+                EffectConfig::Passthrough,
                 Some(EffectConfig::Passthrough),
+                grey_depth_map(),
                 Some(grey_depth_map()),
-                &[
-                    first,
-                    VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 2, vec![255; 6])?
-                ][..],
             )
         );
         Ok(())

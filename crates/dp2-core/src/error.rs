@@ -4,7 +4,7 @@
 
 use thiserror::Error;
 
-use crate::{JobId, ModelId};
+use crate::{EffectId, JobId, ModelId};
 
 /// Errors returned when constructing or converting video frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -160,6 +160,10 @@ pub enum EffectError {
     /// Effect identifier is not registered in the effect registry.
     #[error("unknown effect: {0}")]
     UnknownEffect(String),
+
+    /// The effect needs depth, and no depth model is loaded.
+    #[error("effect '{0}' needs a depth model, and no model is loaded")]
+    ModelRequired(EffectId),
 
     /// Effect configuration contains an invalid parameter value.
     #[error("invalid effect parameter: {0}")]

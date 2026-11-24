@@ -10,7 +10,7 @@ import type {
   ModelMenuActions,
   ModelMenuState,
   ModelMenuView,
-} from "./models.js";
+} from "./modelState.js";
 
 function modelGIcon(extensionPath: string, iconName: string): Gio.Icon {
   const iconPath = GLib.build_filenamev([
@@ -32,6 +32,7 @@ export class GnomeModelMenuView implements ModelMenuView {
   private readonly extensionPath: () => string;
   private readonly actions: ModelMenuActions;
   private items: Map<string, PopupMenu.PopupImageMenuItem>;
+  private refreshItem: PopupMenu.PopupImageMenuItem | null;
   private layout: string | null;
 
   constructor(
@@ -43,6 +44,7 @@ export class GnomeModelMenuView implements ModelMenuView {
     this.extensionPath = extensionPath;
     this.actions = actions;
     this.items = new Map();
+    this.refreshItem = null;
     this.layout = null;
   }
 
@@ -61,11 +63,11 @@ export class GnomeModelMenuView implements ModelMenuView {
     const layout = JSON.stringify([
       state.rows.map((row) => row.id),
       state.cancels,
+      state.notice,
     ]);
     if (layout !== this.layout) {
       this.rebuild(state);
       this.layout = layout;
-      return;
     }
     for (const row of state.rows) {
       const item = this.items.get(row.id);
@@ -74,25 +76,30 @@ export class GnomeModelMenuView implements ModelMenuView {
         item.setOrnament(
           row.active ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
         );
+        item.setSensitive(row.sensitive);
       }
     }
+    this.refreshItem?.setSensitive(state.refreshSensitive);
   }
 
   private rebuild(state: ModelMenuState): void {
     const menu = this.modelMenu.menu;
     menu.removeAll();
     this.items = new Map();
+    this.refreshItem = null;
     if (state.rows.length === 0) {
       return;
     }
 
+    if (state.notice) {
+      const notice = new PopupMenu.PopupMenuItem(state.notice);
+      notice.setSensitive(false);
+      menu.addMenuItem(notice);
+    }
     for (const row of state.rows) {
       const item = new PopupMenu.PopupImageMenuItem(
         row.label,
         modelGIcon(this.extensionPath(), row.iconName),
-      );
-      item.setOrnament(
-        row.active ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE,
       );
       item.connect("activate", () => this.actions.select(row.id));
       menu.addMenuItem(item);
@@ -108,11 +115,11 @@ export class GnomeModelMenuView implements ModelMenuView {
       item.connect("activate", () => this.actions.cancel(cancel.jobId));
       menu.addMenuItem(item);
     }
-    const refreshItem = new PopupMenu.PopupImageMenuItem(
+    this.refreshItem = new PopupMenu.PopupImageMenuItem(
       "Refresh Models",
       "view-refresh-symbolic",
     );
-    refreshItem.connect("activate", () => this.actions.refresh());
-    menu.addMenuItem(refreshItem);
+    this.refreshItem.connect("activate", () => this.actions.refresh());
+    menu.addMenuItem(this.refreshItem);
   }
 }
