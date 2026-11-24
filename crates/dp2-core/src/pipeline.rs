@@ -1615,6 +1615,12 @@ impl PipelineController {
                 .latest_output
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // `stop` sets the flag before it clears the preview under this
+            // lock, so a frame that finishes during `stop` cannot put the
+            // preview back.
+            if self.is_stopped() {
+                return;
+            }
             *latest = Some(Arc::new(output));
         }
 
@@ -1953,6 +1959,10 @@ where
             published_at: now,
         });
 
+        if self.controller.is_stopped() {
+            debug!("the camera stopped while the frame was processed; dropping it");
+            return Ok(StepOutcome::Dropped);
+        }
         self.sink.publish_frame(&output)?;
         self.controller
             .record_frame(output, fps, inference_ms, effect_ms, focal_length_px);

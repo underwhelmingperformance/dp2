@@ -724,6 +724,57 @@ mod tests {
         Ok(())
     }
 
+    /// Estimator that stops the camera while it estimates, as a stop request
+    /// does when it arrives during a slow inference.
+    struct StoppingEstimator {
+        controller: PipelineController,
+        inner: FakeDepthEstimator,
+    }
+
+    impl DepthEstimator for StoppingEstimator {
+        fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+            self.controller.stop();
+            self.inner.estimate(frame)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    #[test]
+    fn a_frame_that_finishes_after_stop_is_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller, sink, ..
+        } = stoppable_pipeline(1)?;
+        controller.set_effect(grey_depth_map())?;
+        controller.switch_source(Some("cam0"))?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            StoppingEstimator {
+                controller: controller.clone(),
+                inner: FakeDepthEstimator::constant(1.0, 500.0),
+            },
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        let outcome = pipeline.step()?;
+
+        let (_source, sink, _estimator) = pipeline.into_parts();
+        assert_eq!(
+            (
+                outcome,
+                controller.status().frames_processed,
+                controller.preview_frame(2)?,
+                sink.is_open(),
+            ),
+            (StepOutcome::Dropped, 0, None, false)
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_source_chosen_while_stopped_opens_when_the_camera_starts()
     -> Result<(), Box<dyn std::error::Error>> {
