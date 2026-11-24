@@ -153,15 +153,14 @@ fn split_view_preserves_left_half_and_renders_depth_on_right()
     let out = effect.apply(&frame, Some(&depth))?;
     let out_rgb = out.to_rgb8();
 
-    let left_idx = (2 * 8 + 1) * 3;
-    assert_eq!(&out_rgb[left_idx..left_idx + 3], &[240, 80, 30]);
-
-    let divider_idx = (2 * 8 + 4) * 3;
-    assert_eq!(&out_rgb[divider_idx..divider_idx + 3], &[245, 248, 255]);
-
-    let right_idx = (2 * 8 + 6) * 3;
-    assert_eq!(out_rgb[right_idx], out_rgb[right_idx + 1]);
-    assert_eq!(out_rgb[right_idx + 1], out_rgb[right_idx + 2]);
+    let original = [240, 80, 30];
+    let divider = [245, 248, 255];
+    let far = [0, 0, 0];
+    let expected_row: Vec<u8> = [
+        original, original, original, divider, divider, far, far, far,
+    ]
+    .concat();
+    assert_eq!(&out_rgb[2 * 8 * 3..3 * 8 * 3], expected_row.as_slice());
     Ok(())
 }
 
