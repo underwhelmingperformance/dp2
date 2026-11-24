@@ -654,6 +654,46 @@
             assert models["s"]["state"] == "remote", models
             cached = as_alice("ls -A ~/.cache/dp2/models").split()
             assert "depthpro2-s.onnx" not in cached, cached
+
+        with subtest("a download that fails while the indicator is gone is reported when it returns"):
+            # GNOME Shell disables an extension without an unlock-dialog
+            # session mode when the screen locks, and enables it again on
+            # unlock. Disabling and enabling it here takes the same path.
+            as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
+            wait_until(
+                "the extension to be active",
+                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
+            )
+            set_hub_mode("slow")
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            wait_until("the model menu", lambda: "Small (24M) · Download" in model_labels())
+            seen = len(notes())
+            activate_model_item("Small (24M)")
+            wait_until(
+                "download progress in the menu",
+                lambda: any(
+                    label.startswith("Small (24M) · ") and label.endswith("%")
+                    for label in model_labels()
+                ),
+            )
+            as_alice("gnome-extensions disable dp2@orangesquash.org.uk")
+            machine.succeed("systemctl stop dp2-test-hub.service")
+            wait_until("the download to fail", lambda: json.loads(as_alice("dp2 list-jobs")) == [])
+            machine.succeed("systemctl start dp2-test-hub.service")
+            set_hub_mode("normal")
+
+            as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
+            wait_until(
+                "the extension to be active",
+                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
+            )
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            note = next_note(seen)
+            assert note.startswith("Depth Pro 2 Camera: request to http://127.0.0.1:8088/"), note
+            wait_until(
+                "the menu to mark the failed download",
+                lambda: "Small (24M) · Download Failed" in model_labels(),
+            )
       '';
     };
 
