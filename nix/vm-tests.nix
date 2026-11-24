@@ -75,6 +75,7 @@
           enable = true;
           package = config.packages.dp2;
           inherit modelDir;
+          extraArgs = ["--no-auto-download"];
         };
 
         environment.systemPackages = [
@@ -215,6 +216,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
+          extraArgs = ["--no-auto-download"];
         };
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
@@ -504,6 +506,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
+          extraArgs = ["--no-auto-download"];
         };
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
@@ -701,13 +704,14 @@
         test -n "$raw_video"
 
         ffmpeg -y -i "$raw_video" \
-          -r 60 \
-          -c:v libx264 \
-          -preset slow \
-          -crf 26 \
-          -pix_fmt yuv420p \
-          -movflags +faststart \
-          "$out/gnome-demo.mp4"
+          -vf "scale=800:-1:flags=lanczos" \
+          -c:v libwebp \
+          -lossless 0 \
+          -compression_level 6 \
+          -q:v 52 \
+          -loop 0 \
+          -fps_mode passthrough \
+          "$out/gnome-demo.webp"
       '';
   in {
     checks = lib.optionalAttrs isLinux {

@@ -23,13 +23,11 @@ model sizes without restarting your call.
 ## Live demo
 
 Watch `dp2` running in a GNOME 50 desktop session, switching through the
-built-in effects with the live virtual camera window alongside the top-bar menu
-(select the preview below to open [the 60 fps MP4 screencast][demo-video]):
+built-in effects with the live virtual camera window alongside the top-bar menu:
 
-[![Watch the 60 fps GNOME desktop demo][demo-poster]][demo-video]
+![GNOME Shell live demo switching through depth effects][demo-screencast]
 
-[demo-poster]: docs/demos/gnome-effect-depth-map.png
-[demo-video]: docs/demos/gnome-demo.mp4
+[demo-screencast]: docs/demos/gnome-demo.webp
 
 ## Controlling dp2 from GNOME
 
@@ -177,8 +175,17 @@ camera service and the GNOME Shell extension together:
 ```
 
 A Home Manager module (`inputs.dp2.homeManagerModules.default`) is also
-provided. Once enabled, enable the **Depth Pro 2 Camera** extension in GNOME
+provided. Once enabled, turn on the **Depth Pro 2 Camera** extension in GNOME
 Extensions, open the top-bar menu, and choose your webcam or any video file.
+Depth Pro 2 models download automatically into your user cache when you select
+them for the first time, and **Refresh Models** updates cached models safely
+while keeping the previous version if you are offline or low on disk space.
+
+To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
+via `services.dp2.onnxruntimePackage` (for example
+`pkgs.onnxruntime.override { cudaSupport = true; }`). `dp2` detects CUDA, ROCm,
+MIGraphX, OpenVINO, WebGPU, and CoreML automatically and falls back to CPU when
+no GPU runtime is present.
 
 ### From the command line
 
@@ -200,6 +207,7 @@ dp2 set-effect passthrough
 dp2 import-video /path/to/clip.webm
 dp2 list-models
 dp2 set-model s-stream4
+dp2 refresh-models
 ```
 
 ## Performance notes
