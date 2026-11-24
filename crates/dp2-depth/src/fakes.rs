@@ -15,7 +15,7 @@ use std::{
 
 use bytes::Bytes;
 use dp2_core::{ModelId, ModelTier};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -142,7 +142,12 @@ impl ModelSource for Arc<FakeSource> {
                     .chunks(4)
                     .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
                     .collect();
-                Ok(Box::pin(stream::iter(chunks)))
+                // Yield before each chunk, as a network stream does, so other
+                // tasks observe the progress between chunks.
+                Ok(Box::pin(stream::iter(chunks).then(|chunk| async move {
+                    tokio::task::yield_now().await;
+                    chunk
+                })))
             }
             Remote::Stalls { body, .. } => {
                 let first = Ok(Bytes::copy_from_slice(&body[..4]));

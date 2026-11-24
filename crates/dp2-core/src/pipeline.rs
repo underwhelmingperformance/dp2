@@ -17,8 +17,8 @@ use tracing::{debug, info, info_span};
 use crate::{
     Clock, DepthError, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError,
     EffectRegistry, EstimatorSink, FrameEffect, FrameError, JobId, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelJob, ModelObserver, ModelsSnapshot, PipelineError, PreviewFrame,
-    SinkInfo, SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    ModelDescriptor, ModelId, ModelsSnapshot, PipelineError, PreviewFrame, QueuedJob, SinkInfo,
+    SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
     VideoSource, downsample_preview,
 };
 
@@ -68,7 +68,6 @@ struct ControllerInner {
     observer: RwLock<Option<Arc<dyn StateObserver>>>,
     source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
     model_control: RwLock<Option<Arc<dyn ModelControl>>>,
-    model_observer: RwLock<Option<Arc<dyn ModelObserver>>>,
     pending_source: Mutex<Option<Box<dyn VideoSource>>>,
     pending_estimator: Mutex<Option<Box<dyn DepthEstimator>>>,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
@@ -147,7 +146,6 @@ impl PipelineController {
                 observer: RwLock::new(None),
                 source_factory: RwLock::new(None),
                 model_control: RwLock::new(None),
-                model_observer: RwLock::new(None),
                 pending_source: Mutex::new(None),
                 pending_estimator: Mutex::new(None),
                 latest_output: RwLock::new(None),
@@ -200,8 +198,6 @@ impl PipelineController {
     }
 
     /// Attaches the [`ModelControl`] that lists models and runs model jobs.
-    /// An observer set earlier with
-    /// [`PipelineController::set_model_observer`] is passed on to `control`.
     ///
     /// # Examples
     ///
@@ -230,69 +226,12 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn set_model_control(&self, control: Arc<dyn ModelControl>) {
-        let observer = self
-            .inner
-            .model_observer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(observer) = observer {
-            control.set_observer(observer);
-        }
         let mut guard = self
             .inner
             .model_control
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(control);
-    }
-
-    /// Sets the observer that receives model and job changes from the attached
-    /// [`ModelControl`], including one attached later.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelObserver, ModelsSnapshot, PipelineController, SinkInfo,
-    ///     SourceInfo,
-    /// };
-    ///
-    /// struct Ignore;
-    ///
-    /// impl ModelObserver for Ignore {
-    ///     fn on_models_changed(&self, _snapshot: &ModelsSnapshot) {}
-    /// }
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// controller.set_model_observer(Arc::new(Ignore));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn set_model_observer(&self, observer: Arc<dyn ModelObserver>) {
-        {
-            let mut guard = self
-                .inner
-                .model_observer
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(observer.clone());
-        }
-        if let Ok(control) = self.model_control() {
-            control.set_observer(observer);
-        }
     }
 
     /// Configures whether [`crate::DynamicVideoSource`] stays alive waiting for
@@ -696,12 +635,12 @@ impl PipelineController {
     /// control.set_sink(Arc::new(controller.clone()));
     /// controller.set_model_control(control);
     ///
-    /// let job = controller.select_model(&ModelId::new("b"))?;
-    /// assert_eq!(job.result, Some(JobResult::Done));
+    /// let queued = controller.select_model(&ModelId::new("b"))?;
+    /// assert_eq!(queued.job.result, Some(JobResult::Done));
     /// assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError> {
+    pub fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
         self.model_control()?.select_model(id)
     }
 
@@ -732,12 +671,12 @@ impl PipelineController {
     ///     },
     /// )?;
     /// assert_eq!(
-    ///     controller.refresh_models(),
+    ///     controller.refresh_models().map(|queued| queued.job),
     ///     Err(ModelControlError::NotConfigured)
     /// );
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
-    pub fn refresh_models(&self) -> Result<ModelJob, ModelControlError> {
+    pub fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
         self.model_control()?.refresh_models()
     }
 

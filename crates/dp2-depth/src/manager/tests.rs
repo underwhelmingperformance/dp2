@@ -10,11 +10,11 @@ use std::{
 
 use dp2_core::{
     DepthError, DepthEstimator, EstimatorSink, JobId, JobKind, JobProgress, JobResult, JobState,
-    ModelControl, ModelControlError, ModelId, ModelJob, ModelObserver, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelsSnapshot, testing::FakeDepthEstimator,
+    JobSubscription, ModelControl, ModelControlError, ModelId, ModelJob, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, QueuedJob, testing::FakeDepthEstimator,
 };
+use futures_util::FutureExt;
 use pretty_assertions::assert_eq;
-use tokio::sync::watch;
 
 use super::{EstimatorLoader, ModelManager, ModelManagerTask};
 use crate::{
@@ -64,58 +64,34 @@ impl EstimatorSink for SpySink {
     }
 }
 
-/// Records every snapshot and publishes the latest one on a watch channel.
-struct Recorder {
-    snapshots: Mutex<Vec<ModelsSnapshot>>,
-    latest: watch::Sender<ModelsSnapshot>,
+/// Reads every state of a job until it finishes.
+async fn collect(mut updates: JobSubscription) -> Vec<ModelJob> {
+    let mut seen = Vec::new();
+    while let Some(job) = updates.next().await {
+        seen.push(job);
+    }
+    seen
 }
 
-impl Recorder {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            snapshots: Mutex::new(Vec::new()),
-            latest: watch::Sender::new(ModelsSnapshot::default()),
-        })
-    }
-
-    fn progress_of(&self, job: JobId) -> Vec<JobProgress> {
-        let mut seen: Vec<JobProgress> = self
-            .snapshots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter_map(|s| s.jobs.iter().find(|j| j.id == job).and_then(|j| j.progress))
-            .collect();
-        seen.dedup();
-        seen
-    }
-
-    async fn wait_for_job(&self, job: JobId, pred: impl Fn(&ModelJob) -> bool) -> ModelJob {
-        let mut rx = self.latest.subscribe();
-        let found = tokio::time::timeout(
-            Duration::from_secs(5),
-            rx.wait_for(|s| s.jobs.iter().any(|j| j.id == job && pred(j))),
-        )
-        .await
-        .expect("timed out waiting for job state")
-        .expect("recorder dropped");
-        found
-            .jobs
-            .iter()
-            .find(|j| j.id == job)
-            .cloned()
-            .expect("job present")
-    }
+/// Waits, for at most five seconds, until the job reaches a state matching
+/// `pred`, and returns that state.
+async fn wait_for(updates: &mut JobSubscription, pred: impl Fn(&ModelJob) -> bool) -> ModelJob {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = updates.next().await.expect("job finished early");
+            if pred(&job) {
+                return job;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for job state")
 }
 
-impl ModelObserver for Recorder {
-    fn on_models_changed(&self, snapshot: &ModelsSnapshot) {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(snapshot.clone());
-        self.latest.send_replace(snapshot.clone());
-    }
+fn progress_of(states: &[ModelJob]) -> Vec<JobProgress> {
+    let mut seen: Vec<JobProgress> = states.iter().filter_map(|job| job.progress).collect();
+    seen.dedup();
+    seen
 }
 
 struct Harness {
@@ -123,7 +99,6 @@ struct Harness {
     task: ModelManagerTask<Arc<FakeSource>>,
     loader: Arc<FakeLoader>,
     sink: Arc<SpySink>,
-    recorder: Arc<Recorder>,
 }
 
 fn harness(dir: &Path, source: &Arc<FakeSource>, ids: &[&str], downloads: bool) -> Harness {
@@ -156,14 +131,11 @@ fn harness_with_loader(
         loader.clone(),
         sink.clone(),
     );
-    let recorder = Recorder::new();
-    manager.set_observer(recorder.clone());
     Harness {
         manager,
         task,
         loader,
         sink,
-        recorder,
     }
 }
 
@@ -185,20 +157,37 @@ async fn selecting_a_remote_model_downloads_loads_and_installs_it()
     let mut h = harness(dir.path(), &source, &["s"], true);
     let id = ModelId::new("s");
 
-    let job = h.manager.select_model(&id)?;
-    let queued = h.manager.snapshot();
+    let QueuedJob { job, updates } = h.manager.select_model(&id)?;
+    let waiting = h.manager.snapshot();
     assert_eq!(
-        (queued.models[0].state, queued.models[0].job_id, job.state),
+        (waiting.models[0].state, waiting.models[0].job_id, job.state),
         (ModelState::Remote, Some(job.id), JobState::Waiting)
     );
 
-    h.task.run_pending().await;
+    let ((), states) = tokio::join!(h.task.run_pending(), collect(updates));
 
-    let done = h.manager.snapshot();
-    assert_eq!(done.jobs, vec![finished(&job, JobResult::Done, None)]);
+    assert_eq!(states.last(), Some(&finished(&job, JobResult::Done, None)));
+    // The subscription coalesces updates, so intermediate values depend on
+    // scheduling. The first and last values and their order do not.
+    let received: Vec<u64> = progress_of(&states)
+        .iter()
+        .map(|p| p.received_bytes)
+        .collect();
     assert_eq!(
-        (done.models[0].state, done.models[0].job_id),
-        (ModelState::Local, None)
+        (
+            received.first(),
+            received.last(),
+            received.is_sorted(),
+            progress_of(&states)
+                .iter()
+                .all(|p| p.total_bytes == Some(10)),
+        ),
+        (Some(&0), Some(&10), true, true)
+    );
+    let done = h.manager.snapshot();
+    assert_eq!(
+        (done.models[0].state, done.models[0].job_id, done.jobs),
+        (ModelState::Local, None, Vec::new())
     );
     assert_eq!(h.sink.installed(), vec![id]);
     assert_eq!(
@@ -208,13 +197,35 @@ async fn selecting_a_remote_model_downloads_loads_and_installs_it()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![dir.path().join("depthpro2-s.onnx")]
     );
-    let progress = |received| JobProgress {
-        received_bytes: received,
-        total_bytes: Some(10),
-    };
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_is_published_once_per_percent() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let h = harness(dir.path(), &source, &["s"], true);
+    let QueuedJob { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
+
+    let published: Vec<(u64, bool)> = [0, 5, 10, 15, 19, 20, 1000]
+        .into_iter()
+        .map(|received| {
+            h.manager.inner.report_progress(job.id, received, 1000);
+            (received, updates.next().now_or_never().is_some())
+        })
+        .collect();
+
     assert_eq!(
-        h.recorder.progress_of(job.id),
-        vec![progress(0), progress(4), progress(8), progress(10)]
+        published,
+        vec![
+            (0, true),
+            (5, false),
+            (10, true),
+            (15, false),
+            (19, false),
+            (20, true),
+            (1000, true),
+        ]
     );
     Ok(())
 }
@@ -225,20 +236,20 @@ async fn a_newer_selection_cancels_a_waiting_one() -> Result<(), Box<dyn std::er
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
 
-    let first = h.manager.select_model(&ModelId::new("s"))?;
-    let second = h.manager.select_model(&ModelId::new("b"))?;
+    let mut first = h.manager.select_model(&ModelId::new("s"))?;
+    let mut second = h.manager.select_model(&ModelId::new("b"))?;
     h.task.run_pending().await;
 
     assert_eq!(
-        h.manager.snapshot().jobs,
-        vec![
-            finished(
-                &first,
+        (first.updates.next().await, second.updates.next().await),
+        (
+            Some(finished(
+                &first.job,
                 JobResult::Canceled,
                 Some("replaced by a newer model selection")
-            ),
-            finished(&second, JobResult::Done, None),
-        ]
+            )),
+            Some(finished(&second.job, JobResult::Done, None)),
+        )
     );
     assert_eq!(h.sink.installed(), vec![ModelId::new("b")]);
     Ok(())
@@ -258,17 +269,15 @@ async fn cancelling_a_running_download_removes_the_partial_file()
         body,
     });
     let h = harness(dir.path(), &source, &["s"], true);
-    let recorder = h.recorder.clone();
     let runner = tokio::spawn(h.task.run());
 
-    let job = h.manager.select_model(&ModelId::new("s"))?;
-    recorder
-        .wait_for_job(job.id, |j| j.progress.is_some_and(|p| p.received_bytes > 0))
-        .await;
+    let QueuedJob { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
+    wait_for(&mut updates, |j| {
+        j.progress.is_some_and(|p| p.received_bytes > 0)
+    })
+    .await;
     h.manager.cancel_job(job.id)?;
-    let ended = recorder
-        .wait_for_job(job.id, |j| j.state == JobState::Finished)
-        .await;
+    let ended = wait_for(&mut updates, |j| j.state == JobState::Finished).await;
     runner.abort();
 
     assert_eq!(
@@ -294,20 +303,23 @@ async fn failed_download_finishes_the_job_with_the_reason() -> Result<(), Box<dy
     });
     let mut h = harness(dir.path(), &source, &["s"], true);
 
-    let job = h.manager.select_model(&ModelId::new("s"))?;
+    let QueuedJob { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
     h.task.run_pending().await;
 
-    let snapshot = h.manager.snapshot();
     let message = format!(
         "checksum mismatch for model 's': expected {}, got {}",
         sha256_of(b"expected"),
         sha256_of(b"tampered")
     );
     assert_eq!(
-        snapshot.jobs,
-        vec![finished(&job, JobResult::Failed, Some(&message))]
+        updates.next().await,
+        Some(finished(&job, JobResult::Failed, Some(&message)))
     );
-    assert_eq!(snapshot.models[0].state, ModelState::Remote);
+    let snapshot = h.manager.snapshot();
+    assert_eq!(
+        (snapshot.models[0].state, snapshot.jobs),
+        (ModelState::Remote, Vec::new())
+    );
     Ok(())
 }
 
@@ -321,16 +333,16 @@ async fn failed_load_finishes_the_job_with_the_reason() -> Result<(), Box<dyn st
     };
     let mut h = harness_with_loader(dir.path(), &source, &["s"], true, loader);
 
-    let job = h.manager.select_model(&ModelId::new("s"))?;
+    let QueuedJob { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
     h.task.run_pending().await;
 
     assert_eq!(
-        h.manager.snapshot().jobs,
-        vec![finished(
+        updates.next().await,
+        Some(finished(
             &job,
             JobResult::Failed,
             Some("depth estimation failed: corrupt ONNX graph")
-        )]
+        ))
     );
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
     Ok(())
@@ -344,23 +356,24 @@ async fn refresh_reports_each_cached_model() -> Result<(), Box<dyn std::error::E
     h.manager.select_model(&ModelId::new("s"))?;
     h.task.run_pending().await;
 
-    let job = h.manager.refresh_models()?;
+    let QueuedJob { job, mut updates } = h.manager.refresh_models()?;
     h.task.run_pending().await;
 
-    let refreshed = h.manager.snapshot().jobs.pop().expect("refresh job");
     assert_eq!(
-        refreshed,
-        ModelJob {
+        updates.next().await,
+        Some(ModelJob {
             refresh_results: vec![ModelRefreshReport {
                 id: ModelId::new("s"),
                 status: ModelRefreshStatus::UpToDate,
                 message: None,
             }],
             ..finished(&job, JobResult::Done, None)
-        }
+        })
     );
-    assert_eq!(job.kind, JobKind::RefreshModels);
-    assert_eq!(source.requests(), (2, 1));
+    assert_eq!(
+        (job.kind, source.requests()),
+        (JobKind::RefreshModels, (2, 1))
+    );
     Ok(())
 }
 
@@ -389,10 +402,13 @@ async fn rejects_requests_that_cannot_run() -> Result<(), Box<dyn std::error::Er
     assert_eq!(
         (
             offline.manager.snapshot().models,
-            offline.manager.select_model(&ModelId::new("s")),
-            offline.manager.refresh_models(),
+            offline
+                .manager
+                .select_model(&ModelId::new("s"))
+                .map(|q| q.job),
+            offline.manager.refresh_models().map(|q| q.job),
             offline.manager.cancel_job(JobId::from(9)),
-            no_cache.select_model(&ModelId::new("s")),
+            no_cache.select_model(&ModelId::new("s")).map(|q| q.job),
         ),
         (
             Vec::new(),

@@ -13,7 +13,7 @@ use std::{
 
 use dp2_core::{
     EffectConfig, EffectError, JobId, JobState, ModelControlError, ModelId, ModelJob,
-    ModelObserver, ModelsSnapshot, PipelineController, PipelineStatus, StateObserver,
+    PipelineController, PipelineStatus, QueuedJob, StateObserver,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tokio::sync::watch;
@@ -108,29 +108,17 @@ impl Stream for StatusWatchStream {
     }
 }
 
-struct ModelsWatch {
-    tx: watch::Sender<ModelsSnapshot>,
-}
-
-impl ModelObserver for ModelsWatch {
-    fn on_models_changed(&self, snapshot: &ModelsSnapshot) {
-        self.tx.send_replace(snapshot.clone());
-    }
-}
-
 type JobItem = Result<Reply<JobReply>, Dp2ServiceError>;
 
 /// Builds the reply stream for a model request. Without `follow` it sends the
-/// queued job and ends. With `follow` it then sends every change to the job,
-/// read from `updates`, and ends after the reply that reports the job as
-/// finished.
+/// queued job and ends. With `follow` it then sends each later state of the
+/// job and ends after the reply that reports the job as finished.
 fn job_stream(
-    queued: Result<ModelJob, ModelControlError>,
-    updates: watch::Receiver<ModelsSnapshot>,
+    queued: Result<QueuedJob, ModelControlError>,
     follow: bool,
 ) -> Pin<Box<dyn Stream<Item = JobItem> + Send>> {
-    let job = match queued {
-        Ok(job) => job,
+    let QueuedJob { job, updates } = match queued {
+        Ok(queued) => queued,
         Err(err) => return Box::pin(stream::once(future::ready(Err(map_model_error(err))))),
     };
     let follow = follow && job.state != JobState::Finished;
@@ -139,23 +127,10 @@ fn job_stream(
         return Box::pin(first);
     }
 
-    let changes = stream::unfold(Some((updates, job)), |state| async move {
-        let (mut updates, last) = state?;
-        loop {
-            updates.changed().await.ok()?;
-            let current = updates
-                .borrow_and_update()
-                .jobs
-                .iter()
-                .find(|job| job.id == last.id)
-                .cloned()?;
-            if current == last {
-                continue;
-            }
-            let more = current.state != JobState::Finished;
-            let reply = job_reply(&current, more);
-            return Some((Ok(reply), more.then_some((updates, current))));
-        }
+    let changes = stream::unfold(updates, |mut updates| async move {
+        let job = updates.next().await?;
+        let reply = job_reply(&job, job.state != JobState::Finished);
+        Some((Ok(reply), updates))
     });
     Box::pin(first.chain(changes))
 }
@@ -180,7 +155,6 @@ fn map_model_error(err: ModelControlError) -> Dp2ServiceError {
 struct Dp2Interface {
     controller: PipelineController,
     status_rx: watch::Receiver<StatusSnapshot>,
-    models_rx: watch::Receiver<ModelsSnapshot>,
 }
 
 #[expect(
@@ -315,9 +289,8 @@ impl Dp2Interface {
         id: String,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let updates = self.models_rx.clone();
         let queued = self.controller.select_model(&ModelId::new(id));
-        job_stream(queued, updates, more && notify_job_changes.unwrap_or(false))
+        job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
     #[zlink(more)]
@@ -326,9 +299,8 @@ impl Dp2Interface {
         more: bool,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let updates = self.models_rx.clone();
         let queued = self.controller.refresh_models();
-        job_stream(queued, updates, more && notify_job_changes.unwrap_or(false))
+        job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
     async fn list_jobs(&self, id: Option<u64>, model: Option<String>) -> JobsReply {
@@ -337,7 +309,6 @@ impl Dp2Interface {
             .models_snapshot()
             .jobs
             .into_iter()
-            .filter(|job| job.state != JobState::Finished)
             .filter(|job| id.is_none_or(|id| u64::from(job.id) == id))
             .filter(|job| {
                 model
@@ -586,13 +557,10 @@ where
     let initial_status = StatusSnapshot::from(&controller.status());
     let (tx, rx) = watch::channel(initial_status);
     controller.set_observer(Arc::new(WatchObserver { tx }));
-    let (models_tx, models_rx) = watch::channel(controller.models_snapshot());
-    controller.set_model_observer(Arc::new(ModelsWatch { tx: models_tx }));
 
     let service = Dp2Service(Dp2Interface {
         controller,
         status_rx: rx,
-        models_rx,
     });
     let server = Server::new(listener, service);
 
