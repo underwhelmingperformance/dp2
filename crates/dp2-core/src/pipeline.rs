@@ -72,6 +72,7 @@ struct ControllerInner {
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
     source_condvar: Condvar,
     source_generation: AtomicU64,
+    frame_epoch: AtomicU64,
     stay_alive_when_idle: AtomicBool,
     reset_depth: AtomicBool,
     shutdown: AtomicBool,
@@ -149,6 +150,7 @@ impl PipelineController {
                 latest_output: RwLock::new(None),
                 source_condvar: Condvar::new(),
                 source_generation: AtomicU64::new(0),
+                frame_epoch: AtomicU64::new(0),
                 stay_alive_when_idle: AtomicBool::new(false),
                 reset_depth: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
@@ -1095,9 +1097,36 @@ impl PipelineController {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             status.running = running;
+            if !running {
+                status.current_fps = None;
+            }
             status.clone()
         };
         self.notify(&snapshot);
+    }
+
+    /// Records that the stream of frames reaching the pipeline has been
+    /// interrupted, because the source went idle or was replaced. The next
+    /// frame starts a new frame-rate measurement.
+    pub(crate) fn interrupt_frame_stream(&self) {
+        self.inner.frame_epoch.fetch_add(1, Ordering::AcqRel);
+        let snapshot = {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if status.current_fps.is_none() {
+                return;
+            }
+            status.current_fps = None;
+            status.clone()
+        };
+        self.notify(&snapshot);
+    }
+
+    fn frame_epoch(&self) -> u64 {
+        self.inner.frame_epoch.load(Ordering::Acquire)
     }
 
     fn record_frame(
@@ -1177,7 +1206,15 @@ pub struct Pipeline<S, K, D, C> {
     clock: C,
     controller: PipelineController,
     depth_was_skipped: bool,
-    last_frame_at: Option<Duration>,
+    last_frame: Option<FrameTiming>,
+}
+
+/// When the previous frame was published, and which uninterrupted run of
+/// frames it belonged to.
+#[derive(Debug, Clone, Copy)]
+struct FrameTiming {
+    epoch: u64,
+    published_at: Duration,
 }
 
 impl<S, K, D, C> Pipeline<S, K, D, C>
@@ -1232,7 +1269,7 @@ where
             clock,
             controller,
             depth_was_skipped: false,
-            last_frame_at: None,
+            last_frame: None,
         }
     }
 
@@ -1349,6 +1386,7 @@ where
         let Some(frame) = self.source.next_frame()? else {
             return Ok(StepOutcome::EndOfStream);
         };
+        let epoch = self.controller.frame_epoch();
 
         let _span = info_span!(
             "process_frame",
@@ -1386,14 +1424,20 @@ where
         let now = self.clock.now();
         let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
 
-        let fps = if let Some(prev) = self.last_frame_at {
-            let dt = now.saturating_sub(prev).as_secs_f64();
-            (dt > 0.0).then_some(1.0 / dt)
-        } else {
-            let total_ms = inference_ms.unwrap_or(0.0) + effect_ms;
-            (total_ms > 0.0).then_some(1_000.0 / total_ms)
+        let fps = match self.last_frame {
+            Some(prev) if prev.epoch == epoch => {
+                let dt = now.saturating_sub(prev.published_at).as_secs_f64();
+                (dt > 0.0).then_some(1.0 / dt)
+            }
+            _ => {
+                let total_ms = inference_ms.unwrap_or(0.0) + effect_ms;
+                (total_ms > 0.0).then_some(1_000.0 / total_ms)
+            }
         };
-        self.last_frame_at = Some(now);
+        self.last_frame = Some(FrameTiming {
+            epoch,
+            published_at: now,
+        });
 
         self.sink.publish_frame(&output)?;
         self.controller

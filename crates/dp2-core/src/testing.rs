@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
-        Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -378,10 +378,13 @@ impl DepthEstimator for FakeDepthEstimator {
 
 /// Deterministic [`Clock`] that advances by a fixed duration on each call to
 /// [`Clock::now`].
-#[derive(Debug)]
+///
+/// Clones share the same time, so a test can keep a clone and call
+/// [`FakeClock::advance`] after handing the clock to a pipeline.
+#[derive(Debug, Clone)]
 pub struct FakeClock {
     step_nanos: u64,
-    current_nanos: AtomicU64,
+    current_nanos: Arc<AtomicU64>,
 }
 
 impl FakeClock {
@@ -403,8 +406,26 @@ impl FakeClock {
         let step_nanos = u64::try_from(step.as_nanos()).unwrap_or(u64::MAX);
         Self {
             step_nanos,
-            current_nanos: AtomicU64::new(0),
+            current_nanos: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Moves the clock forward by `by` without counting as a read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_core::{Clock, testing::FakeClock};
+    ///
+    /// let clock = FakeClock::with_step(Duration::from_millis(10));
+    /// clock.clone().advance(Duration::from_secs(5));
+    /// assert_eq!(clock.now(), Duration::from_secs(5));
+    /// ```
+    pub fn advance(&self, by: Duration) {
+        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        self.current_nanos.fetch_add(nanos, Ordering::AcqRel);
     }
 }
 
@@ -421,6 +442,7 @@ impl Clock for FakeClock {
 #[derive(Debug, Default)]
 pub struct SpyObserver {
     snapshots: Mutex<Vec<PipelineStatus>>,
+    changed: Condvar,
 }
 
 impl SpyObserver {
@@ -456,6 +478,42 @@ impl SpyObserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// Blocks until a recorded snapshot satisfies `predicate` and returns it,
+    /// or returns `None` once `timeout` has elapsed. Snapshots recorded before
+    /// the call also count.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_core::testing::SpyObserver;
+    ///
+    /// let observer = SpyObserver::new();
+    /// assert_eq!(
+    ///     observer.wait_for(Duration::from_millis(1), |status| status.running),
+    ///     None
+    /// );
+    /// ```
+    #[must_use]
+    pub fn wait_for(
+        &self,
+        timeout: Duration,
+        predicate: impl Fn(&PipelineStatus) -> bool,
+    ) -> Option<PipelineStatus> {
+        let guard = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |snapshots| {
+                !snapshots.iter().any(&predicate)
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().find(|status| predicate(status)).cloned()
+    }
 }
 
 impl StateObserver for SpyObserver {
@@ -464,6 +522,7 @@ impl StateObserver for SpyObserver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(status.clone());
+        self.changed.notify_all();
     }
 }
 
