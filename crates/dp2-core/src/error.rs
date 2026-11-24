@@ -4,6 +4,8 @@
 
 use thiserror::Error;
 
+use crate::{JobId, ModelId};
+
 /// Errors returned when constructing or converting video frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FrameError {
@@ -71,6 +73,34 @@ pub enum DepthError {
     /// No depth model has been loaded yet.
     #[error("no Depth Pro 2 model is loaded")]
     NoModelLoaded,
+}
+
+/// Errors returned when a model request cannot be queued.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ModelControlError {
+    /// No model controller is attached to the pipeline.
+    #[error("runtime model switching is not configured")]
+    NotConfigured,
+
+    /// The requested model is not in the catalogue.
+    #[error("unknown Depth Pro 2 model '{0}'")]
+    UnknownModel(ModelId),
+
+    /// The model is not on disk and this controller cannot download it.
+    #[error("model '{0}' is not downloaded and downloads are disabled")]
+    DownloadDisabled(ModelId),
+
+    /// This controller cannot download models, so it cannot refresh them.
+    #[error("model downloads are disabled, so models cannot be refreshed")]
+    RefreshDisabled,
+
+    /// No unfinished job has the given identifier.
+    #[error("no unfinished model job with id {0}")]
+    NoSuchJob(JobId),
+
+    /// The task that runs model jobs has stopped.
+    #[error("the model manager has stopped")]
+    Stopped,
 }
 
 /// Errors returned when reading frames from a video source.

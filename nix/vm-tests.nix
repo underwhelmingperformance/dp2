@@ -156,10 +156,10 @@
             assert saw_gray, "did not observe grayscale depth map frame after Varlink hot-swap"
 
             swapped_model = json.loads(as_alice("dp2 set-model b"))
-            assert swapped_model["model"] == "b"
+            assert (swapped_model["model"], swapped_model["result"]) == ("b", "done"), swapped_model
 
             swapped_stream = json.loads(as_alice("dp2 set-model s-stream4"))
-            assert swapped_stream["model"] == "s-stream4"
+            assert (swapped_stream["model"], swapped_stream["result"]) == ("s-stream4", "done"), swapped_stream
 
             as_alice("dp2 set-effect passthrough")
             status = json.loads(as_alice("dp2 status"))

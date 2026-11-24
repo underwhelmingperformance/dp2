@@ -8,14 +8,16 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use crate::{
-    Clock, DepthError, DepthEstimator, DepthMap, ModelDescriptor, ModelFactory, ModelId, ModelTier,
+    Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink, JobBoard, JobId, JobKind,
+    JobProgress, JobResult, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
+    ModelObserver, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
     PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
@@ -683,39 +685,51 @@ struct RegisteredModel {
     depth_meters: f32,
 }
 
-/// Deterministic in-memory [`ModelFactory`] for testing runtime model
-/// hot-swapping without ONNX weights.
+/// Deterministic in-memory [`ModelControl`] for testing model selection and
+/// model jobs without ONNX weights or a network.
+///
+/// By default every job finishes as soon as it is queued: a selection job
+/// installs a [`FakeDepthEstimator`] through the [`EstimatorSink`] and a
+/// refresh job reports every model as up to date. After
+/// [`FakeModelControl::set_manual`], jobs stay unfinished until the test calls
+/// [`FakeModelControl::report_progress`] and
+/// [`FakeModelControl::complete_job`].
 #[derive(Default)]
-pub struct FakeModelFactory {
+pub struct FakeModelControl {
     models: Mutex<BTreeMap<ModelId, RegisteredModel>>,
+    board: Mutex<JobBoard>,
+    sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
+    observer: RwLock<Option<Arc<dyn ModelObserver>>>,
+    manual: AtomicBool,
 }
 
-impl FakeModelFactory {
-    /// Creates an empty fake model factory.
+impl FakeModelControl {
+    /// Creates a fake with no models.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{ModelFactory, testing::FakeModelFactory};
+    /// use dp2_core::{ModelControl, testing::FakeModelControl};
     ///
-    /// let factory = FakeModelFactory::new();
-    /// assert!(factory.list_models().is_empty());
+    /// let control = FakeModelControl::new();
+    /// assert!(control.snapshot().models.is_empty());
     /// ```
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a fake model returning a constant metric depth.
+    /// Registers a local fake model whose estimator returns a constant metric
+    /// depth.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{ModelFactory, testing::FakeModelFactory};
+    /// use dp2_core::{ModelControl, testing::FakeModelControl};
     ///
-    /// let factory = FakeModelFactory::new();
-    /// factory.register_constant("s", "Depth Pro 2 S", "S (24M)", 2.0);
-    /// assert_eq!(factory.list_models().len(), 1);
+    /// let control = FakeModelControl::new();
+    /// control.register_constant("s", "Depth Pro 2 S", "S (24M)", 2.0);
+    /// assert_eq!(control.snapshot().models.len(), 1);
     /// ```
     pub fn register_constant(
         &self,
@@ -732,42 +746,262 @@ impl FakeModelFactory {
             size_label: size_label.into(),
             tier: ModelTier::Custom,
             streaming: false,
-            available: true,
+            state: ModelState::Local,
+            job_id: None,
         };
-        self.models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                model_id,
-                RegisteredModel {
-                    descriptor,
-                    depth_meters,
-                },
+        lock(&self.models).insert(
+            model_id,
+            RegisteredModel {
+                descriptor,
+                depth_meters,
+            },
+        );
+    }
+
+    /// Sets the sink that receives estimators from finished selection jobs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeModelControl,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// FakeModelControl::new().set_sink(Arc::new(controller));
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_sink(&self, sink: Arc<dyn EstimatorSink>) {
+        *self
+            .sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Chooses whether jobs wait for [`FakeModelControl::complete_job`]
+    /// (`true`) or finish as soon as they are queued (`false`, the default).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobState, ModelControl, testing::FakeModelControl};
+    ///
+    /// let control = FakeModelControl::new();
+    /// control.set_manual(true);
+    /// let job = control.refresh_models()?;
+    /// assert_eq!(job.state, JobState::Waiting);
+    /// # Ok::<(), dp2_core::ModelControlError>(())
+    /// ```
+    pub fn set_manual(&self, manual: bool) {
+        self.manual.store(manual, Ordering::Release);
+    }
+
+    /// Marks job `id` as running with the given download progress and
+    /// notifies the observer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobProgress, ModelControl, testing::FakeModelControl};
+    ///
+    /// let control = FakeModelControl::new();
+    /// control.set_manual(true);
+    /// let job = control.refresh_models()?;
+    /// control.report_progress(job.id, 5, Some(10));
+    /// assert_eq!(
+    ///     control.snapshot().jobs[0].progress,
+    ///     Some(JobProgress {
+    ///         received_bytes: 5,
+    ///         total_bytes: Some(10)
+    ///     })
+    /// );
+    /// # Ok::<(), dp2_core::ModelControlError>(())
+    /// ```
+    pub fn report_progress(&self, id: JobId, received_bytes: u64, total_bytes: Option<u64>) {
+        {
+            let mut board = lock(&self.board);
+            board.start(id);
+            board.set_progress(
+                id,
+                Some(JobProgress {
+                    received_bytes,
+                    total_bytes,
+                }),
             );
+        }
+        self.notify();
+    }
+
+    /// Finishes job `id` successfully, installing the selected model's
+    /// estimator, and returns the finished job.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobResult, ModelControl, testing::FakeModelControl};
+    ///
+    /// let control = FakeModelControl::new();
+    /// control.set_manual(true);
+    /// let job = control.refresh_models()?;
+    /// let finished = control.complete_job(job.id).map(|j| j.result);
+    /// assert_eq!(finished, Some(Some(JobResult::Done)));
+    /// # Ok::<(), dp2_core::ModelControlError>(())
+    /// ```
+    pub fn complete_job(&self, id: JobId) -> Option<ModelJob> {
+        let job = lock(&self.board).get(id).cloned()?;
+        let refresh_results = match job.kind {
+            JobKind::SelectModel => {
+                self.install(job.model.as_ref()?);
+                Vec::new()
+            }
+            JobKind::RefreshModels => lock(&self.models)
+                .keys()
+                .map(|model| ModelRefreshReport {
+                    id: model.clone(),
+                    status: ModelRefreshStatus::UpToDate,
+                    message: None,
+                })
+                .collect(),
+        };
+        let finished = lock(&self.board).finish(id, JobResult::Done, None, refresh_results);
+        self.notify();
+        finished
+    }
+
+    /// Finishes job `id` as failed with `message` and returns the finished
+    /// job.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobResult, ModelControl, testing::FakeModelControl};
+    ///
+    /// let control = FakeModelControl::new();
+    /// control.set_manual(true);
+    /// let job = control.refresh_models()?;
+    /// let failed = control.fail_job(job.id, "offline").map(|j| j.result);
+    /// assert_eq!(failed, Some(Some(JobResult::Failed)));
+    /// # Ok::<(), dp2_core::ModelControlError>(())
+    /// ```
+    pub fn fail_job(&self, id: JobId, message: &str) -> Option<ModelJob> {
+        let finished =
+            lock(&self.board).finish(id, JobResult::Failed, Some(message.into()), Vec::new());
+        self.notify();
+        finished
+    }
+
+    fn install(&self, model: &ModelId) {
+        let Some(depth_meters) = lock(&self.models).get(model).map(|m| m.depth_meters) else {
+            return;
+        };
+        let sink = self
+            .sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.install_estimator(
+                model.clone(),
+                Box::new(FakeDepthEstimator::constant(depth_meters, 500.0)),
+            );
+        }
+    }
+
+    fn queue(&self, kind: JobKind, model: Option<ModelId>) -> ModelJob {
+        let job = lock(&self.board).create(kind, model);
+        self.notify();
+        if self.manual.load(Ordering::Acquire) {
+            return job;
+        }
+        self.complete_job(job.id).unwrap_or(job)
+    }
+
+    fn notify(&self) {
+        let observer = self
+            .observer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(observer) = observer {
+            observer.on_models_changed(&self.snapshot());
+        }
     }
 }
 
-impl ModelFactory for FakeModelFactory {
-    fn list_models(&self) -> Vec<ModelDescriptor> {
-        self.models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+impl ModelControl for FakeModelControl {
+    fn snapshot(&self) -> ModelsSnapshot {
+        let board = lock(&self.board);
+        let models = lock(&self.models)
             .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect()
+            .map(|entry| ModelDescriptor {
+                job_id: board.active_job_for(&entry.descriptor.id),
+                ..entry.descriptor.clone()
+            })
+            .collect();
+        ModelsSnapshot {
+            models,
+            jobs: board.jobs(),
+        }
     }
 
-    fn load_model(&self, id: &ModelId) -> Result<Box<dyn DepthEstimator>, DepthError> {
-        let guard = self
-            .models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard
-            .get(id)
-            .ok_or_else(|| DepthError::Inference(format!("unknown model '{id}'")))?;
-        Ok(Box::new(FakeDepthEstimator::constant(
-            entry.depth_meters,
-            500.0,
-        )))
+    fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError> {
+        if !lock(&self.models).contains_key(id) {
+            return Err(ModelControlError::UnknownModel(id.clone()));
+        }
+        let superseded = lock(&self.board).active_of_kind(JobKind::SelectModel);
+        for job in superseded {
+            lock(&self.board).finish(
+                job,
+                JobResult::Canceled,
+                Some("replaced by a newer selection".into()),
+                Vec::new(),
+            );
+        }
+        Ok(self.queue(JobKind::SelectModel, Some(id.clone())))
     }
+
+    fn refresh_models(&self) -> Result<ModelJob, ModelControlError> {
+        Ok(self.queue(JobKind::RefreshModels, None))
+    }
+
+    fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError> {
+        let finished = lock(&self.board).finish(
+            id,
+            JobResult::Canceled,
+            Some("cancelled on request".into()),
+            Vec::new(),
+        );
+        if finished.is_none() {
+            return Err(ModelControlError::NoSuchJob(id));
+        }
+        self.notify();
+        Ok(())
+    }
+
+    fn set_observer(&self, observer: Arc<dyn ModelObserver>) {
+        *self
+            .observer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

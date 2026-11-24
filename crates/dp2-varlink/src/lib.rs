@@ -16,8 +16,8 @@ pub use service::{
     INTERFACE_NAME, serve_from_systemd_or_socket, serve_on_listener, serve_on_socket,
 };
 pub use types::{
-    AckReply, DimensionsInfo, EffectInfo, EffectReply, EffectSettings, EffectsReply, ModelInfo,
-    ModelRefreshInfo, ModelReply, ModelTierInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
-    RefreshModelsReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot,
+    AckReply, DimensionsInfo, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobKindInfo,
+    JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo, ModelRefreshInfo,
+    ModelStateInfo, ModelTierInfo, ModelsReply, PreviewFrameInfo, PreviewReply, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
 };

@@ -4,13 +4,17 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
-use crate::{DepthError, DepthMap, SinkError, SourceError, VideoFrame};
+use crate::{
+    DepthError, DepthMap, JobId, ModelControlError, ModelJob, ModelsSnapshot, SinkError,
+    SourceError, VideoFrame,
+};
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
 /// or `"b"`).
@@ -91,9 +95,20 @@ pub struct ModelDescriptor {
     /// Whether the model keeps temporal state between frames (the `stream4`
     /// exports).
     pub streaming: bool,
-    /// Whether the model weights are currently present locally and ready to
-    /// load.
-    pub available: bool,
+    /// Whether the weights are on disk.
+    pub state: ModelState,
+    /// The unfinished job that selects this model, if there is one.
+    pub job_id: Option<JobId>,
+}
+
+/// Whether a model's weights are on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelState {
+    /// The weights are on disk, so selecting the model only loads it.
+    Local,
+    /// Selecting the model downloads the weights first.
+    Remote,
 }
 
 /// Identifying metadata for an input video source.
@@ -233,23 +248,54 @@ pub struct ModelRefreshReport {
     pub message: Option<String>,
 }
 
-/// Lists and instantiates Depth Pro 2 estimator backends at runtime.
-pub trait ModelFactory: Send + Sync {
-    /// Lists all configured model variants and whether each is available.
-    fn list_models(&self) -> Vec<ModelDescriptor>;
+/// Receives the models snapshot whenever a model or model job changes.
+pub trait ModelObserver: Send + Sync {
+    /// Called with the current models and jobs after every change.
+    fn on_models_changed(&self, snapshot: &ModelsSnapshot);
+}
 
-    /// Instantiates a [`DepthEstimator`] for the model identified by `id`.
+/// Accepts model requests and reports model state. Implementations run the
+/// requested work in the background, so every method returns without waiting
+/// for downloads or model loads.
+pub trait ModelControl: Send + Sync {
+    /// Returns the current models and jobs.
+    fn snapshot(&self) -> ModelsSnapshot;
+
+    /// Queues a job that downloads `id` if necessary, loads it, and makes it
+    /// the active model. Any unfinished selection job is cancelled.
     ///
     /// # Errors
     ///
-    /// Returns [`DepthError`] if `id` is unknown or cannot be loaded.
-    fn load_model(&self, id: &ModelId) -> Result<Box<dyn DepthEstimator>, DepthError>;
+    /// Returns [`ModelControlError`] if `id` is unknown or cannot be
+    /// downloaded.
+    fn select_model(&self, id: &ModelId) -> Result<ModelJob, ModelControlError>;
 
-    /// Refreshes cached models from their remote sources, preserving existing
-    /// cached copies whenever a refresh fails.
-    fn refresh_models(&self) -> Vec<ModelRefreshReport> {
-        Vec::new()
-    }
+    /// Queues a job that refreshes every cached model from its remote source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError::RefreshDisabled`] when this controller
+    /// cannot download models.
+    fn refresh_models(&self) -> Result<ModelJob, ModelControlError>;
+
+    /// Cancels an unfinished job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError::NoSuchJob`] if no unfinished job has
+    /// `id`.
+    fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError>;
+
+    /// Replaces the observer that receives model and job changes.
+    fn set_observer(&self, observer: Arc<dyn ModelObserver>);
+}
+
+/// Receives a loaded depth estimator and makes it active before the next
+/// frame.
+pub trait EstimatorSink: Send + Sync {
+    /// Queues `estimator` for activation and records `id` as the active
+    /// model.
+    fn install_estimator(&self, id: ModelId, estimator: Box<dyn DepthEstimator>);
 }
 
 /// Monotonic clock abstraction for deterministic latency measurement in unit

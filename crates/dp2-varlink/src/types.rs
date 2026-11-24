@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig, EffectDescriptor,
-    EffectError, EffectId, ModelDescriptor, ModelRefreshReport, ModelRefreshStatus, ModelTier,
-    PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
+    EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor, ModelJob,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, PassthroughEffect,
+    PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -210,8 +211,30 @@ pub struct ModelInfo {
     pub tier: ModelTierInfo,
     /// Whether the model keeps temporal state between frames.
     pub streaming: bool,
-    /// Whether weights are currently present locally.
-    pub available: bool,
+    /// Whether the weights are on disk.
+    pub state: ModelStateInfo,
+    /// The unfinished job that selects this model, if there is one.
+    pub job_id: Option<u64>,
+}
+
+/// Varlink wire representation of a [`ModelState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "ModelState", rename_all = "snake_case")]
+pub enum ModelStateInfo {
+    /// The weights are on disk, so selecting the model only loads it.
+    Local,
+    /// Selecting the model downloads the weights first.
+    Remote,
+}
+
+impl From<ModelState> for ModelStateInfo {
+    fn from(value: ModelState) -> Self {
+        match value {
+            ModelState::Local => Self::Local,
+            ModelState::Remote => Self::Remote,
+        }
+    }
 }
 
 impl From<ModelDescriptor> for ModelInfo {
@@ -223,7 +246,8 @@ impl From<ModelDescriptor> for ModelInfo {
             size_label: value.size_label,
             tier: value.tier.into(),
             streaming: value.streaming,
-            available: value.available,
+            state: value.state.into(),
+            job_id: value.job_id.map(u64::from),
         }
     }
 }
@@ -394,18 +418,128 @@ impl From<ModelRefreshReport> for ModelRefreshInfo {
     }
 }
 
-/// Reply payload for `RefreshModels`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct RefreshModelsReply {
-    /// Per-model refresh outcomes.
-    pub results: Vec<ModelRefreshInfo>,
+/// Varlink wire representation of a [`JobKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "JobKind", rename_all = "snake_case")]
+pub enum JobKindInfo {
+    /// Download the model if necessary, load it, and make it active.
+    SelectModel,
+    /// Refresh every cached model from its remote source.
+    RefreshModels,
 }
 
-/// Reply payload for `SetModel`.
+impl From<JobKind> for JobKindInfo {
+    fn from(value: JobKind) -> Self {
+        match value {
+            JobKind::SelectModel => Self::SelectModel,
+            JobKind::RefreshModels => Self::RefreshModels,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`JobState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "JobState", rename_all = "snake_case")]
+pub enum JobStateInfo {
+    /// Queued behind another job.
+    Waiting,
+    /// In progress.
+    Running,
+    /// Complete. The job's `result` says how it ended.
+    Finished,
+}
+
+impl From<JobState> for JobStateInfo {
+    fn from(value: JobState) -> Self {
+        match value {
+            JobState::Waiting => Self::Waiting,
+            JobState::Running => Self::Running,
+            JobState::Finished => Self::Finished,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`JobResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "JobResult", rename_all = "snake_case")]
+pub enum JobResultInfo {
+    /// The job completed its work.
+    Done,
+    /// The job failed. The job's `message` explains why.
+    Failed,
+    /// The job was cancelled or replaced by a newer request.
+    Canceled,
+}
+
+impl From<JobResult> for JobResultInfo {
+    fn from(value: JobResult) -> Self {
+        match value {
+            JobResult::Done => Self::Done,
+            JobResult::Failed => Self::Failed,
+            JobResult::Canceled => Self::Canceled,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`ModelJob`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[zlink(rename = "ModelJob")]
+pub struct ModelJobInfo {
+    /// Identifier for following or cancelling the job.
+    pub id: u64,
+    /// What the job does.
+    pub kind: JobKindInfo,
+    /// The model that a `select_model` job selects.
+    pub model: Option<String>,
+    /// Lifecycle state.
+    pub state: JobStateInfo,
+    /// How the job ended, once it is `finished`.
+    pub result: Option<JobResultInfo>,
+    /// Bytes received by the current download.
+    pub received_bytes: Option<u64>,
+    /// Total size of the current download.
+    pub total_bytes: Option<u64>,
+    /// Explanation of a failure or cancellation.
+    pub message: Option<String>,
+    /// Per-model outcomes of a finished `refresh_models` job.
+    pub refresh_results: Vec<ModelRefreshInfo>,
+}
+
+impl From<ModelJob> for ModelJobInfo {
+    fn from(value: ModelJob) -> Self {
+        Self {
+            id: value.id.into(),
+            kind: value.kind.into(),
+            model: value.model.map(Into::into),
+            state: value.state.into(),
+            result: value.result.map(Into::into),
+            received_bytes: value.progress.map(|p| p.received_bytes),
+            total_bytes: value.progress.and_then(|p| p.total_bytes),
+            message: value.message,
+            refresh_results: value
+                .refresh_results
+                .into_iter()
+                .map(ModelRefreshInfo::from)
+                .collect(),
+        }
+    }
+}
+
+/// Reply payload for `SetModel` and `RefreshModels`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct ModelReply {
-    /// Activated Depth Pro 2 model identifier.
-    pub model: String,
+pub struct JobReply {
+    /// The queued job, or its latest state when following it.
+    pub job: ModelJobInfo,
+}
+
+/// Reply payload for `ListJobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct JobsReply {
+    /// Unfinished model jobs.
+    pub jobs: Vec<ModelJobInfo>,
 }
 
 /// Reply payload for `GetPreview`.

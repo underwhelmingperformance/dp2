@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Test doubles shared by the unit tests of this crate.
+
+use std::{
+    future::Future,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use bytes::Bytes;
+use dp2_core::{ModelId, ModelTier};
+use futures_util::stream;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    ByteStream, KnownModelSpec, ModelSource, RemoteError, RemoteFile, RemoteRevision, store::hex,
+};
+
+/// Returns a small-tier model specification for `id` whose remote file the
+/// fake source serves.
+pub(crate) fn spec(id: &str) -> KnownModelSpec {
+    KnownModelSpec {
+        id: ModelId::new(id),
+        filename: format!("depthpro2-{id}.onnx"),
+        name: format!("Depth Pro 2 {id}"),
+        size_label: "S (24M)".into(),
+        tier: ModelTier::Small,
+        streaming: false,
+        description: "Fake model".into(),
+        remote: RemoteFile {
+            repository: "owner/repo".into(),
+            path: format!("onnx/{id}.onnx"),
+        },
+    }
+}
+
+pub(crate) fn sha256_of(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// What the fake server sends for the next requests.
+#[derive(Clone)]
+pub(crate) enum Remote {
+    /// Reports `revision` and sends `body` when fetched.
+    Serves {
+        revision: RemoteRevision,
+        body: Vec<u8>,
+    },
+    /// Sends the first chunk of `body` and then nothing more.
+    Stalls {
+        revision: RemoteRevision,
+        body: Vec<u8>,
+    },
+    /// Fails every request with HTTP 503.
+    Offline,
+}
+
+impl Remote {
+    pub(crate) fn serving(body: &[u8], commit: &str) -> Self {
+        Self::Serves {
+            revision: RemoteRevision {
+                commit: commit.into(),
+                sha256: sha256_of(body),
+                size: body.len() as u64,
+            },
+            body: body.to_vec(),
+        }
+    }
+}
+
+pub(crate) struct FakeSource {
+    remote: Mutex<Remote>,
+    resolves: AtomicUsize,
+    fetches: AtomicUsize,
+}
+
+impl FakeSource {
+    pub(crate) fn new(remote: Remote) -> Arc<Self> {
+        Arc::new(Self {
+            remote: Mutex::new(remote),
+            resolves: AtomicUsize::new(0),
+            fetches: AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn set(&self, remote: Remote) {
+        *self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = remote;
+    }
+
+    fn current(&self) -> Remote {
+        self.remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn requests(&self) -> (usize, usize) {
+        (
+            self.resolves.load(Ordering::SeqCst),
+            self.fetches.load(Ordering::SeqCst),
+        )
+    }
+}
+
+fn offline() -> RemoteError {
+    RemoteError::Status {
+        url: "https://hub.invalid/owner/repo".into(),
+        status: 503,
+    }
+}
+
+impl ModelSource for Arc<FakeSource> {
+    fn resolve(
+        &self,
+        _file: &RemoteFile,
+    ) -> impl Future<Output = Result<RemoteRevision, RemoteError>> + Send {
+        self.resolves.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(match self.current() {
+            Remote::Serves { revision, .. } | Remote::Stalls { revision, .. } => Ok(revision),
+            Remote::Offline => Err(offline()),
+        })
+    }
+
+    fn fetch(
+        &self,
+        _file: &RemoteFile,
+        _revision: &RemoteRevision,
+    ) -> impl Future<Output = Result<ByteStream, RemoteError>> + Send {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        let response: Result<ByteStream, RemoteError> = match self.current() {
+            Remote::Serves { body, .. } => {
+                let chunks: Vec<Result<Bytes, RemoteError>> = body
+                    .chunks(4)
+                    .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                Ok(Box::pin(stream::iter(chunks)))
+            }
+            Remote::Stalls { body, .. } => {
+                let first = Ok(Bytes::copy_from_slice(&body[..4]));
+                Ok(Box::pin(futures_util::StreamExt::chain(
+                    stream::iter([first]),
+                    stream::pending(),
+                )))
+            }
+            Remote::Offline => Err(offline()),
+        };
+        std::future::ready(response)
+    }
+}
+
+/// Returns the names of the staging files in `dir`, sorted.
+pub(crate) fn staging_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read cache dir")
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
