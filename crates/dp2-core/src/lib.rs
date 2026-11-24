@@ -19,7 +19,7 @@ mod preview;
 pub mod testing;
 
 pub use depth::{DepthMap, DepthRange};
-pub use dynamic::{DynamicDepthEstimator, DynamicVideoSource};
+pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
     Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDescriptor, EffectFactory,
     EffectId, EffectRegistry, FrameEffect, PassthroughEffect,

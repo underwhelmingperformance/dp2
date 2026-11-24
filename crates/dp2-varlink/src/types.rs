@@ -289,8 +289,12 @@ pub struct StatusSnapshot {
     pub sink_name: String,
     /// Output virtual camera node description.
     pub sink_description: String,
-    /// Active effect settings.
+    /// Requested effect settings.
     pub active_effect: EffectSettings,
+    /// Settings of the effect that produces the published frames. This
+    /// differs from `active_effect` while the requested effect waits for a
+    /// depth model, and is absent until an effect can produce output.
+    pub output_effect: Option<EffectSettings>,
     /// Active Depth Pro 2 model identifier, if known.
     pub active_model: Option<String>,
     /// Total processed frames.
@@ -316,6 +320,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             sink_name: value.sink.name.clone(),
             sink_description: value.sink.description.clone(),
             active_effect: EffectSettings::from(&value.active_effect),
+            output_effect: value.output_effect.as_ref().map(EffectSettings::from),
             active_model: value.active_model.as_ref().map(ToString::to_string),
             frames_processed: value.frames_processed,
             current_fps: value.current_fps,

@@ -55,6 +55,21 @@ varlinkctl introspect "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orange
 varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2.GetStatus '{}'
 ```
 
+### Effects and the virtual camera
+
+`SetEffect` changes the requested effect, which `GetStatus` reports as
+`active_effect`. The pipeline switches to it between two frames. An effect that
+needs depth waits until a model is installed, and the previous effect keeps
+producing frames meanwhile. `output_effect` in `GetStatus` is the effect that
+produces the published frames. It is absent until some effect can produce
+output.
+
+The daemon creates the `dp2-depth` virtual camera when it publishes its first
+frame. If the requested effect needs depth and no model has been loaded yet, the
+camera does not exist, so an application cannot receive the unprocessed input.
+Requesting the effect or the source that is already selected leaves the pipeline
+unchanged.
+
 ### Model jobs
 
 Selecting a model and refreshing the cache can take minutes, so the daemon runs

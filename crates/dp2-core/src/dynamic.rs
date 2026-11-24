@@ -5,8 +5,8 @@
 use tracing::{debug, info};
 
 use crate::{
-    DepthError, DepthEstimator, DepthMap, PipelineController, SourceError, SourceInfo, VideoFrame,
-    VideoSource,
+    DepthError, DepthEstimator, DepthMap, PipelineController, SinkError, SinkInfo, SourceError,
+    SourceInfo, VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`VideoSource`] decorator that supports runtime source switching and idle
@@ -76,8 +76,10 @@ impl VideoSource for DynamicVideoSource {
 
             if let Some(ref mut source) = self.current {
                 if let Some(frame) = source.next_frame()? {
+                    self.controller.set_source_live(true);
                     return Ok(Some(frame));
                 }
+                self.controller.set_source_live(false);
                 if self.controller.is_shutdown_requested() {
                     return Ok(None);
                 }
@@ -166,6 +168,92 @@ impl DepthEstimator for DynamicDepthEstimator {
         if let Some(ref mut estimator) = self.current {
             estimator.reset();
         }
+    }
+}
+
+/// [`VideoSink`] that opens its underlying sink when the first frame is
+/// published. The pipeline publishes a frame only once an effect can produce
+/// output, so the output device does not exist before then.
+pub struct DeferredVideoSink<K, F> {
+    info: SinkInfo,
+    open: F,
+    sink: Option<K>,
+}
+
+impl<K, F> DeferredVideoSink<K, F>
+where
+    K: VideoSink,
+    F: FnMut() -> Result<K, SinkError> + Send,
+{
+    /// Creates a sink that reports `info` and calls `open` to create the
+    /// underlying sink when the first frame arrives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     DeferredVideoSink, Dimensions, PixelFormat, SinkInfo, VideoFrame, VideoSink,
+    ///     testing::SpyVideoSink,
+    /// };
+    ///
+    /// let info = SinkInfo {
+    ///     name: "out".into(),
+    ///     description: "Output".into(),
+    /// };
+    /// let mut sink = DeferredVideoSink::new(info, || Ok(SpyVideoSink::new("out", "Output")));
+    /// assert!(!sink.is_open());
+    ///
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 3])?;
+    /// sink.publish_frame(&frame)?;
+    /// assert!(sink.is_open());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub const fn new(info: SinkInfo, open: F) -> Self {
+        Self {
+            info,
+            open,
+            sink: None,
+        }
+    }
+
+    /// Returns whether the underlying sink has been opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DeferredVideoSink, SinkInfo, testing::SpyVideoSink};
+    ///
+    /// let info = SinkInfo {
+    ///     name: "out".into(),
+    ///     description: "Output".into(),
+    /// };
+    /// let sink = DeferredVideoSink::new(info, || Ok(SpyVideoSink::new("out", "Output")));
+    /// assert!(!sink.is_open());
+    /// ```
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.sink.is_some()
+    }
+}
+
+impl<K, F> VideoSink for DeferredVideoSink<K, F>
+where
+    K: VideoSink,
+    F: FnMut() -> Result<K, SinkError> + Send,
+{
+    fn info(&self) -> SinkInfo {
+        self.info.clone()
+    }
+
+    fn publish_frame(&mut self, frame: &VideoFrame) -> Result<(), SinkError> {
+        let sink = if let Some(sink) = self.sink.take() {
+            sink
+        } else {
+            info!(sink = %self.info.name, "opening the output device for the first frame");
+            (self.open)()?
+        };
+        self.sink.insert(sink).publish_frame(frame)
     }
 }
 
@@ -309,16 +397,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn frames_pass_through_until_a_model_is_loaded() -> Result<(), Box<dyn std::error::Error>> {
-        let dims = Dimensions::new(2, 1)?;
-        let frame =
-            VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 1, vec![10, 20, 30, 40, 50, 60])?;
+    /// Returns a controller reading `frames` from "cam0" with `effect`
+    /// requested and a [`FakeModelControl`] that has not installed a model.
+    fn controller_without_model(
+        effect: EffectConfig,
+        frames: Vec<VideoFrame>,
+    ) -> Result<PipelineController, Box<dyn std::error::Error>> {
         let source_factory = Arc::new(FakeSourceFactory::new());
-        source_factory.register_frames("cam0", "Camera 0", vec![frame.clone()]);
+        source_factory.register_frames("cam0", "Camera 0", frames);
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
-            EffectConfig::DepthMap(DepthMapConfig::default()),
+            effect,
             SourceInfo {
                 name: "none".into(),
                 description: "No source".into(),
@@ -329,8 +418,29 @@ mod tests {
             },
         )?;
         controller.set_source_factory(source_factory);
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("s", "Depth Pro 2 S", "S (24M)", 1.0);
+        model_control.set_sink(Arc::new(controller.clone()));
+        controller.set_model_control(model_control);
         controller.switch_source(Some("cam0"))?;
+        Ok(controller)
+    }
 
+    fn grey_depth_map() -> EffectConfig {
+        EffectConfig::DepthMap(DepthMapConfig {
+            colormap: Colormap::Grayscale,
+            min_depth_meters: Some(1.0),
+            max_depth_meters: Some(4.0),
+            invert: false,
+        })
+    }
+
+    #[test]
+    fn depth_effect_publishes_nothing_until_a_model_is_installed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let frame = |seq| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq, vec![9; 6]);
+        let controller = controller_without_model(grey_depth_map(), vec![frame(1)?, frame(2)?])?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             SpyVideoSink::new("dp2", "Depth"),
@@ -339,9 +449,92 @@ mod tests {
             controller.clone(),
         );
 
-        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+        let before = (pipeline.step()?, controller.status().output_effect);
+        controller.select_model(&ModelId::new("s"))?;
+        let after = (pipeline.step()?, controller.status().output_effect);
+
         let (_source, sink, _estimator) = pipeline.into_parts();
-        assert_eq!(sink.frames(), &[frame]);
+        assert_eq!(
+            (before, after, sink.frames()),
+            (
+                (StepOutcome::Dropped, None),
+                (StepOutcome::Processed, Some(grey_depth_map())),
+                &[VideoFrame::packed(
+                    dims,
+                    PixelFormat::Rgb8,
+                    0,
+                    2,
+                    vec![255; 6]
+                )?][..],
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn requested_depth_effect_waits_for_a_model_while_the_previous_effect_continues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let first = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 1, vec![9; 6])?;
+        let second = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 2, vec![9; 6])?;
+        let controller =
+            controller_without_model(EffectConfig::Passthrough, vec![first.clone(), second])?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            DynamicDepthEstimator::new(None, controller.clone()),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        controller.set_effect(grey_depth_map())?;
+        let waiting = controller.status();
+        pipeline.step()?;
+        controller.select_model(&ModelId::new("s"))?;
+        pipeline.step()?;
+
+        let (_source, sink, _estimator) = pipeline.into_parts();
+        assert_eq!(
+            (
+                waiting.active_effect,
+                waiting.output_effect,
+                controller.status().output_effect,
+                sink.frames(),
+            ),
+            (
+                grey_depth_map(),
+                Some(EffectConfig::Passthrough),
+                Some(grey_depth_map()),
+                &[
+                    first,
+                    VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 2, vec![255; 6])?
+                ][..],
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_the_source_being_read_keeps_it_open() -> Result<(), Box<dyn std::error::Error>> {
+        let controller = passthrough_controller(2)?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        controller.switch_source(Some("cam0"))?;
+        let queued = controller.source_generation();
+        controller.switch_source(Some("cam0"))?;
+        let while_queued = controller.source_generation();
+        pipeline.step()?;
+        controller.switch_source(Some("cam0"))?;
+
+        assert_eq!(
+            (queued, while_queued, controller.source_generation()),
+            (1, 1, 1)
+        );
         Ok(())
     }
 

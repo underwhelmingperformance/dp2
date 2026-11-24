@@ -16,9 +16,9 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    Clock, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, ModelId,
-    Pipeline, PipelineController, PipelineStatus, SourceFactory, SourceInfo, SystemClock,
-    VideoSink, VideoSource,
+    Clock, DeferredVideoSink, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource,
+    EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus, SinkInfo, SourceFactory,
+    SourceInfo, SystemClock, VideoSink, VideoSource,
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
@@ -290,7 +290,13 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         default_varlink_socket(args.varlink_socket.as_deref(), xdg_runtime_dir).ok();
     let sink_cfg = args.sink_config()?;
     let sink_dims = sink_cfg.dimensions;
-    let sink = PipeWireVideoSink::connect(sink_cfg)?;
+    let sink_info = SinkInfo {
+        name: sink_cfg.node_name.clone(),
+        description: sink_cfg.node_description.clone(),
+    };
+    let sink = DeferredVideoSink::new(sink_info, move || {
+        Ok(PipeWireVideoSink::connect(sink_cfg.clone())?)
+    });
 
     let source_manager = Arc::new(PipeWireSourceManager::new(
         args.pipewire_remote.clone(),

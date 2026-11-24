@@ -93,6 +93,13 @@
                 f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}'"
             )
 
+        def pipewire_nodes():
+            return [
+                obj["info"]["props"].get("node.name")
+                for obj in json.loads(as_alice("pw-dump"))
+                if obj.get("type") == "PipeWire:Interface:Node"
+            ]
+
         machine.wait_for_unit("multi-user.target")
         machine.wait_for_unit("user@1000.service")
         machine.wait_for_file("/run/user/1000/pipewire-0")
@@ -117,16 +124,15 @@
             assert model_ids == ["s", "s-stream4", "b"], f"unexpected model catalog: {models}"
 
         with subtest("import looping video as PipeWire device and produce real depth map frames"):
+            nodes = pipewire_nodes()
+            assert "dp2-depth" not in nodes, f"virtual camera exists before any frame: {nodes}"
+
             imported = json.loads(as_alice("dp2 import-video ${testVideo}"))
             assert imported["name"] == "dp2-video-flower", f"unexpected imported source: {imported}"
 
             sources = json.loads(as_alice("dp2 list-sources"))
             names = [s["name"] for s in sources]
             assert "dp2-video-flower" in names, f"imported video missing from PipeWire sources: {sources}"
-
-            dump = as_alice("pw-dump")
-            assert "dp2-video-flower" in dump
-            assert "dp2-depth" in dump
 
             preview = None
             for _ in range(40):
@@ -141,6 +147,10 @@
             rgba = base64.b64decode(preview["rgba_base64"])
             assert len(rgba) == 160 * 120 * 4
             assert len(set(rgba)) > 16, "expected non-flat Turbo depth map output"
+
+            nodes = pipewire_nodes()
+            assert "dp2-video-flower" in nodes, nodes
+            assert "dp2-depth" in nodes, nodes
 
         with subtest("hot-swap effects and models over Varlink at runtime"):
             as_alice("dp2 set-effect depth-map --colormap grayscale")
@@ -365,7 +375,7 @@
           "${pkgs.gnome-shell}/bin/gnome-shell --unsafe-mode"
         ];
 
-        environment.systemPackages = [pkgs.iproute2];
+        environment.systemPackages = [pkgs.iproute2 pkgs.pipewire];
       };
 
       testScript = ''
@@ -443,6 +453,14 @@
             machine.succeed(f"echo {mode} > ${testHubMode}")
 
 
+        def pipewire_nodes() -> list[str]:
+            return [
+                obj["info"]["props"].get("node.name")
+                for obj in json.loads(as_alice("pw-dump"))
+                if obj.get("type") == "PipeWire:Interface:Node"
+            ]
+
+
         def accept_queue() -> int:
             for line in machine.succeed("ss -xlH").splitlines():
                 if "uk.org.orangesquash.dp2" in line:
@@ -491,12 +509,19 @@
             cached = as_alice("ls -A ~/.cache/dp2/models 2>/dev/null || true").split()
             assert cached == [], cached
 
-        with subtest("frames pass through before any model is loaded"):
+        with subtest("the virtual camera stays off until a model is loaded"):
             shell_eval(f"{INDICATOR}.importVideoPath('${testVideo}'); 'ok'")
-            wait_until("a preview frame", lambda: shell_json(f"{INDICATOR}.lastPreviewSeq > 0"))
+            wait_until(
+                "the pipeline to read the imported video",
+                lambda: status()["source_name"] == "dp2-video-flower" and status()["running"],
+            )
+            machine.sleep(5)
             current = status()
             assert current["active_model"] is None, current
-            assert current["frames_processed"] > 0, current
+            assert current["output_effect"] is None, current
+            assert current["frames_processed"] == 0, current
+            nodes = pipewire_nodes()
+            assert "dp2-depth" not in nodes, nodes
 
         with subtest("selecting a model shows its download progress and activates it"):
             activate_model_item("Small (24M)")
@@ -510,6 +535,8 @@
             machine.screenshot("gnome-models-downloading")
             wait_until("model s to become active", lambda: status()["active_model"] == "s", timeout=300)
             wait_until("the menu to show s as local", lambda: model_labels()[0] == "Small (24M)")
+            wait_until("published frames", lambda: status()["frames_processed"] > 0)
+            assert "dp2-depth" in pipewire_nodes()
 
         with subtest("refreshing an unchanged model reports that it is up to date"):
             seen = len(notes())
