@@ -187,16 +187,14 @@ pub fn auto_subject_depth_meters(depth: &DepthMap) -> (f32, f32) {
         return (1.5, 3.0);
     }
 
-    all_samples.sort_by(f32::total_cmp);
-    let background = percentile_sorted(&all_samples, 0.80);
+    let background = select_percentile(&mut all_samples, 0.80);
 
     if centre_samples.is_empty() {
-        let subject = percentile_sorted(&all_samples, 0.30);
+        let subject = select_percentile(&mut all_samples, 0.30);
         return (subject, background.max(subject));
     }
 
-    centre_samples.sort_by(f32::total_cmp);
-    let subject = percentile_sorted(&centre_samples, 0.35);
+    let subject = select_percentile(&mut centre_samples, 0.35);
     (subject, background.max(subject))
 }
 
@@ -206,10 +204,12 @@ pub fn auto_subject_depth_meters(depth: &DepthMap) -> (f32, f32) {
     clippy::cast_precision_loss,
     reason = "fraction is in [0.0, 1.0] and index is clamped to the slice bounds"
 )]
-fn percentile_sorted(sorted: &[f32], fraction: f32) -> f32 {
-    let max_idx = sorted.len().saturating_sub(1);
+fn select_percentile(samples: &mut [f32], fraction: f32) -> f32 {
+    let max_idx = samples.len().saturating_sub(1);
     let idx = ((max_idx as f32) * fraction.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx.min(max_idx)]
+    *samples
+        .select_nth_unstable_by(idx.min(max_idx), f32::total_cmp)
+        .1
 }
 
 /// Computes `(cutoff_metres, feather_metres)` for foreground and background
@@ -218,13 +218,13 @@ pub(crate) fn resolve_cutoff_and_feather(
     depth: &DepthMap,
     threshold_meters: Option<f32>,
 ) -> (f32, f32) {
-    let (subject_m, bg_m) = auto_subject_depth_meters(depth);
-    let span = (bg_m - subject_m).max(subject_m * 0.25).max(0.05);
-
     if let Some(manual) = threshold_meters {
         let feather = (manual * 0.14).clamp(0.05, 0.45);
         return (manual, feather);
     }
+
+    let (subject_m, bg_m) = auto_subject_depth_meters(depth);
+    let span = (bg_m - subject_m).max(subject_m * 0.25).max(0.05);
 
     let cutoff = subject_m + span * 0.40;
     let feather = (span * 0.28).max(0.03);
