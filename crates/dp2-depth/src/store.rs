@@ -115,24 +115,6 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             url: "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model_stream4.onnx".into(),
             expected_sha256: None,
         },
-        KnownModelSpec {
-            id: ModelId::new("l"),
-            filename: "depthpro2-l.onnx".into(),
-            name: "Depth Pro 2 L".into(),
-            size_label: "L (334M)".into(),
-            description: "High-detail 334M-parameter Depth Pro 2 model".into(),
-            url: "https://huggingface.co/christianengel/DepthPro2-L-ONNX/resolve/main/onnx/model.onnx".into(),
-            expected_sha256: None,
-        },
-        KnownModelSpec {
-            id: ModelId::new("h"),
-            filename: "depthpro2-h.onnx".into(),
-            name: "Depth Pro 2 H+".into(),
-            size_label: "H+ (872M)".into(),
-            description: "Highest-accuracy 872M-parameter Depth Pro 2 model".into(),
-            url: "https://huggingface.co/christianengel/DepthPro2-H-ONNX/resolve/main/onnx/model.onnx".into(),
-            expected_sha256: None,
-        },
     ]
 }
 
