@@ -1229,15 +1229,16 @@ impl FrameEffect for SplitViewEffect {
         let w = dims.width() as usize;
         let h = dims.height() as usize;
         let split_x = w / 2;
+        let divider_start = if w >= 4 { split_x - 1 } else { split_x };
         let norm_depth = depth.normalised_inverse_depth(None);
 
         let mut out = sharp;
         for y in 0..h {
             let row_px = y * w;
-            for x in split_x..w {
+            for x in divider_start..w {
                 let idx = row_px + x;
                 let offset = idx * 3;
-                let rgb = if x == split_x || (w >= 4 && x + 1 == split_x) {
+                let rgb = if x <= split_x {
                     [245, 248, 255]
                 } else {
                     self.colormap.sample(norm_depth[idx])
