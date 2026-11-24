@@ -142,10 +142,6 @@ impl JobCell {
         self.lock().job.clone()
     }
 
-    fn version(&self) -> u64 {
-        self.lock().version
-    }
-
     /// Applies `change` to the job, wakes every waiting subscriber, and
     /// returns the new state.
     fn publish(&self, change: impl FnOnce(&mut ModelJob)) -> ModelJob {
@@ -178,12 +174,18 @@ pub struct JobSubscription {
 
 impl JobSubscription {
     fn new(cell: Arc<JobCell>) -> Self {
-        let seen = cell.version();
-        Self {
-            cell,
-            seen,
-            done: false,
-        }
+        Self::with_current(cell).1
+    }
+
+    /// Returns the job's current state and a subscription to the states after
+    /// it, both read under one lock so no change falls between them.
+    fn with_current(cell: Arc<JobCell>) -> (ModelJob, Self) {
+        let (job, seen) = {
+            let state = cell.lock();
+            (state.job.clone(), state.version)
+        };
+        let done = job.state == JobState::Finished;
+        (job, Self { cell, seen, done })
     }
 
     /// Waits for the job to change and returns its new state. Returns `None`
@@ -226,12 +228,13 @@ impl JobSubscription {
     }
 }
 
-/// A newly queued job and a subscription to its later states.
+/// A job's current state and a subscription to its later states.
 #[derive(Debug)]
-pub struct QueuedJob {
-    /// The job as queued.
+pub struct JobHandle {
+    /// The job's state when the handle was created.
     pub job: ModelJob,
-    /// Later states of the job, ending with its finished state.
+    /// Later states of the job, ending with its finished state. The
+    /// subscription ends at once if `job` is already finished.
     pub updates: JobSubscription,
 }
 
@@ -272,23 +275,57 @@ impl JobBoard {
     /// let queued = board.create(JobKind::SelectModel, Some(ModelId::new("s")));
     /// assert_eq!(queued.job.state, JobState::Waiting);
     /// ```
-    pub fn create(&mut self, kind: JobKind, model: Option<ModelId>) -> QueuedJob {
+    pub fn create(&mut self, kind: JobKind, model: Option<ModelId>) -> JobHandle {
+        let job = self.new_job(kind, model, JobState::Waiting, None);
+        let cell = JobCell::new(job.clone());
+        self.active.insert(job.id, Arc::clone(&cell));
+        JobHandle {
+            job,
+            updates: JobSubscription::new(cell),
+        }
+    }
+
+    /// Records a job that is finished with [`JobResult::Done`] as soon as it
+    /// is created, for a request that needs no work, and returns it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobBoard, JobKind, JobResult, ModelId};
+    ///
+    /// # futures_executor::block_on(async {
+    /// let mut board = JobBoard::new();
+    /// let mut done = board.create_done(JobKind::SelectModel, Some(ModelId::new("s")));
+    /// assert_eq!(done.job.result, Some(JobResult::Done));
+    /// assert_eq!(done.updates.next().await, None);
+    /// assert!(board.jobs().is_empty());
+    /// # });
+    /// ```
+    pub fn create_done(&mut self, kind: JobKind, model: Option<ModelId>) -> JobHandle {
+        let job = self.new_job(kind, model, JobState::Finished, Some(JobResult::Done));
+        JobHandle {
+            updates: JobSubscription::new(JobCell::new(job.clone())),
+            job,
+        }
+    }
+
+    fn new_job(
+        &mut self,
+        kind: JobKind,
+        model: Option<ModelId>,
+        state: JobState,
+        result: Option<JobResult>,
+    ) -> ModelJob {
         self.next_id += 1;
-        let job = ModelJob {
+        ModelJob {
             id: JobId(self.next_id),
             kind,
             model,
-            state: JobState::Waiting,
-            result: None,
+            state,
+            result,
             progress: None,
             message: None,
             refresh_results: Vec::new(),
-        };
-        let cell = JobCell::new(job.clone());
-        self.active.insert(job.id, Arc::clone(&cell));
-        QueuedJob {
-            job,
-            updates: JobSubscription::new(cell),
         }
     }
 
@@ -308,20 +345,23 @@ impl JobBoard {
         self.active.get(&id).map(|cell| cell.job())
     }
 
-    /// Returns a subscription to the later states of the unfinished job `id`.
+    /// Returns the current state of the unfinished job `id` with a
+    /// subscription to its later states.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{JobBoard, JobId};
+    /// use dp2_core::{JobBoard, JobId, JobKind};
     ///
-    /// assert!(JobBoard::new().subscribe(JobId::from(1)).is_none());
+    /// let mut board = JobBoard::new();
+    /// let queued = board.create(JobKind::RefreshModels, None);
+    /// assert_eq!(board.watch(queued.job.id).map(|h| h.job), Some(queued.job));
+    /// assert!(board.watch(JobId::from(9)).is_none());
     /// ```
     #[must_use]
-    pub fn subscribe(&self, id: JobId) -> Option<JobSubscription> {
-        self.active
-            .get(&id)
-            .map(|cell| JobSubscription::new(Arc::clone(cell)))
+    pub fn watch(&self, id: JobId) -> Option<JobHandle> {
+        let (job, updates) = JobSubscription::with_current(Arc::clone(self.active.get(&id)?));
+        Some(JobHandle { job, updates })
     }
 
     /// Marks an unfinished job as [`JobState::Running`] and returns it.

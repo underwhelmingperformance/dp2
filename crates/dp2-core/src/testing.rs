@@ -15,10 +15,10 @@ use std::{
 };
 
 use crate::{
-    Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink, JobBoard, JobId, JobKind,
-    JobProgress, JobResult, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
-    QueuedJob, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
+    Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink, JobBoard, JobHandle, JobId,
+    JobKind, JobProgress, JobResult, ModelControl, ModelControlError, ModelDescriptor, ModelId,
+    ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
+    PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
@@ -699,6 +699,7 @@ pub struct FakeModelControl {
     models: Mutex<BTreeMap<ModelId, RegisteredModel>>,
     board: Mutex<JobBoard>,
     sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
+    installed: Mutex<Option<ModelId>>,
     manual: AtomicBool,
 }
 
@@ -747,6 +748,7 @@ impl FakeModelControl {
             streaming: false,
             state: ModelState::Local,
             job_id: None,
+            last_error: None,
         };
         lock(&self.models).insert(
             model_id,
@@ -909,15 +911,16 @@ impl FakeModelControl {
                 Box::new(FakeDepthEstimator::constant(depth_meters, 500.0)),
             );
         }
+        *lock(&self.installed) = Some(model.clone());
     }
 
-    fn queue(&self, kind: JobKind, model: Option<ModelId>) -> QueuedJob {
+    fn queue(&self, kind: JobKind, model: Option<ModelId>) -> JobHandle {
         let queued = lock(&self.board).create(kind, model);
         if self.manual.load(Ordering::Acquire) {
             return queued;
         }
         match self.complete_job(queued.job.id) {
-            Some(job) => QueuedJob {
+            Some(job) => JobHandle {
                 job,
                 updates: queued.updates,
             },
@@ -942,23 +945,36 @@ impl ModelControl for FakeModelControl {
         }
     }
 
-    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
+    fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
         if !lock(&self.models).contains_key(id) {
             return Err(ModelControlError::UnknownModel(id.clone()));
         }
-        let superseded = lock(&self.board).active_of_kind(JobKind::SelectModel);
-        for job in superseded {
-            lock(&self.board).finish(
+        let mut board = lock(&self.board);
+        if let Some(existing) = board.active_job_for(id).and_then(|job| board.watch(job)) {
+            return Ok(existing);
+        }
+        for job in board.active_of_kind(JobKind::SelectModel) {
+            board.finish(
                 job,
                 JobResult::Canceled,
                 Some("replaced by a newer selection".into()),
                 Vec::new(),
             );
         }
+        if lock(&self.installed).as_ref() == Some(id) {
+            return Ok(board.create_done(JobKind::SelectModel, Some(id.clone())));
+        }
+        drop(board);
         Ok(self.queue(JobKind::SelectModel, Some(id.clone())))
     }
 
-    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
+    fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {
+        lock(&self.board)
+            .watch(id)
+            .ok_or(ModelControlError::NoSuchJob(id))
+    }
+
+    fn refresh_models(&self) -> Result<JobHandle, ModelControlError> {
         Ok(self.queue(JobKind::RefreshModels, None))
     }
 

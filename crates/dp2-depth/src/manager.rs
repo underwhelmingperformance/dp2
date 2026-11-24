@@ -4,16 +4,17 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, EstimatorSink, JobBoard, JobId, JobKind, JobProgress, JobResult,
-    JobState, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelsSnapshot, QueuedJob,
+    DepthError, DepthEstimator, EstimatorSink, JobBoard, JobHandle, JobId, JobKind, JobProgress,
+    JobResult, JobState, ModelControl, ModelControlError, ModelDescriptor, ModelId,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
 };
 use tokio::sync::{Notify, mpsc};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelSource, OnnxDepthPro2Estimator,
@@ -52,12 +53,161 @@ impl Command {
             Self::Select { job, .. } | Self::Refresh { job } => *job,
         }
     }
+
+    const fn model(&self) -> Option<&ModelId> {
+        match self {
+            Self::Select { model, .. } => Some(model),
+            Self::Refresh { .. } => None,
+        }
+    }
 }
 
-/// Why a job did not finish with [`JobResult::Done`].
+/// Why a selection job did not finish with [`JobResult::Done`].
 enum JobFailure {
     Canceled(String),
     Failed(String),
+}
+
+/// How a job ended.
+struct JobOutcome {
+    result: JobResult,
+    message: Option<String>,
+    refresh_results: Vec<ModelRefreshReport>,
+}
+
+impl JobOutcome {
+    const fn done(refresh_results: Vec<ModelRefreshReport>) -> Self {
+        Self {
+            result: JobResult::Done,
+            message: None,
+            refresh_results,
+        }
+    }
+
+    const fn canceled(reason: String, refresh_results: Vec<ModelRefreshReport>) -> Self {
+        Self {
+            result: JobResult::Canceled,
+            message: Some(reason),
+            refresh_results,
+        }
+    }
+
+    fn from_selection(result: Result<(), JobFailure>) -> Self {
+        match result {
+            Ok(()) => Self::done(Vec::new()),
+            Err(JobFailure::Canceled(reason)) => Self::canceled(reason, Vec::new()),
+            Err(JobFailure::Failed(message)) => Self {
+                result: JobResult::Failed,
+                message: Some(message),
+                refresh_results: Vec::new(),
+            },
+        }
+    }
+}
+
+/// A request to cancel one job, with the reason given by the first request.
+#[derive(Default)]
+struct CancelHandle {
+    reason: Mutex<Option<String>>,
+    notify: Notify,
+}
+
+impl CancelHandle {
+    fn request(&self, reason: &str) {
+        lock(&self.reason).get_or_insert_with(|| reason.to_owned());
+        self.notify.notify_waiters();
+    }
+
+    fn reason(&self) -> Option<String> {
+        lock(&self.reason).clone()
+    }
+
+    /// Waits until cancellation is requested and returns the reason.
+    async fn requested(&self) -> String {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register for the notification before reading the reason, so a
+            // request made between the two still wakes this task.
+            notified.as_mut().enable();
+            if let Some(reason) = self.reason() {
+                return reason;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The model installed in the pipeline and the job switching to another
+/// model, if there is one.
+#[derive(Debug, Default)]
+struct Selection {
+    installed: Option<ModelId>,
+    switching: Option<Switch>,
+}
+
+#[derive(Debug, Clone)]
+struct Switch {
+    model: ModelId,
+    job: JobId,
+}
+
+/// What the manager knows about one model, kept in memory so listing models
+/// does not read the disk.
+#[derive(Debug, Clone)]
+struct ModelRecord {
+    state: ModelState,
+    last_error: Option<String>,
+}
+
+/// Everything that requests and jobs change, behind one lock so each request
+/// sees a consistent state.
+struct State {
+    board: JobBoard,
+    cancels: HashMap<JobId, Arc<CancelHandle>>,
+    selection: Selection,
+    models: HashMap<ModelId, ModelRecord>,
+}
+
+impl State {
+    /// Cancels an unfinished job and returns whether there was one. A waiting
+    /// job finishes at once. A running job finishes when the task sees the
+    /// request.
+    fn cancel(&mut self, id: JobId, reason: &str) -> bool {
+        if self
+            .selection
+            .switching
+            .as_ref()
+            .is_some_and(|switch| switch.job == id)
+        {
+            self.selection.switching = None;
+        }
+        match self.board.get(id).map(|job| job.state) {
+            Some(JobState::Waiting) => {
+                self.board
+                    .finish(id, JobResult::Canceled, Some(reason.into()), Vec::new());
+                self.cancels.remove(&id);
+                true
+            }
+            Some(JobState::Running) => {
+                if let Some(cancel) = self.cancels.get(&id) {
+                    cancel.request(reason);
+                }
+                true
+            }
+            Some(JobState::Finished) | None => false,
+        }
+    }
+
+    fn is_local(&self, id: &ModelId) -> bool {
+        self.models
+            .get(id)
+            .is_some_and(|record| record.state == ModelState::Local)
+    }
+
+    fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
+        self.models.get_mut(id)
+    }
 }
 
 struct Inner<S> {
@@ -65,24 +215,24 @@ struct Inner<S> {
     cache: Option<ModelCache<S>>,
     loader: Arc<dyn EstimatorLoader>,
     sink: Arc<dyn EstimatorSink>,
-    board: Mutex<JobBoard>,
-    cancels: Mutex<HashMap<JobId, Arc<Notify>>>,
-    commands: mpsc::UnboundedSender<Command>,
+    state: Mutex<State>,
 }
 
 /// Owns the model catalogue and cache and runs model jobs in the background.
 ///
 /// The handle implements [`ModelControl`]: each request returns a
-/// [`QueuedJob`] at once, and the paired [`ModelManagerTask`] downloads, loads
+/// [`JobHandle`] at once, and the paired [`ModelManagerTask`] downloads, loads
 /// and installs models one job at a time. Clones share the same state.
 pub struct ModelManager<S> {
     inner: Arc<Inner<S>>,
+    commands: mpsc::UnboundedSender<Command>,
 }
 
 impl<S> Clone for ModelManager<S> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            commands: self.commands.clone(),
         }
     }
 }
@@ -140,21 +290,77 @@ impl<S: ModelSource> ModelManager<S> {
         loader: Arc<dyn EstimatorLoader>,
         sink: Arc<dyn EstimatorSink>,
     ) -> (Self, ModelManagerTask<S>) {
+        let models = catalog
+            .entries()
+            .into_iter()
+            .map(|entry| {
+                let record = ModelRecord {
+                    state: local_state(cache.as_ref(), entry),
+                    last_error: None,
+                };
+                (entry.descriptor.id.clone(), record)
+            })
+            .collect();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             catalog,
             cache,
             loader,
             sink,
-            board: Mutex::new(JobBoard::new()),
-            cancels: Mutex::new(HashMap::new()),
-            commands: commands_tx,
+            state: Mutex::new(State {
+                board: JobBoard::new(),
+                cancels: HashMap::new(),
+                selection: Selection::default(),
+                models,
+            }),
         });
         let task = ModelManagerTask {
             inner: Arc::clone(&inner),
             commands: commands_rx,
         };
-        (Self { inner }, task)
+        (
+            Self {
+                inner,
+                commands: commands_tx,
+            },
+            task,
+        )
+    }
+
+    fn queue(
+        &self,
+        state: &mut State,
+        kind: JobKind,
+        model: Option<ModelId>,
+        command: impl FnOnce(JobId) -> Command,
+    ) -> Result<JobHandle, ModelControlError> {
+        let handle = state.board.create(kind, model);
+        let id = handle.job.id;
+        state.cancels.insert(id, Arc::default());
+        if self.commands.send(command(id)).is_err() {
+            state.board.finish(
+                id,
+                JobResult::Failed,
+                Some(ModelControlError::Stopped.to_string()),
+                Vec::new(),
+            );
+            state.cancels.remove(&id);
+            return Err(ModelControlError::Stopped);
+        }
+        Ok(handle)
+    }
+}
+
+/// Reads from the disk whether `entry` is local.
+fn local_state<S>(cache: Option<&ModelCache<S>>, entry: &ModelEntry) -> ModelState {
+    let local = match cache {
+        Some(cache) if entry.downloadable => cache.cached_path(&entry.descriptor.id).is_some(),
+        _ => entry.config.model_path.is_file(),
+    };
+    if local {
+        ModelState::Local
+    } else {
+        ModelState::Remote
     }
 }
 
@@ -163,43 +369,78 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         self.inner.snapshot()
     }
 
-    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
-        let inner = &self.inner;
-        let entry = inner
+    fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
+        let entry = self
+            .inner
             .catalog
             .get(id)
             .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
-        if inner.state_of(entry) == ModelState::Remote && !inner.can_download(entry) {
+        let mut state = lock(&self.inner.state);
+        if !state.is_local(id) && !self.inner.can_download(entry) {
             return Err(ModelControlError::DownloadDisabled(id.clone()));
         }
 
-        let superseded = lock(&inner.board).active_of_kind(JobKind::SelectModel);
-        for job in superseded {
-            inner.cancel(job, "replaced by a newer model selection");
+        if let Some(switch) = state.selection.switching.clone() {
+            if switch.model == *id
+                && let Some(existing) = state.board.watch(switch.job)
+            {
+                debug!(model = %id, job = %switch.job, "a job is already switching to this model");
+                return Ok(existing);
+            }
+            state.cancel(switch.job, "replaced by a newer model selection");
         }
-        let queued = inner.queue(JobKind::SelectModel, Some(id.clone()), |job| {
+
+        if state.selection.installed.as_ref() == Some(id) {
+            debug!(model = %id, "model is already active");
+            return Ok(state
+                .board
+                .create_done(JobKind::SelectModel, Some(id.clone())));
+        }
+
+        let handle = self.queue(&mut state, JobKind::SelectModel, Some(id.clone()), |job| {
             Command::Select {
                 job,
                 model: id.clone(),
             }
         })?;
-        info!(model = %id, job = %queued.job.id, "queued model selection");
-        Ok(queued)
+        state.selection.switching = Some(Switch {
+            model: id.clone(),
+            job: handle.job.id,
+        });
+        info!(model = %id, job = %handle.job.id, "queued model selection");
+        Ok(handle)
     }
 
-    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
+    fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {
+        lock(&self.inner.state)
+            .board
+            .watch(id)
+            .ok_or(ModelControlError::NoSuchJob(id))
+    }
+
+    fn refresh_models(&self) -> Result<JobHandle, ModelControlError> {
         if self.inner.cache.is_none() {
             return Err(ModelControlError::RefreshDisabled);
         }
-        let queued = self
-            .inner
-            .queue(JobKind::RefreshModels, None, |job| Command::Refresh { job })?;
-        info!(job = %queued.job.id, "queued model refresh");
-        Ok(queued)
+        let mut state = lock(&self.inner.state);
+        let existing = state
+            .board
+            .active_of_kind(JobKind::RefreshModels)
+            .into_iter()
+            .find_map(|job| state.board.watch(job));
+        if let Some(existing) = existing {
+            debug!(job = %existing.job.id, "a model refresh is already queued");
+            return Ok(existing);
+        }
+        let handle = self.queue(&mut state, JobKind::RefreshModels, None, |job| {
+            Command::Refresh { job }
+        })?;
+        info!(job = %handle.job.id, "queued model refresh");
+        Ok(handle)
     }
 
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError> {
-        if self.inner.cancel(id, "cancelled on request") {
+        if lock(&self.inner.state).cancel(id, "cancelled on request") {
             Ok(())
         } else {
             Err(ModelControlError::NoSuchJob(id))
@@ -266,76 +507,67 @@ impl<S> Inner<S> {
         entry.downloadable && self.cache.is_some()
     }
 
-    fn state_of(&self, entry: &ModelEntry) -> ModelState {
-        let local = match &self.cache {
-            Some(cache) if entry.downloadable => cache.cached_path(&entry.descriptor.id).is_some(),
-            _ => entry.config.model_path.is_file(),
-        };
-        if local {
-            ModelState::Local
-        } else {
-            ModelState::Remote
-        }
-    }
-
     fn snapshot(&self) -> ModelsSnapshot {
-        let board = lock(&self.board);
+        let state = lock(&self.state);
         let models = self
             .catalog
             .entries()
             .into_iter()
-            .map(|entry| ModelDescriptor {
-                state: self.state_of(entry),
-                job_id: board.active_job_for(&entry.descriptor.id),
-                ..entry.descriptor.clone()
+            .map(|entry| {
+                let id = &entry.descriptor.id;
+                let record = state.models.get(id);
+                ModelDescriptor {
+                    state: record.map_or(ModelState::Remote, |record| record.state),
+                    job_id: state.board.active_job_for(id),
+                    last_error: record.and_then(|record| record.last_error.clone()),
+                    ..entry.descriptor.clone()
+                }
             })
             .collect();
         ModelsSnapshot {
             models,
-            jobs: board.jobs(),
+            jobs: state.board.jobs(),
         }
     }
 
-    fn queue(
-        &self,
-        kind: JobKind,
-        model: Option<ModelId>,
-        command: impl FnOnce(JobId) -> Command,
-    ) -> Result<QueuedJob, ModelControlError> {
-        let queued = lock(&self.board).create(kind, model);
-        let id = queued.job.id;
-        lock(&self.cancels).insert(id, Arc::new(Notify::new()));
-        if self.commands.send(command(id)).is_err() {
-            lock(&self.board).finish(
-                id,
-                JobResult::Failed,
-                Some(ModelControlError::Stopped.to_string()),
-                Vec::new(),
-            );
-            lock(&self.cancels).remove(&id);
-            return Err(ModelControlError::Stopped);
+    /// Marks a job as running and returns its cancellation handle, or `None`
+    /// if the job was cancelled while it waited.
+    fn start(&self, command: &Command) -> Option<Arc<CancelHandle>> {
+        let id = command.job();
+        let mut state = lock(&self.state);
+        let cancel = state.cancels.get(&id).cloned()?;
+        state.board.start(id)?;
+        if let Some(record) = command.model().and_then(|model| state.record_mut(model)) {
+            record.last_error = None;
         }
-        Ok(queued)
+        Some(cancel)
     }
 
-    /// Cancels an unfinished job and returns whether there was one. A waiting
-    /// job finishes at once. A running job finishes when the task notices the
-    /// cancellation, which drops its download and load.
-    fn cancel(&self, id: JobId, reason: &str) -> bool {
-        let state = lock(&self.board).get(id).map(|job| job.state);
-        match state {
-            Some(JobState::Waiting) => {
-                lock(&self.board).finish(id, JobResult::Canceled, Some(reason.into()), Vec::new());
-                lock(&self.cancels).remove(&id);
-                true
+    fn finish(&self, command: &Command, outcome: JobOutcome) {
+        let id = command.job();
+        let mut state = lock(&self.state);
+        state.cancels.remove(&id);
+        if state
+            .selection
+            .switching
+            .as_ref()
+            .is_some_and(|switch| switch.job == id)
+        {
+            state.selection.switching = None;
+        }
+        if outcome.result == JobResult::Failed {
+            warn!(job = %id, error = ?outcome.message, "model job failed");
+            if let Some(record) = command.model().and_then(|model| state.record_mut(model)) {
+                record.last_error.clone_from(&outcome.message);
             }
-            Some(JobState::Running) => {
-                if let Some(cancel) = lock(&self.cancels).get(&id) {
-                    cancel.notify_one();
-                }
-                true
-            }
-            Some(JobState::Finished) | None => false,
+        }
+        let finished =
+            state
+                .board
+                .finish(id, outcome.result, outcome.message, outcome.refresh_results);
+        drop(state);
+        if let Some(job) = finished {
+            info!(job = %job.id, result = ?job.result, "model job finished");
         }
     }
 
@@ -343,8 +575,9 @@ impl<S> Inner<S> {
     /// so a large file publishes about a hundred updates.
     fn report_progress(&self, job: JobId, received: u64, total: u64) {
         let step = (total / 100).max(1);
-        let mut board = lock(&self.board);
-        let previous = board
+        let mut state = lock(&self.state);
+        let previous = state
+            .board
             .get(job)
             .and_then(|j| j.progress)
             .map(|p| p.received_bytes);
@@ -353,7 +586,7 @@ impl<S> Inner<S> {
             Some(previous) => received == total || received >= previous + step,
         };
         if due {
-            board.set_progress(
+            state.board.set_progress(
                 job,
                 Some(JobProgress {
                     received_bytes: received,
@@ -362,49 +595,48 @@ impl<S> Inner<S> {
             );
         }
     }
+
+    /// Records that a download for `job` has finished and `model` is local.
+    fn downloaded(&self, job: JobId, model: &ModelId) {
+        let mut state = lock(&self.state);
+        state.board.set_progress(job, None);
+        if let Some(record) = state.record_mut(model) {
+            record.state = ModelState::Local;
+        }
+    }
+
+    /// Loads a model on a blocking thread. The load cannot be interrupted, so
+    /// a job that is cancelled during the load ends after it, and the next
+    /// job never loads a model at the same time.
+    async fn load(&self, config: DepthPro2Config) -> Result<Box<dyn DepthEstimator>, String> {
+        let loader = Arc::clone(&self.loader);
+        tokio::task::spawn_blocking(move || loader.load(&config))
+            .await
+            .map_err(|err| format!("model loader stopped: {err}"))?
+            .map_err(|err| err.to_string())
+    }
 }
 
 impl<S: ModelSource> Inner<S> {
     async fn run(&self, command: Command) {
-        let id = command.job();
-        let cancel = lock(&self.cancels).get(&id).cloned();
-        let Some(cancel) = cancel else {
+        let Some(cancel) = self.start(&command) else {
             return;
         };
-        if lock(&self.board).start(id).is_none() {
-            return;
-        }
-
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.notified() => Err(JobFailure::Canceled("cancelled on request".into())),
-            result = self.execute(&command) => result,
-        };
-        lock(&self.cancels).remove(&id);
-
-        let finished = match outcome {
-            Ok(results) => lock(&self.board).finish(id, JobResult::Done, None, results),
-            Err(JobFailure::Canceled(reason)) => {
-                lock(&self.board).finish(id, JobResult::Canceled, Some(reason), Vec::new())
+        let outcome = match &command {
+            Command::Select { job, model } => {
+                JobOutcome::from_selection(self.select(*job, model, &cancel).await)
             }
-            Err(JobFailure::Failed(message)) => {
-                warn!(job = %id, error = %message, "model job failed");
-                lock(&self.board).finish(id, JobResult::Failed, Some(message), Vec::new())
-            }
+            Command::Refresh { job } => self.refresh(*job, &cancel).await,
         };
-        if let Some(job) = finished {
-            info!(job = %job.id, result = ?job.result, "model job finished");
-        }
+        self.finish(&command, outcome);
     }
 
-    async fn execute(&self, command: &Command) -> Result<Vec<ModelRefreshReport>, JobFailure> {
-        match command {
-            Command::Select { job, model } => self.select(*job, model).await.map(|()| Vec::new()),
-            Command::Refresh { job } => Ok(self.refresh(*job).await),
-        }
-    }
-
-    async fn select(&self, job: JobId, model: &ModelId) -> Result<(), JobFailure> {
+    async fn select(
+        &self,
+        job: JobId,
+        model: &ModelId,
+        cancel: &CancelHandle,
+    ) -> Result<(), JobFailure> {
         let entry = self
             .catalog
             .get(model)
@@ -412,11 +644,14 @@ impl<S: ModelSource> Inner<S> {
         let mut config = entry.config.clone();
         if let Some(cache) = self.cache.as_ref().filter(|_| entry.downloadable) {
             let progress = |received, total| self.report_progress(job, received, total);
-            config.model_path = cache
-                .ensure_model(model, &progress)
-                .await
-                .map_err(|err| JobFailure::Failed(err.to_string()))?;
-            lock(&self.board).set_progress(job, None);
+            config.model_path = tokio::select! {
+                biased;
+                reason = cancel.requested() => return Err(JobFailure::Canceled(reason)),
+                path = cache.ensure_model(model, &progress) => {
+                    path.map_err(|err| JobFailure::Failed(err.to_string()))?
+                }
+            };
+            self.downloaded(job, model);
         }
         if !config.model_path.is_file() {
             return Err(JobFailure::Failed(format!(
@@ -425,42 +660,94 @@ impl<S: ModelSource> Inner<S> {
             )));
         }
 
-        let loader = Arc::clone(&self.loader);
-        let estimator = tokio::task::spawn_blocking(move || loader.load(&config))
-            .await
-            .map_err(|err| JobFailure::Failed(format!("model loader stopped: {err}")))?
-            .map_err(|err| JobFailure::Failed(err.to_string()))?;
+        let estimator = self.load(config).await.map_err(JobFailure::Failed)?;
+        // Install under the state lock, so a request that arrives at the same
+        // time sees either the previous model or this one as installed.
+        let mut state = lock(&self.state);
+        if let Some(reason) = cancel.reason() {
+            return Err(JobFailure::Canceled(reason));
+        }
         self.sink.install_estimator(model.clone(), estimator);
+        state.selection.installed = Some(model.clone());
         Ok(())
     }
 
-    async fn refresh(&self, job: JobId) -> Vec<ModelRefreshReport> {
+    async fn refresh(&self, job: JobId, cancel: &CancelHandle) -> JobOutcome {
         let Some(cache) = &self.cache else {
-            return Vec::new();
+            return JobOutcome::done(Vec::new());
         };
         let mut results = Vec::new();
         for entry in self.catalog.entries() {
             let id = &entry.descriptor.id;
-            if !entry.downloadable || cache.cached_path(id).is_none() {
+            if !entry.downloadable || !lock(&self.state).is_local(id) {
                 continue;
             }
             let progress = |received, total| self.report_progress(job, received, total);
-            let (status, message) = match cache.refresh_model(id, &progress).await {
-                Ok(RefreshOutcome::Updated { .. }) => (ModelRefreshStatus::Updated, None),
+            let refreshed = tokio::select! {
+                biased;
+                reason = cancel.requested() => return JobOutcome::canceled(reason, results),
+                refreshed = cache.refresh_model(id, &progress) => refreshed,
+            };
+            lock(&self.state).board.set_progress(job, None);
+            let (status, message) = match refreshed {
+                Ok(RefreshOutcome::Updated { path, .. }) => {
+                    (ModelRefreshStatus::Updated, self.reload(entry, path).await)
+                }
                 Ok(RefreshOutcome::UpToDate { .. }) => (ModelRefreshStatus::UpToDate, None),
                 Ok(RefreshOutcome::FallbackToCached { warning, .. }) => {
                     (ModelRefreshStatus::FallbackCached, Some(warning))
                 }
                 Err(err) => (ModelRefreshStatus::Failed, Some(err.to_string())),
             };
-            lock(&self.board).set_progress(job, None);
-            results.push(ModelRefreshReport {
+            let report = ModelRefreshReport {
                 id: id.clone(),
                 status,
                 message,
-            });
+            };
+            self.record_refresh(&report);
+            results.push(report);
         }
-        results
+        JobOutcome::done(results)
+    }
+
+    /// Loads the new file of a refreshed model and installs it if the model
+    /// is installed, so the pipeline uses the new version. Returns a message
+    /// if the new version could not be loaded, in which case the pipeline
+    /// keeps the previous version.
+    async fn reload(&self, entry: &ModelEntry, path: PathBuf) -> Option<String> {
+        let id = &entry.descriptor.id;
+        if lock(&self.state).selection.installed.as_ref() != Some(id) {
+            return None;
+        }
+        let mut config = entry.config.clone();
+        config.model_path = path;
+        match self.load(config).await {
+            Ok(estimator) => {
+                let state = lock(&self.state);
+                if state.selection.installed.as_ref() == Some(id) {
+                    self.sink.install_estimator(id.clone(), estimator);
+                }
+                None
+            }
+            Err(message) => Some(format!(
+                "the new version could not be loaded, so the previous version stays active: {message}"
+            )),
+        }
+    }
+
+    fn record_refresh(&self, report: &ModelRefreshReport) {
+        let mut state = lock(&self.state);
+        let Some(record) = state.record_mut(&report.id) else {
+            return;
+        };
+        match report.status {
+            ModelRefreshStatus::Updated | ModelRefreshStatus::UpToDate => {
+                record.state = ModelState::Local;
+                record.last_error = None;
+            }
+            ModelRefreshStatus::Failed => record.last_error.clone_from(&report.message),
+            ModelRefreshStatus::FallbackCached => {}
+        }
     }
 }
 

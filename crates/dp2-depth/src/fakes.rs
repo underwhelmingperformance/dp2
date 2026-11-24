@@ -5,6 +5,7 @@
 //! Test doubles shared by the unit tests of this crate.
 
 use std::{
+    collections::HashMap,
     future::Future,
     path::Path,
     sync::{
@@ -76,6 +77,8 @@ impl Remote {
 
 pub(crate) struct FakeSource {
     remote: Mutex<Remote>,
+    /// Remotes that replace `remote` for single files, keyed by path.
+    files: Mutex<HashMap<String, Remote>>,
     resolves: AtomicUsize,
     fetches: AtomicUsize,
 }
@@ -84,6 +87,7 @@ impl FakeSource {
     pub(crate) fn new(remote: Remote) -> Arc<Self> {
         Arc::new(Self {
             remote: Mutex::new(remote),
+            files: Mutex::new(HashMap::new()),
             resolves: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
         })
@@ -96,7 +100,22 @@ impl FakeSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = remote;
     }
 
-    fn current(&self) -> Remote {
+    /// Makes `remote` answer the requests for the file of model `id` only.
+    pub(crate) fn set_for(&self, id: &str, remote: Remote) {
+        self.files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(spec(id).remote.path, remote);
+    }
+
+    fn current(&self, file: &RemoteFile) -> Remote {
+        let files = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(remote) = files.get(&file.path) {
+            return remote.clone();
+        }
         self.remote
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -121,10 +140,10 @@ fn offline() -> RemoteError {
 impl ModelSource for Arc<FakeSource> {
     fn resolve(
         &self,
-        _file: &RemoteFile,
+        file: &RemoteFile,
     ) -> impl Future<Output = Result<RemoteRevision, RemoteError>> + Send {
         self.resolves.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(match self.current() {
+        std::future::ready(match self.current(file) {
             Remote::Serves { revision, .. } | Remote::Stalls { revision, .. } => Ok(revision),
             Remote::Offline => Err(offline()),
         })
@@ -132,11 +151,11 @@ impl ModelSource for Arc<FakeSource> {
 
     fn fetch(
         &self,
-        _file: &RemoteFile,
+        file: &RemoteFile,
         _revision: &RemoteRevision,
     ) -> impl Future<Output = Result<ByteStream, RemoteError>> + Send {
         self.fetches.fetch_add(1, Ordering::SeqCst);
-        let response: Result<ByteStream, RemoteError> = match self.current() {
+        let response: Result<ByteStream, RemoteError> = match self.current(file) {
             Remote::Serves { body, .. } => {
                 let chunks: Vec<Result<Bytes, RemoteError>> = body
                     .chunks(4)

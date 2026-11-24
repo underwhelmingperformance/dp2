@@ -11,7 +11,7 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DepthError, DepthMap, JobId, ModelControlError, ModelsSnapshot, QueuedJob, SinkError,
+    DepthError, DepthMap, JobHandle, JobId, ModelControlError, ModelsSnapshot, SinkError,
     SourceError, VideoFrame,
 };
 
@@ -98,6 +98,9 @@ pub struct ModelDescriptor {
     pub state: ModelState,
     /// The unfinished job that selects this model, if there is one.
     pub job_id: Option<JobId>,
+    /// Why the most recent job for this model failed. It is cleared when a
+    /// later job for the model starts.
+    pub last_error: Option<String>,
 }
 
 /// Whether a model's weights are on disk.
@@ -254,15 +257,30 @@ pub trait ModelControl: Send + Sync {
     /// Returns the current models and jobs.
     fn snapshot(&self) -> ModelsSnapshot;
 
-    /// Queues a job that downloads `id` if necessary, loads it, and makes it
-    /// the active model. Any unfinished selection job is cancelled. Returns
-    /// the job with a subscription to its later states.
+    /// Requests that `id` becomes the active model and returns the job that
+    /// makes it so, with a subscription to the job's later states.
+    ///
+    /// The request describes the desired state, so repeating it changes
+    /// nothing. If a job is already switching to `id`, that job is returned.
+    /// If `id` is already active, any job switching to another model is
+    /// cancelled and the returned job is already finished. Otherwise any
+    /// unfinished selection job is cancelled and a new job downloads `id` if
+    /// necessary, loads it, and installs it.
     ///
     /// # Errors
     ///
     /// Returns [`ModelControlError`] if `id` is unknown or cannot be
     /// downloaded.
-    fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError>;
+    fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError>;
+
+    /// Returns the current state of the unfinished job `id` with a
+    /// subscription to its later states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError::NoSuchJob`] if no unfinished job has
+    /// `id`.
+    fn watch_job(&self, id: JobId) -> Result<JobHandle, ModelControlError>;
 
     /// Queues a job that refreshes every cached model from its remote source.
     /// Returns the job with a subscription to its later states.
@@ -271,7 +289,7 @@ pub trait ModelControl: Send + Sync {
     ///
     /// Returns [`ModelControlError::RefreshDisabled`] when this controller
     /// cannot download models.
-    fn refresh_models(&self) -> Result<QueuedJob, ModelControlError>;
+    fn refresh_models(&self) -> Result<JobHandle, ModelControlError>;
 
     /// Cancels an unfinished job.
     ///

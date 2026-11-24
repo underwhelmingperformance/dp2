@@ -16,10 +16,10 @@ use tracing::{debug, info, info_span};
 
 use crate::{
     Clock, DepthEstimator, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectRegistry,
-    EstimatorSink, FrameEffect, FrameError, JobId, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelsSnapshot, PipelineError, PreviewFrame, QueuedJob, SinkInfo,
-    SourceError, SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    EstimatorSink, FrameEffect, FrameError, JobHandle, JobId, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelsSnapshot, PipelineError, PreviewFrame, SinkInfo, SourceError,
+    SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    downsample_preview,
 };
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
@@ -736,7 +736,7 @@ impl PipelineController {
     /// assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn select_model(&self, id: &ModelId) -> Result<QueuedJob, ModelControlError> {
+    pub fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
         self.model_control()?.select_model(id)
     }
 
@@ -772,8 +772,51 @@ impl PipelineController {
     /// );
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
-    pub fn refresh_models(&self) -> Result<QueuedJob, ModelControlError> {
+    pub fn refresh_models(&self) -> Result<JobHandle, ModelControlError> {
         self.model_control()?.refresh_models()
+    }
+
+    /// Returns the current state of the unfinished model job `id` with a
+    /// subscription to its later states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or no
+    /// unfinished job has `id`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeModelControl,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.set_manual(true);
+    /// controller.set_model_control(control);
+    ///
+    /// let queued = controller.refresh_models()?;
+    /// let watched = controller.watch_model_job(queued.job.id)?;
+    /// assert_eq!(watched.job, queued.job);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn watch_model_job(&self, id: JobId) -> Result<JobHandle, ModelControlError> {
+        self.model_control()?.watch_job(id)
     }
 
     /// Cancels the unfinished model job `id`.
