@@ -549,11 +549,22 @@ fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) ->
         ),
     ];
 
-    for (label, available, dispatch) in candidates {
+    first_registered(candidates, |dispatch| {
+        dispatch.register(builder).map_err(|err| err.to_string())
+    })
+}
+
+/// Returns the label of the first available candidate that `register`
+/// accepts, trying candidates in order, or `"CPU"` when none is accepted.
+fn first_registered<C>(
+    candidates: impl IntoIterator<Item = (&'static str, bool, C)>,
+    mut register: impl FnMut(C) -> Result<(), String>,
+) -> &'static str {
+    for (label, available, candidate) in candidates {
         if !available {
             continue;
         }
-        match dispatch.register(builder) {
+        match register(candidate) {
             Ok(()) => {
                 info!(
                     execution_provider = label,
@@ -790,6 +801,7 @@ fn extract_scalar_f32(value: &DynValue) -> Result<f32, DepthError> {
 mod tests {
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
 
@@ -865,6 +877,53 @@ mod tests {
         );
         assert!(!spec.is_streaming());
         Ok(())
+    }
+
+    #[rstest]
+    #[case::first_available(
+        &[("CUDA", true, true), ("ROCm", true, true)],
+        &["CUDA"],
+        "CUDA"
+    )]
+    #[case::skips_unavailable(
+        &[("CUDA", false, true), ("ROCm", true, true)],
+        &["ROCm"],
+        "ROCm"
+    )]
+    #[case::falls_through_failed_registration(
+        &[("CUDA", true, false), ("ROCm", false, true), ("CoreML", true, true)],
+        &["CUDA", "CoreML"],
+        "CoreML"
+    )]
+    #[case::cpu_when_none_registers(
+        &[("CUDA", true, false), ("ROCm", false, true)],
+        &["CUDA"],
+        "CPU"
+    )]
+    fn auto_selection_uses_first_registered_provider(
+        #[case] candidates: &[(&'static str, bool, bool)],
+        #[case] expected_attempts: &[&str],
+        #[case] expected: &str,
+    ) {
+        let mut attempted = Vec::new();
+        let chosen = first_registered(
+            candidates
+                .iter()
+                .map(|&(label, available, accepts)| (label, available, (label, accepts))),
+            |(label, accepts)| {
+                attempted.push(label);
+                if accepts {
+                    Ok(())
+                } else {
+                    Err("not supported".into())
+                }
+            },
+        );
+
+        assert_eq!(
+            (chosen, attempted.as_slice()),
+            (expected, expected_attempts)
+        );
     }
 
     #[test]
