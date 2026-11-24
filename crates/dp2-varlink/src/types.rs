@@ -236,6 +236,8 @@ pub struct StatusSnapshot {
     pub active_model: Option<String>,
     /// Total processed frames.
     pub frames_processed: u64,
+    /// Smoothed output frame rate in frames per second.
+    pub current_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
     /// Most recent effect duration in milliseconds.
@@ -257,6 +259,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             active_effect: EffectSettings::from(&value.active_effect),
             active_model: value.active_model.as_ref().map(ToString::to_string),
             frames_processed: value.frames_processed,
+            current_fps: value.current_fps,
             last_inference_ms: value.last_inference_ms,
             last_effect_ms: value.last_effect_ms,
             last_focal_length_px: value.last_focal_length_px.map(f64::from),

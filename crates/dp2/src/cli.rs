@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectId, ModelId, PixelFormat,
 };
-use dp2_depth::{DepthPro2Config, FocalLengthPolicy, ModelCatalog};
+use dp2_depth::{DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, ModelCatalog};
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
 
@@ -185,6 +185,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub ort_threads: Option<usize>,
 
+    /// Hardware execution provider preference (`auto`, `cuda`, `rocm`,
+    /// `migraphx`, `openvino`, `webgpu`, `coreml`, or `cpu`).
+    #[arg(long, env = "DP2_EXECUTION_PROVIDER", default_value_t = ExecutionProviderPreference::Auto)]
+    pub execution_provider: ExecutionProviderPreference,
+
     /// Path where the Varlink control Unix socket will be bound when not
     /// inherited from systemd socket activation (`LISTEN_FDS`).
     #[arg(long, env = "DP2_VARLINK_SOCKET")]
@@ -328,6 +333,7 @@ impl RunArgs {
             ort_dylib_path: self.ort_dylib.clone(),
             focal_length: self.focal_policy(),
             intra_threads: self.ort_threads,
+            execution_provider: self.execution_provider,
         })
     }
 
@@ -371,7 +377,8 @@ impl RunArgs {
                     &focal,
                     self.ort_threads,
                 )
-            });
+            })
+            .with_execution_provider(self.execution_provider);
 
         let mut primary_id = None;
         if let Some(cfg) = self.depth_config() {
@@ -386,6 +393,7 @@ impl RunArgs {
                 ort_dylib_path: self.ort_dylib.clone(),
                 focal_length: focal.clone(),
                 intra_threads: self.ort_threads,
+                execution_provider: self.execution_provider,
             };
             catalog.register(ModelCatalog::entry_from_config(
                 Some(ModelId::new(id.clone())),

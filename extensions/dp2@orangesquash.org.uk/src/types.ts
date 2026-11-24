@@ -59,6 +59,7 @@ export interface StatusSnapshot {
   active_effect: EffectSettings;
   active_model?: string | null;
   frames_processed: number;
+  current_fps?: number | null;
   last_inference_ms?: number | null;
   last_effect_ms?: number | null;
   last_focal_length_px?: number | null;
@@ -114,6 +115,16 @@ export function modelIconName(model: ModelInfo): string {
   return "dp2-model-s-symbolic";
 }
 
+export function formatFps(fps: number | null | undefined): string | null {
+  if (typeof fps !== "number" || !Number.isFinite(fps) || fps <= 0) {
+    return null;
+  }
+  if (fps >= 10) {
+    return `${Math.round(fps)} FPS`;
+  }
+  return `${fps.toFixed(1)} FPS`;
+}
+
 export function formatLatency(ms: number | null | undefined): string | null {
   if (typeof ms !== "number" || !Number.isFinite(ms)) {
     return null;
@@ -139,9 +150,14 @@ export function formatPreviewCaption(
       `${status.frame_dimensions.width}×${status.frame_dimensions.height}`,
     );
   }
-  const latency = formatLatency(status.last_inference_ms);
-  if (latency) {
-    parts.push(latency);
+  const fps = formatFps(status.current_fps);
+  if (fps) {
+    parts.push(fps);
+  } else {
+    const latency = formatLatency(status.last_inference_ms);
+    if (latency) {
+      parts.push(latency);
+    }
   }
   if (status.source_name && status.source_name !== "none") {
     const matched = sources.find((src) => src.name === status.source_name);
