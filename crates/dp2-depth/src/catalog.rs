@@ -196,19 +196,26 @@ impl ModelCatalog {
     /// ```
     #[must_use]
     pub fn first_available_id(&self) -> Option<ModelId> {
-        self.entries
-            .values()
-            .find(|e| e.descriptor.available)
-            .map(|e| e.descriptor.id.clone())
+        self.list_models()
+            .into_iter()
+            .find(|m| m.available)
+            .map(|m| m.id)
     }
 }
 
 impl ModelFactory for ModelCatalog {
     fn list_models(&self) -> Vec<ModelDescriptor> {
-        self.entries
+        let mut models: Vec<ModelDescriptor> = self
+            .entries
             .values()
             .map(|e| e.descriptor.clone())
-            .collect()
+            .collect();
+        models.sort_by(|a, b| {
+            model_sort_key(a.id.as_str())
+                .cmp(&model_sort_key(b.id.as_str()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        models
     }
 
     fn load_model(&self, id: &ModelId) -> Result<Box<dyn DepthEstimator>, DepthError> {
@@ -219,6 +226,24 @@ impl ModelFactory for ModelCatalog {
         let estimator = OnnxDepthPro2Estimator::from_config(&entry.config)?;
         Ok(Box::new(estimator))
     }
+}
+
+fn model_sort_key(id: &str) -> (u8, u8) {
+    let lower = id.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split(['-', '_']).collect();
+    let tier = if tokens.contains(&"s") {
+        0
+    } else if tokens.contains(&"b") {
+        1
+    } else if tokens.contains(&"l") {
+        2
+    } else if tokens.contains(&"h") {
+        3
+    } else {
+        4
+    };
+    let streaming = u8::from(tokens.iter().any(|t| t.starts_with("stream")));
+    (tier, streaming)
 }
 
 fn classify_model_stem(lower: &str, id: &str) -> (String, String, String) {
@@ -276,8 +301,11 @@ mod tests {
         let catalog =
             ModelCatalog::from_directory(dir.path(), None, &FocalLengthPolicy::default(), None);
         let ids: Vec<ModelId> = catalog.list_models().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![ModelId::new("b"), ModelId::new("s-stream4")]);
-        assert_eq!(catalog.first_available_id(), Some(ModelId::new("b")));
+        assert_eq!(ids, vec![ModelId::new("s-stream4"), ModelId::new("b")]);
+        assert_eq!(
+            catalog.first_available_id(),
+            Some(ModelId::new("s-stream4"))
+        );
         Ok(())
     }
 }

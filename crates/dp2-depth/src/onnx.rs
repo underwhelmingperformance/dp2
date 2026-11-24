@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
 use dp2_core::{DepthError, DepthEstimator, DepthMap, Dimensions, VideoFrame};
 use half::f16;
@@ -250,16 +250,7 @@ impl OnnxDepthPro2Estimator {
             .as_deref()
             .unwrap_or_else(|| Path::new(default_ort_dylib_name()));
 
-        let env = ort::init_from(dylib_path)
-            .map_err(|e| {
-                DepthError::Inference(format!(
-                    "failed to load ONNX Runtime library '{}': {e}",
-                    dylib_path.display()
-                ))
-            })?
-            .with_name("dp2")
-            .build()
-            .map_err(|e| DepthError::Inference(format!("failed to build ORT environment: {e}")))?;
+        let env = shared_ort_environment(dylib_path)?;
 
         let session = build_session(&env, &config.model_path, config.intra_threads)?;
         let spec = parse_session_spec(&session)?;
@@ -467,6 +458,31 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             self.state = fresh;
         }
     }
+}
+
+static SHARED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+
+fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> {
+    let mut guard = SHARED_ORT_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+
+    let env = ort::init_from(dylib_path)
+        .map_err(|e| {
+            DepthError::Inference(format!(
+                "failed to load ONNX Runtime library '{}': {e}",
+                dylib_path.display()
+            ))
+        })?
+        .with_name("dp2")
+        .build()
+        .map_err(|e| DepthError::Inference(format!("failed to build ORT environment: {e}")))?;
+
+    *guard = Some(env.clone());
+    Ok(env)
 }
 
 fn build_session(
