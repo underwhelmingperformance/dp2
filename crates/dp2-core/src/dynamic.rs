@@ -286,8 +286,8 @@ mod tests {
         source_factory.register_frames("cam1", "Camera 1", vec![frame_b]);
 
         let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("s", "Depth Pro 2 S", "S (24M)", 1.0);
-        model_control.register_constant("b", "Depth Pro 2 B", "B (97M)", 4.0);
+        model_control.register_constant("s", "Depth Pro 2 S", "24M", 1.0);
+        model_control.register_constant("b", "Depth Pro 2 B", "97M", 4.0);
 
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
@@ -419,7 +419,7 @@ mod tests {
         )?;
         controller.set_source_factory(source_factory);
         let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("s", "Depth Pro 2 S", "S (24M)", 1.0);
+        model_control.register_constant("s", "Depth Pro 2 S", "24M", 1.0);
         model_control.set_sink(Arc::new(controller.clone()));
         controller.set_model_control(model_control);
         controller.switch_source(Some("cam0"))?;

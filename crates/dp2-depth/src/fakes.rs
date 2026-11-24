@@ -30,7 +30,7 @@ pub(crate) fn spec(id: &str) -> KnownModelSpec {
         id: ModelId::new(id),
         filename: format!("depthpro2-{id}.onnx"),
         name: format!("Depth Pro 2 {id}"),
-        size_label: "S (24M)".into(),
+        size_label: "24M".into(),
         tier: ModelTier::Small,
         streaming: false,
         description: "Fake model".into(),

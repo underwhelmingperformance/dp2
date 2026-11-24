@@ -23,7 +23,7 @@ fn spec() -> KnownModelSpec {
         id: ModelId::new("s"),
         filename: "depthpro2-s.onnx".into(),
         name: "Depth Pro 2 S".into(),
-        size_label: "S (24M)".into(),
+        size_label: "24M".into(),
         tier: ModelTier::Small,
         streaming: false,
         description: "Test model".into(),

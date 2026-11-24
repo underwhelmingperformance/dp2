@@ -699,8 +699,8 @@ mod tests {
         controller.set_source_factory(source_factory);
 
         let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("s-stream4", "Depth Pro 2 S", "S (24M)", 1.0);
-        model_control.register_constant("b-stream4", "Depth Pro 2 B", "B (97M)", 2.0);
+        model_control.register_constant("s-stream4", "Depth Pro 2 S", "24M", 1.0);
+        model_control.register_constant("b-stream4", "Depth Pro 2 B", "97M", 2.0);
         model_control.set_sink(Arc::new(controller.clone()));
         controller.set_model_control(model_control);
 
@@ -802,7 +802,7 @@ mod tests {
             },
         )?;
         let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("b", "Depth Pro 2 B", "B (97M)", 2.0);
+        model_control.register_constant("b", "Depth Pro 2 B", "97M", 2.0);
         model_control.set_sink(Arc::new(controller.clone()));
         model_control.set_manual(true);
         controller.set_model_control(model_control.clone());

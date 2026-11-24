@@ -79,7 +79,7 @@ impl ModelCatalog {
     /// );
     /// assert_eq!(
     ///     (entry.descriptor.id, entry.descriptor.size_label.as_str()),
-    ///     (ModelId::new("b-stream4"), "B (97M)")
+    ///     (ModelId::new("b-stream4"), "97M")
     /// );
     /// assert_eq!(entry.descriptor.state, ModelState::Remote);
     /// ```
@@ -375,20 +375,16 @@ fn classify_model_stem(lower: &str) -> (ModelTier, bool) {
     (tier, streaming)
 }
 
-/// Returns the display name, size label and description for a tier.
+/// Returns the display name, parameter count and description for a tier.
 fn tier_text(tier: ModelTier, streaming: bool, id: &str) -> (String, String, String) {
     let suffix = if streaming { " (Streaming)" } else { "" };
     let (letter, size_label, description) = match tier {
-        ModelTier::Small => ("S", "S (24M)", "Fast 24M-parameter Depth Pro 2 model"),
-        ModelTier::Base => ("B", "B (97M)", "Balanced 97M-parameter Depth Pro 2 model"),
-        ModelTier::Large => (
-            "L",
-            "L (334M)",
-            "High-detail 334M-parameter Depth Pro 2 model",
-        ),
+        ModelTier::Small => ("S", "24M", "Fast 24M-parameter Depth Pro 2 model"),
+        ModelTier::Base => ("B", "97M", "Balanced 97M-parameter Depth Pro 2 model"),
+        ModelTier::Large => ("L", "334M", "High-detail 334M-parameter Depth Pro 2 model"),
         ModelTier::Huge => (
             "H+",
-            "H+ (872M)",
+            "872M",
             "Highest-accuracy 872M-parameter Depth Pro 2 model",
         ),
         ModelTier::Custom => {
