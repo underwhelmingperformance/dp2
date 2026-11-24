@@ -22,6 +22,12 @@
       hash = "sha256-hihlV45D9bIS8ANAD2HOahjr70Dj/hlhssR+QcwPXy8=";
     };
 
+    modelBase = pkgs.fetchurl {
+      name = "depthpro2-b.onnx";
+      url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx";
+      hash = "sha256-OgvyUNCrdVxpozQDE7Y7/CaF8zt5CEd+EfCJmBGgnkk=";
+    };
+
     testVideoFile = pkgs.fetchurl {
       name = "flower.webm";
       url = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm";
@@ -37,8 +43,9 @@
 
     modelDir = pkgs.runCommandLocal "dp2-test-models" {} ''
       mkdir -p "$out"
-      ln -s ${modelStream4} "$out/depthpro2-s-stream4.onnx"
       ln -s ${modelSingle} "$out/depthpro2-s.onnx"
+      ln -s ${modelStream4} "$out/depthpro2-s-stream4.onnx"
+      ln -s ${modelBase} "$out/depthpro2-b.onnx"
     '';
 
     vmPipelineTest = pkgs.testers.runNixOSTest {
@@ -105,8 +112,8 @@
 
         with subtest("model catalog exposes multiple Depth Pro 2 ONNX models"):
             models = json.loads(as_alice("dp2 list-models"))
-            model_ids = sorted(m["id"] for m in models)
-            assert model_ids == ["s", "s-stream4"], f"unexpected model catalog: {models}"
+            model_ids = [m["id"] for m in models]
+            assert model_ids == ["s", "s-stream4", "b"], f"unexpected model catalog: {models}"
 
         with subtest("import looping video as PipeWire device and produce real depth map frames"):
             imported = json.loads(as_alice("dp2 import-video ${testVideo}"))
@@ -147,13 +154,16 @@
                 machine.sleep(1)
             assert saw_gray, "did not observe grayscale depth map frame after Varlink hot-swap"
 
-            swapped_model = json.loads(as_alice("dp2 set-model s"))
-            assert swapped_model["model"] == "s"
+            swapped_model = json.loads(as_alice("dp2 set-model b"))
+            assert swapped_model["model"] == "b"
+
+            swapped_stream = json.loads(as_alice("dp2 set-model s-stream4"))
+            assert swapped_stream["model"] == "s-stream4"
 
             as_alice("dp2 set-effect passthrough")
             status = json.loads(as_alice("dp2 status"))
             assert status["active_effect"]["id"] == "passthrough"
-            assert status["active_model"] == "s"
+            assert status["active_model"] == "s-stream4"
             assert status["frames_processed"] >= 2
 
         with subtest("clean Varlink shutdown keeps socket listening"):
@@ -281,7 +291,7 @@
             assert status["source_name"] == "dp2-video-flower"
       '';
     };
-    demoViewer = pkgs.writeScriptBin "dp2-demo-viewer" ''
+    demoViewerScript = pkgs.writeScript "dp2-demo-viewer.py" ''
       #!${pkgs.python3.withPackages (p: [p.pygobject3])}/bin/python3
       import gi
       gi.require_version("Gtk", "4.0")
@@ -360,6 +370,26 @@
       ViewerApp().run(None)
     '';
 
+    demoViewer = pkgs.stdenvNoCC.mkDerivation {
+      name = "dp2-demo-viewer";
+      dontUnpack = true;
+      nativeBuildInputs = [
+        pkgs.wrapGAppsHook4
+        pkgs.gobject-introspection
+      ];
+      buildInputs = [
+        pkgs.gtk4
+        pkgs.libadwaita
+        pkgs.gst_all_1.gstreamer
+        pkgs.gst_all_1.gst-plugins-base
+        pkgs.gst_all_1.gst-plugins-good
+        pkgs.pipewire
+      ];
+      installPhase = ''
+        install -Dm755 ${demoViewerScript} "$out/bin/dp2-demo-viewer"
+      '';
+    };
+
     demoCaptureRaw = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-demo-capture";
 
@@ -426,9 +456,7 @@
             env_cmd = (
                 "export XDG_RUNTIME_DIR=/run/user/1000 "
                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
-                "WAYLAND_DISPLAY=wayland-0 "
-                "GI_TYPELIB_PATH=${pkgs.lib.makeSearchPath "lib/girepository-1.0" [pkgs.gtk4 pkgs.libadwaita pkgs.gst_all_1.gstreamer pkgs.gst_all_1.gst-plugins-base pkgs.pango pkgs.gdk-pixbuf pkgs.graphene pkgs.harfbuzz pkgs.glib]} "
-                "GST_PLUGIN_SYSTEM_PATH_1_0=/run/current-system/sw/lib/gstreamer-1.0; "
+                "WAYLAND_DISPLAY=wayland-0; "
                 f"{cmd}"
             )
             return machine.succeed(f"su - alice -c {shlex.quote(env_cmd)}")
@@ -484,38 +512,77 @@
         wait_new_frames(2)
 
         # Launch native Adwaita PipeWire virtual camera viewer window on the left of the desktop.
-        as_alice("nohup dp2-demo-viewer >/tmp/viewer.log 2>&1 &")
-        machine.sleep(3)
+        as_alice(
+            "systemd-run --user --unit=dp2-demo-viewer --collect "
+            "--setenv=WAYLAND_DISPLAY=wayland-0 "
+            "--setenv=GSK_RENDERER=cairo "
+            "dp2-demo-viewer"
+        )
+        for _ in range(30):
+            found = shell_eval(
+                "Boolean(global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'))"
+            )
+            if "true" in found.split(",", 1)[1]:
+                break
+            machine.sleep(1)
+        else:
+            raise AssertionError("dp2-demo-viewer window did not appear in GNOME Shell")
+        machine.sleep(2)
         shell_eval("let w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'); if (w) w.move_frame(false, 48, 96); 'ok'")
-        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
-        wait_new_frames(1)
+        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); Main.panel.statusArea['dp2-camera'].refresh(); 'ok'")
+        wait_new_frames(2)
+        machine.sleep(1)
 
-        # 1. Depth Map (Turbo)
+        # 1. Depth Map (Turbo), collapsed native GNOME Shell menu
         machine.screenshot("gnome-depth-turbo")
         snap_frames(4)
 
-        # 2. Depth Map (Viridis)
+        # 2. Expanding Effect menu (native checkmarks, accordion auto-collapse)
+        shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(false); 'ok'")
+        machine.sleep(1)
+        machine.screenshot("gnome-effects-menu")
+        snap_frames(3)
+
+        # 3. Expanding Model menu (auto-collapses Effect, full Depth Pro 2 model names)
+        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.open(false); 'ok'")
+        machine.sleep(1)
+        machine.screenshot("gnome-models-menu")
+        snap_frames(3)
+
+        # 4. Expanding Input Source menu (auto-collapses Model, Choose Video...)
+        shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.open(false); 'ok'")
+        machine.sleep(1)
+        machine.screenshot("gnome-sources-menu")
+        snap_frames(3)
+        shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.close(false); 'ok'")
+
+        # 5. Depth Map (Viridis)
         shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'viridis'}); 'ok'")
         wait_new_frames(2)
+        machine.sleep(1)
         machine.screenshot("gnome-depth-viridis")
         snap_frames(4)
 
-        # 3. Depth Map (Grayscale) + switch to streaming model
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'grayscale'}); 'ok'")
-        wait_new_frames(2)
-        machine.screenshot("gnome-depth-grayscale")
-        snap_frames(4)
-
-        # 4. Switch model to s-stream4 via linked model selector
-        shell_eval("Main.panel.statusArea['dp2-camera'].selectModel('s-stream4'); 'ok'")
+        # 6. Switch model to Base (97M) + Magma palette
+        shell_eval("Main.panel.statusArea['dp2-camera'].selectModel('b'); 'ok'")
+        machine.wait_until_succeeds(
+            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"active_model\":\"b\"'",
+            timeout=60,
+        )
         shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'magma'}); 'ok'")
+        machine.wait_until_succeeds(
+            "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"colormap\":\"magma\"'",
+            timeout=30,
+        )
         wait_new_frames(2)
-        machine.screenshot("gnome-depth-magma-stream")
+        machine.sleep(1)
+        machine.screenshot("gnome-depth-magma-base")
         snap_frames(4)
 
-        # 5. Passthrough (original video feed)
+        # 7. Passthrough (original video feed)
         shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('passthrough'); 'ok'")
         wait_new_frames(2)
+        machine.sleep(1)
         machine.screenshot("gnome-passthrough")
         snap_frames(4)
       '';

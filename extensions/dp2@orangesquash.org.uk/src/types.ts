@@ -65,28 +65,37 @@ export interface StatusSnapshot {
   frame_dimensions?: DimensionsInfo | null;
 }
 
-export interface LinkedOption {
+export interface ChoiceOption {
   id: string;
   label: string;
 }
 
-export function shortModelLabel(model: ModelInfo): string {
-  const id = model.id.toLowerCase();
-  const tokens = id.split(/[-_]/u);
-  const isStream = tokens.some((token) => token.startsWith("stream"));
+export interface DaemonSnapshot {
+  status: StatusSnapshot;
+  effects: EffectInfo[];
+  sources: SourceDeviceInfo[];
+  models: ModelInfo[];
+}
 
-  let tier = model.id.toUpperCase();
+export function modelDisplayLabel(model: ModelInfo): string {
+  const tokens = model.id.toLowerCase().split(/[-_]/u);
+  const isStream = tokens.some((token) => token.startsWith("stream"));
+  const suffix = isStream ? " · Streaming" : "";
+
   if (tokens.includes("s")) {
-    tier = "S";
-  } else if (tokens.includes("b")) {
-    tier = "B";
-  } else if (tokens.includes("l")) {
-    tier = "L";
-  } else if (tokens.includes("h")) {
-    tier = "H+";
+    return `Small${suffix} (24M)`;
+  }
+  if (tokens.includes("b")) {
+    return `Base${suffix} (97M)`;
+  }
+  if (tokens.includes("l")) {
+    return `Large${suffix} (334M)`;
+  }
+  if (tokens.includes("h")) {
+    return `Huge${suffix} (872M)`;
   }
 
-  return isStream ? `${tier} Stream` : tier;
+  return model.name;
 }
 
 export function modelIconName(model: ModelInfo): string {
@@ -144,5 +153,5 @@ export function formatPreviewCaption(
 
   return parts.length > 0
     ? parts.join(" · ")
-    : "Ready — choose a camera or video";
+    : "Ready: choose a camera or video";
 }

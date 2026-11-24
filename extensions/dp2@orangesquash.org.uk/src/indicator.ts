@@ -9,24 +9,21 @@ import St from "gi://St";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
+import { populateEffectOptions } from "./controls.js";
 import {
-  buildFooterItem,
-  buildModelRow,
-  populateEffectOptions,
-} from "./controls.js";
-import {
+  addActionMenuItems,
   chooseVideoWithZenity,
+  createSubMenu,
   populateEffectMenu,
+  populateModelMenu,
   populateSourceMenu,
 } from "./menus.js";
 import { PreviewMenuItem } from "./preview.js";
 import {
   formatPreviewCaption,
-  type EffectInfo,
+  type DaemonSnapshot,
   type EffectSettings,
-  type ModelInfo,
   type SourceDeviceInfo,
-  type StatusSnapshot,
 } from "./types.js";
 import { Dp2VarlinkClient } from "./varlink.js";
 
@@ -42,14 +39,16 @@ export const Dp2Indicator = GObject.registerClass(
     private client!: Dp2VarlinkClient;
     private previewTimerId!: number;
     private refreshInFlight!: boolean;
+    private refreshPending!: boolean;
     private lastSources!: SourceDeviceInfo[];
+    private dynamicSubMenus!: PopupMenu.PopupSubMenuMenuItem[];
 
     lastPreviewSeq!: number;
     effectMenu!: PopupMenu.PopupSubMenuMenuItem;
+    modelMenu!: PopupMenu.PopupSubMenuMenuItem;
     sourceMenu!: PopupMenu.PopupSubMenuMenuItem;
 
     private previewItem!: InstanceType<typeof PreviewMenuItem>;
-    private modelSection!: PopupMenu.PopupMenuSection;
     private optionsSection!: PopupMenu.PopupMenuSection;
 
     override _init(): void {
@@ -59,7 +58,9 @@ export const Dp2Indicator = GObject.registerClass(
       this.client = new Dp2VarlinkClient();
       this.previewTimerId = 0;
       this.refreshInFlight = false;
+      this.refreshPending = false;
       this.lastSources = [];
+      this.dynamicSubMenus = [];
       this.lastPreviewSeq = -1;
 
       const panelBox = new St.BoxLayout({
@@ -76,7 +77,7 @@ export const Dp2Indicator = GObject.registerClass(
 
       this.menu.connect("open-state-changed", (_menu, isOpen) => {
         if (isOpen) {
-          this.refresh().catch((err) => logError(err, "dp2 refresh failed"));
+          this.refresh().catch(logFailure("refresh"));
           this.startPreviewPolling();
         } else {
           this.stopPreviewPolling();
@@ -84,58 +85,70 @@ export const Dp2Indicator = GObject.registerClass(
       });
     }
 
-    setExtensionPath(extensionPath: string): void {
-      this.extensionPath = extensionPath;
+    setExtensionPath(path: string): void {
+      this.extensionPath = path;
+    }
+
+    private allSubMenus(): PopupMenu.PopupSubMenuMenuItem[] {
+      return [
+        this.effectMenu,
+        ...this.dynamicSubMenus,
+        this.modelMenu,
+        this.sourceMenu,
+      ];
+    }
+
+    private wireAccordion(subMenu: PopupMenu.PopupSubMenuMenuItem): void {
+      subMenu.menu.connect("open-state-changed", (_menu, isOpen) => {
+        if (!isOpen) {
+          return;
+        }
+        for (const other of this.allSubMenus()) {
+          if (other !== subMenu && other.menu.isOpen) {
+            other.menu.close(true);
+          }
+        }
+      });
+    }
+
+    private addManagedSubMenu(
+      title: string,
+      iconName: string,
+    ): PopupMenu.PopupSubMenuMenuItem {
+      const item = createSubMenu(title, iconName);
+      this.wireAccordion(item);
+      this.menu.addMenuItem(item);
+      return item;
     }
 
     private buildMenu(): void {
       this.menu.box.add_style_class_name("dp2-menu");
+
       this.previewItem = new PreviewMenuItem();
       this.menu.addMenuItem(this.previewItem);
-
-      this.modelSection = new PopupMenu.PopupMenuSection();
-      this.menu.addMenuItem(this.modelSection);
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-      this.effectMenu = new PopupMenu.PopupSubMenuMenuItem("Effect", true);
-      this.effectMenu.icon.icon_name = "preferences-color-symbolic";
-      this.menu.addMenuItem(this.effectMenu);
-
+      this.effectMenu = this.addManagedSubMenu(
+        "Effect",
+        "preferences-color-symbolic",
+      );
       this.optionsSection = new PopupMenu.PopupMenuSection();
       this.menu.addMenuItem(this.optionsSection);
-
-      this.sourceMenu = new PopupMenu.PopupSubMenuMenuItem(
-        "Input Source",
-        true,
-      );
-      this.sourceMenu.icon.icon_name = "camera-web-symbolic";
-      this.menu.addMenuItem(this.sourceMenu);
-
-      this.effectMenu.menu.connect("open-state-changed", (_menu, isOpen) => {
-        if (isOpen && this.sourceMenu.menu.isOpen) {
-          this.sourceMenu.menu.close(true);
-        }
-      });
-      this.sourceMenu.menu.connect("open-state-changed", (_menu, isOpen) => {
-        if (isOpen && this.effectMenu.menu.isOpen) {
-          this.effectMenu.menu.close(true);
-        }
-      });
-
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-      this.menu.addMenuItem(
-        buildFooterItem(
-          () => {
-            this.client
-              .resetDepthState()
-              .catch((err) => logError(err, "dp2 reset depth failed"));
-          },
-          () => {
-            this.stopService().catch((err) =>
-              logError(err, "dp2 shutdown failed"),
-            );
-          },
-        ),
+
+      this.modelMenu = this.addManagedSubMenu(
+        "Model",
+        "applications-science-symbolic",
+      );
+      this.sourceMenu = this.addManagedSubMenu(
+        "Input Source",
+        "camera-web-symbolic",
+      );
+      this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+      addActionMenuItems(
+        this.menu,
+        () => void this.client.resetDepthState().catch(logFailure("reset")),
+        () => void this.stopService().catch(logFailure("shutdown")),
       );
     }
 
@@ -147,20 +160,18 @@ export const Dp2Indicator = GObject.registerClass(
 
     async refresh(): Promise<void> {
       if (this.refreshInFlight) {
+        this.refreshPending = true;
         return;
       }
       this.refreshInFlight = true;
 
       try {
-        const [status, effects, sources, models] = await Promise.all([
-          this.client.getStatus(),
-          this.client.listEffects(),
-          this.client.listSources(),
-          this.client.listModels(),
-        ]);
-
-        this.applySnapshot(status, effects, sources, models);
-        await this.pollPreviewOnce();
+        do {
+          this.refreshPending = false;
+          const snapshot = await this.client.fetchSnapshot();
+          this.applySnapshot(snapshot);
+          await this.pollPreviewOnce();
+        } while (this.refreshPending);
       } catch (err) {
         this.previewItem.showPlaceholder("dp2 service unavailable");
         const message = err instanceof Error ? err.message : String(err);
@@ -170,15 +181,11 @@ export const Dp2Indicator = GObject.registerClass(
       }
     }
 
-    private applySnapshot(
-      status: StatusSnapshot,
-      effects: readonly EffectInfo[],
-      sources: SourceDeviceInfo[],
-      models: readonly ModelInfo[],
-    ): void {
+    private applySnapshot(snapshot: DaemonSnapshot): void {
+      const { status, effects, sources, models } = snapshot;
       this.lastSources = sources;
+      this.dynamicSubMenus = [];
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
-      this.rebuildModels(models, status.active_model ?? null);
 
       populateEffectMenu(
         this.effectMenu,
@@ -190,6 +197,17 @@ export const Dp2Indicator = GObject.registerClass(
         this.optionsSection,
         status.active_effect,
         (next) => void this.applyEffect(next).catch(logFailure("option")),
+        (subMenu) => {
+          this.dynamicSubMenus.push(subMenu);
+          this.wireAccordion(subMenu);
+        },
+      );
+      populateModelMenu(
+        this.modelMenu,
+        this.extensionPath,
+        models,
+        status.active_model ?? null,
+        (id) => void this.selectModel(id).catch(logFailure("setModel")),
       );
       populateSourceMenu(
         this.sourceMenu,
@@ -197,23 +215,6 @@ export const Dp2Indicator = GObject.registerClass(
         status.source_name,
         (name) => void this.selectSource(name).catch(logFailure("setSource")),
         () => void this.chooseVideoFile().catch(logFailure("choose video")),
-      );
-    }
-
-    private rebuildModels(
-      models: readonly ModelInfo[],
-      activeModelId: string | null,
-    ): void {
-      this.modelSection.removeAll();
-      if (models.length === 0) {
-        return;
-      }
-      this.modelSection.addMenuItem(
-        buildModelRow(this.extensionPath, models, activeModelId, (id) => {
-          this.selectModel(id).catch((err) =>
-            logError(err, "dp2 setModel failed"),
-          );
-        }),
       );
     }
 
