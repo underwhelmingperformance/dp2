@@ -37,17 +37,34 @@ pub(crate) fn output_frame(input: &VideoFrame, rgb: &[u8]) -> Result<VideoFrame,
 }
 
 /// Extracts custom string parameters from an [`EffectConfig`] matching
-/// `expected_id`.
+/// `expected_id`, rejecting any key that is not in `known_keys`.
 pub(crate) fn custom_params<'a>(
     config: &'a EffectConfig,
     expected_id: &str,
+    known_keys: &[&str],
 ) -> Result<&'a BTreeMap<String, String>, EffectError> {
-    match config {
-        EffectConfig::Custom { id, parameters } if id.as_str() == expected_id => Ok(parameters),
-        _ => Err(EffectError::InvalidParameter(format!(
+    let EffectConfig::Custom { id, parameters } = config else {
+        return Err(EffectError::InvalidParameter(format!(
             "expected configuration for effect '{expected_id}'"
-        ))),
+        )));
+    };
+    if id.as_str() != expected_id {
+        return Err(EffectError::InvalidParameter(format!(
+            "expected configuration for effect '{expected_id}'"
+        )));
     }
+
+    if let Some(unknown) = parameters
+        .keys()
+        .find(|key| !known_keys.contains(&key.as_str()))
+    {
+        return Err(EffectError::InvalidParameter(format!(
+            "unknown parameter '{unknown}' for effect '{expected_id}' (expected one of: {})",
+            known_keys.join(", ")
+        )));
+    }
+
+    Ok(parameters)
 }
 
 /// Parses the parameter `key` with [`FromStr`], or returns the type's default

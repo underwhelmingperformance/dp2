@@ -229,7 +229,7 @@ impl EffectFactory for ColourPopEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, ColourPopEffect::ID)?;
+        let params = custom_params(config, ColourPopEffect::ID, &["style", "threshold_meters"])?;
         let style = parse_param::<ColourPopStyle>(params, "style")?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         Ok(Box::new(ColourPopEffect::new(&ColourPopConfig {
@@ -462,7 +462,7 @@ impl EffectFactory for DepthFogEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthFogEffect::ID)?;
+        let params = custom_params(config, DepthFogEffect::ID, &["density", "tint"])?;
         let density = parse_param::<FogDensity>(params, "density")?;
         let tint = parse_param::<FogTint>(params, "tint")?;
         Ok(Box::new(DepthFogEffect::new(DepthFogConfig {
@@ -709,7 +709,7 @@ impl EffectFactory for DepthContoursEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthContoursEffect::ID)?;
+        let params = custom_params(config, DepthContoursEffect::ID, &["style", "spacing"])?;
         let style = parse_param::<ContourStyle>(params, "style")?;
         let spacing = parse_param::<ContourSpacing>(params, "spacing")?;
         Ok(Box::new(DepthContoursEffect::new(DepthContoursConfig {
@@ -945,7 +945,7 @@ impl EffectFactory for DepthRelightEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthRelightEffect::ID)?;
+        let params = custom_params(config, DepthRelightEffect::ID, &["preset"])?;
         let preset = parse_param::<RelightPreset>(params, "preset")?;
         Ok(Box::new(DepthRelightEffect::new(DepthRelightConfig {
             preset,
@@ -1140,7 +1140,7 @@ impl EffectFactory for Anaglyph3dEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, Anaglyph3dEffect::ID)?;
+        let params = custom_params(config, Anaglyph3dEffect::ID, &["strength"])?;
         let strength = parse_param::<AnaglyphStrength>(params, "strength")?;
         Ok(Box::new(Anaglyph3dEffect::new(Anaglyph3dConfig {
             strength,
@@ -1271,7 +1271,7 @@ impl EffectFactory for SplitViewEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, SplitViewEffect::ID)?;
+        let params = custom_params(config, SplitViewEffect::ID, &["colormap"])?;
         let colormap = parse_param::<Colormap>(params, "colormap")?;
         Ok(Box::new(SplitViewEffect::new(SplitViewConfig { colormap })))
     }
