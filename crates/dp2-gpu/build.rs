@@ -18,6 +18,14 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("depth_bounds", &["depth_bounds"]),
     ("depth_colour", &["depth_colour"]),
     ("preprocess", &["resample", "preprocess"]),
+    ("statistics_count", &["statistics", "statistics_count"]),
+    ("statistics_setup", &["statistics", "statistics_setup"]),
+    (
+        "statistics_histogram",
+        &["statistics", "statistics_histogram"],
+    ),
+    ("statistics_select", &["statistics", "statistics_select"]),
+    ("statistics_finish", &["statistics", "statistics_finish"]),
     ("preprocess_packed", &["resample", "preprocess_packed"]),
 ];
 
