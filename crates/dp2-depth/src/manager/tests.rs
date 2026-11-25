@@ -23,7 +23,7 @@ use rstest::rstest;
 use super::{CacheFiles, EstimatorLoader, ModelManager, ModelManagerTask};
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
-    fakes::{FakeSource, Remote, sha256_of, spec, staging_files},
+    fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
 #[derive(Default)]
@@ -326,7 +326,7 @@ async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
     let body = b"stalled-model-bytes".to_vec();
     let source = FakeSource::new(Remote::Stalls {
         revision: RemoteRevision {
-            commit: "c1".into(),
+            commit: test_commit("c1"),
             sha256: sha256_of(&body),
             size: body.len() as u64,
         },
@@ -356,7 +356,7 @@ async fn failed_download_finishes_the_job_with_the_reason() -> Result<(), Box<dy
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::Serves {
         revision: RemoteRevision {
-            commit: "c1".into(),
+            commit: test_commit("c1"),
             sha256: sha256_of(b"expected"),
             size: 8,
         },
@@ -566,7 +566,7 @@ async fn each_model_keeps_the_outcome_of_its_most_recent_job()
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::Serves {
         revision: RemoteRevision {
-            commit: "c1".into(),
+            commit: test_commit("c1"),
             sha256: sha256_of(b"expected"),
             size: 8,
         },
@@ -724,7 +724,7 @@ async fn a_cancelled_refresh_keeps_the_results_of_the_models_it_refreshed()
         "s",
         Remote::Stalls {
             revision: RemoteRevision {
-                commit: "c2".into(),
+                commit: test_commit("c2"),
                 sha256: sha256_of(&newer),
                 size: newer.len() as u64,
             },
@@ -868,7 +868,7 @@ async fn a_model_can_be_removed_while_another_downloads_and_a_partial_download_t
         "x",
         Remote::Stalls {
             revision: RemoteRevision {
-                commit: "c1".into(),
+                commit: test_commit("c1"),
                 sha256: sha256_of(&stalled),
                 size: stalled.len() as u64,
             },

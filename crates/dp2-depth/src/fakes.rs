@@ -20,8 +20,8 @@ use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ByteStream, Download, KnownModelSpec, ModelSource, RemoteError, RemoteFile, RemoteRevision,
-    store::hex,
+    ByteStream, Commit, Download, KnownModelSpec, ModelSource, RemoteError, RemoteFile,
+    RemoteRevision, Sha256Digest,
 };
 
 /// Returns a small-tier model specification for `id` whose remote file the
@@ -42,8 +42,13 @@ pub(crate) fn spec(id: &str) -> KnownModelSpec {
     }
 }
 
-pub(crate) fn sha256_of(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+/// Parses a commit that a test writes out.
+pub(crate) fn test_commit(raw: &str) -> Commit {
+    raw.parse().expect("the test's commit is hexadecimal")
+}
+
+pub(crate) fn sha256_of(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::new(Sha256::digest(bytes).into())
 }
 
 /// What the fake server sends for the next requests.
@@ -67,7 +72,7 @@ impl Remote {
     pub(crate) fn serving(body: &[u8], commit: &str) -> Self {
         Self::Serves {
             revision: RemoteRevision {
-                commit: commit.into(),
+                commit: test_commit(commit),
                 sha256: sha256_of(body),
                 size: body.len() as u64,
             },

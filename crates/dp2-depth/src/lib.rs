@@ -15,6 +15,7 @@ mod onnx;
 mod onnx_error;
 mod preprocess;
 mod remote;
+mod revision;
 mod store;
 
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
@@ -35,7 +36,9 @@ pub use remote::{
     RemoteFile, RemoteRevision,
 };
 pub use reqwest::Url;
+pub use revision::{Commit, InvalidCommit, InvalidDigest, Sha256Digest};
 pub use store::{
     KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, ProgressFn, RefreshOutcome,
-    StagingFile, StagingStorage, builtin_model_specs, default_model_cache_dir, is_disk_full_error,
+    StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_model_cache_dir,
+    is_disk_full_error,
 };
