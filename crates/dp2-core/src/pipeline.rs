@@ -464,6 +464,50 @@ impl PipelineController {
         }
     }
 
+    /// Returns a subscription that wakes when a source appears or
+    /// disappears. Without a [`SourceFactory`] the list never changes, and
+    /// neither does the subscription.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeSourceFactory,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let factory = Arc::new(FakeSourceFactory::new());
+    /// controller.set_source_factory(factory.clone());
+    /// let mut changes = controller.subscribe_sources();
+    /// factory.register_empty("cam0", "Camera");
+    /// # futures_executor::block_on(async {
+    /// changes.changed().await;
+    /// # });
+    /// assert_eq!(controller.list_sources()?.len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn subscribe_sources(&self) -> ChangeSubscription {
+        self.source_factory().map_or_else(
+            |_| ChangeNotifier::new().subscribe(),
+            |factory| factory.subscribe(),
+        )
+    }
+
     /// Opens a replacement video source via the configured [`SourceFactory`]
     /// and queues it for immediate activation in the pipeline loop. When
     /// `target` is the source that the pipeline is reading from or is about to

@@ -113,6 +113,44 @@ fn models_stream(
     Box::pin(first.chain(later))
 }
 
+/// Lists the sources for `ListSources` and `WatchSources`.
+fn sources_reply(controller: &PipelineController) -> Result<SourcesReply, Dp2ServiceError> {
+    let sources = controller
+        .list_sources()
+        .map_err(|e| Dp2ServiceError::SourceFailed {
+            message: e.to_string(),
+        })?
+        .into_iter()
+        .map(SourceDeviceInfo::from)
+        .collect();
+    Ok(SourcesReply { sources })
+}
+
+/// Builds the reply stream for `WatchSources`. It sends the current sources,
+/// and with `more` it sends them again whenever a source appears or
+/// disappears.
+fn sources_stream(
+    controller: PipelineController,
+    more: bool,
+) -> Pin<Box<dyn Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Send>> {
+    let changes = controller.subscribe_sources();
+    let reply = move |controller: &PipelineController| {
+        sources_reply(controller).map(|sources| Reply::new(Some(sources)).set_continues(Some(more)))
+    };
+    let first = stream::once(future::ready(reply(&controller)));
+    if !more {
+        return Box::pin(first);
+    }
+    let later = stream::unfold(
+        (controller, changes),
+        move |(controller, mut changes)| async move {
+            changes.changed().await;
+            Some((reply(&controller), (controller, changes)))
+        },
+    );
+    Box::pin(first.chain(later))
+}
+
 fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
     Reply::new(Some(JobReply {
         job: job.clone().into(),
@@ -212,16 +250,7 @@ impl Dp2Interface {
     }
 
     async fn list_sources(&self) -> Result<SourcesReply, Dp2ServiceError> {
-        let sources = self
-            .controller
-            .list_sources()
-            .map_err(|e| Dp2ServiceError::SourceFailed {
-                message: e.to_string(),
-            })?
-            .into_iter()
-            .map(SourceDeviceInfo::from)
-            .collect();
-        Ok(SourcesReply { sources })
+        sources_reply(&self.controller)
     }
 
     async fn set_source(&mut self, name: Option<String>) -> Result<SourceReply, Dp2ServiceError> {
@@ -396,6 +425,14 @@ impl Dp2Interface {
     #[zlink(more)]
     async fn watch_status(&self, more: bool) -> impl Stream<Item = Reply<StatusReply>> + Unpin {
         status_stream(self.controller.clone(), more)
+    }
+
+    #[zlink(more)]
+    async fn watch_sources(
+        &self,
+        more: bool,
+    ) -> impl Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Unpin {
+        sources_stream(self.controller.clone(), more)
     }
 }
 
@@ -641,7 +678,10 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), std::io::Error> {
 mod tests {
     use std::sync::Arc;
 
-    use dp2_core::{EffectRegistry, SinkInfo, SourceInfo, testing::FakeModelControl};
+    use dp2_core::{
+        EffectRegistry, SinkInfo, SourceInfo,
+        testing::{FakeModelControl, FakeSourceFactory},
+    };
     use futures_util::FutureExt;
     use pretty_assertions::assert_eq;
 
@@ -683,6 +723,52 @@ mod tests {
                 Some("passthrough".to_owned()),
                 false,
                 Some("depth-map".to_owned())
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watch_sources_sends_the_sources_and_then_each_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        controller.set_source_factory(factory.clone());
+        let mut replies = sources_stream(controller.clone(), true);
+
+        let names = |reply: Option<Result<Reply<SourcesReply>, Dp2ServiceError>>| {
+            reply
+                .and_then(Result::ok)
+                .and_then(Reply::into_parameters)
+                .map(|sources| {
+                    sources
+                        .sources
+                        .into_iter()
+                        .map(|source| source.name)
+                        .collect::<Vec<_>>()
+                })
+        };
+        let initial = names(replies.next().await);
+        factory.register_empty("cam1", "Back Camera");
+        let after_plug = names(replies.next().await);
+
+        assert_eq!(
+            (initial, after_plug),
+            (
+                Some(vec!["cam0".to_owned()]),
+                Some(vec!["cam0".to_owned(), "cam1".to_owned()])
             )
         );
         Ok(())

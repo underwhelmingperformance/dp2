@@ -87,6 +87,12 @@ trait Dp2Proxy {
         impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
     >;
     async fn remove_model(&mut self, id: &str) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
+    #[zlink(more)]
+    async fn watch_sources(
+        &mut self,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<SourcesReply, Dp2ServiceError>>>,
+    >;
     async fn set_downloads_allowed(
         &mut self,
         allowed: bool,
@@ -260,6 +266,39 @@ impl Dp2VarlinkClient {
     pub async fn list_sources(&mut self) -> Result<Vec<SourceDeviceInfo>, VarlinkError> {
         let reply = self.connection.list_sources().await??;
         Ok(reply.sources)
+    }
+
+    /// Follows the list of sources. The stream yields the current list, and
+    /// then the new list whenever a source appears or disappears.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the call fails. Each item of the stream is
+    /// an error if listing the sources or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let mut sources = std::pin::pin!(client.watch_sources().await?);
+    /// while let Some(list) = sources.next().await {
+    ///     println!("{} sources", list?.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn watch_sources(
+        &mut self,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<Vec<SourceDeviceInfo>, VarlinkError>> + '_,
+        VarlinkError,
+    > {
+        let replies = self.connection.watch_sources().await?;
+        Ok(replies.map(|reply| -> Result<_, VarlinkError> { Ok(reply??.sources) }))
     }
 
     /// Switches the active input video source at runtime.
@@ -985,6 +1024,59 @@ mod tests {
             ]
         );
         assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_follows_the_sources_as_they_change() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        controller.set_source_factory(factory.clone());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+        let client_fut = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let names = |list: Option<Result<Vec<SourceDeviceInfo>, VarlinkError>>| {
+                list.and_then(Result::ok)
+                    .map(|sources| sources.into_iter().map(|s| s.name).collect::<Vec<_>>())
+            };
+            let lists = {
+                let mut sources = std::pin::pin!(client.watch_sources().await?);
+                let initial = names(sources.next().await);
+                factory.register_empty("cam1", "Back Camera");
+                (initial, names(sources.next().await))
+            };
+            let _ = shutdown_tx.send(());
+            Ok::<_, Box<dyn std::error::Error>>(lists)
+        };
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+
+        assert_eq!(
+            client_res?,
+            (
+                Some(vec!["cam0".to_owned()]),
+                Some(vec!["cam0".to_owned(), "cam1".to_owned()])
+            )
+        );
         Ok(())
     }
 

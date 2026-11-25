@@ -5,7 +5,8 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use dp2_core::{
-    Dimensions, SourceError, SourceFactory, SourceStop, VideoDeviceDescriptor, VideoSource,
+    ChangeSubscription, Dimensions, SourceError, SourceFactory, SourceStop, VideoDeviceDescriptor,
+    VideoSource,
 };
 
 use crate::{
@@ -101,6 +102,10 @@ impl SourceFactory for PipeWireSourceManager {
         }
 
         Ok(by_name.into_values().collect())
+    }
+
+    fn subscribe(&self) -> ChangeSubscription {
+        self.connection.subscribe()
     }
 
     fn open_source(

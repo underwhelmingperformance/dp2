@@ -608,6 +608,7 @@ struct RegisteredSource {
 #[derive(Default)]
 pub struct FakeSourceFactory {
     sources: Mutex<BTreeMap<String, RegisteredSource>>,
+    changes: ChangeNotifier,
     open: Arc<AtomicUsize>,
     on_next_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -680,6 +681,7 @@ impl FakeSourceFactory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(name, RegisteredSource { descriptor, frames });
+        self.changes.notify();
     }
 
     /// Registers a fake camera source that immediately reaches end-of-stream.
@@ -760,6 +762,10 @@ impl SourceFactory for FakeSourceFactory {
             .collect())
     }
 
+    fn subscribe(&self) -> ChangeSubscription {
+        self.changes.subscribe()
+    }
+
     fn open_source(
         &self,
         target: Option<&str>,
@@ -818,6 +824,7 @@ impl SourceFactory for FakeSourceFactory {
                     frames: Vec::new(),
                 },
             );
+        self.changes.notify();
         Ok(descriptor)
     }
 
@@ -829,6 +836,8 @@ impl SourceFactory for FakeSourceFactory {
         match guard.get(name) {
             Some(entry) if entry.descriptor.is_imported_video => {
                 guard.remove(name);
+                drop(guard);
+                self.changes.notify();
                 Ok(())
             }
             _ => Err(SourceError::Backend(format!(

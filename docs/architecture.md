@@ -76,6 +76,13 @@ drops that frame, reports the reason as `frame_error` until a frame is published
 again, and continues with the next frame. `frames_dropped` counts the frames
 that were read and not published.
 
+If the source fails, for example because its camera is unplugged, the pipeline
+treats it as ended: `state` becomes `waiting_for_source`, and `source_error`
+reports the reason until a source delivers a frame again. dp2 notices that a
+camera has gone when PipeWire removes the camera's node, because PipeWire and
+WirePlumber leave a stream whose camera has gone unlinked and paused without
+reporting an error.
+
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame, so while the camera waits for a model no application can receive the
 unprocessed input. Requesting the effect or the source that is already selected
@@ -87,6 +94,12 @@ every change. A change to `state`, the effect, the model, the source or
 (`frames_processed`, `frames_dropped`, `current_fps` and the timings) are sent
 at most once a second. The preview image is not part of the status: clients
 fetch it with `GetPreview`.
+
+`ListSources` lists the cameras and the imported videos. `WatchSources`, called
+with `more`, sends the list and sends it again whenever a camera or an imported
+video appears or disappears. The daemon keeps the list from PipeWire's registry
+events, so a camera that is plugged in or unplugged reaches clients at once. An
+imported video disappears from the list when its stream ends.
 
 ### Stopping and starting
 
