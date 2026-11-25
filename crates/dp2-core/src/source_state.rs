@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use crate::{SourceName, SourceStop, VideoSource};
+use crate::{EndOfStream, SourceName, SourceStop, VideoSource};
 
 /// Identifies one opening of a source. Every open reserves a new generation,
 /// and an opened source keeps running while its generation is the slot's
@@ -71,7 +71,7 @@ struct SourceState {
     /// The stop signals of opened sources, by generation, until each one is
     /// requested.
     stops: Vec<(SourceGeneration, SourceStop)>,
-    stay_alive: bool,
+    end_of_stream: EndOfStream,
 }
 
 impl SourceState {
@@ -199,12 +199,12 @@ impl SourceSlot {
         self.changed.notify_all();
     }
 
-    pub(crate) fn set_stay_alive(&self, stay_alive: bool) {
-        self.lock().stay_alive = stay_alive;
+    pub(crate) fn set_end_of_stream(&self, end_of_stream: EndOfStream) {
+        self.lock().end_of_stream = end_of_stream;
     }
 
-    pub(crate) fn stays_alive(&self) -> bool {
-        self.lock().stay_alive
+    pub(crate) fn end_of_stream(&self) -> EndOfStream {
+        self.lock().end_of_stream
     }
 
     pub(crate) fn selected(&self) -> Option<SourceName> {
@@ -381,7 +381,9 @@ impl SourceSlot {
             Activity::Running { queued, .. } => queued.is_some(),
             Activity::Stopping | Activity::Stopped | Activity::Exited => return true,
         };
-        queued || self.generation() != generation || state.stay_alive
+        queued
+            || self.generation() != generation
+            || state.end_of_stream == EndOfStream::WaitForSource
     }
 }
 
@@ -400,21 +402,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nothing_explains_it(false, false, false, false, false)]
-    #[case::replaced_by_a_newer_generation(true, false, false, false, true)]
-    #[case::replacement_queued(false, true, false, false, true)]
-    #[case::camera_stopped(false, false, true, false, true)]
-    #[case::stays_alive_when_idle(false, false, false, true, true)]
+    #[case::nothing_explains_it(false, false, false, EndOfStream::Exit, false)]
+    #[case::replaced_by_a_newer_generation(true, false, false, EndOfStream::Exit, true)]
+    #[case::replacement_queued(false, true, false, EndOfStream::Exit, true)]
+    #[case::camera_stopped(false, false, true, EndOfStream::Exit, true)]
+    #[case::waits_for_another_source(false, false, false, EndOfStream::WaitForSource, true)]
     fn an_ended_source_makes_the_pipeline_wait_only_for_a_reason(
         #[case] newer_generation: bool,
         #[case] queued: bool,
         #[case] stopped: bool,
-        #[case] stay_alive: bool,
+        #[case] end_of_stream: EndOfStream,
         #[case] waits: bool,
     ) {
         let slot = SourceSlot::default();
         let initial = slot.generation();
-        slot.set_stay_alive(stay_alive);
+        slot.set_end_of_stream(end_of_stream);
         if newer_generation || queued {
             let (generation, _stop) = slot.reserve();
             drop(slot.queue(source(), generation, "cam0".into()));

@@ -72,12 +72,19 @@ impl fmt::Display for PreviewWidth {
     }
 }
 
+/// A preview width that is not a whole number of pixels from
+/// [`PreviewWidth::MIN`] to [`PreviewWidth::MAX`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("'{0}' is not a width from {min} to {max} pixels", min = PreviewWidth::MIN, max = PreviewWidth::MAX)]
+pub struct InvalidPreviewWidth(pub String);
+
 /// Parses a width in pixels, rejecting one outside the range from
 /// [`PreviewWidth::MIN`] to [`PreviewWidth::MAX`].
 ///
 /// # Errors
 ///
-/// Returns a message if `raw` is not a whole number in that range.
+/// Returns [`InvalidPreviewWidth`] if `raw` is not a whole number in that
+/// range.
 ///
 /// # Examples
 ///
@@ -86,23 +93,17 @@ impl fmt::Display for PreviewWidth {
 ///
 /// assert_eq!("320".parse::<PreviewWidth>()?.get(), 320);
 /// assert!("8".parse::<PreviewWidth>().is_err());
-/// # Ok::<(), String>(())
+/// # Ok::<(), dp2_core::InvalidPreviewWidth>(())
 /// ```
 impl FromStr for PreviewWidth {
-    type Err = String;
+    type Err = InvalidPreviewWidth;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         raw.parse::<u32>()
             .ok()
             .filter(|width| (Self::MIN.get()..=Self::MAX.get()).contains(width))
             .map(Self::clamped)
-            .ok_or_else(|| {
-                format!(
-                    "'{raw}' is not a width from {} to {} pixels",
-                    Self::MIN,
-                    Self::MAX
-                )
-            })
+            .ok_or_else(|| InvalidPreviewWidth(raw.into()))
     }
 }
 

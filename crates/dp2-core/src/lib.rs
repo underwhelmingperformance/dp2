@@ -51,8 +51,8 @@ pub use jobs::{
 };
 pub use parameters::{Choice, EffectGroup, ParameterKind, ParameterSpec};
 pub use pipeline::{
-    CameraState, Pipeline, PipelineBuilder, PipelineController, PipelineStatus, StateObserver,
-    StepOutcome,
+    CameraState, EndOfStream, Pipeline, PipelineBuilder, PipelineController, PipelineStatus,
+    StateObserver, StepOutcome,
 };
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
@@ -60,5 +60,5 @@ pub use ports::{
     SettingsStore, SinkInfo, SourceFactory, SourceInfo, SourceKind, SourceName, SourceTarget,
     SystemClock, UserSettings, VideoDeviceDescriptor, VideoSink, VideoSource,
 };
-pub use preview::{PreviewFrame, PreviewWidth, downsample_preview};
+pub use preview::{InvalidPreviewWidth, PreviewFrame, PreviewWidth, downsample_preview};
 pub use source_stop::SourceStop;

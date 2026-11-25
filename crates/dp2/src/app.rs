@@ -17,8 +17,9 @@ use std::{
 use clap::Parser;
 use dp2_core::{
     Clock, DeferredVideoSink, DepthEstimator, DownloadPolicy, DynamicDepthEstimator,
-    DynamicVideoSource, EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus,
-    SettingsStore, SinkInfo, SystemClock, UserSettings, VideoSink, VideoSource,
+    DynamicVideoSource, EffectRegistry, JobId, ModelId, Pipeline, PipelineController,
+    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, UserSettings,
+    VideoSink, VideoSource,
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
@@ -32,7 +33,8 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use crate::{
-    AppError, Cli, Command, RunArgs, default_varlink_socket, init_tracing,
+    AppError, Cli, Command, RefreshFailure, RunArgs, StartupSource, default_varlink_socket,
+    init_tracing,
     settings::{FileSettingsStore, NoSettingsDirectory, startup_download_policy},
 };
 
@@ -140,7 +142,7 @@ fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 async fn run_download_model<W: Write>(
-    id: &str,
+    id: &ModelId,
     explicit_cache_dir: Option<&Path>,
     hub_endpoint: &Url,
     writer: &mut W,
@@ -156,10 +158,10 @@ async fn run_download_model<W: Write>(
     let progress = |received: u64, total: u64| {
         let decile = received.saturating_mul(10) / total.max(1);
         if last_decile.swap(decile, Ordering::Relaxed) != decile {
-            info!(model = id, received, total, "downloading model");
+            info!(model = %id, received, total, "downloading model");
         }
     };
-    let outcome = cache.refresh_model(&ModelId::new(id), &progress).await?;
+    let outcome = cache.refresh_model(id, &progress).await?;
     let payload = match outcome {
         RefreshOutcome::Updated { path, sha256 } => serde_json::json!({
             "id": id,
@@ -216,7 +218,7 @@ fn job_logger() -> impl FnMut(&ModelJobInfo) {
 fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppError> {
     write_json_line(writer, job)?;
     if job.result == Some(JobResultInfo::Done) {
-        let failed: Vec<String> = job
+        let failures: Vec<RefreshFailure> = job
             .refresh_results
             .iter()
             .filter(|result| {
@@ -225,23 +227,18 @@ fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppErr
                     RefreshStatusInfo::Failed | RefreshStatusInfo::FallbackCached
                 )
             })
-            .map(|result| {
-                format!(
-                    "{} ({})",
-                    result.id,
-                    result.message.as_deref().unwrap_or("no reason given")
-                )
+            .map(|result| RefreshFailure {
+                id: ModelId::new(result.id.as_str()),
+                reason: result.message.clone(),
             })
             .collect();
-        if failed.is_empty() {
+        if failures.is_empty() {
             return Ok(());
         }
-        return Err(AppError::RefreshIncomplete {
-            details: failed.join(", "),
-        });
+        return Err(AppError::RefreshIncomplete { failures });
     }
     Err(AppError::JobFailed {
-        id: job.id,
+        id: JobId::from(job.id),
         reason: job
             .message
             .clone()
@@ -301,9 +298,12 @@ async fn run_control_command<W: Write>(
             &client.set_effect(&effect.into_effect_config()?).await?,
         ),
         Command::ListSources(_) => write_json_line(writer, &client.list_sources().await?),
-        Command::SetSource { name, .. } => {
-            write_json_line(writer, &client.set_source(name.as_deref()).await?)
-        }
+        Command::SetSource { name, .. } => write_json_line(
+            writer,
+            &client
+                .set_source(name.as_ref().map(SourceName::as_str))
+                .await?,
+        ),
         Command::ImportVideo {
             path, no_select, ..
         } => {
@@ -313,13 +313,13 @@ async fn run_control_command<W: Write>(
             write_json_line(writer, &imported)
         }
         Command::RemoveVideo { name, .. } => {
-            client.remove_video(&name).await?;
+            client.remove_video(name.as_str()).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
         Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?.models),
         Command::SetModel { id, .. } => {
-            let job = client.follow_set_model(&id, job_logger()).await?;
+            let job = client.follow_set_model(id.as_str(), job_logger()).await?;
             finish_job(writer, &job)
         }
         Command::RefreshModels(_) => {
@@ -328,11 +328,11 @@ async fn run_control_command<W: Write>(
         }
         Command::ListJobs(_) => write_json_line(writer, &client.list_jobs().await?),
         Command::WatchJob { id, .. } => {
-            let job = client.follow_job(id, job_logger()).await?;
+            let job = client.follow_job(id.into(), job_logger()).await?;
             finish_job(writer, &job)
         }
         Command::RemoveModel { id, .. } => {
-            client.remove_model(&id).await?;
+            client.remove_model(id.as_str()).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
@@ -342,7 +342,7 @@ async fn run_control_command<W: Write>(
             Ok(())
         }
         Command::CancelJob { id, .. } => {
-            client.cancel_job(id).await?;
+            client.cancel_job(id.into()).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
@@ -409,7 +409,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     .sources(source_manager)
     .output_device(sink.device())
     .models(Arc::new(manager))
-    .stay_alive_when_idle(args.idle || args.source.is_none())
+    .end_of_stream(args.end_of_stream())
     .build()?;
     let manager_runner = tokio::spawn(manager_task.run(Arc::new(controller.clone())));
     if let Some(id) = primary_model_id {
@@ -420,13 +420,17 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         warn!("starting without a Depth Pro 2 model; select one via Varlink");
     }
 
-    if !args.idle {
-        match controller.switch_source(&args.source.clone().into()) {
-            Ok(_) => {}
-            Err(err) if args.source.is_none() => {
+    match args.startup_source() {
+        StartupSource::Idle => {}
+        StartupSource::Default => {
+            if let Err(err) = controller.switch_source(&SourceTarget::Default) {
                 warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
             }
-            Err(err) => return Err(AppError::Pipeline(err.into())),
+        }
+        StartupSource::Named(name) => {
+            controller
+                .switch_source(&SourceTarget::Named(name))
+                .map_err(|err| AppError::Pipeline(err.into()))?;
         }
     }
 
@@ -590,6 +594,44 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn a_refresh_that_kept_a_cached_copy_is_incomplete() {
+        let job = ModelJobInfo {
+            id: 3,
+            kind: dp2_varlink::JobKindInfo::RefreshModels,
+            model: None,
+            state: dp2_varlink::JobStateInfo::Finished,
+            result: Some(JobResultInfo::Done),
+            received_bytes: None,
+            total_bytes: None,
+            message: None,
+            refresh_results: vec![
+                dp2_varlink::ModelRefreshInfo {
+                    id: "s".into(),
+                    status: RefreshStatusInfo::UpToDate,
+                    message: None,
+                },
+                dp2_varlink::ModelRefreshInfo {
+                    id: "b".into(),
+                    status: RefreshStatusInfo::FallbackCached,
+                    message: Some("offline".into()),
+                },
+            ],
+        };
+        let mut written = Vec::new();
+
+        let finished = finish_job(&mut written, &job);
+
+        assert_matches::assert_matches!(
+            finished,
+            Err(AppError::RefreshIncomplete { failures })
+                if failures == [RefreshFailure {
+                    id: ModelId::new("b"),
+                    reason: Some("offline".into()),
+                }]
+        );
+    }
 
     struct ChannelSource {
         info: SourceInfo,
