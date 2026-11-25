@@ -164,6 +164,20 @@ declare module "gi://Gio" {
       disconnect(id: number): void;
     }
 
+    export class DesktopAppInfo {
+      static new(desktopId: string): DesktopAppInfo | null;
+      launch(files: unknown[], context: unknown): boolean;
+    }
+
+    export class DBusActionGroup {
+      static get(
+        connection: DBusConnection,
+        busName: string,
+        objectPath: string,
+      ): DBusActionGroup;
+      activate_action(name: string, parameter: GLib.Variant | null): void;
+    }
+
     export const SubprocessFlags: {
       STDOUT_PIPE: number;
       STDERR_PIPE: number;
@@ -227,6 +241,7 @@ declare module "gi://Clutter" {
 
     export class Actor {
       visible: boolean;
+      reactive: boolean;
       constructor(params?: {
         width?: number;
         height?: number;
@@ -239,6 +254,7 @@ declare module "gi://Clutter" {
       });
       set_size(width: number, height: number): void;
       add_child(child: Actor): void;
+      destroy_all_children(): void;
       destroy(): void;
     }
   }
@@ -254,6 +270,48 @@ declare module "gi://St" {
   namespace St {
     export class Widget extends Clutter.Actor {
       add_style_class_name(name: string): void;
+      get_theme_node(): ThemeNode;
+    }
+
+    export interface ThemeNode {
+      get_foreground_color(): {
+        red: number;
+        green: number;
+        blue: number;
+        alpha: number;
+      };
+    }
+
+    /** The parts of a Cairo context that the progress ring uses. */
+    export interface CairoContext {
+      setLineWidth(width: number): void;
+      setSourceRGBA(
+        red: number,
+        green: number,
+        blue: number,
+        alpha: number,
+      ): void;
+      arc(
+        xc: number,
+        yc: number,
+        radius: number,
+        angle1: number,
+        angle2: number,
+      ): void;
+      stroke(): void;
+      $dispose(): void;
+    }
+
+    export class DrawingArea extends Widget {
+      constructor(params?: {
+        width?: number;
+        height?: number;
+        style_class?: string;
+      });
+      queue_repaint(): void;
+      get_context(): CairoContext;
+      get_surface_size(): [number, number];
+      connect(signal: "repaint", callback: (area: DrawingArea) => void): number;
     }
 
     export class BoxLayout extends Widget {
@@ -281,6 +339,7 @@ declare module "gi://St" {
 
     export class Label extends Widget {
       text: string;
+      clutter_text: { line_wrap: boolean };
       constructor(params?: {
         text?: string;
         x_align?: number;
@@ -301,6 +360,7 @@ declare module "gi://St" {
     }
 
     export class Button extends Widget {
+      label: string;
       constructor(params?: {
         label?: string;
         child?: Clutter.Actor;
@@ -334,8 +394,65 @@ declare module "gi://St" {
 declare module "resource:///org/gnome/shell/extensions/extension.js" {
   export class Extension {
     readonly path: string;
+    initTranslations(domain?: string): void;
     enable(): void;
     disable(): void;
+  }
+
+  /** Translates `text` with the extension's gettext domain. */
+  export function gettext(text: string): string;
+}
+
+declare module "resource:///org/gnome/shell/ui/quickSettings.js" {
+  import type St from "gi://St";
+  import type {
+    PopupBaseMenuItem,
+    PopupMenuBase,
+  } from "resource:///org/gnome/shell/ui/popupMenu.js";
+
+  export class QuickToggleMenu extends PopupMenuBase {
+    setHeader(icon: string, title: string, subtitle?: string): void;
+    addSettingsAction(title: string, desktopFile: string): PopupBaseMenuItem;
+  }
+
+  interface QuickMenuToggleParams {
+    title?: string;
+    subtitle?: string;
+    iconName?: string;
+    toggleMode?: boolean;
+  }
+
+  export class QuickMenuToggle extends St.Widget {
+    title: string;
+    subtitle: string | null;
+    iconName: string;
+    checked: boolean;
+    menuEnabled: boolean;
+    menu: QuickToggleMenu;
+    constructor(params?: QuickMenuToggleParams);
+    _init(params?: QuickMenuToggleParams): void;
+    connect(signal: "clicked", callback: () => void): number;
+  }
+
+  export class SystemIndicator extends St.BoxLayout {
+    quickSettingsItems: St.Widget[];
+    constructor();
+    _init(): void;
+    _addIndicator(): St.Icon;
+  }
+}
+
+declare module "resource:///org/gnome/shell/ui/messageTray.js" {
+  export class Source {
+    constructor(params: { title: string; iconName: string });
+    addNotification(notification: Notification): void;
+    connect(signal: "destroy", callback: () => void): number;
+    destroy(): void;
+  }
+
+  export class Notification {
+    constructor(params: { source: Source; title: string; body: string });
+    connect(signal: "activated", callback: () => void): number;
   }
 }
 
@@ -446,12 +563,20 @@ declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
 }
 
 declare module "resource:///org/gnome/shell/ui/main.js" {
-  import type PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
+  import type { Source } from "resource:///org/gnome/shell/ui/messageTray.js";
+  import type { PopupMenuBase } from "resource:///org/gnome/shell/ui/popupMenu.js";
+  import type { SystemIndicator } from "resource:///org/gnome/shell/ui/quickSettings.js";
 
   export const panel: {
-    addToStatusArea(role: string, indicator: PanelMenu.Button): void;
-    statusArea: Record<string, PanelMenu.Button | undefined>;
+    statusArea: {
+      quickSettings: {
+        menu: PopupMenuBase;
+        addExternalIndicator(indicator: SystemIndicator): void;
+      };
+    };
   };
 
-  export function notify(title: string, banner: string): void;
+  export const messageTray: {
+    add(source: Source): void;
+  };
 }

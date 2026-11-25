@@ -10,9 +10,11 @@ import St from "gi://St";
 
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
-import type { PreviewFrameInfo } from "./types.js";
+import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
 
-const PREVIEW_WIDTH = 288;
+import type { PreviewFrameInfo } from "./generated/wire.js";
+
+import { PREVIEW_WIDTH } from "./previewWidth.js";
 const PREVIEW_HEIGHT = 176;
 
 /**
@@ -63,7 +65,7 @@ export const PreviewMenuItem = GObject.registerClass(
         child: this.placeholder,
       });
       this.caption = new St.Label({
-        text: "Connecting to dp2…",
+        text: "",
         x_align: Clutter.ActorAlign.CENTER,
         style_class: "dp2-preview-caption",
       });
@@ -88,7 +90,7 @@ export const PreviewMenuItem = GObject.registerClass(
         }),
       );
       this.placeholderLabel = new St.Label({
-        text: "Waiting for video frame…",
+        text: _("Waiting for video"),
         x_align: Clutter.ActorAlign.CENTER,
         style_class: "dp2-preview-placeholder",
       });

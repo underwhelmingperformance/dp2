@@ -4,80 +4,52 @@
 
 import type Gio from "gi://Gio";
 
-import {
-  type DaemonPresence,
-  DaemonPresenceMonitor,
-  type UnitStateSource,
-} from "./presence.js";
-import type { EffectInfo, SourceDeviceInfo, StatusSnapshot } from "./types.js";
+import type { Dp2Client } from "./client.js";
+import { PREVIEW_WIDTH } from "./previewWidth.js";
+import { DaemonPresenceMonitor, type UnitStateSource } from "./presence.js";
+import type { DaemonEvent } from "./state.js";
 import { type DaemonStream, DaemonWatcher } from "./watch.js";
 
-/** The daemon calls that a {@link DaemonLink} makes. */
-export interface DaemonLinkClient {
-  watchStatus(
-    onUpdate: (status: StatusSnapshot) => void,
-    cancellable: Gio.Cancellable | null,
-  ): Promise<void>;
-  watchSources(
-    onUpdate: (sources: SourceDeviceInfo[]) => void,
-    cancellable: Gio.Cancellable | null,
-  ): Promise<void>;
-  listEffects(cancellable: Gio.Cancellable | null): Promise<EffectInfo[]>;
-}
-
-/** What a {@link DaemonLink} reports. */
-export interface DaemonLinkHandlers {
-  status(status: StatusSnapshot): void;
-  sources(sources: SourceDeviceInfo[]): void;
-  effects(effects: EffectInfo[]): void;
-  started(): void;
-  stopped(): void;
-  failed(action: string, err: unknown): void;
-}
-
 /**
- * Follows the daemon while its systemd unit runs: its status, its sources,
- * and any further `streams`, such as the models. The effects do not change
- * while the daemon runs, so the link lists them once whenever the daemon
- * starts.
+ * Follows the daemon while its systemd unit runs: its status, its models and
+ * its sources, and the output preview while `followPreview` asks for it. The
+ * effects do not change while the daemon runs, so the link lists them once
+ * whenever the daemon starts.
  *
  * The streams stay closed while the unit is stopped, because opening the
  * socket would start the daemon through socket activation.
  */
 export class DaemonLink {
-  private readonly client: DaemonLinkClient;
-  private readonly handlers: DaemonLinkHandlers;
+  private readonly client: Dp2Client;
+  private readonly onEvent: (event: DaemonEvent) => void;
+  private readonly onFailure: (err: unknown) => void;
   private readonly cancellable: Gio.Cancellable;
   private readonly watcher: DaemonWatcher;
+  private readonly previewWatcher: DaemonWatcher;
   private readonly presence: DaemonPresenceMonitor;
+  private previewWanted = false;
+  private running = false;
 
   constructor(
-    client: DaemonLinkClient,
+    client: Dp2Client,
     unit: UnitStateSource,
-    streams: DaemonStream[],
-    handlers: DaemonLinkHandlers,
+    onEvent: (event: DaemonEvent) => void,
+    onFailure: (err: unknown) => void,
     cancellable: Gio.Cancellable,
   ) {
     this.client = client;
-    this.handlers = handlers;
+    this.onEvent = onEvent;
+    this.onFailure = onFailure;
     this.cancellable = cancellable;
-    this.watcher = new DaemonWatcher(
-      [
-        (c) => client.watchStatus((status) => handlers.status(status), c),
-        (c) => client.watchSources((sources) => handlers.sources(sources), c),
-        ...streams,
-      ],
-      (err) => handlers.failed("follow the daemon", err),
+    this.watcher = new DaemonWatcher(daemonStreams(client, onEvent), onFailure);
+    this.previewWatcher = new DaemonWatcher(
+      [previewStream(client, onEvent)],
+      onFailure,
     );
     this.presence = new DaemonPresenceMonitor(unit, {
       running: () => this.started(),
       stopped: () => this.stopped(),
     });
-  }
-
-  /** Whether the daemon runs, or `null` until its unit's state is known. */
-  get daemonPresence(): DaemonPresence | null {
-    return this.presence.current;
   }
 
   start(): void {
@@ -87,23 +59,91 @@ export class DaemonLink {
   stop(): void {
     this.presence.stop();
     this.watcher.stop();
+    this.previewWatcher.stop();
+  }
+
+  /** Follows the output preview while `wanted` and the daemon runs. */
+  followPreview(wanted: boolean): void {
+    this.previewWanted = wanted;
+    this.updatePreview();
+  }
+
+  private updatePreview(): void {
+    if (this.previewWanted && this.running) {
+      this.previewWatcher.start();
+      return;
+    }
+    this.previewWatcher.stop();
+    this.onEvent({ kind: "preview", frame: null });
   }
 
   private started(): void {
+    this.running = true;
+    this.onEvent({ kind: "started" });
     this.watcher.start();
+    this.updatePreview();
     this.client
-      .listEffects(this.cancellable)
-      .then((effects) => this.handlers.effects(effects))
+      .call("ListEffects", {}, this.cancellable)
+      .then(({ effects }) => this.onEvent({ kind: "effects", effects }))
       .catch((err: unknown) => {
         if (!this.cancellable.is_cancelled()) {
-          this.handlers.failed("list the effects", err);
+          this.onFailure(err);
         }
       });
-    this.handlers.started();
   }
 
   private stopped(): void {
+    this.running = false;
     this.watcher.stop();
-    this.handlers.stopped();
+    this.updatePreview();
+    this.onEvent({ kind: "stopped" });
   }
+}
+
+/** The streams of the daemon's status, models and sources. */
+function daemonStreams(
+  client: Dp2Client,
+  onEvent: (event: DaemonEvent) => void,
+): DaemonStream[] {
+  return [
+    async (cancellable) => {
+      await client.follow(
+        "WatchStatus",
+        {},
+        ({ status }) => onEvent({ kind: "status", status }),
+        cancellable,
+      );
+    },
+    async (cancellable) => {
+      await client.follow(
+        "WatchModels",
+        {},
+        (models) => onEvent({ kind: "models", models }),
+        cancellable,
+      );
+    },
+    async (cancellable) => {
+      await client.follow(
+        "WatchSources",
+        {},
+        ({ sources }) => onEvent({ kind: "sources", sources }),
+        cancellable,
+      );
+    },
+  ];
+}
+
+/** The stream of the output preview. */
+function previewStream(
+  client: Dp2Client,
+  onEvent: (event: DaemonEvent) => void,
+): DaemonStream {
+  return async (cancellable) => {
+    await client.follow(
+      "WatchPreview",
+      { stage: "output", max_width: PREVIEW_WIDTH },
+      ({ frame }) => onEvent({ kind: "preview", frame }),
+      cancellable,
+    );
+  };
 }

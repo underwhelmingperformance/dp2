@@ -157,7 +157,7 @@ _: {
       version = "0.1.0";
       src = extensionSrc;
 
-      nativeBuildInputs = [pkgs.typescript];
+      nativeBuildInputs = [pkgs.gettext pkgs.typescript];
 
       buildPhase = ''
         runHook preBuild
@@ -170,8 +170,11 @@ _: {
         extDir="$out/share/gnome-shell/extensions/dp2@orangesquash.org.uk"
         mkdir -p "$extDir"
         cp metadata.json stylesheet.css "$extDir/"
-        cp -r icons "$extDir/"
-        cp dist/*.js "$extDir/"
+        cp -r dist/. "$extDir/"
+        for lang in $(cat po/LINGUAS); do
+          mkdir -p "$extDir/locale/$lang/LC_MESSAGES"
+          msgfmt --check -o "$extDir/locale/$lang/LC_MESSAGES/dp2-shell-extension.mo" "po/$lang.po"
+        done
         runHook postInstall
       '';
 
