@@ -7,15 +7,14 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::io::Cursor;
-
 use ash::vk;
 use dp2_core::Dimensions;
 
 use crate::{
     GpuContext, GpuError, MemoryPurpose, Nv12Frame,
     nv12::{chroma_dimensions, chroma_len, luma_len},
-    resources::{COLOR, DeviceImage, HostBuffer, Owned},
+    pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
+    resources::{COLOR, DeviceImage, HostBuffer},
 };
 
 const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preprocess.spv"));
@@ -28,23 +27,18 @@ const WORKGROUP: u32 = 8;
 /// The pass is built for one input size and one tensor size. The tensor
 /// stays in host-visible memory, so ONNX Runtime can read it as a CPU tensor.
 pub struct Preprocessor<'context> {
-    context: &'context GpuContext,
-    input: Dimensions,
-    chroma_offset: usize,
-    command_buffer: vk::CommandBuffer,
-    // Fields drop in this order. The command pool frees the command buffer.
-    fence: Owned<'context, vk::Fence>,
-    _commands: Owned<'context, vk::CommandPool>,
-    _pipeline: Owned<'context, vk::Pipeline>,
-    _shader: Owned<'context, vk::ShaderModule>,
-    _layout: Owned<'context, vk::PipelineLayout>,
-    _pool: Owned<'context, vk::DescriptorPool>,
-    _set_layout: Owned<'context, vk::DescriptorSetLayout>,
+    // Fields drop in this order, and dropping the submission waits for the
+    // GPU.
+    submission: Submission<'context>,
+    _pipeline: Pipeline<'context>,
+    _descriptors: DescriptorSet<'context>,
     _luma: DeviceImage<'context>,
     _chroma: DeviceImage<'context>,
     upload: HostBuffer<'context>,
     _sizes: HostBuffer<'context>,
     tensor: HostBuffer<'context>,
+    input: Dimensions,
+    chroma_offset: usize,
 }
 
 impl<'context> Preprocessor<'context> {
@@ -115,47 +109,66 @@ impl<'context> Preprocessor<'context> {
             extent(chroma_width, chroma_height),
         )?;
 
-        let descriptors = Descriptors::new(context, [&luma, &chroma], &tensor, &sizes)?;
-        let compute = Compute::new(context, &descriptors.set_layout)?;
-        let commands = command_pool(context)?;
-        let command_buffer = allocate_command_buffer(context, &commands)?;
-        let recording = Recording {
+        let descriptors = DescriptorSet::new(
+            context,
+            &[
+                Binding::SampledImage(luma.view),
+                Binding::SampledImage(chroma.view),
+                Binding::Storage(tensor.buffer),
+                Binding::Uniform(sizes.buffer),
+            ],
+        )?;
+        let pipeline = Pipeline::new(context, &descriptors, SHADER)?;
+        let uploads = Uploads {
             upload: upload.buffer,
             chroma_offset,
             luma: luma.image,
             chroma: chroma.image,
-            tensor: tensor.buffer,
-            pipeline: compute.pipeline.get(),
-            layout: compute.layout.get(),
-            set: descriptors.set,
             input,
-            target,
         };
-        recording.record(context.device(), command_buffer)?;
-        // SAFETY: the create info outlives the call.
-        let fence = unsafe {
-            context
-                .device()
-                .create_fence(&vk::FenceCreateInfo::default(), None)?
-        };
+        let submission = Submission::record(context, |device, command_buffer| {
+            uploads.record(device, command_buffer);
+            pipeline.record_dispatch(
+                device,
+                command_buffer,
+                &descriptors,
+                [
+                    target.width().div_ceil(WORKGROUP),
+                    target.height().div_ceil(WORKGROUP),
+                    1,
+                ],
+            );
+            let to_host = [buffer_barrier(
+                tensor.buffer,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            )];
+            // SAFETY: the command buffer is recording, and the tensor lives
+            // as long as the pass.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &to_host,
+                    &[],
+                );
+            }
+        })?;
 
         Ok(Self {
-            context,
-            input,
-            chroma_offset,
-            command_buffer,
-            fence: Owned::new(context, fence),
-            _commands: commands,
-            _pipeline: compute.pipeline,
-            _shader: compute.shader,
-            _layout: compute.layout,
-            _pool: descriptors.pool,
-            _set_layout: descriptors.set_layout,
+            submission,
+            _pipeline: pipeline,
+            _descriptors: descriptors,
             _luma: luma,
             _chroma: chroma,
             upload,
             _sizes: sizes,
             tensor,
+            input,
+            chroma_offset,
         })
     }
 
@@ -190,29 +203,8 @@ impl<'context> Preprocessor<'context> {
         }
         self.upload.write(0, frame.luma());
         self.upload.write(self.chroma_offset, frame.chroma());
-
-        let device = self.context.device();
-        let fences = [self.fence.get()];
-        let command_buffers = [self.command_buffer];
-        let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
-        // SAFETY: the command buffer was recorded for this pass's objects,
-        // the previous submission's fence has been waited for and reset, and
-        // `&mut self` keeps other submissions of this pass out.
-        unsafe {
-            device.queue_submit(self.context.queue(), &submit, self.fence.get())?;
-            device.wait_for_fences(&fences, true, u64::MAX)?;
-            device.reset_fences(&fences)?;
-        }
+        self.submission.run()?;
         Ok(self.tensor.floats())
-    }
-}
-
-impl Drop for Preprocessor<'_> {
-    fn drop(&mut self) {
-        // `run` can fail after submitting. Waiting here keeps the GPU from
-        // using the objects that the fields destroy.
-        // SAFETY: the queue belongs to the context, which outlives the pass.
-        let _ = unsafe { self.context.device().queue_wait_idle(self.context.queue()) };
     }
 }
 
@@ -220,186 +212,18 @@ fn extent(width: u32, height: u32) -> vk::Extent2D {
     vk::Extent2D { width, height }
 }
 
-/// The descriptor set that binds the planes, the tensor and the sizes.
-struct Descriptors<'context> {
-    set_layout: Owned<'context, vk::DescriptorSetLayout>,
-    pool: Owned<'context, vk::DescriptorPool>,
-    set: vk::DescriptorSet,
-}
-
-impl<'context> Descriptors<'context> {
-    fn new(
-        context: &'context GpuContext,
-        planes: [&DeviceImage<'_>; 2],
-        tensor: &HostBuffer<'_>,
-        sizes: &HostBuffer<'_>,
-    ) -> Result<Self, GpuError> {
-        let device = context.device();
-        let bindings = [
-            binding(0, vk::DescriptorType::SAMPLED_IMAGE),
-            binding(1, vk::DescriptorType::SAMPLED_IMAGE),
-            binding(2, vk::DescriptorType::STORAGE_BUFFER),
-            binding(3, vk::DescriptorType::UNIFORM_BUFFER),
-        ];
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: the create info outlives the call.
-        let set_layout = Owned::new(context, unsafe {
-            device.create_descriptor_set_layout(&layout_info, None)?
-        });
-        let pool_sizes = [
-            pool_size(vk::DescriptorType::SAMPLED_IMAGE, 2),
-            pool_size(vk::DescriptorType::STORAGE_BUFFER, 1),
-            pool_size(vk::DescriptorType::UNIFORM_BUFFER, 1),
-        ];
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
-            .pool_sizes(&pool_sizes);
-        // SAFETY: the create info outlives the call.
-        let pool = Owned::new(context, unsafe {
-            device.create_descriptor_pool(&pool_info, None)?
-        });
-        let set_layouts = [set_layout.get()];
-        let set_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool.get())
-            .set_layouts(&set_layouts);
-        // SAFETY: the pool has room for exactly this set.
-        let set = unsafe { device.allocate_descriptor_sets(&set_info)? }[0];
-
-        let image = |image: &DeviceImage<'_>| {
-            [vk::DescriptorImageInfo::default()
-                .image_view(image.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
-        };
-        let buffer = |buffer: &HostBuffer<'_>| {
-            [vk::DescriptorBufferInfo::default()
-                .buffer(buffer.buffer)
-                .range(vk::WHOLE_SIZE)]
-        };
-        let (luma, chroma) = (image(planes[0]), image(planes[1]));
-        let (tensor, sizes) = (buffer(tensor), buffer(sizes));
-        let write = |binding, kind| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(binding)
-                .descriptor_type(kind)
-        };
-        let writes = [
-            write(0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&luma),
-            write(1, vk::DescriptorType::SAMPLED_IMAGE).image_info(&chroma),
-            write(2, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tensor),
-            write(3, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&sizes),
-        ];
-        // SAFETY: every write refers to a live view or buffer of the type
-        // that its binding declares.
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
-        Ok(Self {
-            set_layout,
-            pool,
-            set,
-        })
-    }
-}
-
-/// The compute pipeline and the objects that it is built from.
-struct Compute<'context> {
-    layout: Owned<'context, vk::PipelineLayout>,
-    shader: Owned<'context, vk::ShaderModule>,
-    pipeline: Owned<'context, vk::Pipeline>,
-}
-
-impl<'context> Compute<'context> {
-    fn new(
-        context: &'context GpuContext,
-        set_layout: &Owned<'_, vk::DescriptorSetLayout>,
-    ) -> Result<Self, GpuError> {
-        let device = context.device();
-        let set_layouts = [set_layout.get()];
-        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-        // SAFETY: the create info outlives the call.
-        let layout = Owned::new(context, unsafe {
-            device.create_pipeline_layout(&layout_info, None)?
-        });
-        let code = ash::util::read_spv(&mut Cursor::new(SHADER)).map_err(GpuError::Shader)?;
-        let shader_info = vk::ShaderModuleCreateInfo::default().code(&code);
-        // SAFETY: build.rs validated the module before writing it.
-        let shader = Owned::new(context, unsafe {
-            device.create_shader_module(&shader_info, None)?
-        });
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader.get())
-            .name(c"main");
-        let pipeline_info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(layout.get())];
-        // SAFETY: the shader's bindings match the pipeline layout.
-        let pipelines = unsafe {
-            device
-                .create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
-                .map_err(|(_, err)| err)?
-        };
-        Ok(Self {
-            layout,
-            shader,
-            pipeline: Owned::new(context, pipelines[0]),
-        })
-    }
-}
-
-fn command_pool(context: &GpuContext) -> Result<Owned<'_, vk::CommandPool>, GpuError> {
-    let info = vk::CommandPoolCreateInfo::default().queue_family_index(context.queue_family());
-    // SAFETY: the create info outlives the call.
-    Ok(Owned::new(context, unsafe {
-        context.device().create_command_pool(&info, None)?
-    }))
-}
-
-fn allocate_command_buffer(
-    context: &GpuContext,
-    pool: &Owned<'_, vk::CommandPool>,
-) -> Result<vk::CommandBuffer, GpuError> {
-    let info = vk::CommandBufferAllocateInfo::default()
-        .command_pool(pool.get())
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    // SAFETY: the allocate info outlives the call.
-    Ok(unsafe { context.device().allocate_command_buffers(&info)? }[0])
-}
-
-/// The objects that the pass's command buffer refers to.
-struct Recording {
+/// The copies of the planes from the upload buffer into the images.
+struct Uploads {
     upload: vk::Buffer,
     chroma_offset: usize,
     luma: vk::Image,
     chroma: vk::Image,
-    tensor: vk::Buffer,
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
-    set: vk::DescriptorSet,
     input: Dimensions,
-    target: Dimensions,
 }
 
-impl Recording {
-    fn record(
-        &self,
-        device: &ash::Device,
-        command_buffer: vk::CommandBuffer,
-    ) -> Result<(), GpuError> {
-        // SAFETY: the command buffer is new, so nothing is using it.
-        unsafe {
-            device.begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())?;
-        }
-        self.record_upload(device, command_buffer);
-        self.record_dispatch(device, command_buffer);
-        // SAFETY: recording began above.
-        unsafe { device.end_command_buffer(command_buffer)? };
-        Ok(())
-    }
-
-    /// Copies the planes from the upload buffer into the images and makes
-    /// them readable by the shader.
-    fn record_upload(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
+impl Uploads {
+    /// Records the copies and makes the images readable by the shader.
+    fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
         let planes = [self.luma, self.chroma];
         let to_transfer = planes.map(|image| {
             image_barrier(
@@ -459,50 +283,6 @@ impl Recording {
             );
         }
     }
-
-    /// Runs the shader over the tensor and makes the tensor readable by the
-    /// host.
-    fn record_dispatch(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
-        let to_host = [vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(self.tensor)
-            .size(vk::WHOLE_SIZE)];
-        // SAFETY: the command buffer is recording, and every object here
-        // lives as long as the pass.
-        unsafe {
-            device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
-            );
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.layout,
-                0,
-                &[self.set],
-                &[],
-            );
-            device.cmd_dispatch(
-                command_buffer,
-                self.target.width().div_ceil(WORKGROUP),
-                self.target.height().div_ceil(WORKGROUP),
-                1,
-            );
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[],
-                &to_host,
-                &[],
-            );
-        }
-    }
 }
 
 fn plane_copy(offset: usize, width: u32, height: u32) -> [vk::BufferImageCopy; 1] {
@@ -519,21 +299,6 @@ fn plane_copy(offset: usize, width: u32, height: u32) -> [vk::BufferImageCopy; 1
             height,
             depth: 1,
         })]
-}
-
-fn binding(index: u32, kind: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding<'static> {
-    vk::DescriptorSetLayoutBinding::default()
-        .binding(index)
-        .descriptor_type(kind)
-        .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-}
-
-fn pool_size(kind: vk::DescriptorType, count: u32) -> vk::DescriptorPoolSize {
-    vk::DescriptorPoolSize {
-        ty: kind,
-        descriptor_count: count,
-    }
 }
 
 fn image_barrier(

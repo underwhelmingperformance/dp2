@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Times the GPU preprocessing pass against the CPU path for camera-sized
-//! NV12 frames and a 640x480 tensor. Run it with
-//! `cargo run --release --example preprocess_timings -p dp2-gpu`.
+//! Times the GPU passes against the CPU code that they replace: the
+//! preprocessing of camera-sized NV12 frames into a 640x480 tensor, and the
+//! depth-map effect on a 640x480 depth map. Run it with
+//! `cargo run --release --example pass_timings -p dp2-gpu`.
 
 #![expect(
     clippy::print_stdout,
@@ -13,9 +14,11 @@
 
 use std::time::{Duration, Instant};
 
-use dp2_core::Dimensions;
+use dp2_core::{
+    DepthMap, DepthMapConfig, DepthMapEffect, Dimensions, FrameEffect, PixelFormat, VideoFrame,
+};
 use dp2_depth::frame_to_nchw_f32;
-use dp2_gpu::{GpuContext, Nv12Frame, Preprocessor};
+use dp2_gpu::{DepthMapPass, GpuContext, Nv12Frame, Preprocessor};
 use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 
 const WARM_UP: u32 = 10;
@@ -61,5 +64,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gpu.as_secs_f64() * 1000.0
         );
     }
+
+    let config = DepthMapConfig::default();
+    let values: Vec<f32> = (0..target.pixel_count())
+        .map(|index| 0.5 + f32::from(u8::try_from(index % 200).unwrap_or(0)) / 20.0)
+        .collect();
+    let frame = VideoFrame::packed(
+        target,
+        PixelFormat::Rgba8,
+        0,
+        0,
+        vec![0; target.pixel_count() * 4],
+    )?;
+    let depth = DepthMap::new(target, values.clone(), 500.0)?;
+    let effect = DepthMapEffect::new(&config);
+    let cpu = mean(|| {
+        std::hint::black_box(effect.apply(&frame, Some(&depth))?);
+        Ok(())
+    })?;
+    let mut pass = DepthMapPass::new(&context, target)?;
+    let gpu = mean(|| {
+        std::hint::black_box(pass.run(&values, &config)?);
+        Ok(())
+    })?;
+    println!(
+        "640x480 depth map effect: CPU {:.2} ms, GPU {:.2} ms",
+        cpu.as_secs_f64() * 1000.0,
+        gpu.as_secs_f64() * 1000.0
+    );
     Ok(())
 }

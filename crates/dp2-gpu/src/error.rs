@@ -68,6 +68,15 @@ pub enum GpuError {
         /// The frame's dimensions.
         actual: Dimensions,
     },
+    /// A depth map has a different number of values than a pass was built
+    /// for.
+    #[error("the depth map has {actual} values but the pass expects {expected}")]
+    WrongDepthLength {
+        /// The number of values that the pass was built for.
+        expected: usize,
+        /// The number of values in the depth map.
+        actual: usize,
+    },
     /// The compiled shader is not a whole number of SPIR-V words.
     #[error("the compiled shader is not valid SPIR-V")]
     Shader(#[source] std::io::Error),
