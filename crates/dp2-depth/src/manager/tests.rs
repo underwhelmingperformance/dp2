@@ -9,9 +9,10 @@ use std::{
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, JobHandle, JobId, JobKind,
-    JobProgress, JobResult, JobState, JobSubscription, ModelControl, ModelControlError, ModelId,
-    ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, UserSettings,
+    DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, JobEnd, JobHandle, JobId, JobPhase,
+    JobProgress, JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
+    ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
+    UserSettings,
     testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
@@ -109,7 +110,10 @@ async fn wait_for(updates: &mut JobSubscription, pred: impl Fn(&ModelJob) -> boo
 }
 
 fn progress_of(states: &[ModelJob]) -> Vec<JobProgress> {
-    let mut seen: Vec<JobProgress> = states.iter().filter_map(|job| job.progress).collect();
+    let mut seen: Vec<JobProgress> = states
+        .iter()
+        .filter_map(|job| job.phase.progress())
+        .collect();
     seen.dedup();
     seen
 }
@@ -189,13 +193,22 @@ fn manager_with(
     (manager, task, sink)
 }
 
-fn finished(job: &ModelJob, result: JobResult, message: Option<&str>) -> ModelJob {
+fn finished(job: &ModelJob, end: JobEnd) -> ModelJob {
     ModelJob {
-        state: JobState::Finished,
-        result: Some(result),
-        progress: None,
-        message: message.map(ToOwned::to_owned),
+        phase: JobPhase::Finished(end),
         ..job.clone()
+    }
+}
+
+fn canceled(reason: &str) -> JobEnd {
+    JobEnd::Canceled {
+        reason: reason.into(),
+    }
+}
+
+fn failed(message: &str) -> JobEnd {
+    JobEnd::Failed {
+        message: message.into(),
     }
 }
 
@@ -210,13 +223,17 @@ async fn selecting_a_remote_model_downloads_loads_and_installs_it()
     let JobHandle { job, updates } = h.manager.select_model(&id)?;
     let waiting = h.manager.snapshot();
     assert_eq!(
-        (waiting.models[0].state, waiting.models[0].job_id, job.state),
-        (ModelState::Remote, Some(job.id), JobState::Waiting)
+        (
+            waiting.models[0].state,
+            waiting.models[0].job_id,
+            job.phase.clone()
+        ),
+        (ModelState::Remote, Some(job.id), JobPhase::Waiting)
     );
 
     let ((), states) = tokio::join!(h.task.run_pending(), collect(updates));
 
-    assert_eq!(states.last(), Some(&finished(&job, JobResult::Done, None)));
+    assert_eq!(states.last(), Some(&finished(&job, JobEnd::Done)));
     // The subscription coalesces updates, so intermediate values depend on
     // scheduling. The first and last values and their order do not.
     let received: Vec<u64> = progress_of(&states)
@@ -256,6 +273,8 @@ async fn progress_is_published_once_per_percent() -> Result<(), Box<dyn std::err
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let h = harness(dir.path(), &source, &["s"], true);
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
+    h.manager.inner.start(job.id).expect("the job is waiting");
+    updates.next().now_or_never();
 
     let published: Vec<(u64, bool)> = [0, 5, 10, 15, 19, 20, 1000]
         .into_iter()
@@ -295,10 +314,9 @@ async fn a_newer_selection_cancels_a_waiting_one() -> Result<(), Box<dyn std::er
         (
             Some(finished(
                 &first.job,
-                JobResult::Canceled,
-                Some("replaced by a newer model selection")
+                canceled("replaced by a newer model selection")
             )),
-            Some(finished(&second.job, JobResult::Done, None)),
+            Some(finished(&second.job, JobEnd::Done)),
         )
     );
     assert_eq!(h.sink.installed(), vec![ModelId::new("b")]);
@@ -323,17 +341,14 @@ async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
 
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
     wait_for(&mut updates, |j| {
-        j.progress.is_some_and(|p| p.received_bytes > 0)
+        j.phase.progress().is_some_and(|p| p.received_bytes > 0)
     })
     .await;
     h.manager.cancel_job(job.id)?;
-    let ended = wait_for(&mut updates, |j| j.state == JobState::Finished).await;
+    let ended = wait_for(&mut updates, ModelJob::is_finished).await;
     runner.abort();
 
-    assert_eq!(
-        ended,
-        finished(&job, JobResult::Canceled, Some("cancelled on request"))
-    );
+    assert_eq!(ended, finished(&job, canceled("cancelled on request")));
     assert_eq!(staging_files(dir.path()), vec![".tmp-s@c1.part".to_owned()]);
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
     Ok(())
@@ -361,10 +376,7 @@ async fn failed_download_finishes_the_job_with_the_reason() -> Result<(), Box<dy
         sha256_of(b"expected"),
         sha256_of(b"tampered")
     );
-    assert_eq!(
-        updates.next().await,
-        Some(finished(&job, JobResult::Failed, Some(&message)))
-    );
+    assert_eq!(updates.next().await, Some(finished(&job, failed(&message))));
     let snapshot = h.manager.snapshot();
     assert_eq!(
         (snapshot.models[0].state, snapshot.jobs),
@@ -390,8 +402,7 @@ async fn failed_load_finishes_the_job_with_the_reason() -> Result<(), Box<dyn st
         updates.next().await,
         Some(finished(
             &job,
-            JobResult::Failed,
-            Some("depth estimation failed: corrupt ONNX graph")
+            failed("depth estimation failed: corrupt ONNX graph")
         ))
     );
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
@@ -417,12 +428,12 @@ async fn refresh_reports_each_cached_model() -> Result<(), Box<dyn std::error::E
                 status: ModelRefreshStatus::UpToDate,
                 message: None,
             }],
-            ..finished(&job, JobResult::Done, None)
+            ..finished(&job, JobEnd::Done)
         })
     );
     assert_eq!(
-        (job.kind, source.requests()),
-        (JobKind::RefreshModels, (2, 1))
+        (job.target, source.requests()),
+        (JobTarget::RefreshModels, (2, 1))
     );
     Ok(())
 }
@@ -472,14 +483,14 @@ async fn selecting_the_active_model_changes_nothing() -> Result<(), Box<dyn std:
 
     assert_eq!(
         (
-            (job.state, job.result),
+            job.phase,
             updates.next().await,
             h.manager.snapshot().jobs,
             h.sink.installed(),
             source.requests(),
         ),
         (
-            (JobState::Finished, Some(JobResult::Done)),
+            JobPhase::Finished(JobEnd::Done),
             None,
             Vec::new(),
             vec![id],
@@ -504,11 +515,19 @@ async fn selecting_the_model_being_switched_to_returns_its_job()
     assert_eq!(
         (
             second.job,
-            collect(first.updates).await.last().map(|job| job.result),
+            collect(first.updates)
+                .await
+                .last()
+                .map(|job| job.phase.clone()),
             h.sink.installed(),
             source.requests(),
         ),
-        (first.job, Some(Some(JobResult::Done)), vec![id], (1, 1))
+        (
+            first.job,
+            Some(JobPhase::Finished(JobEnd::Done)),
+            vec![id],
+            (1, 1)
+        )
     );
     Ok(())
 }
@@ -530,16 +549,15 @@ async fn selecting_the_active_model_cancels_a_switch_to_another_model()
     assert_eq!(
         (
             switch.updates.next().await,
-            back.job.result,
+            back.job.phase,
             h.sink.installed()
         ),
         (
             Some(finished(
                 &switch.job,
-                JobResult::Canceled,
-                Some("replaced by a newer model selection")
+                canceled("replaced by a newer model selection")
             )),
-            Some(JobResult::Done),
+            JobPhase::Finished(JobEnd::Done),
             vec![s],
         )
     );
@@ -560,7 +578,7 @@ async fn each_model_keeps_the_outcome_of_its_most_recent_job()
     });
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
     let (s, b) = (ModelId::new("s"), ModelId::new("b"));
-    let failed = h.manager.select_model(&s)?.job.id;
+    let failed_job = h.manager.select_model(&s)?.job.id;
     h.task.run_pending().await;
     let after_failure = h.manager.snapshot();
 
@@ -586,27 +604,23 @@ async fn each_model_keeps_the_outcome_of_its_most_recent_job()
             vec![
                 None,
                 Some(ModelJobOutcome {
-                    job_id: failed,
-                    kind: JobKind::SelectModel,
-                    result: JobResult::Failed,
-                    refresh: None,
-                    message: Some(message),
+                    job_id: failed_job,
+                    outcome: ModelOutcome::Selection(failed(&message)),
                 }),
             ],
             vec![
                 Some(ModelJobOutcome {
                     job_id: cancelled,
-                    kind: JobKind::SelectModel,
-                    result: JobResult::Canceled,
-                    refresh: None,
-                    message: Some("replaced by a newer model selection".into()),
+                    outcome: ModelOutcome::Selection(canceled(
+                        "replaced by a newer model selection"
+                    )),
                 }),
                 Some(ModelJobOutcome {
                     job_id: refreshed,
-                    kind: JobKind::RefreshModels,
-                    result: JobResult::Done,
-                    refresh: Some(ModelRefreshStatus::UpToDate),
-                    message: None,
+                    outcome: ModelOutcome::Refresh {
+                        status: ModelRefreshStatus::UpToDate,
+                        message: None,
+                    },
                 }),
             ],
         )
@@ -679,19 +693,19 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
     manager.cancel_job(job.id)?;
     let finished_during_load = tokio::time::timeout(
         Duration::from_millis(200),
-        wait_for(&mut updates, |j| j.state == JobState::Finished),
+        wait_for(&mut updates, ModelJob::is_finished),
     )
     .await
     .is_ok();
     release_tx.send(())?;
-    let ended = wait_for(&mut updates, |j| j.state == JobState::Finished).await;
+    let ended = wait_for(&mut updates, ModelJob::is_finished).await;
     runner.abort();
 
     assert_eq!(
         (finished_during_load, ended, sink.installed()),
         (
             false,
-            finished(&job, JobResult::Canceled, Some("cancelled on request")),
+            finished(&job, canceled("cancelled on request")),
             Vec::new(),
         )
     );
@@ -724,9 +738,9 @@ async fn a_cancelled_refresh_keeps_the_results_of_the_models_it_refreshed()
     let runner = tokio::spawn(h.task.run());
 
     let JobHandle { job, mut updates } = h.manager.refresh_models()?;
-    wait_for(&mut updates, |j| j.progress.is_some()).await;
+    wait_for(&mut updates, |j| j.phase.progress().is_some()).await;
     h.manager.cancel_job(job.id)?;
-    let ended = wait_for(&mut updates, |j| j.state == JobState::Finished).await;
+    let ended = wait_for(&mut updates, ModelJob::is_finished).await;
     runner.abort();
 
     assert_eq!(
@@ -737,7 +751,7 @@ async fn a_cancelled_refresh_keeps_the_results_of_the_models_it_refreshed()
                 status: ModelRefreshStatus::UpToDate,
                 message: None,
             }],
-            ..finished(&job, JobResult::Canceled, Some("cancelled on request"))
+            ..finished(&job, canceled("cancelled on request"))
         }
     );
     Ok(())
@@ -867,11 +881,11 @@ async fn a_model_can_be_removed_while_another_downloads_and_a_partial_download_t
     }
     let runner = tokio::spawn(h.task.run());
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("x"))?;
-    wait_for(&mut updates, |j| j.progress.is_some()).await;
+    wait_for(&mut updates, |j| j.phase.progress().is_some()).await;
 
     let removed_during_download = h.manager.remove_model(&ModelId::new("s"));
     h.manager.cancel_job(job.id)?;
-    wait_for(&mut updates, |j| j.state == JobState::Finished).await;
+    wait_for(&mut updates, ModelJob::is_finished).await;
     let partial_removable = h
         .manager
         .snapshot()
@@ -923,7 +937,7 @@ async fn turning_downloads_off_saves_the_choice_and_cancels_jobs_that_download()
         (
             off.downloads,
             off.jobs,
-            off.models[0].last_job.as_ref().map(|o| o.result),
+            off.models[0].last_job.clone(),
             refused,
             manager.snapshot().downloads,
             settings.saved(),
@@ -931,7 +945,10 @@ async fn turning_downloads_off_saves_the_choice_and_cancels_jobs_that_download()
         (
             DownloadPolicy::Off,
             Vec::new(),
-            Some(JobResult::Canceled),
+            Some(ModelJobOutcome {
+                job_id: job.id,
+                outcome: ModelOutcome::Selection(canceled("model downloads were turned off")),
+            }),
             Err(ModelControlError::DownloadDisabled(ModelId::new("s"))),
             DownloadPolicy::Allowed,
             vec![
@@ -944,7 +961,7 @@ async fn turning_downloads_off_saves_the_choice_and_cancels_jobs_that_download()
             ],
         )
     );
-    assert_eq!(job.state, JobState::Waiting);
+    assert_eq!(job.phase, JobPhase::Waiting);
     Ok(())
 }
 

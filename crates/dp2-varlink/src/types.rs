@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, DownloadPolicy,
-    EffectConfig, EffectDescriptor, EffectError, EffectId, JobKind, JobResult, JobState,
-    ModelDescriptor, ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
-    ModelTier, ModelsSnapshot, PassthroughEffect, PipelineStatus, PreviewFrame,
-    VideoDeviceDescriptor,
+    EffectConfig, EffectDescriptor, EffectError, EffectId, JobEnd, JobKind, JobResult, JobState,
+    ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PassthroughEffect, PipelineStatus,
+    PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -268,12 +268,22 @@ pub struct ModelJobOutcomeInfo {
 
 impl From<ModelJobOutcome> for ModelJobOutcomeInfo {
     fn from(value: ModelJobOutcome) -> Self {
-        Self {
-            job_id: value.job_id.into(),
-            kind: value.kind.into(),
-            result: value.result.into(),
-            refresh_status: value.refresh.map(RefreshStatusInfo::from),
-            message: value.message,
+        let job_id = value.job_id.into();
+        match value.outcome {
+            ModelOutcome::Selection(end) => Self {
+                job_id,
+                kind: JobKindInfo::SelectModel,
+                result: end.result().into(),
+                refresh_status: None,
+                message: end.message().map(ToOwned::to_owned),
+            },
+            ModelOutcome::Refresh { status, message } => Self {
+                job_id,
+                kind: JobKindInfo::RefreshModels,
+                result: JobResultInfo::Done,
+                refresh_status: Some(status.into()),
+                message,
+            },
         }
     }
 }
@@ -632,15 +642,17 @@ pub struct ModelJobInfo {
 
 impl From<ModelJob> for ModelJobInfo {
     fn from(value: ModelJob) -> Self {
+        let progress = value.phase.progress();
+        let end = value.phase.end();
         Self {
             id: value.id.into(),
-            kind: value.kind.into(),
-            model: value.model.map(Into::into),
-            state: value.state.into(),
-            result: value.result.map(Into::into),
-            received_bytes: value.progress.map(|p| p.received_bytes),
-            total_bytes: value.progress.and_then(|p| p.total_bytes),
-            message: value.message,
+            kind: value.target.kind().into(),
+            model: value.target.model().map(|model| model.as_str().to_owned()),
+            state: value.phase.state().into(),
+            result: end.map(|end| end.result().into()),
+            received_bytes: progress.map(|p| p.received_bytes),
+            total_bytes: progress.and_then(|p| p.total_bytes),
+            message: end.and_then(JobEnd::message).map(ToOwned::to_owned),
             refresh_results: value
                 .refresh_results
                 .into_iter()
@@ -691,10 +703,108 @@ const fn colormap_to_str(colormap: Colormap) -> &'static str {
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
+    use dp2_core::{JobPhase, JobTarget};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::selection_failed(
+        ModelOutcome::Selection(JobEnd::Failed { message: "offline".into() }),
+        JobKindInfo::SelectModel,
+        JobResultInfo::Failed,
+        None,
+        Some("offline"),
+    )]
+    #[case::selection_done(
+        ModelOutcome::Selection(JobEnd::Done),
+        JobKindInfo::SelectModel,
+        JobResultInfo::Done,
+        None,
+        None
+    )]
+    #[case::refresh(
+        ModelOutcome::Refresh {
+            status: ModelRefreshStatus::FallbackCached,
+            message: Some("no space".into()),
+        },
+        JobKindInfo::RefreshModels,
+        JobResultInfo::Done,
+        Some(RefreshStatusInfo::FallbackCached),
+        Some("no space"),
+    )]
+    fn model_job_outcomes_flatten_onto_the_wire(
+        #[case] outcome: ModelOutcome,
+        #[case] kind: JobKindInfo,
+        #[case] result: JobResultInfo,
+        #[case] refresh_status: Option<RefreshStatusInfo>,
+        #[case] message: Option<&str>,
+    ) {
+        let wire = ModelJobOutcomeInfo::from(ModelJobOutcome {
+            job_id: 7.into(),
+            outcome,
+        });
+
+        assert_eq!(
+            wire,
+            ModelJobOutcomeInfo {
+                job_id: 7,
+                kind,
+                result,
+                refresh_status,
+                message: message.map(ToOwned::to_owned),
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::waiting(JobPhase::Waiting, JobStateInfo::Waiting, None, None, None)]
+    #[case::downloading(
+        JobPhase::Running {
+            progress: Some(dp2_core::JobProgress { received_bytes: 5, total_bytes: Some(10) }),
+        },
+        JobStateInfo::Running,
+        None,
+        Some((5, Some(10))),
+        None,
+    )]
+    #[case::canceled(
+        JobPhase::Finished(JobEnd::Canceled { reason: "replaced".into() }),
+        JobStateInfo::Finished,
+        Some(JobResultInfo::Canceled),
+        None,
+        Some("replaced"),
+    )]
+    fn model_jobs_flatten_onto_the_wire(
+        #[case] phase: JobPhase,
+        #[case] state: JobStateInfo,
+        #[case] result: Option<JobResultInfo>,
+        #[case] progress: Option<(u64, Option<u64>)>,
+        #[case] message: Option<&str>,
+    ) {
+        let wire = ModelJobInfo::from(ModelJob {
+            id: 3.into(),
+            target: JobTarget::SelectModel(dp2_core::ModelId::new("s")),
+            phase,
+            refresh_results: Vec::new(),
+        });
+
+        assert_eq!(
+            wire,
+            ModelJobInfo {
+                id: 3,
+                kind: JobKindInfo::SelectModel,
+                model: Some("s".into()),
+                state,
+                result,
+                received_bytes: progress.map(|(received, _)| received),
+                total_bytes: progress.and_then(|(_, total)| total),
+                message: message.map(ToOwned::to_owned),
+                refresh_results: Vec::new(),
+            }
+        );
+    }
 
     #[rstest]
     #[case::turbo(Colormap::Turbo, "turbo")]

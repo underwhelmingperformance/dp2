@@ -43,16 +43,16 @@ pub use error::{
 };
 pub use frame::{Dimensions, PixelFormat, VideoFrame};
 pub use jobs::{
-    DownloadPolicy, JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, JobState,
-    JobSubscription, ModelJob, ModelsSnapshot,
+    DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
+    JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
 };
 pub use pipeline::{
     CameraState, Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome,
 };
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice, SettingsStore,
-    SinkInfo, SourceFactory, SourceInfo, SystemClock, UserSettings, VideoDeviceDescriptor,
-    VideoSink, VideoSource,
+    ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice,
+    SettingsStore, SinkInfo, SourceFactory, SourceInfo, SystemClock, UserSettings,
+    VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{PreviewFrame, downsample_preview};
