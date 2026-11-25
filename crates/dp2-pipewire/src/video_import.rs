@@ -2,11 +2,37 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use dp2_core::{Dimensions, PixelFormat, VideoFrame};
 
 use crate::PipeWireError;
+
+/// Why a video file could not be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum VideoDecodeError {
+    /// ffmpeg takes the path as text, and this path is not valid UTF-8.
+    #[error("the video path '{}' is not valid UTF-8", .0.display())]
+    NonUtf8Path(PathBuf),
+    /// ffmpeg could not be started.
+    #[error("could not run ffmpeg")]
+    Spawn(#[source] std::io::Error),
+    /// ffmpeg exited with a failure, and wrote `stderr`.
+    #[error("ffmpeg could not decode '{}': {stderr}", path.display())]
+    Ffmpeg {
+        /// The video file.
+        path: PathBuf,
+        /// What ffmpeg wrote to its standard error.
+        stderr: String,
+    },
+    /// The video decoded to less than one full frame.
+    #[error("'{}' contains no full frames", .0.display())]
+    NoFrames(PathBuf),
+}
 
 /// Decoded RGBA8 frames ready to loop into a virtual PipeWire camera device.
 #[derive(Debug, Clone)]
@@ -74,9 +100,7 @@ impl VideoFileDecoder for FfmpegVideoDecoder {
         max_frames: usize,
     ) -> Result<DecodedVideo, PipeWireError> {
         let Some(path_str) = path.to_str() else {
-            return Err(PipeWireError::Buffer(
-                "video path must be valid UTF-8".into(),
-            ));
+            return Err(VideoDecodeError::NonUtf8Path(path.to_path_buf()).into());
         };
 
         let vf = format!(
@@ -102,22 +126,19 @@ impl VideoFileDecoder for FfmpegVideoDecoder {
                 "-",
             ])
             .output()
-            .map_err(|e| PipeWireError::Buffer(format!("failed to invoke ffmpeg: {e}")))?;
+            .map_err(VideoDecodeError::Spawn)?;
 
         if !output.status.success() {
-            return Err(PipeWireError::Buffer(format!(
-                "ffmpeg failed decoding '{}': {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            return Err(VideoDecodeError::Ffmpeg {
+                path: path.to_path_buf(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            }
+            .into());
         }
 
         let frame_bytes = target_dims.pixel_count() * PixelFormat::Rgba8.bytes_per_pixel();
         if output.stdout.len() < frame_bytes {
-            return Err(PipeWireError::Buffer(format!(
-                "video '{}' produced no full frames",
-                path.display()
-            )));
+            return Err(VideoDecodeError::NoFrames(path.to_path_buf()).into());
         }
 
         let interval_ns = 1_000_000_000u64 / u64::from(self.framerate_fps);

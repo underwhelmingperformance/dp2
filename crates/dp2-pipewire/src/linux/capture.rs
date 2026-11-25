@@ -241,8 +241,8 @@ pub(super) fn open(
         props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
     }
 
-    let stream = StreamRc::new(core.clone(), &config.stream_name, props)
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+    let stream =
+        StreamRc::new(core.clone(), &config.stream_name, props).map_err(PipeWireError::Stream)?;
 
     let queue = Rc::new(RefCell::new(Some(FrameQueue { frames, oldest })));
     let data = CaptureData {
@@ -256,11 +256,10 @@ pub(super) fn open(
         .param_changed(|_, data, id, param| handle_param_changed(data, id, param))
         .process(handle_process)
         .register()
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+        .map_err(PipeWireError::Stream)?;
 
     let pod_bytes = build_capture_format_pod()?;
-    let pod = Pod::from_bytes(&pod_bytes)
-        .ok_or_else(|| PipeWireError::Pod("failed to construct capture format pod".into()))?;
+    let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
     let mut params = [pod];
 
     let numeric_target = config
@@ -274,7 +273,7 @@ pub(super) fn open(
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+        .map_err(PipeWireError::Stream)?;
 
     Ok(Capture {
         queue,
@@ -291,7 +290,7 @@ fn handle_state_changed(data: &mut CaptureData, old: &StreamState, new: StreamSt
     match new {
         StreamState::Error(message) => {
             warn!(error = %message, "PipeWire capture stream failed");
-            end(&data.queue, Some(PipeWireError::Stream(message)));
+            end(&data.queue, Some(PipeWireError::StreamFailed(message)));
         }
         StreamState::Unconnected => {
             if end(&data.queue, None) {

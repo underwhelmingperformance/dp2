@@ -358,8 +358,8 @@ mod tests {
     use super::*;
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
-        EffectRegistry, EndOfStream, ModelId, Pipeline, PipelineBuilder, PixelFormat, PreviewWidth,
-        SinkInfo, SourceTarget, StepOutcome,
+        EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline, PipelineBuilder, PixelFormat,
+        PreviewWidth, SinkInfo, SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -894,7 +894,9 @@ mod tests {
         let frame =
             VideoFrame::packed(Dimensions::new(2, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 6])?;
         let mut failing = FakeVideoSource::from_frames("cam9", "Unplugged", vec![frame]);
-        failing.push_error(SourceError::Backend("camera unplugged".into()));
+        failing.push_error(SourceError::Backend(ErrorCause::new(
+            std::io::Error::other("camera unplugged"),
+        )));
 
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(Some(Box::new(failing)), controller.clone()),

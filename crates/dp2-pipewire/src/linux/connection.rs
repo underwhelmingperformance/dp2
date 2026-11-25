@@ -136,7 +136,7 @@ impl PipeWireConnection {
                     let _ = ready_tx.send(Err(err));
                 }
             })
-            .map_err(|e| PipeWireError::Stream(format!("failed to spawn PipeWire thread: {e}")))?;
+            .map_err(PipeWireError::ThreadSpawn)?;
 
         let inner = Arc::new(Inner {
             commands,
@@ -441,9 +441,7 @@ impl Streams {
         video: DecodedVideo,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
         if video.frames.is_empty() {
-            return Err(PipeWireError::Buffer(
-                "cannot publish a looping video with zero frames".into(),
-            ));
+            return Err(PipeWireError::NoFrames);
         }
         let name = self.unique_video_name(&config.node_name);
         config.node_name = name.to_string();
@@ -598,21 +596,15 @@ fn run(
 ) -> Result<(), PipeWireError> {
     pw::init();
 
-    let mainloop =
-        pw::main_loop::MainLoopRc::new(None).map_err(|e| PipeWireError::Connect(e.to_string()))?;
-    let context = pw::context::ContextRc::new(&mainloop, None)
-        .map_err(|e| PipeWireError::Connect(e.to_string()))?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(PipeWireError::Connect)?;
+    let context = pw::context::ContextRc::new(&mainloop, None).map_err(PipeWireError::Connect)?;
     let props = remote_name.map(|name| {
         let mut props = PropertiesBox::new();
         props.insert(*pw::keys::REMOTE_NAME, name);
         props
     });
-    let core = context
-        .connect_rc(props)
-        .map_err(|e| PipeWireError::Connect(e.to_string()))?;
-    let registry = core
-        .get_registry_rc()
-        .map_err(|e| PipeWireError::Connect(e.to_string()))?;
+    let core = context.connect_rc(props).map_err(PipeWireError::Connect)?;
+    let registry = core.get_registry_rc().map_err(PipeWireError::Connect)?;
 
     let streams = Rc::new(RefCell::new(Streams {
         core: core.clone(),
@@ -627,9 +619,7 @@ fn run(
 
     // The registry announces every existing global before the daemon answers
     // this sync, so the camera list is complete when the answer arrives.
-    let initial_sync = core
-        .sync(0)
-        .map_err(|e| PipeWireError::Connect(e.to_string()))?;
+    let initial_sync = core.sync(0).map_err(PipeWireError::Connect)?;
     let ready = ready.clone();
     let _core_listener = core
         .add_listener_local()

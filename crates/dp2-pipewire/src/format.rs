@@ -4,7 +4,7 @@
 
 use dp2_core::{Dimensions, PixelFormat, VideoFrame};
 
-use crate::PipeWireError;
+use crate::{BufferLayout, PipeWireError};
 
 /// Subset of SPA raw video formats supported by `dp2-pipewire`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,8 +76,8 @@ pub struct EncodedBuffer {
 ///
 /// # Errors
 ///
-/// Returns [`PipeWireError::Buffer`] if `raw` does not contain enough bytes for
-/// the negotiated dimensions and pixel format, or propagates
+/// Returns [`PipeWireError::BufferTooSmall`] if `raw` does not contain enough
+/// bytes for the negotiated dimensions and pixel format, or propagates
 /// [`PipeWireError::Frame`].
 ///
 /// # Examples
@@ -152,10 +152,11 @@ fn decode_yuy2(
     let row_stride = if stride == 0 { width * 2 } else { stride };
     let required = row_stride * height;
     if raw.len() < required {
-        return Err(PipeWireError::Buffer(format!(
-            "YUY2 buffer too small: got {}, need {required}",
-            raw.len()
-        )));
+        return Err(PipeWireError::BufferTooSmall {
+            layout: BufferLayout::Yuy2,
+            actual: raw.len(),
+            required,
+        });
     }
 
     let mut rgba = Vec::with_capacity(width * height * 4);
@@ -196,10 +197,11 @@ fn decode_i420(
     let uv_size = uv_w * uv_h;
     let required = y_size + 2 * uv_size;
     if raw.len() < required {
-        return Err(PipeWireError::Buffer(format!(
-            "I420 buffer too small: got {}, need {required}",
-            raw.len()
-        )));
+        return Err(PipeWireError::BufferTooSmall {
+            layout: BufferLayout::I420,
+            actual: raw.len(),
+            required,
+        });
     }
 
     let y_plane = &raw[..y_size];
@@ -237,10 +239,11 @@ fn decode_nv12(
     let uv_h = height.div_ceil(2);
     let required = y_size + uv_w * uv_h * 2;
     if raw.len() < required {
-        return Err(PipeWireError::Buffer(format!(
-            "NV12 buffer too small: got {}, need {required}",
-            raw.len()
-        )));
+        return Err(PipeWireError::BufferTooSmall {
+            layout: BufferLayout::Nv12,
+            actual: raw.len(),
+            required,
+        });
     }
 
     let y_plane = &raw[..y_size];
@@ -273,8 +276,8 @@ fn decode_nv12(
 ///
 /// # Errors
 ///
-/// Returns [`PipeWireError::Buffer`] if `dst` is smaller than the encoded frame
-/// size.
+/// Returns [`PipeWireError::BufferTooSmall`] if `dst` is smaller than the
+/// encoded frame size.
 ///
 /// # Examples
 ///
@@ -303,10 +306,11 @@ pub fn encode_spa_frame(
     let dst_size = dst_stride * dst_h;
 
     if dst.len() < dst_size {
-        return Err(PipeWireError::Buffer(format!(
-            "PipeWire output buffer too small: got {}, need {dst_size}",
-            dst.len()
-        )));
+        return Err(PipeWireError::BufferTooSmall {
+            layout: BufferLayout::Output,
+            actual: dst.len(),
+            required: dst_size,
+        });
     }
 
     if frame.dimensions() == dst_dimensions && frame.format() == dst_format {
@@ -371,10 +375,11 @@ fn decode_direct(
     let effective_stride = if stride == 0 { min_stride } else { stride };
     let required = effective_stride * (dimensions.height() as usize);
     if raw.len() < required {
-        return Err(PipeWireError::Buffer(format!(
-            "raw video buffer too small: got {}, need {required}",
-            raw.len()
-        )));
+        return Err(PipeWireError::BufferTooSmall {
+            layout: BufferLayout::Packed,
+            actual: raw.len(),
+            required,
+        });
     }
     Ok(VideoFrame::new(
         dimensions,
@@ -512,7 +517,11 @@ mod tests {
                 Dimensions::new(2, 2)?,
                 &mut tiny
             ),
-            Err(PipeWireError::Buffer(_))
+            Err(PipeWireError::BufferTooSmall {
+                layout: BufferLayout::Output,
+                actual: 4,
+                required: 16
+            })
         );
         Ok(())
     }
