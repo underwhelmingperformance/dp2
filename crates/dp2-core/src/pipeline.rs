@@ -18,10 +18,10 @@ use crate::{
     ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions,
     EffectConfig, EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect,
     FrameError, FrameRate, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor,
-    ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo,
-    SourceError, SourceFactory, SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource, downsample_preview,
-    source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
+    ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewStage, PreviewWidth,
+    SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName, SourceTarget,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
 /// How often the status is published while only metrics change, so following
@@ -175,6 +175,48 @@ impl OutputState {
     }
 }
 
+/// The newest frame of one preview stage, and the notifier that wakes its
+/// watchers when the frame changes.
+#[derive(Default)]
+struct PreviewSlot {
+    latest: RwLock<Option<Arc<VideoFrame>>>,
+    changes: ChangeNotifier,
+}
+
+impl PreviewSlot {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Option<Arc<VideoFrame>>> {
+        self.latest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn latest(&self) -> Option<Arc<VideoFrame>> {
+        self.latest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn clear(&self) {
+        if self.write().take().is_some() {
+            self.changes.notify();
+        }
+    }
+}
+
+/// Keeps the input open while the camera is off, until it is dropped.
+/// [`PipelineController::lease_input`] returns one.
+#[must_use = "the input stays open only while the lease is kept"]
+pub struct InputLease {
+    controller: PipelineController,
+}
+
+impl Drop for InputLease {
+    fn drop(&mut self) {
+        self.controller.release_input_lease();
+    }
+}
+
 struct ControllerInner {
     registry: EffectRegistry,
     output: Mutex<OutputState>,
@@ -184,7 +226,8 @@ struct ControllerInner {
     output_device: Option<Arc<dyn OutputDevice>>,
     model_control: Option<Arc<dyn ModelControl>>,
     source: SourceSlot,
-    latest_output: RwLock<Option<Arc<VideoFrame>>>,
+    input_preview: PreviewSlot,
+    output_preview: PreviewSlot,
     frame_epoch: AtomicU64,
     depth_continuity: Mutex<DepthContinuity>,
     status_changes: ChangeNotifier,
@@ -438,7 +481,8 @@ impl PipelineBuilder {
                 output_device: self.output_device,
                 model_control: self.model_control,
                 source,
-                latest_output: RwLock::new(None),
+                input_preview: PreviewSlot::default(),
+                output_preview: PreviewSlot::default(),
                 frame_epoch: AtomicU64::new(0),
                 depth_continuity: Mutex::new(DepthContinuity::Continuous),
                 status_changes: ChangeNotifier::new(),
@@ -689,7 +733,7 @@ impl PipelineController {
             return Ok(source);
         }
 
-        if self.is_stopped() {
+        if !self.inner.source.is_input_open() {
             let info = describe_source(factory.as_ref(), target)?;
             self.inner.source.select(info.name.clone());
             self.show_source(&info);
@@ -1182,9 +1226,10 @@ impl PipelineController {
             .ok_or(ModelControlError::NotConfigured)
     }
 
-    /// Returns a downsampled RGBA8 [`PreviewFrame`] of the most recently
-    /// published output frame, or `Ok(None)` before the first frame is
-    /// processed.
+    /// Returns a downsampled RGBA8 [`PreviewFrame`] of the newest frame of
+    /// `stage`, or `Ok(None)` when there is none. The output has a frame once
+    /// one is published, and the input once one arrives while the input is
+    /// open.
     ///
     /// # Errors
     ///
@@ -1193,7 +1238,9 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, PreviewWidth, SinkInfo};
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, PreviewStage, PreviewWidth, SinkInfo,
+    /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -1203,20 +1250,18 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// assert_eq!(controller.preview_frame(PreviewWidth::DEFAULT)?, None);
+    /// assert_eq!(
+    ///     controller.preview_frame(PreviewStage::Output, PreviewWidth::DEFAULT)?,
+    ///     None
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn preview_frame(
         &self,
+        stage: PreviewStage,
         max_width: PreviewWidth,
     ) -> Result<Option<PreviewFrame>, FrameError> {
-        let latest = self
-            .inner
-            .latest_output
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match latest {
+        match self.preview(stage).latest() {
             Some(frame) => Ok(Some(downsample_preview(&frame, max_width)?)),
             None => Ok(None),
         }
@@ -1398,18 +1443,129 @@ impl PipelineController {
         if let Some(device) = self.output_device() {
             device.disable();
         }
-        *self
-            .inner
-            .latest_output
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.inner.output_preview.clear();
+        let input_open = self.inner.source.is_input_open();
+        if !input_open {
+            self.inner.input_preview.clear();
+        }
         self.update_status(|status| {
             status.current_fps = None;
-            status.input_frame_rate = None;
+            if !input_open {
+                status.input_frame_rate = None;
+            }
             true
         });
         self.publish_state();
-        info!("stopped the camera");
+        info!(input_open, "stopped the camera");
+    }
+
+    /// Takes a lease that keeps the input open while the camera is off, so
+    /// the input preview keeps changing. If the camera is off and its input
+    /// is closed, the selected source opens now. The input closes when the
+    /// last lease is dropped while the camera is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the selected source cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let lease = controller.lease_input()?;
+    /// controller.stop();
+    /// drop(lease);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn lease_input(&self) -> Result<InputLease, SourceError> {
+        let lease = InputLease {
+            controller: self.clone(),
+        };
+        let LeaseTaken::InputClosed {
+            selected: Some(name),
+        } = self.inner.source.lease()
+        else {
+            return Ok(lease);
+        };
+        let factory = self.source_factory()?;
+        let (source, generation) =
+            self.open_source(factory.as_ref(), &SourceTarget::Named(name))?;
+        let info = source.info();
+        if let Some(unused) = self.inner.source.preview(source, generation) {
+            drop(unused);
+            return Ok(lease);
+        }
+        self.show_source(&info);
+        self.publish_state();
+        info!(source = %info.name, "opened the input for a preview while the camera is off");
+        Ok(lease)
+    }
+
+    fn release_input_lease(&self) {
+        let (closed, queued) = self.inner.source.unlease();
+        drop(queued);
+        if !closed {
+            return;
+        }
+        self.inner.input_preview.clear();
+        self.update_status(|status| status.input_frame_rate.take().is_some());
+        self.publish_state();
+        info!("closed the input after the last preview ended");
+    }
+
+    /// Returns a subscription that wakes whenever the newest frame of `stage`
+    /// changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, PreviewStage, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let _changes = controller.subscribe_preview(PreviewStage::Input);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn subscribe_preview(&self, stage: PreviewStage) -> ChangeSubscription {
+        self.preview(stage).changes.subscribe()
+    }
+
+    fn preview(&self, stage: PreviewStage) -> &PreviewSlot {
+        match stage {
+            PreviewStage::Input => &self.inner.input_preview,
+            PreviewStage::Output => &self.inner.output_preview,
+        }
+    }
+
+    /// Records `frame` as the newest input frame while the input is open.
+    fn record_input(&self, frame: Arc<VideoFrame>) {
+        {
+            let mut latest = self.inner.input_preview.write();
+            // Closing the input happens before the preview is cleared under
+            // this lock, so a frame read during the close cannot put the
+            // preview back.
+            if !self.inner.source.is_input_open() {
+                return;
+            }
+            *latest = Some(frame);
+        }
+        self.inner.input_preview.changes.notify();
     }
 
     /// Starts a stopped camera: the selected source is opened again, and the
@@ -1440,6 +1596,14 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(&self) -> Result<(), SourceError> {
+        if self.inner.source.resume_camera() {
+            if let Some(device) = self.output_device() {
+                device.enable();
+            }
+            self.publish_state();
+            info!("started the camera with the input that a preview kept open");
+            return Ok(());
+        }
         if !self.is_stopped() {
             return Ok(());
         }
@@ -1708,11 +1872,7 @@ impl PipelineController {
     ) {
         let dimensions = output.dimensions();
         {
-            let mut latest = self
-                .inner
-                .latest_output
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut latest = self.inner.output_preview.write();
             // `stop` sets the flag before it clears the preview under this
             // lock, so a frame that finishes during `stop` cannot put the
             // preview back.
@@ -1721,6 +1881,7 @@ impl PipelineController {
             }
             *latest = Some(Arc::new(output));
         }
+        self.inner.output_preview.changes.notify();
 
         let (snapshot, changed) = {
             let mut status = self
@@ -1846,6 +2007,8 @@ pub enum StepOutcome {
     /// One frame was read and dropped, because no effect can produce output
     /// yet, or because depth estimation or the effect failed for it.
     Dropped,
+    /// One frame was read for the input preview while the camera is off.
+    Previewed,
     /// The video source reached end-of-stream.
     EndOfStream,
     /// Shutdown was requested via [`PipelineController`].
@@ -2036,6 +2199,11 @@ where
             return Ok(StepOutcome::EndOfStream);
         };
         self.controller.source_delivered(self.source.frame_rate());
+        let frame = Arc::new(frame);
+        self.controller.record_input(Arc::clone(&frame));
+        if self.controller.is_stopped() {
+            return Ok(StepOutcome::Previewed);
+        }
         let epoch = self.controller.frame_epoch();
 
         let _span = info_span!(
@@ -2153,7 +2321,7 @@ where
     pub fn run(&mut self) -> Result<PipelineStatus, PipelineError> {
         let result = loop {
             match self.step() {
-                Ok(StepOutcome::Processed | StepOutcome::Dropped) => {}
+                Ok(StepOutcome::Processed | StepOutcome::Dropped | StepOutcome::Previewed) => {}
                 Ok(StepOutcome::EndOfStream | StepOutcome::Shutdown) => {
                     break Ok(());
                 }

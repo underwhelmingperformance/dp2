@@ -92,8 +92,16 @@ leaves the pipeline unchanged.
 every change. A change to `state`, the effect, the model, the source or
 `frame_error` is sent at once. While frames are processed, the metrics
 (`frames_processed`, `frames_dropped`, `current_fps` and the timings) are sent
-at most once a second. The preview image is not part of the status: clients
-fetch it with `GetPreview`.
+at most once a second. The status also reports `input_fps`, the source's nominal
+frame rate, and `accelerator`, the execution provider that runs the active model
+with the kind of device that it uses.
+
+The preview images are not part of the status. `GetPreview` returns the newest
+frame of a stage: `input`, the frames that the source delivers, or `output`, the
+frames that the virtual camera publishes. `WatchPreview`, called with `more`,
+sends the newest frame and then each new frame. A client that reads slowly
+receives fewer frames, because changes that arrive while a reply is being sent
+are combined into the next reply.
 
 `ListSources` lists the cameras and the imported videos. `WatchSources`, called
 with `more`, sends the list and sends it again whenever a camera or an imported
@@ -104,12 +112,19 @@ imported video disappears from the list when its stream ends.
 ### Stopping and starting
 
 `Stop` releases the input source, closes the virtual camera and clears the
-preview, and the daemon keeps running with its effect, model and selected
+previews, and the daemon keeps running with its effect, model and selected
 source. `Start` opens the selected source again, and the virtual camera
 reappears with the next frame. If that source cannot be opened, `Start` fails
 and the camera stays stopped. A source chosen while the camera is stopped is
 opened by `Start`. Both methods change nothing when the camera is already in the
 requested state. `Shutdown` exits the daemon.
+
+While a client follows `WatchPreview` for the input stage, its stream keeps the
+input open. `Stop` then closes only the virtual camera, and the input preview
+keeps changing. A stream of the input stage that starts while the camera is
+stopped opens the selected source, and the input closes when the last such
+stream ends while the camera is stopped. If a stream has kept the input open,
+`Start` keeps reading it and brings back only the virtual camera.
 
 ### Model jobs
 

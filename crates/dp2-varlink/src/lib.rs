@@ -22,5 +22,6 @@ pub use types::{
     JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
     ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
     ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewReply,
-    RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
+    StatusSnapshot,
 };

@@ -13,7 +13,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId,
-    EndOfStream, FrameRate, JobId, ModelId, PixelFormat, PreviewWidth, SourceName,
+    EndOfStream, FrameRate, JobId, ModelId, PixelFormat, PreviewStage, PreviewWidth, SourceName,
 };
 use dp2_depth::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
@@ -151,6 +151,9 @@ pub enum Command {
         /// Maximum preview width in pixels.
         #[arg(long, default_value_t = PreviewWidth::DEFAULT)]
         max_width: PreviewWidth,
+        /// The point in the pipeline to show.
+        #[arg(long, value_enum, default_value_t = PreviewStage::Output)]
+        stage: PreviewStage,
     },
     /// Reset Depth Pro 2 temporal streaming state over Varlink.
     ResetDepth(SocketArgs),

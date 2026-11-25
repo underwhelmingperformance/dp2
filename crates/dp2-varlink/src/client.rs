@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use dp2_core::{EffectConfig, PreviewWidth};
+use dp2_core::{EffectConfig, PreviewStage, PreviewWidth};
 use futures_util::StreamExt;
 use zlink::{
     proxy,
@@ -14,7 +14,8 @@ use zlink::{
 use crate::{
     AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
     JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
-    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    PreviewStageInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    VarlinkError,
 };
 
 #[proxy("uk.org.orangesquash.dp2")]
@@ -114,7 +115,16 @@ trait Dp2Proxy {
     async fn get_preview(
         &mut self,
         max_width: Option<u32>,
+        stage: Option<PreviewStageInfo>,
     ) -> zlink::Result<Result<PreviewReply, Dp2ServiceError>>;
+    #[zlink(more)]
+    async fn watch_preview(
+        &mut self,
+        stage: Option<PreviewStageInfo>,
+        max_width: Option<u32>,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<PreviewReply, Dp2ServiceError>>>,
+    >;
     async fn reset_depth_state(&mut self) -> zlink::Result<Result<AckReply, ()>>;
     async fn stop(&mut self) -> zlink::Result<Result<AckReply, ()>>;
     async fn start(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
@@ -728,7 +738,8 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
-    /// Fetches a downsampled RGBA8 preview frame of the most recent output.
+    /// Fetches a downsampled RGBA8 preview frame of the newest frame of
+    /// `stage`, or `None` while the stage has no frame.
     ///
     /// # Errors
     ///
@@ -737,24 +748,73 @@ impl Dp2VarlinkClient {
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_core::PreviewWidth;
+    /// use dp2_core::{PreviewStage, PreviewWidth};
     /// use dp2_varlink::Dp2VarlinkClient;
     ///
     /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
     /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _preview = client.get_preview(Some(PreviewWidth::DEFAULT)).await?;
+    /// let _preview = client
+    ///     .get_preview(PreviewStage::Output, Some(PreviewWidth::DEFAULT))
+    ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
     pub async fn get_preview(
         &mut self,
+        stage: PreviewStage,
         max_width: Option<PreviewWidth>,
     ) -> Result<Option<PreviewFrameInfo>, VarlinkError> {
         let reply = self
             .connection
-            .get_preview(max_width.map(PreviewWidth::get))
+            .get_preview(max_width.map(PreviewWidth::get), Some(stage.into()))
             .await??;
         Ok(reply.frame)
+    }
+
+    /// Returns a stream of preview frames of `stage`: the newest frame, and
+    /// then each new frame. While the stream of the input stage is open, the
+    /// daemon keeps the input open even with the camera stopped. A client
+    /// that reads slowly receives fewer frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the call fails, for example because the
+    /// input cannot be opened. Each item of the stream is an error if
+    /// preview generation or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{PreviewStage, PreviewWidth};
+    /// use dp2_varlink::Dp2VarlinkClient;
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let mut frames = std::pin::pin!(
+    ///     client
+    ///         .watch_preview(PreviewStage::Input, Some(PreviewWidth::DEFAULT))
+    ///         .await?
+    /// );
+    /// while let Some(frame) = frames.next().await {
+    ///     println!("frame: {}", frame?.is_some());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn watch_preview(
+        &mut self,
+        stage: PreviewStage,
+        max_width: Option<PreviewWidth>,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<Option<PreviewFrameInfo>, VarlinkError>> + '_,
+        VarlinkError,
+    > {
+        let replies = self
+            .connection
+            .watch_preview(Some(stage.into()), max_width.map(PreviewWidth::get))
+            .await?;
+        Ok(replies.map(|reply| -> Result<_, VarlinkError> { Ok(reply??.frame) }))
     }
 
     /// Requests a reset of the Depth Pro 2 temporal streaming state.
@@ -882,9 +942,12 @@ mod tests {
 
     use assert_matches::assert_matches;
     use dp2_core::{
-        Colormap, DepthMapConfig, DepthRange, EffectConfig, EffectId, EffectRegistry, JobId,
-        ModelId, PipelineController, SinkInfo,
-        testing::{FakeModelControl, FakeSourceFactory},
+        Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, EffectRegistry,
+        JobId, ModelId, Pipeline, PipelineController, PixelFormat, SinkInfo, VideoFrame, VideoSink,
+        testing::{
+            FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
+            SpyVideoSink,
+        },
     };
     use pretty_assertions::assert_eq;
     use tokio::sync::oneshot;
@@ -963,7 +1026,12 @@ mod tests {
                     if id == "missing"
             );
 
-            assert_eq!(client.get_preview(Some(PreviewWidth::DEFAULT)).await?, None);
+            assert_eq!(
+                client
+                    .get_preview(PreviewStage::Output, Some(PreviewWidth::DEFAULT))
+                    .await?,
+                None
+            );
 
             let swapped = client
                 .set_effect(&EffectConfig::DepthMap(DepthMapConfig {
@@ -1003,6 +1071,64 @@ mod tests {
         let (server_res, client_res) = tokio::join!(server_fut, client_fut);
         server_res?;
         client_res?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_preview_stream_sends_each_published_frame() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let sink = SpyVideoSink::new("dp2-depth", "Depth");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )
+        .build()?;
+        let frame = VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Rgb8,
+            0,
+            7,
+            vec![10, 20, 30, 40, 50, 60],
+        )?;
+        let mut pipeline = Pipeline::new(
+            FakeVideoSource::from_frames("cam0", "Camera", vec![frame]),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(std::time::Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+        let client_fut = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut frames = std::pin::pin!(
+                client
+                    .watch_preview(PreviewStage::Output, Some(PreviewWidth::MIN))
+                    .await?
+            );
+            let before = frames.next().await.transpose()?;
+            pipeline.step()?;
+            let after = frames.next().await.transpose()?;
+            let _ = shutdown_tx.send(());
+            Ok::<_, Box<dyn std::error::Error>>((before, after))
+        };
+
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+        let (before, after) = client_res?;
+        assert_eq!(
+            (
+                before,
+                after.map(|frame| frame.map(|frame| (frame.width, frame.height, frame.sequence)))
+            ),
+            (Some(None), Some(Some((2, 1, 7))))
+        );
         Ok(())
     }
 

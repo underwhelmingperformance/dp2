@@ -34,13 +34,22 @@ struct QueuedSource {
     generation: SourceGeneration,
 }
 
-/// Whether the camera is on, and what the pipeline loop has to do with its
+/// Whether the camera is on while its input is open. The input stays open
+/// with the camera off while a preview lease is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Camera {
+    On,
+    Off,
+}
+
+/// Whether the input is open, and what the pipeline loop has to do with its
 /// source.
 enum Activity {
-    /// The camera is on.
+    /// The input is open.
     Running {
         feed: Feed,
         queued: Option<QueuedSource>,
+        camera: Camera,
     },
     /// The camera is off, and the pipeline loop has not yet released a source
     /// that was delivering frames.
@@ -56,6 +65,7 @@ impl Default for Activity {
         Self::Running {
             feed: Feed::Waiting,
             queued: None,
+            camera: Camera::On,
         }
     }
 }
@@ -72,6 +82,8 @@ struct SourceState {
     /// requested.
     stops: Vec<(SourceGeneration, SourceStop)>,
     end_of_stream: EndOfStream,
+    /// The number of preview leases on the input.
+    leases: usize,
 }
 
 impl SourceState {
@@ -107,6 +119,16 @@ pub(crate) enum Queued {
     Stopped(Box<dyn VideoSource>),
     /// A source requested later was queued first, so this one is not used.
     Superseded(Box<dyn VideoSource>),
+}
+
+/// What [`SourceSlot::lease`] found.
+pub(crate) enum LeaseTaken {
+    /// The input is open already, or the pipeline loop has ended.
+    InputOpen,
+    /// The camera is off and its input is closed. The caller opens
+    /// `selected`, if there is one, and passes it to
+    /// [`SourceSlot::preview`].
+    InputClosed { selected: Option<SourceName> },
 }
 
 /// Whether the camera is on and whether the pipeline receives frames.
@@ -181,13 +203,18 @@ impl SourceSlot {
     pub(crate) fn phase(&self) -> Phase {
         match self.lock().activity {
             Activity::Running {
+                camera: Camera::Off,
+                ..
+            }
+            | Activity::Stopping
+            | Activity::Stopped => Phase::Stopped,
+            Activity::Running {
                 feed: Feed::Waiting,
                 ..
             } => Phase::WaitingForSource,
             Activity::Running {
                 feed: Feed::Live, ..
             } => Phase::Live,
-            Activity::Stopping | Activity::Stopped => Phase::Stopped,
             Activity::Exited => Phase::Exited,
         }
     }
@@ -211,11 +238,11 @@ impl SourceSlot {
         self.lock().selected.clone()
     }
 
-    /// Whether the camera is on and `name` is the source being read or about
+    /// Whether the input is open and `name` is the source being read or about
     /// to be read.
     pub(crate) fn is_reading(&self, name: &SourceName) -> bool {
         let state = self.lock();
-        let Activity::Running { feed, queued } = &state.activity else {
+        let Activity::Running { feed, queued, .. } = &state.activity else {
             return false;
         };
         state.selected.as_ref() == Some(name) && (queued.is_some() || *feed == Feed::Live)
@@ -267,10 +294,29 @@ impl SourceSlot {
         Queued::Accepted { replaced }
     }
 
-    /// Stops the camera and makes the current source end. Returns whether the
-    /// camera was running, and a queued source to drop outside the lock.
+    /// Stops the camera. While a preview lease is held the input stays open;
+    /// otherwise the current source ends. Returns whether the camera was
+    /// running, and a queued source to drop outside the lock.
     pub(crate) fn stop(&self) -> (bool, Option<Box<dyn VideoSource>>) {
-        let mut state = self.lock();
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let Activity::Running { camera, .. } = &mut state.activity else {
+            return (false, None);
+        };
+        if *camera == Camera::Off {
+            return (false, None);
+        }
+        if state.leases > 0 {
+            *camera = Camera::Off;
+            self.changed.notify_all();
+            return (true, None);
+        }
+        (true, self.close_input(state))
+    }
+
+    /// Closes an open input: the current source and every source still
+    /// opening end. Returns a queued source to drop outside the lock.
+    fn close_input(&self, state: &mut SourceState) -> Option<Box<dyn VideoSource>> {
         let next = match &state.activity {
             Activity::Running {
                 feed: Feed::Live, ..
@@ -279,17 +325,94 @@ impl SourceSlot {
                 feed: Feed::Waiting,
                 ..
             } => Activity::Stopped,
-            Activity::Stopping | Activity::Stopped | Activity::Exited => return (false, None),
+            Activity::Stopping | Activity::Stopped | Activity::Exited => return None,
         };
         let Activity::Running { queued, .. } = std::mem::replace(&mut state.activity, next) else {
-            return (false, None);
+            return None;
         };
         // A generation that no open has, so the current source and every
         // source still opening are out of date.
         let generation = state.next_generation();
-        self.advance(&mut state, generation);
+        self.advance(state, generation);
         self.changed.notify_all();
-        (true, queued.map(|queued| queued.source))
+        queued.map(|queued| queued.source)
+    }
+
+    /// Turns the camera on if its input is open for a preview, and returns
+    /// whether it did. The pipeline keeps reading the same source.
+    pub(crate) fn resume_camera(&self) -> bool {
+        let mut state = self.lock();
+        let Activity::Running { camera, .. } = &mut state.activity else {
+            return false;
+        };
+        if *camera == Camera::On {
+            return false;
+        }
+        *camera = Camera::On;
+        self.changed.notify_all();
+        true
+    }
+
+    /// Takes a preview lease on the input, which keeps the input open while
+    /// the camera is off.
+    pub(crate) fn lease(&self) -> LeaseTaken {
+        let mut state = self.lock();
+        state.leases += 1;
+        match state.activity {
+            Activity::Stopping | Activity::Stopped => LeaseTaken::InputClosed {
+                selected: state.selected.clone(),
+            },
+            Activity::Running { .. } | Activity::Exited => LeaseTaken::InputOpen,
+        }
+    }
+
+    /// Opens the input of a stopped camera with `source`, of `generation`,
+    /// for a preview. Returns the source if it is not used, because the input
+    /// opened meanwhile, the lease was released, or a newer source exists.
+    pub(crate) fn preview(
+        &self,
+        source: Box<dyn VideoSource>,
+        generation: SourceGeneration,
+    ) -> Option<Box<dyn VideoSource>> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let closed = matches!(state.activity, Activity::Stopping | Activity::Stopped);
+        if state.leases == 0 || !closed || generation <= self.generation() {
+            return Some(source);
+        }
+        self.advance(state, generation);
+        state.activity = Activity::Running {
+            feed: Feed::Waiting,
+            queued: Some(QueuedSource { source, generation }),
+            camera: Camera::Off,
+        };
+        self.changed.notify_all();
+        None
+    }
+
+    /// Releases a preview lease. When the last lease goes and the camera is
+    /// off, the input closes. Returns whether it closed, and a queued source
+    /// to drop outside the lock.
+    pub(crate) fn unlease(&self) -> (bool, Option<Box<dyn VideoSource>>) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        state.leases = state.leases.saturating_sub(1);
+        let camera_off = matches!(
+            state.activity,
+            Activity::Running {
+                camera: Camera::Off,
+                ..
+            }
+        );
+        if state.leases > 0 || !camera_off {
+            return (false, None);
+        }
+        (true, self.close_input(state))
+    }
+
+    /// Whether the input is open, with the camera on or for a preview.
+    pub(crate) fn is_input_open(&self) -> bool {
+        matches!(self.lock().activity, Activity::Running { .. })
     }
 
     /// Starts a stopped camera. `opened` is a source that the caller opened
@@ -309,13 +432,22 @@ impl SourceSlot {
         state.activity = Activity::Running {
             feed: Feed::Waiting,
             queued,
+            camera: Camera::On,
         };
         self.changed.notify_all();
         true
     }
 
+    /// Whether the camera is off, including while its input is open for a
+    /// preview.
     pub(crate) fn is_stopped(&self) -> bool {
-        !matches!(self.lock().activity, Activity::Running { .. })
+        !matches!(
+            self.lock().activity,
+            Activity::Running {
+                camera: Camera::On,
+                ..
+            }
+        )
     }
 
     /// Decides what the pipeline loop does next. Blocks while the camera is
@@ -523,5 +655,103 @@ mod tests {
         let after = matches!(slot.next_step(true), SourceStep::Release);
 
         assert_eq!((before, after), (true, true));
+    }
+
+    /// Returns what a pipeline that holds a source does next, without
+    /// blocking.
+    fn step_with_source(slot: &SourceSlot) -> &'static str {
+        match slot.next_step(true) {
+            SourceStep::Read => "read",
+            SourceStep::Switch(..) => "switch",
+            SourceStep::Release => "release",
+            SourceStep::Shutdown => "shutdown",
+        }
+    }
+
+    #[test]
+    fn a_lease_keeps_the_input_open_after_stop_until_it_is_released() {
+        let slot = SourceSlot::default();
+        let taken = slot.lease();
+
+        let (stopped, _) = slot.stop();
+        let while_leased = (slot.phase(), slot.is_input_open(), step_with_source(&slot));
+        let (closed, _) = slot.unlease();
+        let after = (slot.phase(), slot.is_input_open(), step_with_source(&slot));
+
+        assert_eq!(
+            (
+                matches!(taken, LeaseTaken::InputOpen),
+                stopped,
+                while_leased,
+                closed,
+                after
+            ),
+            (
+                true,
+                true,
+                (Phase::Stopped, true, "read"),
+                true,
+                (Phase::Stopped, false, "release")
+            )
+        );
+    }
+
+    #[test]
+    fn starting_a_camera_whose_input_is_open_for_a_preview_keeps_the_source() {
+        let slot = SourceSlot::default();
+        let _ = slot.lease();
+        let _ = slot.stop();
+
+        let resumed = slot.resume_camera();
+
+        assert_eq!(
+            (resumed, slot.is_stopped(), step_with_source(&slot)),
+            (true, false, "read")
+        );
+    }
+
+    #[test]
+    fn a_lease_on_a_stopped_camera_opens_the_selected_source_for_a_preview() {
+        let slot = SourceSlot::default();
+        slot.select("cam0".into());
+        let _ = slot.stop();
+
+        let taken = slot.lease();
+        let selected = match &taken {
+            LeaseTaken::InputClosed { selected } => selected.clone(),
+            LeaseTaken::InputOpen => None,
+        };
+        let (generation, _stop) = slot.reserve();
+        let unused = slot.preview(source(), generation);
+
+        assert_eq!(
+            (
+                selected,
+                unused.is_none(),
+                slot.phase(),
+                slot.is_input_open(),
+                matches!(slot.next_step(false), SourceStep::Switch(..))
+            ),
+            (
+                Some(SourceName::new("cam0")),
+                true,
+                Phase::Stopped,
+                true,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn releasing_a_lease_leaves_a_running_camera_alone() {
+        let slot = SourceSlot::default();
+        let _ = slot.lease();
+
+        let (closed, _) = slot.unlease();
+
+        assert_eq!(
+            (closed, slot.phase(), step_with_source(&slot)),
+            (false, Phase::WaitingForSource, "read")
+        );
     }
 }
