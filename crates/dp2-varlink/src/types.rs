@@ -385,6 +385,9 @@ pub struct StatusSnapshot {
     /// Why the most recent frame was dropped, until a frame is published
     /// again.
     pub frame_error: Option<String>,
+    /// Why the most recent source failed, until a source delivers a frame
+    /// again.
+    pub source_error: Option<String>,
 }
 
 impl From<&PipelineStatus> for StatusSnapshot {
@@ -406,6 +409,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             last_focal_length_px: value.last_focal_length_px.map(f64::from),
             frame_dimensions: value.frame_dimensions.map(DimensionsInfo::from),
             frame_error: value.frame_error.clone(),
+            source_error: value.source_error.clone(),
         }
     }
 }

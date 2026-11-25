@@ -37,6 +37,9 @@ export function formatPreviewCaption(
   if (status.state === "stopped") {
     return "Camera stopped";
   }
+  if (status.source_error) {
+    return `Source failed: ${status.source_error}`;
+  }
   if (status.frame_error) {
     return `Frames dropped: ${status.frame_error}`;
   }

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
@@ -90,14 +90,22 @@ impl VideoSource for DynamicVideoSource {
             let Some(source) = self.current.as_mut() else {
                 continue;
             };
-            if let Some(frame) = source.next_frame()? {
-                return Ok(Some(frame));
-            }
-            self.current = None;
-            if !self.controller.source_ended(self.generation) {
+            let waits = match source.next_frame() {
+                Ok(Some(frame)) => return Ok(Some(frame)),
+                Ok(None) => {
+                    self.current = None;
+                    self.controller.source_ended(self.generation)
+                }
+                Err(err) => {
+                    warn!(error = %err, "the video source failed");
+                    self.current = None;
+                    self.controller.source_failed(self.generation, &err)
+                }
+            };
+            if !waits {
                 return Ok(None);
             }
-            debug!("video source reached end-of-stream; waiting for another source");
+            debug!("video source ended; waiting for another source");
         }
     }
 }
@@ -342,8 +350,8 @@ mod tests {
         CameraState, Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId,
         Pipeline, PixelFormat, SinkInfo, StepOutcome,
         testing::{
-            FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, SpyObserver,
-            SpyVideoSink,
+            FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
+            SpyObserver, SpyVideoSink,
         },
     };
 
@@ -860,6 +868,55 @@ mod tests {
                 controller.status().source.name
             ),
             (Some("cam1".to_owned()), 1, "cam1".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_source_ends_with_its_reason_and_the_pipeline_waits_for_another()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let controller = passthrough_controller(1)?;
+        controller.set_stay_alive_when_idle(true);
+        let observer = Arc::new(SpyObserver::new());
+        controller.set_observer(observer.clone());
+        let frame =
+            VideoFrame::packed(Dimensions::new(2, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 6])?;
+        let mut failing = FakeVideoSource::from_frames("cam9", "Unplugged", vec![frame]);
+        failing.push_error(SourceError::Backend("camera unplugged".into()));
+
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(Some(Box::new(failing)), controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        let worker = std::thread::spawn(move || pipeline.run());
+
+        let failed = observer
+            .wait_for(Duration::from_secs(5), |status| {
+                status.source_error.is_some()
+            })
+            .map(|status| (status.state, status.source_error));
+        controller.switch_source(Some("cam1"))?;
+        let recovered = observer
+            .wait_for(Duration::from_secs(5), |status| {
+                status.frames_processed == 2
+            })
+            .map(|status| status.source_error);
+        controller.request_shutdown();
+        let finished = worker.join().expect("pipeline thread panicked").map(|_| ());
+
+        assert_eq!(
+            (failed, recovered, finished),
+            (
+                Some((
+                    CameraState::WaitingForSource,
+                    Some("video source error: camera unplugged".to_owned())
+                )),
+                Some(None),
+                Ok(())
+            )
         );
         Ok(())
     }

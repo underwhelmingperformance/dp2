@@ -10,6 +10,7 @@ import {
   formatLatency,
   formatPreviewCaption,
 } from "../src/format.js";
+import type { StatusSnapshot } from "../src/types.js";
 import { status } from "./fixtures.js";
 
 describe("formatting", () => {
@@ -40,38 +41,49 @@ describe("formatting", () => {
   });
 });
 
+const captionCases: [string, StatusSnapshot, string][] = [
+  ["an idle daemon", status({}), "Ready: choose a camera or video"],
+  [
+    "a running camera",
+    status({
+      source_name: "cam0",
+      source_description: "PipeWire source cam0",
+      frame_dimensions: { width: 640, height: 480 },
+      current_fps: 29.7,
+    }),
+    "640×480 · 30 FPS · Front Camera",
+  ],
+  [
+    "a source still loading its model",
+    status({
+      source_name: "cam0",
+      current_fps: null,
+      last_inference_ms: 380,
+    }),
+    "380 ms · Front Camera",
+  ],
+  [
+    "a camera whose frames fail",
+    status({
+      source_name: "cam0",
+      frame_dimensions: { width: 640, height: 480 },
+      frame_error: "depth estimation failed: GPU reset",
+    }),
+    "Frames dropped: depth estimation failed: GPU reset",
+  ],
+  [
+    "a camera that was unplugged",
+    status({
+      state: "waiting_for_source",
+      source_name: "cam0",
+      source_error: "video source error: camera unplugged",
+    }),
+    "Source failed: video source error: camera unplugged",
+  ],
+];
+
 describe("formatPreviewCaption", () => {
-  it.each([
-    ["an idle daemon", status({}), "Ready: choose a camera or video"],
-    [
-      "a running camera",
-      status({
-        source_name: "cam0",
-        source_description: "PipeWire source cam0",
-        frame_dimensions: { width: 640, height: 480 },
-        current_fps: 29.7,
-      }),
-      "640×480 · 30 FPS · Front Camera",
-    ],
-    [
-      "a source still loading its model",
-      status({
-        source_name: "cam0",
-        current_fps: null,
-        last_inference_ms: 380,
-      }),
-      "380 ms · Front Camera",
-    ],
-    [
-      "a camera whose frames fail",
-      status({
-        source_name: "cam0",
-        frame_dimensions: { width: 640, height: 480 },
-        frame_error: "depth estimation failed: GPU reset",
-      }),
-      "Frames dropped: depth estimation failed: GPU reset",
-    ],
-  ])("captions %s", (_case, snapshot, expected) => {
+  it.each(captionCases)("captions %s", (_case, snapshot, expected) => {
     const sources = [
       {
         name: "cam0",
