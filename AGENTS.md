@@ -31,6 +31,12 @@ Use British English for project-owned prose.
   catalogue, the download cache (`ModelCache`, with resumable, checksummed
   downloads from the Hugging Face Hub), and `ModelManager`, which implements
   `ModelControl` by running model jobs one at a time.
+- `dp2-gpu` contains the Vulkan compute passes of the GPU frame path
+  (`docs/gpu-frame-path.md`), written with `ash`. Its shaders are WGSL, which
+  `build.rs` compiles to SPIR-V with `naga`. It is the only crate with `unsafe`
+  code, and each Vulkan module states why with `#[expect(unsafe_code)]`. The
+  tests compare each pass with the CPU code that it replaces; they need a Vulkan
+  device, and the `gpu-passes` check runs them on lavapipe.
 - `dp2-pipewire` implements `VideoSource` and `VideoSink` on Linux via
   `pipewire`. Non-Linux platforms compile the shared types and format helpers
   and return `PipeWireError::UnsupportedPlatform` at runtime.
