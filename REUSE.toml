@@ -25,6 +25,7 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 path = [
   "Cargo.lock",
   "crates/dp2-settings/po/dp2-settings.pot",
+  "crates/dp2-varlink/uk.org.orangesquash.dp2.varlink",
   "extensions/dp2@orangesquash.org.uk/package-lock.json",
   "flake.lock",
   "nix/wrapscallion/sources.json",
