@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::build_capture_format_pod,
+    pods::{build_capture_buffers_pod, build_capture_format_pod},
 };
 use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat, decode_spa_frame};
 
@@ -320,7 +320,7 @@ pub(super) fn open(
     let listener = stream
         .add_local_listener_with_user_data(data)
         .state_changed(|_, data, old, new| handle_state_changed(data, &old, new))
-        .param_changed(|_, data, id, param| handle_param_changed(data, id, param))
+        .param_changed(handle_param_changed)
         .process(handle_process)
         .register()
         .map_err(PipeWireError::Stream)?;
@@ -368,7 +368,12 @@ fn handle_state_changed(data: &mut CaptureData, old: &StreamState, new: StreamSt
     }
 }
 
-fn handle_param_changed(data: &mut CaptureData, id: u32, param: Option<&Pod>) {
+fn handle_param_changed(
+    stream: &pw::stream::Stream,
+    data: &mut CaptureData,
+    id: u32,
+    param: Option<&Pod>,
+) {
     let Some(param) = param else {
         return;
     };
@@ -397,6 +402,18 @@ fn handle_param_changed(data: &mut CaptureData, id: u32, param: Option<&Pod>) {
     );
     data.rates.replace(rate);
     data.format = Some(format);
+
+    match build_capture_buffers_pod() {
+        Ok(bytes) => {
+            if let Some(pod) = Pod::from_bytes(&bytes) {
+                let mut params = [pod];
+                if let Err(err) = stream.update_params(&mut params) {
+                    warn!(error = %err, "could not send the capture buffer params");
+                }
+            }
+        }
+        Err(err) => warn!(error = %err, "could not build the capture buffer params"),
+    }
 }
 
 fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
