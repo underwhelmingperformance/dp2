@@ -9,15 +9,37 @@ export const INTERFACE_NAME = "uk.org.orangesquash.dp2";
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder("utf-8");
 
-interface VarlinkErrorPayload {
-  message?: string;
-  id?: string | number;
-}
-
 interface VarlinkWireReply<T> {
   error?: string;
-  parameters?: T & VarlinkErrorPayload;
+  parameters?: T;
   continues?: boolean;
+}
+
+/**
+ * An error reply from the daemon. The message contains the error name and the
+ * error's `message` parameter, or its other parameters when it has none.
+ */
+export class VarlinkReplyError extends Error {
+  /** The fully qualified error name. */
+  readonly error: string;
+  readonly parameters: Record<string, unknown>;
+
+  constructor(error: string, parameters: Record<string, unknown>) {
+    const detail =
+      typeof parameters["message"] === "string"
+        ? parameters["message"]
+        : Object.entries(parameters)
+            .map(([key, value]) => `${key}=${String(value)}`)
+            .join(", ");
+    super(detail ? `${error}: ${detail}` : error);
+    this.error = error;
+    this.parameters = parameters;
+  }
+
+  /** The error name without its interface, for example `ModelRequired`. */
+  get shortName(): string {
+    return this.error.slice(this.error.lastIndexOf(".") + 1);
+  }
 }
 
 /** A decoded successful reply and whether the daemon will send more. */
@@ -45,7 +67,7 @@ export function encodeCall(
 
 /**
  * Decodes one Varlink reply message read up to its NUL terminator. For an
- * error reply, throws an Error containing the Varlink error name and message.
+ * error reply, throws a {@link VarlinkReplyError}.
  */
 export function decodeReply<T>(
   method: string,
@@ -58,9 +80,10 @@ export function decodeReply<T>(
   const decoded = typeof raw === "string" ? raw : TEXT_DECODER.decode(raw);
   const parsed = JSON.parse(decoded) as VarlinkWireReply<T>;
   if (parsed.error) {
-    const detail =
-      parsed.parameters?.message ?? parsed.parameters?.id ?? parsed.error;
-    throw new Error(`${parsed.error}: ${String(detail)}`);
+    throw new VarlinkReplyError(
+      parsed.error,
+      (parsed.parameters ?? {}) as Record<string, unknown>,
+    );
   }
 
   return {

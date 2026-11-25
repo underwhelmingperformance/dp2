@@ -123,6 +123,16 @@ fn map_model_error(err: ModelControlError) -> Dp2ServiceError {
     match err {
         ModelControlError::UnknownModel(id) => Dp2ServiceError::ModelNotFound { id: id.into() },
         ModelControlError::NoSuchJob(id) => Dp2ServiceError::NoSuchJob { id: id.into() },
+        ModelControlError::DownloadDisabled(id) => {
+            Dp2ServiceError::DownloadDisabled { id: id.into() }
+        }
+        ModelControlError::RefreshDisabled => Dp2ServiceError::RefreshDisabled,
+        ModelControlError::NotRemovable(id) => Dp2ServiceError::NotRemovable { id: id.into() },
+        ModelControlError::ModelInUse(id) => Dp2ServiceError::ModelInUse { id: id.into() },
+        ModelControlError::RemoveFailed { id, message } => Dp2ServiceError::RemoveFailed {
+            id: id.into(),
+            message,
+        },
         other => Dp2ServiceError::ModelFailed {
             message: other.to_string(),
         },

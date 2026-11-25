@@ -5,50 +5,35 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
-/** How long to wait before opening a stream again after it ended. */
-const RETRY_MS = 1000;
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
-      resolve();
-      return GLib.SOURCE_REMOVE;
-    });
-  });
-}
-
+/** How long to wait before opening a failed stream again, at first. */
+const FIRST_RETRY_MS = 1000;
+/** The longest wait between two attempts to open a stream. */
+const LONGEST_RETRY_MS = 30_000;
 /**
- * Runs `watch`, which follows a stream of replies from the daemon, until
- * `cancellable` is cancelled. When the stream ends or fails, for example
- * because the daemon restarted, `watch` runs again a second later.
+ * A stream that ran at least this long before it failed was working, so the
+ * next attempt waits only {@link FIRST_RETRY_MS} again.
  */
-export async function keepWatching(
-  watch: () => Promise<void>,
-  cancellable: Pick<Gio.Cancellable, "is_cancelled">,
-): Promise<void> {
-  while (!cancellable.is_cancelled()) {
-    try {
-      await watch();
-    } catch {
-      // The stream failed. Open it again below unless cancelled.
-    }
-    if (cancellable.is_cancelled()) {
-      return;
-    }
-    await delay(RETRY_MS);
-  }
-}
+const HEALTHY_STREAM_MS = 10_000;
+
+/** A stream of replies from the daemon that runs until `cancellable` ends it. */
+export type DaemonStream = (cancellable: Gio.Cancellable) => Promise<void>;
 
 /**
- * Follows several of the daemon's streams between `start` and `stop`. Each
- * stream is opened again when it ends, until `stop`.
+ * Follows several of the daemon's streams between `start` and `stop`. When a
+ * stream ends or fails, for example because the daemon restarted, it is
+ * opened again after a wait that doubles with each failure in a row, up to
+ * 30 s. `stop` cancels the streams and removes the pending retries.
  */
 export class DaemonWatcher {
-  private readonly streams: ((cancellable: Gio.Cancellable) => Promise<void>)[];
+  private readonly streams: DaemonStream[];
+  private readonly onError: (err: unknown) => void;
+  private readonly retries: Set<number>;
   private cancellable: Gio.Cancellable | null;
 
-  constructor(streams: ((cancellable: Gio.Cancellable) => Promise<void>)[]) {
+  constructor(streams: DaemonStream[], onError: (err: unknown) => void) {
     this.streams = streams;
+    this.onError = onError;
+    this.retries = new Set();
     this.cancellable = null;
   }
 
@@ -57,12 +42,43 @@ export class DaemonWatcher {
     const cancellable = new Gio.Cancellable();
     this.cancellable = cancellable;
     for (const stream of this.streams) {
-      void keepWatching(() => stream(cancellable), cancellable);
+      this.open(stream, cancellable, FIRST_RETRY_MS);
     }
   }
 
   stop(): void {
     this.cancellable?.cancel();
     this.cancellable = null;
+    for (const retry of this.retries) {
+      GLib.source_remove(retry);
+    }
+    this.retries.clear();
+  }
+
+  private open(
+    stream: DaemonStream,
+    cancellable: Gio.Cancellable,
+    wait: number,
+  ): void {
+    const opened = Date.now();
+    stream(cancellable)
+      .catch((err: unknown) => {
+        if (!cancellable.is_cancelled()) {
+          this.onError(err);
+        }
+      })
+      .finally(() => {
+        if (cancellable.is_cancelled()) {
+          return;
+        }
+        const healthy = Date.now() - opened >= HEALTHY_STREAM_MS;
+        const next = healthy ? FIRST_RETRY_MS : wait;
+        const retry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, next, () => {
+          this.retries.delete(retry);
+          this.open(stream, cancellable, Math.min(next * 2, LONGEST_RETRY_MS));
+          return GLib.SOURCE_REMOVE;
+        });
+        this.retries.add(retry);
+      });
   }
 }

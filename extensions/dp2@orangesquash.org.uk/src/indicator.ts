@@ -9,21 +9,16 @@ import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import { EffectMenuController } from "./effectMenu.js";
-import {
-  buildIndicatorMenu,
-  buildPanelIconBox,
-  chooseVideoWithZenity,
-  populateSourceMenu,
-} from "./menus.js";
+import { SourceMenuController } from "./sourceMenu.js";
+import { buildIndicatorMenu, notifyUser, buildPanelIconBox } from "./menus.js";
 import type { ModelMenuController } from "./models.js";
 import { createModelMenuController } from "./modelView.js";
 import { Poller } from "./poller.js";
-import type { PreviewMenuItem } from "./preview.js";
-import { formatPreviewCaption } from "./format.js";
+import { CameraView } from "./cameraView.js";
+import { describeError } from "./format.js";
 import {
   type DaemonSnapshot,
   type EffectSettings,
-  type SourceDeviceInfo,
   type StatusSnapshot,
 } from "./types.js";
 import { Dp2VarlinkClient } from "./varlink.js";
@@ -49,19 +44,17 @@ export const Dp2Indicator = GObject.registerClass(
     private previewPoller!: Poller;
     private refreshInFlight!: boolean;
     private refreshPending!: boolean;
-    private lastSources!: SourceDeviceInfo[];
+    private sources!: SourceMenuController;
     private models!: ModelMenuController;
-    private cameraSwitch!: PopupMenu.PopupSwitchMenuItem;
+    private camera!: CameraView;
     private watcher!: DaemonWatcher;
     private lastMenuKey!: string;
     private effects!: EffectMenuController;
 
-    lastPreviewSeq!: number;
     effectMenu!: PopupMenu.PopupSubMenuMenuItem;
     modelMenu!: PopupMenu.PopupSubMenuMenuItem;
     sourceMenu!: PopupMenu.PopupSubMenuMenuItem;
 
-    private previewItem!: InstanceType<typeof PreviewMenuItem>;
     private optionsSection!: PopupMenu.PopupMenuSection;
 
     override _init(): void {
@@ -75,8 +68,6 @@ export const Dp2Indicator = GObject.registerClass(
       );
       this.refreshInFlight = false;
       this.refreshPending = false;
-      this.lastSources = [];
-      this.lastPreviewSeq = -1;
       this.lastMenuKey = "";
 
       this.add_child(buildPanelIconBox());
@@ -85,14 +76,17 @@ export const Dp2Indicator = GObject.registerClass(
       if (this.models.hasStartedJobs()) {
         this.refresh().catch(this.logFailure("refresh"));
       }
-      this.watcher = new DaemonWatcher([
-        (cancellable) =>
-          this.client.watchStatus(
-            (status) => this.applyStatus(status),
-            cancellable,
-          ),
-        (cancellable) => this.models.watch(cancellable),
-      ]);
+      this.watcher = new DaemonWatcher(
+        [
+          (cancellable) =>
+            this.client.watchStatus(
+              (status) => this.applyStatus(status),
+              cancellable,
+            ),
+          (cancellable) => this.models.watch(cancellable),
+        ],
+        (err) => logError(err, "dp2 stream failed"),
+      );
 
       this.menu.connect("open-state-changed", (_menu, isOpen) => {
         if (isOpen) {
@@ -111,6 +105,20 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     /**
+     * Returns a rejection handler that logs and notifies a failure to do
+     * `action`, for a request that the user made.
+     */
+    private reportFailure(action: string): (err: unknown) => void {
+      return (err: unknown) => {
+        if (this.cancellable.is_cancelled()) {
+          return;
+        }
+        logError(err, `dp2 could not ${action}`);
+        notifyUser(`Could not ${action}: ${describeError(err)}`);
+      };
+    }
+
+    /**
      * Returns a rejection handler that logs `label` failures, except those
      * caused by cancelling outstanding calls when the indicator is destroyed.
      */
@@ -126,28 +134,39 @@ export const Dp2Indicator = GObject.registerClass(
     private buildMenu(): void {
       const items = buildIndicatorMenu(
         this.menu,
-        (on) => void this.setCameraOn(on).catch(this.logFailure("camera")),
+        (on) =>
+          void this.setCameraOn(on).catch(
+            this.reportFailure("switch the camera"),
+          ),
         () =>
           void this.client
             .resetDepthState(this.cancellable)
-            .catch(this.logFailure("reset")),
+            .catch(this.reportFailure("reset the depth state")),
       );
       ({
-        previewItem: this.previewItem,
         effectMenu: this.effectMenu,
         optionsSection: this.optionsSection,
         modelMenu: this.modelMenu,
         sourceMenu: this.sourceMenu,
-        cameraSwitch: this.cameraSwitch,
       } = items);
+      this.camera = new CameraView(items.previewItem, items.cameraSwitch);
+      this.sources = new SourceMenuController(this.sourceMenu, {
+        select: (name) => this.selectSource(name),
+        importVideo: (path) => this.importVideoPath(path),
+        onFailure: (action) => this.reportFailure(action),
+      });
       this.effects = new EffectMenuController(
         this.effectMenu,
         this.optionsSection,
         {
           select: (id) =>
-            void this.selectEffect(id).catch(this.logFailure("setEffect")),
+            void this.selectEffect(id).catch(
+              this.reportFailure("change the effect"),
+            ),
           apply: (next) =>
-            void this.applyEffect(next).catch(this.logFailure("option")),
+            void this.applyEffect(next).catch(
+              this.reportFailure("change the effect's option"),
+            ),
         },
       );
       this.models = createModelMenuController(
@@ -170,14 +189,9 @@ export const Dp2Indicator = GObject.registerClass(
       );
     }
 
-    /** Shows whether the camera is stopped in the switch and the preview. */
-    private showCameraState(status: StatusSnapshot): void {
-      const stopped = status.state === "stopped";
-      this.cameraSwitch.setToggleState(!stopped);
-      if (stopped) {
-        this.lastPreviewSeq = -1;
-        this.previewItem.showPlaceholder("Camera stopped");
-      }
+    /** The sequence number of the preview frame shown, or -1. */
+    get lastPreviewSeq(): number {
+      return this.camera.shownSequence;
     }
 
     async refresh(): Promise<void> {
@@ -198,9 +212,7 @@ export const Dp2Indicator = GObject.registerClass(
         if (this.cancellable.is_cancelled()) {
           return;
         }
-        this.previewItem.showPlaceholder("dp2 service unavailable");
-        const message = err instanceof Error ? err.message : String(err);
-        this.previewItem.setCaption(message);
+        this.camera.showUnavailable(err);
       } finally {
         this.refreshInFlight = false;
       }
@@ -208,27 +220,25 @@ export const Dp2Indicator = GObject.registerClass(
 
     private applySnapshot(snapshot: DaemonSnapshot): void {
       const { status, effects, sources, catalog, jobs } = snapshot;
-      this.lastSources = sources;
       this.lastMenuKey = menuKey(status);
-      this.showCameraState(status);
-      this.previewItem.setCaption(formatPreviewCaption(status, sources));
+      this.camera.showStatus(status, sources);
 
       this.effects.show(status, effects, jobs);
-      this.models.update(catalog, jobs, status.active_model ?? null);
-      populateSourceMenu(
-        this.sourceMenu,
-        sources,
-        status.source_name,
-        (name) =>
-          void this.selectSource(name).catch(this.logFailure("setSource")),
-        () =>
-          void this.chooseVideoFile().catch(this.logFailure("choose video")),
-      );
+      this.models.showSnapshot(catalog, jobs, status.active_model ?? null);
+      this.sources.show(status, sources);
     }
 
+    /**
+     * Runs `op` and re-reads the daemon afterwards, also when `op` fails, so
+     * the menu shows the daemon's state, for example the camera switch in its
+     * actual position.
+     */
     private async runAndRefresh(op: () => Promise<unknown>): Promise<void> {
-      await op();
-      await this.refresh();
+      try {
+        await op();
+      } finally {
+        await this.refresh();
+      }
     }
 
     private applyEffect(effectSettings: EffectSettings): Promise<void> {
@@ -256,19 +266,10 @@ export const Dp2Indicator = GObject.registerClass(
       );
     }
 
-    private async chooseVideoFile(): Promise<void> {
-      const selected = await chooseVideoWithZenity();
-      if (selected.length > 0) {
-        await this.importVideoPath(selected);
-      }
-    }
-
     async pollPreviewOnce(): Promise<void> {
-      const frame = await this.client.getPreview(288, this.cancellable);
-      if (frame && frame.sequence !== this.lastPreviewSeq) {
-        this.lastPreviewSeq = frame.sequence;
-        this.previewItem.updateFrame(frame);
-      }
+      this.camera.showFrame(
+        await this.client.getPreview(288, this.cancellable),
+      );
     }
 
     /**
@@ -276,11 +277,8 @@ export const Dp2Indicator = GObject.registerClass(
      * reloads the whole snapshot.
      */
     private applyStatus(status: StatusSnapshot): void {
-      this.showCameraState(status);
+      this.camera.showStatus(status, this.sources.sources);
       this.models.setActiveModel(status.active_model ?? null);
-      this.previewItem.setCaption(
-        formatPreviewCaption(status, this.lastSources),
-      );
       if (menuKey(status) !== this.lastMenuKey) {
         this.refresh().catch(this.logFailure("refresh"));
       }

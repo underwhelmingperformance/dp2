@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { decodeReply, encodeCall } from "../src/protocol.js";
+import { VarlinkReplyError, decodeReply, encodeCall } from "../src/protocol.js";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -57,7 +57,9 @@ describe("decodeReply", () => {
       expected,
     );
   });
+});
 
+describe("decodeReply for an error reply", () => {
   it.each([
     [
       "an error with a message",
@@ -67,15 +69,29 @@ describe("decodeReply", () => {
     [
       "an error with a numeric id",
       '{"error":"uk.org.orangesquash.dp2.NoSuchJob","parameters":{"id":4}}',
-      "uk.org.orangesquash.dp2.NoSuchJob: 4",
+      "uk.org.orangesquash.dp2.NoSuchJob: id=4",
+    ],
+    [
+      "an error with a field other than a message",
+      '{"error":"uk.org.orangesquash.dp2.ModelRequired","parameters":{"effect":"depth-map"}}',
+      "uk.org.orangesquash.dp2.ModelRequired: effect=depth-map",
     ],
     [
       "an error without parameters",
       '{"error":"org.varlink.service.MethodNotFound"}',
-      "org.varlink.service.MethodNotFound: org.varlink.service.MethodNotFound",
+      "org.varlink.service.MethodNotFound",
     ],
   ])("throws for %s", (_case, raw, expected) => {
-    expect(() => decodeReply("SetModel", raw)).toThrow(new Error(expected));
+    let thrown: unknown = null;
+    try {
+      decodeReply("SetModel", raw);
+    } catch (err) {
+      thrown = err;
+    }
+    expect([
+      thrown instanceof VarlinkReplyError,
+      thrown instanceof Error ? thrown.message : thrown,
+    ]).toStrictEqual([true, expected]);
   });
 
   it.each([null, "", new Uint8Array()])("rejects an empty reply %o", (raw) => {

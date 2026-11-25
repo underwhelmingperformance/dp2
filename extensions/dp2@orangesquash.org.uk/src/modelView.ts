@@ -4,7 +4,6 @@
 
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
-import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import type {
@@ -12,10 +11,9 @@ import type {
   ModelMenuState,
   ModelMenuView,
 } from "./modelState.js";
+import { notifyUser } from "./menus.js";
 import { ModelMenuController, type ModelMenuHost } from "./models.js";
 import type { ModelJob } from "./types.js";
-
-const NOTIFICATION_TITLE = "Depth Pro 2 Camera";
 
 /**
  * Model jobs that this extension started and has not yet reported. The
@@ -166,7 +164,7 @@ export function createModelMenuController(
     {
       ...services,
       startedJobs,
-      notify: (body) => Main.notify(NOTIFICATION_TITLE, body),
+      notify: notifyUser,
     },
   );
   return controller;

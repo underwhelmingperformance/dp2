@@ -4,11 +4,19 @@
 
 import Gio from "gi://Gio";
 import St from "gi://St";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import { cleanSourceLabel } from "./format.js";
 import { PreviewMenuItem } from "./preview.js";
 import type { EffectInfo, EffectSettings, SourceDeviceInfo } from "./types.js";
+
+const NOTIFICATION_TITLE = "Depth Pro 2 Camera";
+
+/** Shows `body` in a GNOME Shell notification from the extension. */
+export function notifyUser(body: string): void {
+  Main.notify(NOTIFICATION_TITLE, body);
+}
 
 export const EFFECT_ICONS: Readonly<Record<string, string>> = {
   "background-blur": "view-reveal-symbolic",
@@ -80,15 +88,15 @@ function addEffectItem(
   menu.addMenuItem(item);
 }
 
-export function populateEffectMenu(
+/**
+ * Sets the Effect submenu's label and icon, and explains why the depth
+ * effects are disabled while no model is loaded.
+ */
+function drawEffectMenuHeader(
   effectMenu: PopupMenu.PopupSubMenuMenuItem,
-  effects: readonly EffectInfo[],
+  byId: ReadonlyMap<string, EffectInfo>,
   state: EffectMenuState,
-  onSelect: (id: string) => void,
 ): void {
-  effectMenu.menu.removeAll();
-
-  const byId = new Map(effects.map((effect) => [effect.id, effect]));
   const activeInfo = byId.get(state.active.id);
   const note = state.waitNote ? ` (${state.waitNote})` : "";
   effectMenu.label.text = activeInfo
@@ -96,6 +104,28 @@ export function populateEffectMenu(
     : "Effect";
   effectMenu.icon.icon_name =
     EFFECT_ICONS[state.active.id] ?? "preferences-color-symbolic";
+
+  const depthEffects = [...byId.values()].some(
+    (effect) => effect.requires_depth,
+  );
+  if (!state.modelLoaded && depthEffects) {
+    const notice = new PopupMenu.PopupMenuItem(
+      "Effects that use depth need a model",
+    );
+    notice.setSensitive(false);
+    effectMenu.menu.addMenuItem(notice);
+  }
+}
+
+export function populateEffectMenu(
+  effectMenu: PopupMenu.PopupSubMenuMenuItem,
+  effects: readonly EffectInfo[],
+  state: EffectMenuState,
+  onSelect: (id: string) => void,
+): void {
+  effectMenu.menu.removeAll();
+  const byId = new Map(effects.map((effect) => [effect.id, effect]));
+  drawEffectMenuHeader(effectMenu, byId, state);
 
   const seen = new Set<string>();
   let addedAny = false;

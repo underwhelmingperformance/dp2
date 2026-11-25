@@ -27,21 +27,17 @@ export class Dp2ModelClient {
     onUpdate: (job: ModelJob) => void,
     cancellable: Gio.Cancellable | null,
   ): Promise<ModelJob> {
-    let last: ModelJob | undefined;
-    await this.channel.exchange<{ job: ModelJob }>(
+    const { job } = await this.channel.exchange<{ job: ModelJob }>(
       method,
       { ...parameters, notify_job_changes: true },
       true,
-      ({ job }) => {
-        last = job;
-        onUpdate(job);
-      },
+      (reply) => onUpdate(reply.job),
       cancellable,
     );
-    if (last?.state !== "finished") {
+    if (job.state !== "finished") {
       throw new Error(`${method} ended before its job finished`);
     }
-    return last;
+    return job;
   }
 
   async listModels(
@@ -117,11 +113,11 @@ export class Dp2ModelClient {
    * Follows the daemon's models and unfinished jobs, passing every state to
    * `onUpdate`, until the stream ends or `cancellable` is cancelled.
    */
-  watchModels(
+  async watchModels(
     onUpdate: (catalog: ModelCatalogInfo, jobs: ModelJob[]) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    return this.channel.exchange<
+    await this.channel.exchange<
       Partial<ModelCatalogInfo> & { jobs?: ModelJob[] }
     >(
       "WatchModels",

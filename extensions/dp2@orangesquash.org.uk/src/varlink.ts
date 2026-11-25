@@ -53,10 +53,6 @@ export class Dp2VarlinkClient {
     this.models = new Dp2ModelClient(this.channel);
   }
 
-  get socketPath(): string {
-    return this.channel.socketPath;
-  }
-
   async getStatus(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<StatusSnapshot> {
@@ -114,21 +110,13 @@ export class Dp2VarlinkClient {
     select = true,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<SourceReply> {
+    // The daemon decodes the file before it replies, which can take longer
+    // than the usual reply deadline.
     return this.channel.call<SourceReply>(
       "ImportVideo",
       { path, select },
       cancellable,
-    );
-  }
-
-  async removeVideo(
-    name: string,
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<void> {
-    await this.channel.call<{ ok: boolean }>(
-      "RemoveVideo",
-      { name },
-      cancellable,
+      null,
     );
   }
 
@@ -136,11 +124,11 @@ export class Dp2VarlinkClient {
    * Follows the daemon's status, passing every status to `onUpdate`, until
    * the stream ends or `cancellable` is cancelled.
    */
-  watchStatus(
+  async watchStatus(
     onUpdate: (status: StatusSnapshot) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    return this.channel.exchange<{ status: StatusSnapshot }>(
+    await this.channel.exchange<{ status: StatusSnapshot }>(
       "WatchStatus",
       {},
       true,

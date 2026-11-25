@@ -46,6 +46,35 @@ pub enum Dp2ServiceError {
         id: u64,
     },
 
+    /// The model is not downloaded, and the daemon cannot download models.
+    DownloadDisabled {
+        /// The model.
+        id: String,
+    },
+
+    /// The daemon cannot download models, so it cannot refresh them.
+    RefreshDisabled,
+
+    /// The model is not a downloaded copy in the model cache.
+    NotRemovable {
+        /// The model.
+        id: String,
+    },
+
+    /// The model is active or has an unfinished job.
+    ModelInUse {
+        /// The model.
+        id: String,
+    },
+
+    /// Removing the model's files failed.
+    RemoveFailed {
+        /// The model.
+        id: String,
+        /// Why the files could not be removed.
+        message: String,
+    },
+
     /// A model request could not be queued.
     ModelFailed {
         /// Explanation of the model failure.
@@ -73,6 +102,20 @@ impl std::fmt::Display for Dp2ServiceError {
             Self::SourceFailed { message } => write!(f, "source error: {message}"),
             Self::ModelNotFound { id } => write!(f, "unknown model: {id}"),
             Self::NoSuchJob { id } => write!(f, "no unfinished model job with id {id}"),
+            Self::DownloadDisabled { id } => {
+                write!(f, "model {id} is not downloaded and downloads are disabled")
+            }
+            Self::RefreshDisabled => {
+                write!(
+                    f,
+                    "model downloads are disabled, so models cannot be refreshed"
+                )
+            }
+            Self::NotRemovable { id } => write!(f, "model {id} is not in the model cache"),
+            Self::ModelInUse { id } => write!(f, "model {id} is active or has an unfinished job"),
+            Self::RemoveFailed { id, message } => {
+                write!(f, "could not remove model {id}: {message}")
+            }
             Self::ModelFailed { message } => write!(f, "model error: {message}"),
             Self::PreviewFailed { message } => write!(f, "preview error: {message}"),
         }
