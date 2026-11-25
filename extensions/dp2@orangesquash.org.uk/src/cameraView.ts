@@ -19,16 +19,33 @@ import type {
 export class CameraView {
   private readonly previewItem: InstanceType<typeof PreviewMenuItem>;
   private readonly cameraSwitch: PopupMenu.PopupSwitchMenuItem;
+  private readonly toggledHandler: number;
   /** The sequence number of the frame shown, or -1 when none is shown. */
   shownSequence: number;
 
+  /** `onToggled` runs when the user turns the camera switch on or off. */
   constructor(
     previewItem: InstanceType<typeof PreviewMenuItem>,
     cameraSwitch: PopupMenu.PopupSwitchMenuItem,
+    onToggled: (on: boolean) => void,
   ) {
     this.previewItem = previewItem;
     this.cameraSwitch = cameraSwitch;
+    this.toggledHandler = cameraSwitch.connect("toggled", (_item, on) =>
+      onToggled(on),
+    );
     this.shownSequence = -1;
+  }
+
+  /**
+   * Moves the camera switch to `on` without running the toggle handler. From
+   * GNOME Shell 51, `setToggleState` emits `toggled`, which would otherwise
+   * send the state that the daemon reported back to the daemon.
+   */
+  private showSwitch(on: boolean): void {
+    this.cameraSwitch.block_signal_handler(this.toggledHandler);
+    this.cameraSwitch.setToggleState(on);
+    this.cameraSwitch.unblock_signal_handler(this.toggledHandler);
   }
 
   /** Shows the camera state and the caption of `status`. */
@@ -37,7 +54,7 @@ export class CameraView {
     sources: readonly SourceDeviceInfo[],
   ): void {
     const stopped = status.state === "stopped";
-    this.cameraSwitch.setToggleState(!stopped);
+    this.showSwitch(!stopped);
     if (stopped) {
       this.showPlaceholder("Camera stopped");
     }
@@ -57,7 +74,7 @@ export class CameraView {
    * through socket activation.
    */
   showNotRunning(): void {
-    this.cameraSwitch.setToggleState(false);
+    this.showSwitch(false);
     this.showPlaceholder("Camera stopped");
     this.previewItem.setCaption("dp2 is not running");
   }

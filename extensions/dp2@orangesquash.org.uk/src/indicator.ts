@@ -16,7 +16,7 @@ import { createModelMenuController } from "./modelView.js";
 import { Poller } from "./poller.js";
 import { CameraView } from "./cameraView.js";
 import { DaemonLink } from "./daemonLink.js";
-import { describeError } from "./format.js";
+import { Failures } from "./failures.js";
 import { DAEMON_UNIT } from "./presence.js";
 import { SystemdUnit } from "./systemdUnit.js";
 import type {
@@ -44,6 +44,7 @@ export const Dp2Indicator = GObject.registerClass(
     private extensionPath!: string;
     private client!: Dp2VarlinkClient;
     private cancellable!: Gio.Cancellable;
+    private failures!: Failures;
     private previewPoller!: Poller;
     private link!: DaemonLink;
     private status!: StatusSnapshot | null;
@@ -67,6 +68,7 @@ export const Dp2Indicator = GObject.registerClass(
       this.extensionPath = "";
       this.client = new Dp2VarlinkClient();
       this.cancellable = new Gio.Cancellable();
+      this.failures = new Failures(this.cancellable, notifyUser);
       this.previewPoller = new Poller(PREVIEW_INTERVAL_MS, () =>
         this.pollPreviewOnce(),
       );
@@ -94,7 +96,7 @@ export const Dp2Indicator = GObject.registerClass(
             this.status = null;
             this.camera.showNotRunning();
           },
-          failed: (action, err) => this.logFailure(action)(err),
+          failed: (action, err) => this.failures.logged(action)(err),
         },
         this.cancellable,
       );
@@ -115,44 +117,13 @@ export const Dp2Indicator = GObject.registerClass(
       this.extensionPath = path;
     }
 
-    /**
-     * Returns a rejection handler that logs and notifies a failure to do
-     * `action`, for a request that the user made.
-     */
-    private reportFailure(action: string): (err: unknown) => void {
-      return (err: unknown) => {
-        if (this.cancellable.is_cancelled()) {
-          return;
-        }
-        logError(err, `dp2 could not ${action}`);
-        notifyUser(`Could not ${action}: ${describeError(err)}`);
-      };
-    }
-
-    /**
-     * Returns a rejection handler that logs `label` failures, except those
-     * caused by cancelling outstanding calls when the indicator is destroyed.
-     */
-    private logFailure(label: string): (err: unknown) => void {
-      return (err: unknown) => {
-        if (this.cancellable.is_cancelled()) {
-          return;
-        }
-        logError(err, `dp2 ${label} failed`);
-      };
-    }
-
     private buildMenu(): void {
       const items = buildIndicatorMenu(
         this.menu,
-        (on) =>
-          void this.setCameraOn(on).catch(
-            this.reportFailure("switch the camera"),
-          ),
         () =>
           void this.client
             .resetDepthState(this.cancellable)
-            .catch(this.reportFailure("reset the depth state")),
+            .catch(this.failures.reported("reset the depth state")),
       );
       ({
         effectMenu: this.effectMenu,
@@ -160,11 +131,23 @@ export const Dp2Indicator = GObject.registerClass(
         modelMenu: this.modelMenu,
         sourceMenu: this.sourceMenu,
       } = items);
-      this.camera = new CameraView(items.previewItem, items.cameraSwitch);
+      this.camera = new CameraView(
+        items.previewItem,
+        items.cameraSwitch,
+        (on) =>
+          void this.setCameraOn(on).catch(
+            this.failures.reported("switch the camera"),
+          ),
+      );
+      this.createSubmenuControllers();
+    }
+
+    /** Creates the controllers that fill the effect, source and model submenus. */
+    private createSubmenuControllers(): void {
       this.sources = new SourceMenuController(this.sourceMenu, {
         select: (name) => this.selectSource(name),
         importVideo: (path) => this.importVideoPath(path),
-        onFailure: (action) => this.reportFailure(action),
+        onFailure: (action) => this.failures.reported(action),
       });
       this.effects = new EffectMenuController(
         this.effectMenu,
@@ -172,11 +155,11 @@ export const Dp2Indicator = GObject.registerClass(
         {
           select: (id) =>
             void this.selectEffect(id).catch(
-              this.reportFailure("change the effect"),
+              this.failures.reported("change the effect"),
             ),
           apply: (next) =>
             void this.applyEffect(next).catch(
-              this.reportFailure("change the effect's option"),
+              this.failures.reported("change the effect's option"),
             ),
         },
       );

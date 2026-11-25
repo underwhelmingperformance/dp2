@@ -249,7 +249,6 @@ export interface IndicatorMenuItems {
  */
 export function buildIndicatorMenu(
   menu: PopupMenu.PopupMenuBase,
-  onCameraToggled: (on: boolean) => void,
   onResetDepth: () => void,
 ): IndicatorMenuItems {
   menu.box.add_style_class_name("dp2-menu");
@@ -273,7 +272,6 @@ export function buildIndicatorMenu(
     "Virtual Camera",
     true,
   );
-  cameraSwitch.connect("toggled", (_item, on) => onCameraToggled(on));
   menu.addMenuItem(cameraSwitch);
   const resetItem = new PopupMenu.PopupImageMenuItem(
     "Reset Depth State",

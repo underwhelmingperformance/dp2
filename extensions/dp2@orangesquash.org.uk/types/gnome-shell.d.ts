@@ -384,6 +384,8 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
       signal: "toggled",
       callback: (item: PopupSwitchMenuItem, state: boolean) => void,
     ): number;
+    block_signal_handler(id: number): void;
+    unblock_signal_handler(id: number): void;
   }
 
   export class PopupSeparatorMenuItem extends PopupBaseMenuItem {
