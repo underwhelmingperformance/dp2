@@ -8,6 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -26,6 +27,21 @@ use dp2_pipewire::{
 use pretty_assertions::assert_eq;
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
+
+/// Turns off WirePlumber's device monitors, so the tests see only the nodes
+/// that they create, and WirePlumber does not spend its start-up probing the
+/// host's sound cards, cameras and Bluetooth adapters.
+const WIREPLUMBER_CONFIG: &str = "wireplumber.profiles = {
+  main = {
+    monitor.alsa = disabled
+    monitor.alsa-midi = disabled
+    monitor.bluez = disabled
+    monitor.bluez-midi = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+";
 
 /// Kills the child process when dropped.
 struct ChildGuard(Child);
@@ -73,16 +89,46 @@ fn start_pipewire(runtime_dir: &Path) -> Result<IsolatedPipeWire, Box<dyn std::e
         );
         thread::sleep(Duration::from_millis(20));
     }
+    let config = runtime_dir.join("config/wireplumber/wireplumber.conf.d");
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(config.join("90-dp2-tests.conf"), WIREPLUMBER_CONFIG)?;
     let wireplumber = ChildGuard(
         isolated("wireplumber", runtime_dir)
             .env("PIPEWIRE_REMOTE", REMOTE_NAME)
             .spawn()?,
     );
+    wait_for_wireplumber(runtime_dir)?;
     Ok(IsolatedPipeWire {
         _wireplumber: wireplumber,
         _pipewire: pipewire,
         remote: socket.to_string_lossy().into_owned(),
     })
+}
+
+/// Waits until WirePlumber has created its `default` metadata, which it does
+/// once it manages the graph. Until then, nothing links a capture stream to
+/// its camera.
+fn wait_for_wireplumber(runtime_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut monitor = ChildGuard(
+        isolated("pw-metadata", runtime_dir)
+            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
+            .args(["--monitor", "--name", "default"])
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let stdout = monitor.0.stdout.take().ok_or("pw-metadata has no output")?;
+    let (found_tx, found_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let found = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.starts_with("Found \"default\" metadata"));
+        let _ = found_tx.send(found);
+    });
+    match found_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(true) => Ok(()),
+        _ => Err("WirePlumber did not create its default metadata".into()),
+    }
 }
 
 /// Waits for changes until `condition` returns true, for at most five seconds,
