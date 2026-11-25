@@ -391,6 +391,8 @@ pub enum CameraStateInfo {
     WaitingForModel,
     /// Processed frames are being published.
     Streaming,
+    /// The pipeline loop has ended, and the daemon is exiting.
+    Exited,
 }
 
 impl From<CameraState> for CameraStateInfo {
@@ -400,6 +402,7 @@ impl From<CameraState> for CameraStateInfo {
             CameraState::WaitingForSource => Self::WaitingForSource,
             CameraState::WaitingForModel => Self::WaitingForModel,
             CameraState::Streaming => Self::Streaming,
+            CameraState::Exited => Self::Exited,
         }
     }
 }
@@ -506,8 +509,6 @@ impl From<PreviewFrame> for PreviewFrameInfo {
 /// Varlink wire representation of a [`PipelineStatus`] snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
 pub struct StatusSnapshot {
-    /// Whether the processing loop is running.
-    pub running: bool,
     /// What the camera is doing.
     pub state: CameraStateInfo,
     /// Input PipeWire node name, once a source has been selected and opened.
@@ -548,7 +549,6 @@ pub struct StatusSnapshot {
 impl From<&PipelineStatus> for StatusSnapshot {
     fn from(value: &PipelineStatus) -> Self {
         Self {
-            running: value.running,
             state: value.state.into(),
             source_name: value.source.as_ref().map(|source| source.name.to_string()),
             source_description: value

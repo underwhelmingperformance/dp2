@@ -949,7 +949,9 @@ mod tests {
         let worker = std::thread::spawn(move || pipeline.run());
 
         let idle = observer.wait_for(Duration::from_secs(5), |status| {
-            status.running && status.frames_processed == 1 && status.current_fps.is_none()
+            status.state != CameraState::Exited
+                && status.frames_processed == 1
+                && status.current_fps.is_none()
         });
         controller.request_shutdown();
         worker.join().expect("pipeline thread panicked")?;

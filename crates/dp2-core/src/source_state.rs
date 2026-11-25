@@ -47,6 +47,8 @@ enum Activity {
     Stopping,
     /// The camera is off.
     Stopped,
+    /// The pipeline loop has ended, and the camera cannot start again.
+    Exited,
 }
 
 impl Default for Activity {
@@ -113,6 +115,7 @@ pub(crate) enum Phase {
     Stopped,
     WaitingForSource,
     Live,
+    Exited,
 }
 
 /// The pipeline's source state and the condition variable that the pipeline
@@ -185,7 +188,15 @@ impl SourceSlot {
                 feed: Feed::Live, ..
             } => Phase::Live,
             Activity::Stopping | Activity::Stopped => Phase::Stopped,
+            Activity::Exited => Phase::Exited,
         }
+    }
+
+    /// Records that the pipeline loop has ended. The camera cannot start
+    /// again, and a waiting loop returns [`SourceStep::Shutdown`].
+    pub(crate) fn exit(&self) {
+        self.lock().activity = Activity::Exited;
+        self.changed.notify_all();
     }
 
     pub(crate) fn set_stay_alive(&self, stay_alive: bool) {
@@ -268,7 +279,7 @@ impl SourceSlot {
                 feed: Feed::Waiting,
                 ..
             } => Activity::Stopped,
-            Activity::Stopping | Activity::Stopped => return (false, None),
+            Activity::Stopping | Activity::Stopped | Activity::Exited => return (false, None),
         };
         let Activity::Running { queued, .. } = std::mem::replace(&mut state.activity, next) else {
             return (false, None);
@@ -286,7 +297,7 @@ impl SourceSlot {
     /// whether the camera was stopped.
     pub(crate) fn start(&self, opened: Option<(Box<dyn VideoSource>, SourceGeneration)>) -> bool {
         let mut state = self.lock();
-        if matches!(state.activity, Activity::Running { .. }) {
+        if matches!(state.activity, Activity::Running { .. } | Activity::Exited) {
             return false;
         }
         let queued = opened
@@ -312,7 +323,7 @@ impl SourceSlot {
     pub(crate) fn next_step(&self, has_current: bool) -> SourceStep {
         let mut state = self.lock();
         loop {
-            if self.is_shutdown() {
+            if self.is_shutdown() || matches!(state.activity, Activity::Exited) {
                 return SourceStep::Shutdown;
             }
             match &mut state.activity {
@@ -327,7 +338,7 @@ impl SourceSlot {
                         return SourceStep::Read;
                     }
                 }
-                Activity::Stopping | Activity::Stopped => {}
+                Activity::Stopping | Activity::Stopped | Activity::Exited => {}
             }
             state = self.wait(state);
         }
@@ -348,7 +359,7 @@ impl SourceSlot {
         match &mut state.activity {
             Activity::Running { feed, .. } => *feed = Feed::Waiting,
             Activity::Stopping => state.activity = Activity::Stopped,
-            Activity::Stopped => {}
+            Activity::Stopped | Activity::Exited => {}
         }
     }
 
@@ -368,7 +379,7 @@ impl SourceSlot {
         Self::drop_feed(&mut state);
         let queued = match &state.activity {
             Activity::Running { queued, .. } => queued.is_some(),
-            Activity::Stopping | Activity::Stopped => return true,
+            Activity::Stopping | Activity::Stopped | Activity::Exited => return true,
         };
         queued || self.generation() != generation || state.stay_alive
     }
