@@ -71,11 +71,6 @@ pub enum AppError {
     #[error("no Varlink socket path configured; pass --socket or set XDG_RUNTIME_DIR")]
     MissingSocketPath,
 
-    /// Model cache directory was not provided and neither `XDG_CACHE_HOME` nor
-    /// `HOME` is set.
-    #[error("no model cache directory configured; pass --cache-dir or set XDG_CACHE_HOME")]
-    MissingCacheDir,
-
     /// Pipeline worker thread panicked.
     #[error("pipeline worker thread terminated unexpectedly")]
     PipelinePanicked,

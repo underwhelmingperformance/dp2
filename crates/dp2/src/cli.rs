@@ -133,16 +133,14 @@ pub enum Command {
         /// Job identifier from `dp2 list-jobs`.
         id: JobId,
     },
-    /// Download or refresh a Depth Pro 2 model directly into the local cache.
+    /// Download a Depth Pro 2 model without switching to it, and wait for the
+    /// job to finish. The model becomes active only if no model is active.
     DownloadModel {
-        /// Model identifier (`s`, `s-stream4`, `b`, or `b-stream4`).
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Model identifier from `dp2 list-models`.
         id: ModelId,
-        /// Override local model cache directory.
-        #[arg(long, env = "DP2_CACHE_DIR")]
-        cache_dir: Option<PathBuf>,
-        /// Base URL of the Hugging Face Hub or a compatible mirror.
-        #[arg(long, env = "DP2_HUB_ENDPOINT", default_value = HUGGING_FACE_ENDPOINT)]
-        hub_endpoint: Url,
     },
     /// Fetch a downsampled RGBA8 preview frame (JSON with base64 payload).
     Preview {

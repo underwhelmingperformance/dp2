@@ -7,10 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread,
 };
 
@@ -21,10 +18,7 @@ use dp2_core::{
     PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, UserSettings,
     VideoSink, VideoSource,
 };
-use dp2_depth::{
-    HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
-    Url, builtin_model_specs, default_model_cache_dir,
-};
+use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
@@ -103,11 +97,6 @@ pub async fn run_command<W: Write>(
 ) -> Result<(), AppError> {
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
-        Command::DownloadModel {
-            id,
-            cache_dir,
-            hub_endpoint,
-        } => run_download_model(&id, cache_dir.as_deref(), &hub_endpoint, writer).await,
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
 }
@@ -132,56 +121,10 @@ fn download_settings(locked: bool) -> (DownloadPolicy, Arc<dyn SettingsStore>) {
     (startup_download_policy(locked, saved), Arc::new(store))
 }
 
-fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
-    }
+fn user_cache_dir() -> Option<PathBuf> {
     let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
     let home = env::var_os("HOME").map(PathBuf::from);
     default_model_cache_dir(xdg_cache.as_deref(), home.as_deref())
-}
-
-async fn run_download_model<W: Write>(
-    id: &ModelId,
-    explicit_cache_dir: Option<&Path>,
-    hub_endpoint: &Url,
-    writer: &mut W,
-) -> Result<(), AppError> {
-    let cache_dir = resolve_user_cache_dir(explicit_cache_dir).ok_or(AppError::MissingCacheDir)?;
-    let cache = ModelCache::new(
-        cache_dir,
-        builtin_model_specs(),
-        HfModelSource::with_endpoint(hub_endpoint)?,
-        Arc::new(OsStagingStorage),
-    );
-    let last_decile = AtomicU64::new(u64::MAX);
-    let progress = |received: u64, total: u64| {
-        let decile = received.saturating_mul(10) / total.max(1);
-        if last_decile.swap(decile, Ordering::Relaxed) != decile {
-            info!(model = %id, received, total, "downloading model");
-        }
-    };
-    let outcome = cache.refresh_model(id, &progress).await?;
-    let payload = match outcome {
-        RefreshOutcome::Updated { path, sha256 } => serde_json::json!({
-            "id": id,
-            "status": "updated",
-            "path": path,
-            "sha256": sha256,
-        }),
-        RefreshOutcome::UpToDate { path } => serde_json::json!({
-            "id": id,
-            "status": "up_to_date",
-            "path": path,
-        }),
-        RefreshOutcome::FallbackToCached { path, warning } => serde_json::json!({
-            "id": id,
-            "status": "fallback_cached",
-            "path": path,
-            "warning": warning,
-        }),
-    };
-    write_json_line(writer, &payload)
 }
 
 /// Logs a followed model job at info level when its state changes and when
@@ -257,7 +200,6 @@ async fn connect_client(
 fn command_socket(command: &Command) -> Option<&Path> {
     match command {
         Command::Run(args) => args.varlink_socket.as_deref(),
-        Command::DownloadModel { .. } => None,
         Command::Status(args)
         | Command::ListEffects(args)
         | Command::GetEffect(args)
@@ -274,6 +216,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::ImportVideo { socket, .. }
         | Command::RemoveVideo { socket, .. }
         | Command::SetModel { socket, .. }
+        | Command::DownloadModel { socket, .. }
         | Command::CancelJob { socket, .. }
         | Command::WatchJob { socket, .. }
         | Command::RemoveModel { socket, .. }
@@ -289,7 +232,7 @@ async fn run_control_command<W: Write>(
 ) -> Result<(), AppError> {
     let mut client = connect_client(command_socket(&command), xdg_runtime_dir).await?;
     match command {
-        Command::Run(_) | Command::DownloadModel { .. } => unreachable!("handled by run_command"),
+        Command::Run(_) => unreachable!("handled by run_command"),
         Command::Status(_) => write_json_line(writer, &client.get_status().await?),
         Command::ListEffects(_) => write_json_line(writer, &client.list_effects().await?),
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
@@ -320,6 +263,12 @@ async fn run_control_command<W: Write>(
         Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?.models),
         Command::SetModel { id, .. } => {
             let job = client.follow_set_model(id.as_str(), job_logger()).await?;
+            finish_job(writer, &job)
+        }
+        Command::DownloadModel { id, .. } => {
+            let job = client
+                .follow_download_model(id.as_str(), job_logger())
+                .await?;
             finish_job(writer, &job)
         }
         Command::RefreshModels(_) => {
@@ -389,7 +338,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 
     let source_manager = Arc::new(PipeWireSourceManager::new(connection, sink_dims));
 
-    let default_cache = resolve_user_cache_dir(None);
+    let default_cache = user_cache_dir();
     let cache = args.model_cache(default_cache.as_deref())?;
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
