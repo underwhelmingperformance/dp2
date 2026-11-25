@@ -12,6 +12,11 @@ SPDX-FileCopyrightText = "2026 Iain Lane <iain@orangesquash.org.uk>"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 
 [[annotations]]
+path = ["crates/dp2-settings/po/LINGUAS", "crates/dp2-settings/po/POTFILES"]
+SPDX-FileCopyrightText = "2026 Iain Lane <iain@orangesquash.org.uk>"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
 path = "docs/demos/**"
 SPDX-FileCopyrightText = "2026 Iain Lane <iain@orangesquash.org.uk>"
 SPDX-License-Identifier = "GPL-3.0-or-later"
@@ -19,6 +24,7 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 [[annotations]]
 path = [
   "Cargo.lock",
+  "crates/dp2-settings/po/dp2-settings.pot",
   "extensions/dp2@orangesquash.org.uk/package-lock.json",
   "flake.lock",
   "nix/wrapscallion/sources.json",

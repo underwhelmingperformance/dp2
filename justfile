@@ -26,6 +26,13 @@ audit:
 reuse:
     reuse lint
 
+po-update:
+    cd crates/dp2-settings && find src/linux -name '*.rs' | LC_ALL=C sort > po/POTFILES
+    cd crates/dp2-settings && xgettext --language=Rust --keyword=gettext --from-code=UTF-8 \
+        --add-comments=TRANSLATORS --package-name=dp2-settings \
+        --msgid-bugs-address=https://github.com/underwhelmingperformance/dp2/issues \
+        --files-from=po/POTFILES --output=po/dp2-settings.pot
+
 ts-check:
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.json --noEmit
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.test.json

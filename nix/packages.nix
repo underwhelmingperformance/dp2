@@ -89,6 +89,45 @@ _: {
         };
       });
 
+    dp2Settings = craneLib.buildPackage (commonArgs
+      // {
+        inherit cargoArtifacts;
+        pname = "dp2-settings";
+        cargoExtraArgs = "--locked --package dp2-settings";
+        doCheck = false;
+        nativeBuildInputs =
+          commonArgs.nativeBuildInputs
+          ++ [
+            pkgs.gettext
+            pkgs.wrapGAppsHook4
+          ];
+        DP2_SETTINGS_LOCALE_DIR = "${placeholder "out"}/share/locale";
+        postInstall = ''
+          data=crates/dp2-settings/data
+          install -Dm644 "$data/uk.org.orangesquash.dp2.Settings.desktop" \
+            "$out/share/applications/uk.org.orangesquash.dp2.Settings.desktop"
+          install -Dm644 "$data/icons/hicolor/scalable/apps/uk.org.orangesquash.dp2.Settings.svg" \
+            "$out/share/icons/hicolor/scalable/apps/uk.org.orangesquash.dp2.Settings.svg"
+          mkdir -p "$out/share/dbus-1/services"
+          substitute "$data/uk.org.orangesquash.dp2.Settings.service.in" \
+            "$out/share/dbus-1/services/uk.org.orangesquash.dp2.Settings.service" \
+            --replace-fail "@bindir@" "$out/bin"
+
+          po=crates/dp2-settings/po
+          for lang in $(cat "$po/LINGUAS"); do
+            mkdir -p "$out/share/locale/$lang/LC_MESSAGES"
+            msgfmt --check -o "$out/share/locale/$lang/LC_MESSAGES/dp2-settings.mo" "$po/$lang.po"
+          done
+        '';
+        meta = {
+          description = "Settings application for the dp2 depth camera";
+          homepage = "https://github.com/underwhelmingperformance/dp2";
+          license = pkgs.lib.licenses.gpl3Plus;
+          platforms = pkgs.lib.platforms.linux;
+          mainProgram = "dp2-settings";
+        };
+      });
+
     gnomeShellExtension = pkgs.stdenvNoCC.mkDerivation {
       pname = "gnome-shell-extension-dp2";
       version = "0.1.0";
@@ -130,6 +169,7 @@ _: {
       dp2 = dp2Wrapped;
       dp2-unwrapped = dp2Unwrapped;
       dp2-test-hub = dp2TestHub;
+      dp2-settings = dp2Settings;
       gnome-shell-extension = gnomeShellExtension;
     };
 

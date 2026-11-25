@@ -1,0 +1,13 @@
+src/linux/actions.rs
+src/linux/app.rs
+src/linux/bridge.rs
+src/linux/dialogs.rs
+src/linux/i18n.rs
+src/linux/mod.rs
+src/linux/pages/effects.rs
+src/linux/pages/input.rs
+src/linux/pages/mod.rs
+src/linux/pages/models.rs
+src/linux/pages/size_row.rs
+src/linux/preview.rs
+src/linux/window.rs

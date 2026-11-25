@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# British English translation of the Depth Camera settings.
+# Strings spelled the same in British and US English have no entry, and
+# gettext then shows the US English text.
+msgid ""
+msgstr ""
+"Project-Id-Version: dp2-settings\n"
+"Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/issues\n"
+"Language: en_GB\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+# The daemon sends these effect and parameter labels.
+msgid "Color Map"
+msgstr "Colour Map"
+
+msgid "Color Pop"
+msgstr "Colour Pop"
+
+msgid "Fog Color"
+msgstr "Fog Colour"
+
+msgid "Grayscale"
+msgstr "Greyscale"

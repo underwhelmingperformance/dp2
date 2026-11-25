@@ -25,6 +25,7 @@
     lib,
     pkg,
     extPkg,
+    settingsPkg,
     installGnomeDesc,
   }: {
     enable = lib.mkEnableOption "Depth Pro 2 PipeWire virtual camera user service";
@@ -39,6 +40,18 @@
       type = lib.types.package;
       default = extPkg;
       description = "The GNOME Shell extension package for dp2.";
+    };
+
+    settingsPackage = lib.mkOption {
+      type = lib.types.package;
+      default = settingsPkg;
+      description = "The Depth Camera settings application.";
+    };
+
+    installSettings = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether to install the Depth Camera settings application.";
     };
 
     installGnomeExtension = lib.mkOption {
@@ -82,10 +95,11 @@ in {
       cfg = config.services.dp2;
       pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2;
       extPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.gnome-shell-extension;
+      settingsPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2-settings;
       inherit (mkServiceArgs {inherit cfg lib pkgs;}) execArgs ortEnv;
     in {
       options.services.dp2 = mkOptions {
-        inherit lib pkg extPkg;
+        inherit lib pkg extPkg settingsPkg;
         installGnomeDesc = "Whether to install the dp2 GNOME Shell extension system-wide.";
       };
 
@@ -95,6 +109,7 @@ in {
             cfg.package
             pkgs.zenity
           ]
+          ++ lib.optional cfg.installSettings cfg.settingsPackage
           ++ lib.optional cfg.installGnomeExtension cfg.extensionPackage;
 
         systemd.user.sockets.dp2 = {
@@ -134,18 +149,21 @@ in {
       cfg = config.services.dp2;
       pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2;
       extPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.gnome-shell-extension;
+      settingsPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2-settings;
       inherit (mkServiceArgs {inherit cfg lib pkgs;}) execArgs ortEnv;
     in {
       options.services.dp2 = mkOptions {
-        inherit lib pkg extPkg;
+        inherit lib pkg extPkg settingsPkg;
         installGnomeDesc = "Whether to install the dp2 GNOME Shell extension in XDG data.";
       };
 
       config = lib.mkIf cfg.enable {
-        home.packages = [
-          cfg.package
-          pkgs.zenity
-        ];
+        home.packages =
+          [
+            cfg.package
+            pkgs.zenity
+          ]
+          ++ lib.optional cfg.installSettings cfg.settingsPackage;
 
         xdg.dataFile."gnome-shell/extensions/dp2@orangesquash.org.uk" = lib.mkIf cfg.installGnomeExtension {
           source = "${cfg.extensionPackage}/share/gnome-shell/extensions/dp2@orangesquash.org.uk";

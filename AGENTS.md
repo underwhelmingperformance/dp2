@@ -38,6 +38,11 @@ Use British English for project-owned prose.
   `zlink` over a Unix domain socket, plus a typed client proxy.
 - `dp2` is the CLI binary that parses arguments with `clap`, configures
   `tracing` observability, and wires the adapters together.
+- `dp2-settings` is the Depth Camera settings application, built with gtk4-rs
+  and libadwaita. Its state, commands and page rules are plain Rust with unit
+  tests on every platform; the GTK interface in `src/linux` builds on Linux
+  only. Every user request is an application action, which `GApplication`
+  exports on D-Bus. `just po-update` regenerates the translation template.
 - `extensions/dp2@orangesquash.org.uk` is the GNOME Shell extension, written in
   TypeScript. It talks Varlink to the daemon directly over the socket. Its unit
   tests run with vitest against stubs for the `gi://` modules (`just ts-test`),

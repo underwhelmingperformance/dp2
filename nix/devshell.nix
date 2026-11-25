@@ -33,6 +33,7 @@ _: {
             rustfmtNightly
             pkgs.cargo-audit
             pkgs.cargo-deny
+            pkgs.gettext
             pkgs.just
             pkgs.nodejs
             pkgs.onnxruntime
