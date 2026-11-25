@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{ModelControlError, SourceError};
+use dp2_core::{EffectError, ModelControlError, SourceError};
 use thiserror::Error;
 use zlink::introspect;
 
@@ -154,6 +154,18 @@ impl From<SourceError> for Dp2ServiceError {
         match err {
             SourceError::UnknownSource(name) => Self::SourceNotFound { name: name.into() },
             other => Self::SourceFailed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+impl From<EffectError> for Dp2ServiceError {
+    fn from(err: EffectError) -> Self {
+        match err {
+            EffectError::UnknownEffect(id) => Self::UnknownEffect { id: id.into() },
+            EffectError::ModelRequired(id) => Self::ModelRequired { effect: id.into() },
+            other => Self::InvalidParameter {
                 message: other.to_string(),
             },
         }

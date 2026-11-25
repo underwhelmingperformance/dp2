@@ -5,7 +5,8 @@
 use std::{collections::BTreeMap, str::FromStr};
 
 use crate::{
-    DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError, ParameterSpec, VideoFrame,
+    DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError, EffectId, InvalidValue,
+    ParameterSpec, VideoFrame,
 };
 
 /// Extracts validated RGB8 bytes and matching depth map for an effect.
@@ -63,83 +64,139 @@ pub(crate) fn depth_cutoff_spec() -> ParameterSpec {
     )
 }
 
-/// Extracts custom string parameters from an [`EffectConfig`] for the effect
+/// The custom parameters of one effect. Its methods parse a parameter and
+/// report a rejected value with the effect and the parameter's key.
+pub(crate) struct EffectParams<'a> {
+    effect: EffectId,
+    values: &'a BTreeMap<String, String>,
+}
+
+impl EffectParams<'_> {
+    /// Parses the parameter `key` with `parse`, or returns `default` when the
+    /// key is absent.
+    pub(crate) fn parse_with<T>(
+        &self,
+        key: &str,
+        default: T,
+        parse: impl FnOnce(&str) -> Result<T, InvalidValue>,
+    ) -> Result<T, EffectError> {
+        let Some(raw) = self.values.get(key) else {
+            return Ok(default);
+        };
+        parse(raw).map_err(|err| EffectError::InvalidParameter {
+            effect: self.effect.clone(),
+            key: key.into(),
+            value: err.value,
+            expected: err.expected,
+        })
+    }
+
+    /// Parses the parameter `key` with [`FromStr`], or returns the type's
+    /// default when the key is absent.
+    pub(crate) fn parse<T>(&self, key: &str) -> Result<T, EffectError>
+    where
+        T: FromStr<Err = InvalidValue> + Default,
+    {
+        self.parse_with(key, T::default(), str::parse)
+    }
+
+    /// Parses an optional distance in metres, treating `"auto"` or an absent
+    /// key as `None`.
+    pub(crate) fn optional_meters(&self, key: &str) -> Result<Option<f32>, EffectError> {
+        self.parse_with(key, None, |raw| {
+            if raw.eq_ignore_ascii_case("auto") {
+                return Ok(None);
+            }
+            raw.parse::<f32>()
+                .ok()
+                .filter(|meters| meters.is_finite() && *meters > 0.0)
+                .map(Some)
+                .ok_or_else(|| InvalidValue::new(raw, OPTIONAL_METERS))
+        })
+    }
+}
+
+/// Describes the values of an optional distance parameter.
+const OPTIONAL_METERS: &str = "a positive number of metres or auto";
+
+/// Describes the values of a blur radius.
+pub(crate) const BLUR_RADIUS: &str = "a whole number of pixels from 1 to 64";
+
+/// Returns an error unless `radius` is a valid blur radius for `effect`.
+pub(crate) fn check_blur_radius(effect: &str, radius: usize) -> Result<(), EffectError> {
+    if (1..=64).contains(&radius) {
+        return Ok(());
+    }
+    Err(EffectError::InvalidParameter {
+        effect: EffectId::new(effect),
+        key: "blur_radius".into(),
+        value: radius.to_string(),
+        expected: BLUR_RADIUS.into(),
+    })
+}
+
+/// Returns an error unless the distance `meters` of the parameter `key` is
+/// absent or positive.
+pub(crate) fn check_optional_meters(
+    effect: &str,
+    key: &str,
+    meters: Option<f32>,
+) -> Result<(), EffectError> {
+    match meters {
+        Some(value) if !value.is_finite() || value <= 0.0 => Err(EffectError::InvalidParameter {
+            effect: EffectId::new(effect),
+            key: key.into(),
+            value: value.to_string(),
+            expected: OPTIONAL_METERS.into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Extracts the custom parameters from an [`EffectConfig`] for the effect
 /// that `descriptor` describes, rejecting any key that the descriptor does not
 /// list.
 pub(crate) fn custom_params<'a>(
     config: &'a EffectConfig,
     descriptor: &EffectDescriptor,
-) -> Result<&'a BTreeMap<String, String>, EffectError> {
-    let expected_id = descriptor.id.as_str();
+) -> Result<EffectParams<'a>, EffectError> {
     let EffectConfig::Custom { id, parameters } = config else {
-        return Err(EffectError::InvalidParameter(format!(
-            "expected configuration for effect '{expected_id}'"
-        )));
+        return Err(EffectError::WrongEffect {
+            expected: descriptor.id.clone(),
+            actual: config.id(),
+        });
     };
-    if id.as_str() != expected_id {
-        return Err(EffectError::InvalidParameter(format!(
-            "expected configuration for effect '{expected_id}'"
-        )));
+    if *id != descriptor.id {
+        return Err(EffectError::WrongEffect {
+            expected: descriptor.id.clone(),
+            actual: id.clone(),
+        });
     }
 
-    let known_keys: Vec<&str> = descriptor
-        .parameters
-        .iter()
-        .map(|parameter| parameter.key.as_str())
-        .collect();
-    if let Some(unknown) = parameters
-        .keys()
-        .find(|key| !known_keys.contains(&key.as_str()))
-    {
-        return Err(EffectError::InvalidParameter(format!(
-            "unknown parameter '{unknown}' for effect '{expected_id}' (expected one of: {})",
-            known_keys.join(", ")
-        )));
+    if let Some(unknown) = parameters.keys().find(|key| {
+        !descriptor
+            .parameters
+            .iter()
+            .any(|parameter| parameter.key == **key)
+    }) {
+        return Err(EffectError::UnknownParameter {
+            effect: id.clone(),
+            key: unknown.clone(),
+        });
     }
 
-    Ok(parameters)
-}
-
-/// Parses the parameter `key` with [`FromStr`], or returns the type's default
-/// when the key is absent.
-pub(crate) fn parse_param<T>(params: &BTreeMap<String, String>, key: &str) -> Result<T, EffectError>
-where
-    T: FromStr<Err = EffectError> + Default,
-{
-    params
-        .get(key)
-        .map_or_else(|| Ok(T::default()), |raw| raw.parse())
-}
-
-/// Parses an optional positive finite floating-point parameter, treating
-/// `"auto"` or an absent key as `None`.
-pub(crate) fn parse_optional_positive_f32(
-    params: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<f32>, EffectError> {
-    let Some(raw) = params.get(key) else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("auto") {
-        return Ok(None);
-    }
-    let parsed: f32 = raw.parse().map_err(|_| {
-        EffectError::InvalidParameter(format!("invalid floating-point value '{raw}' for '{key}'"))
-    })?;
-    if !parsed.is_finite() || parsed <= 0.0 {
-        return Err(EffectError::InvalidParameter(format!(
-            "parameter '{key}' must be finite and positive, got {parsed}"
-        )));
-    }
-    Ok(Some(parsed))
+    Ok(EffectParams {
+        effect: id.clone(),
+        values: parameters,
+    })
 }
 
 /// Parses a `#RRGGBB` or `RRGGBB` hexadecimal colour string into RGB bytes.
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] if `hex` is not a six-digit
-/// hexadecimal RGB colour.
+/// Returns [`InvalidValue`] if `hex` is not a six-digit hexadecimal RGB
+/// colour.
 ///
 /// # Examples
 ///
@@ -148,20 +205,15 @@ pub(crate) fn parse_optional_positive_f32(
 ///
 /// assert_eq!(parse_hex_rgb("#1b3a57")?, [0x1b, 0x3a, 0x57]);
 /// assert_eq!(parse_hex_rgb("00b140")?, [0x00, 0xb1, 0x40]);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
-pub fn parse_hex_rgb(hex: &str) -> Result<[u8; 3], EffectError> {
+pub fn parse_hex_rgb(hex: &str) -> Result<[u8; 3], InvalidValue> {
+    let invalid = || InvalidValue::new(hex, "a #RRGGBB colour");
     let stripped = hex.strip_prefix('#').unwrap_or(hex);
     if stripped.len() != 6 || !stripped.is_ascii() {
-        return Err(EffectError::InvalidParameter(format!(
-            "expected #RRGGBB hex colour, got '{hex}'"
-        )));
+        return Err(invalid());
     }
-    let parse_byte = |slice: &str| {
-        u8::from_str_radix(slice, 16).map_err(|_| {
-            EffectError::InvalidParameter(format!("invalid hex colour component in '{hex}'"))
-        })
-    };
+    let parse_byte = |slice: &str| u8::from_str_radix(slice, 16).map_err(|_| invalid());
     Ok([
         parse_byte(&stripped[0..2])?,
         parse_byte(&stripped[2..4])?,

@@ -267,10 +267,10 @@ impl TryFrom<EffectSettings> for EffectConfig {
 
     fn try_from(value: EffectSettings) -> Result<Self, Self::Error> {
         let mismatch = |field: &str| {
-            Err(EffectError::InvalidParameter(format!(
-                "the {} effect does not take {field}",
-                value.id
-            )))
+            Err(EffectError::UnexpectedField {
+                effect: EffectId::new(value.id.as_str()),
+                field: field.into(),
+            })
         };
         match (
             value.id.as_str(),
@@ -284,7 +284,7 @@ impl TryFrom<EffectSettings> for EffectConfig {
                     .transpose()?
                     .unwrap_or_default(),
             )),
-            (_, Some(_), _) => mismatch("depth_map settings"),
+            (_, Some(_), _) => mismatch("depth_map"),
             (PassthroughEffect::ID, None, None) => Ok(Self::Passthrough),
             (other, None, _) => Ok(Self::Custom {
                 id: EffectId::new(other),
@@ -1107,10 +1107,12 @@ mod tests {
             parameters: with_parameters.then(BTreeMap::new),
         };
 
-        assert_matches!(
+        assert_eq!(
             EffectConfig::try_from(wire),
-            Err(EffectError::InvalidParameter(message))
-                if message.starts_with(&format!("the {id} effect does not take {field}"))
+            Err(EffectError::UnexpectedField {
+                effect: EffectId::new(id),
+                field: field.into(),
+            })
         );
     }
 

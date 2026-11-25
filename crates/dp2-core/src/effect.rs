@@ -7,7 +7,9 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
-use crate::{DepthMap, DepthRange, EffectError, EffectGroup, ParameterSpec, VideoFrame};
+use crate::{
+    DepthMap, DepthRange, EffectError, EffectGroup, InvalidValue, ParameterSpec, VideoFrame,
+};
 
 /// Stable string identifier for a frame effect (for example `"depth-map"`).
 #[derive(
@@ -152,7 +154,7 @@ impl Colormap {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown names.
+/// Returns [`InvalidValue`] for unknown names.
 ///
 /// # Examples
 ///
@@ -161,10 +163,10 @@ impl Colormap {
 ///
 /// assert_eq!("Viridis".parse::<Colormap>()?, Colormap::Viridis);
 /// assert_eq!("greyscale".parse::<Colormap>()?, Colormap::Grayscale);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for Colormap {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let lower = raw.to_ascii_lowercase();
@@ -176,10 +178,7 @@ impl FromStr for Colormap {
             .find(|colormap| colormap.name() == lower)
             .ok_or_else(|| {
                 let names: Vec<&str> = Self::ALL.iter().map(|colormap| colormap.name()).collect();
-                EffectError::InvalidParameter(format!(
-                    "unknown colormap '{raw}' (expected one of: {})",
-                    names.join(", ")
-                ))
+                InvalidValue::new(raw, &names.join(", "))
             })
     }
 }
@@ -461,7 +460,7 @@ impl EffectRegistry {
         let factory = self
             .factories
             .get(&id)
-            .ok_or_else(|| EffectError::UnknownEffect(id.to_string()))?;
+            .ok_or_else(|| EffectError::UnknownEffect(id.clone()))?;
         factory.build(config)
     }
 }
@@ -588,10 +587,10 @@ impl EffectFactory for DepthMapEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let EffectConfig::DepthMap(cfg) = config else {
-            return Err(EffectError::InvalidParameter(format!(
-                "expected depth-map configuration, got {}",
-                config.id()
-            )));
+            return Err(EffectError::WrongEffect {
+                expected: EffectId::new(DepthMapEffect::ID),
+                actual: config.id(),
+            });
         };
 
         Ok(Box::new(DepthMapEffect::new(cfg)))
@@ -652,10 +651,10 @@ impl EffectFactory for PassthroughEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         if !matches!(config, EffectConfig::Passthrough) {
-            return Err(EffectError::InvalidParameter(format!(
-                "expected passthrough configuration, got {}",
-                config.id()
-            )));
+            return Err(EffectError::WrongEffect {
+                expected: EffectId::new(PassthroughEffect::ID),
+                actual: config.id(),
+            });
         }
 
         Ok(Box::new(PassthroughEffect))
@@ -821,9 +820,11 @@ mod tests {
             id: EffectId::new("nonexistent-effect"),
             parameters: BTreeMap::new(),
         };
-        assert_matches!(
+        assert_eq!(
             registry.build(&cfg).err(),
-            Some(EffectError::UnknownEffect(id)) if id == "nonexistent-effect"
+            Some(EffectError::UnknownEffect(EffectId::new(
+                "nonexistent-effect"
+            )))
         );
     }
 

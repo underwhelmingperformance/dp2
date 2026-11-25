@@ -5,31 +5,20 @@
 use std::str::FromStr;
 
 use super::helpers::{
-    auto_subject_depth_meters, blur_strength_spec, box_blur_rgb8, custom_params, depth_cutoff_spec,
-    lerp_rgb, output_frame, parse_hex_rgb, parse_optional_positive_f32, parse_param, require_depth,
-    resolve_cutoff_and_feather, smoothstep,
+    BLUR_RADIUS, auto_subject_depth_meters, blur_strength_spec, box_blur_rgb8, check_blur_radius,
+    check_optional_meters, custom_params, depth_cutoff_spec, lerp_rgb, output_frame, parse_hex_rgb,
+    require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
     DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup, EffectId,
-    FrameEffect, ParameterSpec, VideoFrame,
+    FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
 };
 
-fn parse_blur_radius(
-    params: &std::collections::BTreeMap<String, String>,
-    default_radius: usize,
-) -> Result<usize, EffectError> {
-    let Some(raw) = params.get("blur_radius") else {
-        return Ok(default_radius);
-    };
-    let radius: usize = raw.parse().map_err(|_| {
-        EffectError::InvalidParameter(format!("invalid blur_radius '{raw}': expected 1..=64"))
-    })?;
-    if radius == 0 || radius > 64 {
-        return Err(EffectError::InvalidParameter(format!(
-            "blur_radius must be between 1 and 64, got {radius}"
-        )));
-    }
-    Ok(radius)
+fn parse_blur_radius(raw: &str) -> Result<usize, InvalidValue> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|radius| (1..=64).contains(radius))
+        .ok_or_else(|| InvalidValue::new(raw, BLUR_RADIUS))
 }
 
 /// Configuration for [`DepthOfFieldEffect`].
@@ -81,19 +70,8 @@ impl DepthOfFieldEffect {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn new(config: &DepthOfFieldConfig) -> Result<Self, EffectError> {
-        if config.blur_radius == 0 || config.blur_radius > 64 {
-            return Err(EffectError::InvalidParameter(format!(
-                "blur_radius must be between 1 and 64, got {}",
-                config.blur_radius
-            )));
-        }
-        if let Some(focus) = config.focus_meters
-            && (!focus.is_finite() || focus <= 0.0)
-        {
-            return Err(EffectError::InvalidParameter(format!(
-                "focus_meters must be finite and positive, got {focus}"
-            )));
-        }
+        check_blur_radius(Self::ID, config.blur_radius)?;
+        check_optional_meters(Self::ID, "focus_meters", config.focus_meters)?;
         Ok(Self {
             blur_radius: config.blur_radius,
             focus_meters: config.focus_meters,
@@ -217,8 +195,12 @@ impl EffectFactory for DepthOfFieldEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &DepthOfFieldEffect::static_descriptor())?;
-        let blur_radius = parse_blur_radius(params, DepthOfFieldConfig::default().blur_radius)?;
-        let focus_meters = parse_optional_positive_f32(params, "focus_meters")?;
+        let blur_radius = params.parse_with(
+            "blur_radius",
+            DepthOfFieldConfig::default().blur_radius,
+            parse_blur_radius,
+        )?;
+        let focus_meters = params.optional_meters("focus_meters")?;
         let effect = DepthOfFieldEffect::new(&DepthOfFieldConfig {
             blur_radius,
             focus_meters,
@@ -274,19 +256,8 @@ impl BackgroundBlurEffect {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn new(config: &BackgroundBlurConfig) -> Result<Self, EffectError> {
-        if config.blur_radius == 0 || config.blur_radius > 64 {
-            return Err(EffectError::InvalidParameter(format!(
-                "blur_radius must be between 1 and 64, got {}",
-                config.blur_radius
-            )));
-        }
-        if let Some(threshold) = config.threshold_meters
-            && (!threshold.is_finite() || threshold <= 0.0)
-        {
-            return Err(EffectError::InvalidParameter(format!(
-                "threshold_meters must be finite and positive, got {threshold}"
-            )));
-        }
+        check_blur_radius(Self::ID, config.blur_radius)?;
+        check_optional_meters(Self::ID, "threshold_meters", config.threshold_meters)?;
         Ok(Self {
             blur_radius: config.blur_radius,
             threshold_meters: config.threshold_meters,
@@ -378,8 +349,12 @@ impl EffectFactory for BackgroundBlurEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &BackgroundBlurEffect::static_descriptor())?;
-        let blur_radius = parse_blur_radius(params, BackgroundBlurConfig::default().blur_radius)?;
-        let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
+        let blur_radius = params.parse_with(
+            "blur_radius",
+            BackgroundBlurConfig::default().blur_radius,
+            parse_blur_radius,
+        )?;
+        let threshold_meters = params.optional_meters("threshold_meters")?;
         let effect = BackgroundBlurEffect::new(&BackgroundBlurConfig {
             blur_radius,
             threshold_meters,
@@ -402,7 +377,7 @@ pub enum BackdropStyle {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] if the value is neither
+/// Returns [`InvalidValue`] if the value is neither
 /// `"gradient"` nor a valid hexadecimal colour.
 ///
 /// # Examples
@@ -418,16 +393,18 @@ pub enum BackdropStyle {
 ///     "#00b140".parse::<BackdropStyle>()?,
 ///     BackdropStyle::Solid([0, 177, 64])
 /// );
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for BackdropStyle {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         if raw.eq_ignore_ascii_case("gradient") {
             return Ok(Self::Gradient);
         }
-        Ok(Self::Solid(parse_hex_rgb(raw)?))
+        parse_hex_rgb(raw)
+            .map(Self::Solid)
+            .map_err(|_| InvalidValue::new(raw, "gradient or a #RRGGBB colour"))
     }
 }
 
@@ -496,13 +473,7 @@ impl BackgroundReplaceEffect {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn new(config: &BackgroundReplaceConfig) -> Result<Self, EffectError> {
-        if let Some(threshold) = config.threshold_meters
-            && (!threshold.is_finite() || threshold <= 0.0)
-        {
-            return Err(EffectError::InvalidParameter(format!(
-                "threshold_meters must be finite and positive, got {threshold}"
-            )));
-        }
+        check_optional_meters(Self::ID, "threshold_meters", config.threshold_meters)?;
         Ok(Self {
             backdrop: config.backdrop,
             threshold_meters: config.threshold_meters,
@@ -616,8 +587,8 @@ impl EffectFactory for BackgroundReplaceEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &BackgroundReplaceEffect::static_descriptor())?;
-        let backdrop = parse_param::<BackdropStyle>(params, "background")?;
-        let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
+        let backdrop = params.parse::<BackdropStyle>("background")?;
+        let threshold_meters = params.optional_meters("threshold_meters")?;
         let effect = BackgroundReplaceEffect::new(&BackgroundReplaceConfig {
             backdrop,
             threshold_meters,
