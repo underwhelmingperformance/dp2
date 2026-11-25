@@ -88,7 +88,6 @@ export class DepthCamera {
       new SystemdUnit(DAEMON_UNIT),
       (event) => this.apply(event),
       (err) => logError(err, "dp2: following the daemon failed"),
-      this.cancellable,
     );
     this.toggle.menu.connect("open-state-changed", (_menu, open) => {
       this.link.followPreview(open);
