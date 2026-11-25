@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[Desktop Entry]
+Type=Application
+Name=Depth Camera Settings
+Comment=Choose the depth camera's effect, input and depth model
+Exec=dp2-settings
+Icon=uk.org.orangesquash.dp2.Settings
+Terminal=false
+Categories=GTK;GNOME;AudioVideo;Video;Settings;
+Keywords=camera;webcam;depth;effects;background;blur;
+StartupNotify=true
+DBusActivatable=true

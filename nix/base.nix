@@ -83,6 +83,8 @@
     craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rustToolchain;
 
     linuxBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+      pkgs.gtk4
+      pkgs.libadwaita
       pkgs.pipewire
     ];
 
@@ -96,7 +98,14 @@
 
       commonArgs =
         {
-          src = craneLib.cleanCargoSource inputs.self;
+          src = lib.fileset.toSource {
+            root = ../.;
+            fileset = lib.fileset.unions [
+              (craneLib.fileset.commonCargoSources ../.)
+              ../crates/dp2-settings/data
+              ../crates/dp2-settings/po
+            ];
+          };
           strictDeps = true;
           cargoExtraArgs = "--locked --workspace";
           nativeBuildInputs = linuxNativeBuildInputs;

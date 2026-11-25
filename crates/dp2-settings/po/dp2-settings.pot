@@ -1,0 +1,379 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the dp2-settings package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: dp2-settings\n"
+"Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
+"issues\n"
+"POT-Creation-Date: 2026-11-25 18:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: src/linux/actions.rs:228
+msgid "Download on a Metered Connection?"
+msgstr ""
+
+#: src/linux/actions.rs:229
+#, rust-format
+msgid "Downloading {model} may use a lot of data."
+msgstr ""
+
+#: src/linux/actions.rs:230 src/linux/actions.rs:325
+#: src/linux/pages/size_row.rs:63
+msgid "Download"
+msgstr ""
+
+#: src/linux/actions.rs:253
+#, rust-format
+msgid "Remove {model}?"
+msgstr ""
+
+#: src/linux/actions.rs:254
+msgid ""
+"Its downloaded files will be deleted. You can download them again later."
+msgstr ""
+
+#: src/linux/actions.rs:255 src/linux/pages/models.rs:185
+msgid "Remove"
+msgstr ""
+
+#: src/linux/actions.rs:297
+#, rust-format
+msgid "This needs the steady version of {model}."
+msgstr ""
+
+#: src/linux/actions.rs:299
+#, rust-format
+msgid "This needs the faster version of {model}."
+msgstr ""
+
+#: src/linux/actions.rs:304
+msgid "The current model keeps running until it has downloaded."
+msgstr ""
+
+#: src/linux/actions.rs:308
+msgid "You are on a metered connection."
+msgstr ""
+
+#: src/linux/actions.rs:312
+msgid "Model downloads are off."
+msgstr ""
+
+#: src/linux/actions.rs:317
+msgid "Turn On Steady Depth?"
+msgstr ""
+
+#: src/linux/actions.rs:319
+msgid "Turn Off Steady Depth?"
+msgstr ""
+
+#: src/linux/actions.rs:323
+msgid "Turn On Downloads"
+msgstr ""
+
+#: src/linux/actions.rs:328
+msgid "Not Now"
+msgstr ""
+
+#: src/linux/actions.rs:347
+msgid "Videos"
+msgstr ""
+
+#: src/linux/actions.rs:352
+msgid "Open Video"
+msgstr ""
+
+#: src/linux/actions.rs:353
+msgid "Open"
+msgstr ""
+
+#: src/linux/dialogs.rs:36
+msgid "Cancel"
+msgstr ""
+
+#: src/linux/pages/effects.rs:74
+msgid "Set Up Depth Effects"
+msgstr ""
+
+#: src/linux/pages/effects.rs:76
+msgid ""
+"Effects such as Background Blur estimate depth with a model that runs on "
+"this computer. Choose one to download."
+msgstr ""
+
+#: src/linux/pages/effects.rs:94
+msgid "Options"
+msgstr ""
+
+#: src/linux/pages/effects.rs:186
+msgid "Camera Is Off"
+msgstr ""
+
+#: src/linux/pages/effects.rs:187
+msgid "Turn on Depth Camera to send video to apps."
+msgstr ""
+
+#: src/linux/pages/effects.rs:191 src/linux/pages/input.rs:124
+msgid "No Input Selected"
+msgstr ""
+
+#: src/linux/pages/effects.rs:192
+msgid "Choose a camera or a video file."
+msgstr ""
+
+#: src/linux/pages/effects.rs:195
+msgid "Waiting for a Model"
+msgstr ""
+
+#: src/linux/pages/effects.rs:196
+msgid "The effect starts when its depth model is ready."
+msgstr ""
+
+#: src/linux/pages/effects.rs:199
+msgid "Starting"
+msgstr ""
+
+#: src/linux/pages/effects.rs:200 src/linux/pages/input.rs:121
+msgid "The first frame is on its way."
+msgstr ""
+
+#: src/linux/pages/effects.rs:333
+msgid "This effect has no options."
+msgstr ""
+
+#: src/linux/pages/effects.rs:353
+msgid "Background"
+msgstr ""
+
+#: src/linux/pages/effects.rs:354
+msgid "Scene"
+msgstr ""
+
+#: src/linux/pages/effects.rs:355
+msgid "Depth View"
+msgstr ""
+
+#: src/linux/pages/effects.rs:424
+msgid "Depth Is Running on the CPU"
+msgstr ""
+
+#: src/linux/pages/effects.rs:425
+msgid "Depth Cannot Keep Up"
+msgstr ""
+
+#: src/linux/pages/effects.rs:434
+msgid "Use Small"
+msgstr ""
+
+#: src/linux/pages/effects.rs:435
+msgid "Get Small"
+msgstr ""
+
+#: src/linux/pages/effects.rs:436
+msgid "Turn Off Steady Depth"
+msgstr ""
+
+#: src/linux/pages/effects.rs:459
+#, rust-format
+msgid ""
+"Depth estimation processes {processing} of the video’s {input} frames per "
+"second."
+msgstr ""
+
+#: src/linux/pages/effects.rs:462
+#, rust-format
+msgid ""
+"Depth estimation processes {processing} of the camera’s {input} frames per "
+"second."
+msgstr ""
+
+#: src/linux/pages/effects.rs:468
+msgid "A supported graphics card would be much faster."
+msgstr ""
+
+#: src/linux/pages/effects.rs:470
+msgid "A smaller model or turning off Steady Depth would help."
+msgstr ""
+
+#: src/linux/pages/effects.rs:472
+msgid "A smaller model would help."
+msgstr ""
+
+#: src/linux/pages/effects.rs:473
+msgid "Turning off Steady Depth would help."
+msgstr ""
+
+#: src/linux/pages/effects.rs:474
+msgid "A faster graphics card would help."
+msgstr ""
+
+#: src/linux/pages/input.rs:37
+msgid "Camera"
+msgstr ""
+
+#: src/linux/pages/input.rs:41
+msgid "No cameras found. Connect a camera, or use a video file."
+msgstr ""
+
+#: src/linux/pages/input.rs:49
+msgid "Video File"
+msgstr ""
+
+#: src/linux/pages/input.rs:50
+msgid "Play a video file in a loop as the input."
+msgstr ""
+
+#: src/linux/pages/input.rs:53
+msgid "Choose Video…"
+msgstr ""
+
+#: src/linux/pages/input.rs:99
+msgid "Loops"
+msgstr ""
+
+#: src/linux/pages/input.rs:120
+msgid "Opening the Input"
+msgstr ""
+
+#: src/linux/pages/input.rs:125
+msgid "Choose a camera or a video file below."
+msgstr ""
+
+#: src/linux/pages/models.rs:42 src/linux/pages/models.rs:166
+#: src/linux/pages/models.rs:214
+msgid "Model downloads are off"
+msgstr ""
+
+#: src/linux/pages/models.rs:43 src/linux/pages/models.rs:167
+msgid "Turn On"
+msgstr ""
+
+#: src/linux/pages/models.rs:52
+msgid "Depth Models"
+msgstr ""
+
+#: src/linux/pages/models.rs:54
+msgid "Larger models show more detail but process fewer frames per second."
+msgstr ""
+
+#: src/linux/pages/models.rs:74
+msgid "Steady Depth"
+msgstr ""
+
+#: src/linux/pages/models.rs:76
+msgid ""
+"Smoother on video. About a third slower and uses twice the graphics memory."
+msgstr ""
+
+#: src/linux/pages/models.rs:85
+msgid "Downloads"
+msgstr ""
+
+#: src/linux/pages/models.rs:88
+msgid "Allow Model Downloads"
+msgstr ""
+
+#: src/linux/pages/models.rs:89
+msgid "Download depth models from Hugging Face"
+msgstr ""
+
+#: src/linux/pages/models.rs:92
+msgid "Check Now"
+msgstr ""
+
+#: src/linux/pages/models.rs:97
+msgid "Model Updates"
+msgstr ""
+
+#: src/linux/pages/models.rs:162
+msgid "An administrator has turned off model downloads"
+msgstr ""
+
+#: src/linux/pages/models.rs:210
+msgid "Checking…"
+msgstr ""
+
+#: src/linux/pages/models.rs:212
+msgid "Checks the downloaded models for newer versions."
+msgstr ""
+
+#: src/linux/pages/size_row.rs:13
+msgid "Small"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:14
+msgid "Base"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:31
+msgid "Fastest"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:32
+msgid "More detail, slower"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:53
+msgid "Download failed"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:62
+msgid "Resume"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:96
+msgid "Downloading"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:100
+msgid "Loading"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:105
+msgid "Cancel download"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:115
+msgid "Use"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:124
+msgid "In Use"
+msgstr ""
+
+#: src/linux/window.rs:69
+msgid "Effects"
+msgstr ""
+
+#: src/linux/window.rs:75
+msgid "Input"
+msgstr ""
+
+#: src/linux/window.rs:81
+msgid "Models"
+msgstr ""
+
+#: src/linux/window.rs:104
+msgid "Start"
+msgstr ""
+
+#: src/linux/window.rs:111
+msgid "Depth Camera Is Not Running"
+msgstr ""
+
+#: src/linux/window.rs:112
+msgid "Start it to change its settings."
+msgstr ""
+
+#: src/linux/window.rs:130
+msgid "Depth Camera Settings"
+msgstr ""
