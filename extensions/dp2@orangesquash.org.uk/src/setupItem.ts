@@ -61,7 +61,7 @@ export const SetupItem = GObject.registerClass(
       this.add_child(box);
     }
 
-    show(
+    render(
       view: Extract<MenuBody, { kind: "setup" }>,
       download: (model: ModelId) => void,
     ): void {
