@@ -150,6 +150,10 @@ pub struct DepthPro2Config {
     /// Hardware execution provider preference (`Auto` tries GPU providers
     /// before falling back to CPU).
     pub execution_provider: ExecutionProviderPreference,
+    /// Execution provider plugin libraries to register with ONNX Runtime.
+    /// dp2 also registers the plugins that it knows when they are in the
+    /// same directory as the ONNX Runtime library.
+    pub provider_libraries: Vec<PathBuf>,
 }
 
 impl DepthPro2Config {
@@ -179,6 +183,7 @@ impl DepthPro2Config {
             focal_length: FocalLengthPolicy::default(),
             intra_threads: None,
             execution_provider: ExecutionProviderPreference::Auto,
+            provider_libraries: Vec::new(),
         }
     }
 }

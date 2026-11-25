@@ -110,10 +110,17 @@ in `dp2`.
 The `ort` crate does not yet wrap the interop API. `dp2` will contribute the
 bindings to `ort`.
 
-The WebGPU, MIGraphX, OpenVINO and TensorRT RTX providers are separate plugin
-libraries since ONNX Runtime 1.23. `dp2` registers them at runtime, and the Nix
-packages provide them. ONNX Runtime 1.23 also removed the ROCm provider, so
-`dp2` stops trying it.
+ONNX Runtime 1.23 and later load execution providers from plugin libraries
+through `RegisterExecutionProviderLibrary`, and sessions use the devices that
+the plugins report. The WebGPU provider ships this way as
+`libonnxruntime_providers_webgpu.so` (the `onnxruntime-ep-webgpu` package, which
+needs ONNX Runtime 1.24.4 or later) and runs on Vulkan through Dawn on Linux.
+ONNX Runtime defines no search path for plugins, so `dp2` registers the
+libraries in its configuration (`--provider-library`, `DP2_PROVIDER_LIBRARIES`)
+and the plugins that it knows in the ONNX Runtime library's directory. A package
+only has to install a plugin there or list it in the configuration, so the
+mechanism does not depend on Nix. ONNX Runtime 1.23 also removed the ROCm
+provider, so `dp2` stops trying it.
 
 [ort-interop]: https://onnxruntime.ai/docs/api/c/struct_ort_interop_api.html
 
