@@ -270,6 +270,24 @@ impl SourceTarget {
     }
 }
 
+impl From<Option<SourceName>> for SourceTarget {
+    /// Targets the named source, or the default camera when `name` is `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SourceName, SourceTarget};
+    ///
+    /// assert_eq!(
+    ///     SourceTarget::from(Some(SourceName::new("cam0"))),
+    ///     SourceTarget::named("cam0")
+    /// );
+    /// ```
+    fn from(name: Option<SourceName>) -> Self {
+        name.map_or(Self::Default, Self::Named)
+    }
+}
+
 impl From<Option<String>> for SourceTarget {
     /// Targets the named source, or the default camera when `name` is `None`,
     /// which is how the command line and the Varlink interface specify a
@@ -280,7 +298,7 @@ impl From<Option<String>> for SourceTarget {
     /// ```
     /// use dp2_core::SourceTarget;
     ///
-    /// assert_eq!(SourceTarget::from(None), SourceTarget::Default);
+    /// assert_eq!(SourceTarget::from(None::<String>), SourceTarget::Default);
     /// assert_eq!(
     ///     SourceTarget::from(Some("cam0".to_owned())),
     ///     SourceTarget::named("cam0")

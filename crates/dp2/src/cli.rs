@@ -5,13 +5,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
-    Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, ModelId,
-    PixelFormat, PreviewWidth,
+    Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId,
+    EndOfStream, JobId, ModelId, PixelFormat, PreviewWidth, SourceName,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HUGGING_FACE_ENDPOINT,
@@ -61,7 +62,7 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Target PipeWire node name (omit to select the default camera).
-        name: Option<String>,
+        name: Option<SourceName>,
     },
     /// Import a video file as a looping PipeWire camera device.
     ImportVideo {
@@ -80,7 +81,7 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// PipeWire node name of the imported video device.
-        name: String,
+        name: SourceName,
     },
     /// List configured Depth Pro 2 model variants.
     ListModels(SocketArgs),
@@ -91,7 +92,7 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Model identifier from `dp2 list-models`.
-        id: String,
+        id: ModelId,
     },
     /// Refresh cached Depth Pro 2 models from Hugging Face and wait for the
     /// job to finish. A model whose refresh fails keeps its cached copy.
@@ -105,7 +106,7 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Job identifier from `dp2 list-jobs`.
-        id: u64,
+        id: JobId,
     },
     /// Allow or forbid model downloads in a running daemon. The daemon saves
     /// the choice.
@@ -122,7 +123,7 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Model identifier from `dp2 list-models`.
-        id: String,
+        id: ModelId,
     },
     /// Cancel an unfinished model job.
     CancelJob {
@@ -130,12 +131,12 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Job identifier from `dp2 list-jobs`.
-        id: u64,
+        id: JobId,
     },
     /// Download or refresh a Depth Pro 2 model directly into the local cache.
     DownloadModel {
         /// Model identifier (`s`, `s-stream4`, `b`, or `b-stream4`).
-        id: String,
+        id: ModelId,
         /// Override local model cache directory.
         #[arg(long, env = "DP2_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
@@ -176,7 +177,7 @@ pub struct SocketArgs {
 pub struct RunArgs {
     /// Target PipeWire video node name, serial, or object ID.
     #[arg(long)]
-    pub source: Option<String>,
+    pub source: Option<SourceName>,
 
     /// Open no source at start-up, and wait for one to be selected over
     /// Varlink.
@@ -239,8 +240,8 @@ pub struct RunArgs {
     pub hub_endpoint: Url,
 
     /// Additional selectable model entries in `ID=PATH` format.
-    #[arg(long = "extra-model", value_parser = parse_model_spec)]
-    pub extra_models: Vec<(String, PathBuf)>,
+    #[arg(long = "extra-model")]
+    pub extra_models: Vec<ExtraModel>,
 
     /// Optional path to the Depth Pro 2 focal-length estimator ONNX model.
     #[arg(long, env = "DP2_FOCAL_MODEL_PATH")]
@@ -405,6 +406,63 @@ impl RunArgs {
         }
     }
 
+    /// Returns the source to open at start-up, from `--source` and `--idle`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command, StartupSource};
+    /// use dp2_core::SourceName;
+    ///
+    /// let source = |args: &[&str]| -> Result<StartupSource, clap::Error> {
+    ///     let Command::Run(run) = Cli::try_parse_from(args)?.command else {
+    ///         panic!("expected run")
+    ///     };
+    ///     Ok(run.startup_source())
+    /// };
+    /// assert_eq!(source(&["dp2", "run"])?, StartupSource::Default);
+    /// assert_eq!(source(&["dp2", "run", "--idle"])?, StartupSource::Idle);
+    /// assert_eq!(
+    ///     source(&["dp2", "run", "--source", "cam0"])?,
+    ///     StartupSource::Named(SourceName::new("cam0"))
+    /// );
+    /// # Ok::<(), clap::Error>(())
+    /// ```
+    #[must_use]
+    pub fn startup_source(&self) -> StartupSource {
+        match (&self.source, self.idle) {
+            (Some(name), _) => StartupSource::Named(name.clone()),
+            (None, true) => StartupSource::Idle,
+            (None, false) => StartupSource::Default,
+        }
+    }
+
+    /// Returns what the pipeline does when its source ends. A daemon that
+    /// started with a named source exits with it. Otherwise it waits for
+    /// another source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    /// use dp2_core::EndOfStream;
+    ///
+    /// let Command::Run(run) = Cli::try_parse_from(["dp2", "run", "--source", "cam0"])?.command else {
+    ///     panic!("expected run")
+    /// };
+    /// assert_eq!(run.end_of_stream(), EndOfStream::Exit);
+    /// # Ok::<(), clap::Error>(())
+    /// ```
+    #[must_use]
+    pub fn end_of_stream(&self) -> EndOfStream {
+        match self.startup_source() {
+            StartupSource::Named(_) => EndOfStream::Exit,
+            StartupSource::Idle | StartupSource::Default => EndOfStream::WaitForSource,
+        }
+    }
+
     /// Builds the [`ModelCatalog`] of the `--model-dir`, `--model` and
     /// `--extra-model` files, and returns it with the id of the `--model`
     /// entry.
@@ -442,8 +500,8 @@ impl RunArgs {
             .model
             .clone()
             .map(|path| catalog.register_file(None, path));
-        for (id, path) in &self.extra_models {
-            catalog.register_file(Some(ModelId::new(id.clone())), path.clone());
+        for extra in &self.extra_models {
+            catalog.register_file(Some(extra.id.clone()), extra.path.clone());
         }
         (catalog, primary_id)
     }
@@ -761,24 +819,102 @@ pub struct CustomEffectArgs {
     pub param: Vec<(String, String)>,
 }
 
-fn parse_key_val(raw: &str) -> Result<(String, String), String> {
+/// Why a `--param` value is not `KEY=VALUE`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParameterArgError {
+    /// The value has no `=`.
+    #[error("expected KEY=VALUE, got '{0}'")]
+    MissingSeparator(String),
+    /// The key before `=` is empty.
+    #[error("the parameter key in '{0}' is empty")]
+    EmptyKey(String),
+}
+
+fn parse_key_val(raw: &str) -> Result<(String, String), ParameterArgError> {
     let Some((key, value)) = raw.split_once('=') else {
-        return Err(format!("expected KEY=VALUE parameter, got '{raw}'"));
+        return Err(ParameterArgError::MissingSeparator(raw.into()));
     };
     if key.is_empty() {
-        return Err("parameter key must not be empty".into());
+        return Err(ParameterArgError::EmptyKey(raw.into()));
     }
     Ok((key.to_string(), value.to_string()))
 }
 
-fn parse_model_spec(raw: &str) -> Result<(String, PathBuf), String> {
-    let Some((id, path)) = raw.split_once('=') else {
-        return Err(format!("expected ID=PATH model specification, got '{raw}'"));
-    };
-    if id.is_empty() || path.is_empty() {
-        return Err(format!("invalid model specification '{raw}'"));
+/// A model file given with `--extra-model ID=PATH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraModel {
+    /// The id under which the daemon lists the model.
+    pub id: ModelId,
+    /// The model file.
+    pub path: PathBuf,
+}
+
+/// Why a `--extra-model` value is not `ID=PATH`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtraModelError {
+    /// The value has no `=`.
+    #[error("expected ID=PATH, got '{0}'")]
+    MissingSeparator(String),
+    /// The id before `=` is empty.
+    #[error("the model id in '{0}' is empty")]
+    EmptyId(String),
+    /// The path after `=` is empty.
+    #[error("the model path in '{0}' is empty")]
+    EmptyPath(String),
+}
+
+/// Parses `ID=PATH`.
+///
+/// # Errors
+///
+/// Returns an [`ExtraModelError`] if `raw` has no `=`, or if the id or the
+/// path is empty.
+///
+/// # Examples
+///
+/// ```
+/// use dp2::ExtraModel;
+/// use dp2_core::ModelId;
+///
+/// assert_eq!(
+///     "b=models/b.onnx".parse::<ExtraModel>()?,
+///     ExtraModel {
+///         id: ModelId::new("b"),
+///         path: "models/b.onnx".into(),
+///     }
+/// );
+/// # Ok::<(), dp2::ExtraModelError>(())
+/// ```
+impl FromStr for ExtraModel {
+    type Err = ExtraModelError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let Some((id, path)) = raw.split_once('=') else {
+            return Err(ExtraModelError::MissingSeparator(raw.into()));
+        };
+        if id.is_empty() {
+            return Err(ExtraModelError::EmptyId(raw.into()));
+        }
+        if path.is_empty() {
+            return Err(ExtraModelError::EmptyPath(raw.into()));
+        }
+        Ok(Self {
+            id: ModelId::new(id),
+            path: PathBuf::from(path),
+        })
     }
-    Ok((id.to_string(), PathBuf::from(path)))
+}
+
+/// Which source the daemon opens when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupSource {
+    /// None. The daemon waits for a source to be selected.
+    Idle,
+    /// The media session's default camera, if there is one.
+    Default,
+    /// The source with this name. The daemon fails to start if it cannot
+    /// open it.
+    Named(SourceName),
 }
 
 /// Resolves the Varlink socket path from an explicit option or
@@ -896,6 +1032,14 @@ mod tests {
                 if (min_meters, max_meters) == (5.0, 1.0)
         );
         Ok(())
+    }
+
+    #[rstest]
+    #[case::no_separator("b", ExtraModelError::MissingSeparator("b".into()))]
+    #[case::empty_id("=b.onnx", ExtraModelError::EmptyId("=b.onnx".into()))]
+    #[case::empty_path("b=", ExtraModelError::EmptyPath("b=".into()))]
+    fn rejects_malformed_extra_models(#[case] raw: &str, #[case] expected: ExtraModelError) {
+        assert_eq!(raw.parse::<ExtraModel>(), Err(expected));
     }
 
     #[test]

@@ -48,6 +48,19 @@ pub enum CameraState {
     Exited,
 }
 
+/// What the pipeline does when its source ends and nothing replaces it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndOfStream {
+    /// The pipeline loop ends, and the camera reports
+    /// [`CameraState::Exited`].
+    #[default]
+    Exit,
+    /// The pipeline waits for another source, which a socket-activated
+    /// daemon needs.
+    WaitForSource,
+}
+
 /// Snapshot of the pipeline's runtime configuration and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStatus {
@@ -195,7 +208,7 @@ pub struct PipelineBuilder {
     output_device: Option<Arc<dyn OutputDevice>>,
     model_control: Option<Arc<dyn ModelControl>>,
     observer: Option<Arc<dyn StateObserver>>,
-    stay_alive: bool,
+    end_of_stream: EndOfStream,
 }
 
 impl PipelineBuilder {
@@ -326,13 +339,13 @@ impl PipelineBuilder {
         self
     }
 
-    /// Sets whether [`crate::DynamicVideoSource`] waits for a new source when
-    /// the current source ends, which a socket-activated daemon needs.
+    /// Sets what [`crate::DynamicVideoSource`] does when the current source
+    /// ends and nothing replaces it.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, EndOfStream, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
@@ -342,13 +355,13 @@ impl PipelineBuilder {
     ///         description: "Out".into(),
     ///     },
     /// )
-    /// .stay_alive_when_idle(true)
+    /// .end_of_stream(EndOfStream::WaitForSource)
     /// .build()?;
-    /// assert!(controller.stays_alive_when_idle());
+    /// assert_eq!(controller.end_of_stream(), EndOfStream::WaitForSource);
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
-    pub const fn stay_alive_when_idle(mut self, stay_alive: bool) -> Self {
-        self.stay_alive = stay_alive;
+    pub const fn end_of_stream(mut self, end_of_stream: EndOfStream) -> Self {
+        self.end_of_stream = end_of_stream;
         self
     }
 
@@ -403,7 +416,7 @@ impl PipelineBuilder {
             DepthSupply::Fixed
         };
         let source = SourceSlot::default();
-        source.set_stay_alive(self.stay_alive);
+        source.set_end_of_stream(self.end_of_stream);
         let output = OutputState {
             requested: initial,
             depth,
@@ -464,7 +477,7 @@ impl PipelineController {
             output_device: None,
             model_control: None,
             observer: None,
-            stay_alive: false,
+            end_of_stream: EndOfStream::Exit,
         }
     }
 
@@ -501,12 +514,13 @@ impl PipelineController {
         Self::builder(registry, initial_effect, sink).build()
     }
 
-    /// Returns whether the pipeline waits for a new source after end-of-stream.
+    /// Returns what the pipeline does when its source ends and nothing
+    /// replaces it.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, EndOfStream, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -516,12 +530,12 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// assert!(!controller.stays_alive_when_idle());
+    /// assert_eq!(controller.end_of_stream(), EndOfStream::Exit);
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     #[must_use]
-    pub fn stays_alive_when_idle(&self) -> bool {
-        self.inner.source.stays_alive()
+    pub fn end_of_stream(&self) -> EndOfStream {
+        self.inner.source.end_of_stream()
     }
 
     /// Returns the monotonic source generation counter. It changes each time

@@ -4,6 +4,8 @@
 
 use std::{
     collections::BTreeMap,
+    num::ParseIntError,
+    str::FromStr,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker},
 };
@@ -31,6 +33,28 @@ use crate::{ModelDescriptor, ModelId, ModelRefreshReport};
     Deserialize,
 )]
 pub struct JobId(u64);
+
+/// Parses a job id written as a decimal number.
+///
+/// # Errors
+///
+/// Returns [`ParseIntError`] if `raw` is not a non-negative whole number.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::JobId;
+///
+/// assert_eq!("7".parse::<JobId>()?, JobId::from(7));
+/// # Ok::<(), std::num::ParseIntError>(())
+/// ```
+impl FromStr for JobId {
+    type Err = ParseIntError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse().map(Self)
+    }
+}
 
 /// What a [`ModelJob`] does, without the model. Clients receive this summary
 /// of the job's [`JobTarget`].

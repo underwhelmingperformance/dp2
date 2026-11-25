@@ -358,8 +358,8 @@ mod tests {
     use super::*;
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
-        EffectRegistry, ModelId, Pipeline, PipelineBuilder, PixelFormat, PreviewWidth, SinkInfo,
-        SourceTarget, StepOutcome,
+        EffectRegistry, EndOfStream, ModelId, Pipeline, PipelineBuilder, PixelFormat, PreviewWidth,
+        SinkInfo, SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -888,7 +888,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let observer = Arc::new(SpyObserver::new());
         let controller = passthrough_builder(1)?
-            .stay_alive_when_idle(true)
+            .end_of_stream(EndOfStream::WaitForSource)
             .observer(observer.clone())
             .build()?;
         let frame =
@@ -937,7 +937,7 @@ mod tests {
     fn idle_source_clears_frame_rate() -> Result<(), Box<dyn std::error::Error>> {
         let observer = Arc::new(SpyObserver::new());
         let controller = passthrough_builder(1)?
-            .stay_alive_when_idle(true)
+            .end_of_stream(EndOfStream::WaitForSource)
             .observer(observer.clone())
             .build()?;
         controller.switch_source(&SourceTarget::named("cam0"))?;

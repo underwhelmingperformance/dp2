@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use dp2_core::{JobId, ModelId};
 use thiserror::Error;
 
 /// Top-level error type for the `dp2` CLI and daemon.
@@ -51,16 +52,19 @@ pub enum AppError {
     #[error("model job {id} did not complete: {reason}")]
     JobFailed {
         /// Identifier of the job.
-        id: u64,
+        id: JobId,
         /// Failure or cancellation message reported by the daemon.
         reason: String,
     },
 
     /// A refresh job finished, but some models could not be refreshed.
-    #[error("could not refresh every model: {details}")]
+    #[error(
+        "could not refresh every model: {}",
+        failures.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
     RefreshIncomplete {
-        /// Each model that failed, with the reason.
-        details: String,
+        /// Each model that kept its cached copy or failed.
+        failures: Vec<RefreshFailure>,
     },
 
     /// Varlink socket path was not provided and `XDG_RUNTIME_DIR` is unset.
@@ -75,4 +79,14 @@ pub enum AppError {
     /// Pipeline worker thread panicked.
     #[error("pipeline worker thread terminated unexpectedly")]
     PipelinePanicked,
+}
+
+/// A model that a refresh job could not refresh, with the daemon's reason.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{id} ({})", reason.as_deref().unwrap_or("no reason given"))]
+pub struct RefreshFailure {
+    /// The model.
+    pub id: ModelId,
+    /// The reason that the daemon reported, if any.
+    pub reason: Option<String>,
 }
