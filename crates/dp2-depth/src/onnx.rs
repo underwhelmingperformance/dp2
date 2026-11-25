@@ -585,16 +585,14 @@ fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) ->
         ),
     ];
 
-    first_registered(candidates, |dispatch| {
-        dispatch.register(builder).map_err(|err| err.to_string())
-    })
+    first_registered(candidates, |dispatch| dispatch.register(builder))
 }
 
 /// Returns the label of the first available candidate that `register`
 /// accepts, trying candidates in order, or `"CPU"` when none is accepted.
-fn first_registered<C>(
+fn first_registered<C, E: std::fmt::Display>(
     candidates: impl IntoIterator<Item = (&'static str, bool, C)>,
-    mut register: impl FnMut(C) -> Result<(), String>,
+    mut register: impl FnMut(C) -> Result<(), E>,
 ) -> &'static str {
     for (label, available, candidate) in candidates {
         if !available {
@@ -942,7 +940,7 @@ mod tests {
                 if accepts {
                     Ok(())
                 } else {
-                    Err("not supported".into())
+                    Err(std::fmt::Error)
                 }
             },
         );

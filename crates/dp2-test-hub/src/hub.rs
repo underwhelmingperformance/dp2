@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{self, Read},
     ops::Bound,
-    path::{Path, PathBuf},
+    path::PathBuf,
     str::FromStr,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -569,41 +569,62 @@ fn throttled_body(
     StreamBody::new(chunks).boxed_unsync()
 }
 
-/// Parses `raw` as a hosted file of the form `owner/name:path=file`.
+/// A file to host, given on the command line as `OWNER/NAME:PATH=FILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedFileArg {
+    /// The repository, as `OWNER/NAME`.
+    pub repository: String,
+    /// The file's path inside the repository.
+    pub path: String,
+    /// The local file to serve.
+    pub file: PathBuf,
+}
+
+/// A `--file` value that is not `OWNER/NAME:PATH=FILE`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected OWNER/NAME:PATH=FILE, got '{0}'")]
+pub struct InvalidHostedFile(pub String);
+
+/// Parses `OWNER/NAME:PATH=FILE`.
 ///
 /// # Errors
 ///
-/// Returns a message describing the expected form if `raw` does not match it.
+/// Returns [`InvalidHostedFile`] if `raw` lacks a part, or if the repository
+/// has no owner.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::path::PathBuf;
 ///
-/// use dp2_test_hub::parse_hosted_file;
+/// use dp2_test_hub::HostedFileArg;
 ///
 /// assert_eq!(
-///     parse_hosted_file("owner/repo:onnx/model.onnx=/srv/model.onnx")?,
-///     (
-///         "owner/repo".to_owned(),
-///         "onnx/model.onnx".to_owned(),
-///         PathBuf::from("/srv/model.onnx")
-///     )
+///     "owner/repo:onnx/model.onnx=/srv/model.onnx".parse::<HostedFileArg>()?,
+///     HostedFileArg {
+///         repository: "owner/repo".into(),
+///         path: "onnx/model.onnx".into(),
+///         file: PathBuf::from("/srv/model.onnx"),
+///     }
 /// );
-/// # Ok::<(), String>(())
+/// # Ok::<(), dp2_test_hub::InvalidHostedFile>(())
 /// ```
-pub fn parse_hosted_file(raw: &str) -> Result<(String, String, PathBuf), String> {
-    let invalid = || format!("expected OWNER/NAME:PATH=FILE, got '{raw}'");
-    let (location, file) = raw.split_once('=').ok_or_else(invalid)?;
-    let (repository, path) = location.split_once(':').ok_or_else(invalid)?;
-    if !repository.contains('/') || path.is_empty() || file.is_empty() {
-        return Err(invalid());
+impl FromStr for HostedFileArg {
+    type Err = InvalidHostedFile;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidHostedFile(raw.into());
+        let (location, file) = raw.split_once('=').ok_or_else(invalid)?;
+        let (repository, path) = location.split_once(':').ok_or_else(invalid)?;
+        if !repository.contains('/') || path.is_empty() || file.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            repository: repository.to_owned(),
+            path: path.to_owned(),
+            file: PathBuf::from(file),
+        })
     }
-    Ok((
-        repository.to_owned(),
-        path.to_owned(),
-        Path::new(file).to_path_buf(),
-    ))
 }
 
 #[cfg(test)]
@@ -729,8 +750,8 @@ mod tests {
     #[case::empty_file("owner/repo:onnx/model.onnx=")]
     fn rejects_malformed_file_locations(#[case] raw: &str) {
         assert_eq!(
-            parse_hosted_file(raw),
-            Err(format!("expected OWNER/NAME:PATH=FILE, got '{raw}'"))
+            raw.parse::<HostedFileArg>(),
+            Err(InvalidHostedFile(raw.into()))
         );
     }
 }

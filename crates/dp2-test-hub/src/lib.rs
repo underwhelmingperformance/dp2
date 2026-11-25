@@ -7,4 +7,6 @@
 
 mod hub;
 
-pub use hub::{COMMIT, HostedFile, HubMode, TestHub, UnknownMode, parse_hosted_file};
+pub use hub::{
+    COMMIT, HostedFile, HostedFileArg, HubMode, InvalidHostedFile, TestHub, UnknownMode,
+};
