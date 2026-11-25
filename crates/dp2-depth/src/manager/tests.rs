@@ -10,30 +10,40 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, JobEnd, JobHandle, JobId, JobPhase,
-    JobProgress, JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
-    ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
-    UserSettings,
+    ActiveModel, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, ExecutionProvider,
+    JobEnd, JobHandle, JobId, JobPhase, JobProgress, JobSubscription, JobTarget, ModelControl,
+    ModelControlError, ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, UserSettings,
     testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use super::{CacheFiles, EstimatorLoader, ModelManager, ModelManagerTask};
+use super::{CacheFiles, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask};
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
-#[derive(Default)]
 struct FakeLoader {
     loaded: Mutex<Vec<PathBuf>>,
     fail: bool,
+    execution_provider: ExecutionProvider,
+}
+
+impl Default for FakeLoader {
+    fn default() -> Self {
+        Self {
+            loaded: Mutex::default(),
+            fail: false,
+            execution_provider: ExecutionProvider::Cpu,
+        }
+    }
 }
 
 impl EstimatorLoader for FakeLoader {
-    fn load(&self, config: &DepthPro2Config) -> Result<Box<dyn DepthEstimator>, DepthError> {
+    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
         if self.fail {
             return Err(DepthError::Inference(dp2_core::ErrorCause::new(
                 std::io::Error::other("corrupt ONNX graph"),
@@ -43,17 +53,27 @@ impl EstimatorLoader for FakeLoader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(config.model_path.clone());
-        Ok(Box::new(FakeDepthEstimator::constant(2.0, 500.0)))
+        Ok(LoadedEstimator {
+            estimator: Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
+            execution_provider: self.execution_provider,
+        })
     }
 }
 
 #[derive(Default)]
 struct SpySink {
-    installed: Mutex<Vec<ModelId>>,
+    installed: Mutex<Vec<ActiveModel>>,
 }
 
 impl SpySink {
     fn installed(&self) -> Vec<ModelId> {
+        self.installed_models()
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
+    }
+
+    fn installed_models(&self) -> Vec<ActiveModel> {
         self.installed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -62,11 +82,11 @@ impl SpySink {
 }
 
 impl EstimatorSink for SpySink {
-    fn install_estimator(&self, id: ModelId, _estimator: Box<dyn DepthEstimator>) {
+    fn install_estimator(&self, model: ActiveModel, _estimator: Box<dyn DepthEstimator>) {
         self.installed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id);
+            .push(model);
     }
 }
 
@@ -78,14 +98,17 @@ struct GatedLoader {
 }
 
 impl EstimatorLoader for GatedLoader {
-    fn load(&self, _config: &DepthPro2Config) -> Result<Box<dyn DepthEstimator>, DepthError> {
+    fn load(&self, _config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
         let _ = self.started.send(());
         let _ = self
             .release
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recv();
-        Ok(Box::new(FakeDepthEstimator::constant(2.0, 500.0)))
+        Ok(LoadedEstimator {
+            estimator: Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
+            execution_provider: ExecutionProvider::Cpu,
+        })
     }
 }
 
@@ -1148,6 +1171,30 @@ async fn a_download_is_refused_while_downloads_are_off() -> Result<(), Box<dyn s
     assert_eq!(
         h.manager.download_model(&s).map(|handle| handle.job),
         Err(ModelControlError::DownloadDisabled(s))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_installed_model_reports_the_loaders_execution_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = FakeLoader {
+        execution_provider: ExecutionProvider::Migraphx,
+        ..FakeLoader::default()
+    };
+    let mut h = harness_with_loader(dir.path(), &source, &["s"], true, loader);
+
+    h.manager.select_model(&ModelId::new("s"))?;
+    h.task.run_pending(h.sink.as_ref()).await;
+
+    assert_eq!(
+        h.sink.installed_models(),
+        vec![ActiveModel {
+            id: ModelId::new("s"),
+            execution_provider: ExecutionProvider::Migraphx,
+        }]
     );
     Ok(())
 }

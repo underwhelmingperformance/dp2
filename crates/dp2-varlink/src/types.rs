@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Choice, Colormap, DepthError, DepthMapConfig, DepthMapEffect, DepthRange,
-    Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId,
-    JobEnd, JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind,
-    ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind,
-    VideoDeviceDescriptor,
+    CameraState, Choice, Colormap, ComputeDevice, DepthError, DepthMapConfig, DepthMapEffect,
+    DepthRange, Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor, EffectError,
+    EffectGroup, EffectId, ExecutionProvider, JobEnd, JobKind, JobResult, JobState,
+    ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
+    PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -377,6 +377,86 @@ pub struct ModelInfo {
     pub removable: bool,
 }
 
+/// Varlink wire representation of an [`ExecutionProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "ExecutionProvider", rename_all = "snake_case")]
+pub enum ExecutionProviderInfo {
+    /// The CPU.
+    Cpu,
+    /// NVIDIA CUDA.
+    Cuda,
+    /// AMD `MIGraphX`.
+    Migraphx,
+    /// Intel `OpenVINO`.
+    #[serde(rename = "openvino")]
+    #[zlink(rename = "openvino")]
+    OpenVino,
+    /// The cross-vendor `WebGPU` provider.
+    #[serde(rename = "webgpu")]
+    #[zlink(rename = "webgpu")]
+    WebGpu,
+    /// Apple `CoreML`.
+    #[serde(rename = "coreml")]
+    #[zlink(rename = "coreml")]
+    CoreMl,
+}
+
+impl From<ExecutionProvider> for ExecutionProviderInfo {
+    fn from(value: ExecutionProvider) -> Self {
+        match value {
+            ExecutionProvider::Cpu => Self::Cpu,
+            ExecutionProvider::Cuda => Self::Cuda,
+            ExecutionProvider::Migraphx => Self::Migraphx,
+            ExecutionProvider::OpenVino => Self::OpenVino,
+            ExecutionProvider::WebGpu => Self::WebGpu,
+            ExecutionProvider::CoreMl => Self::CoreMl,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`ComputeDevice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "ComputeDevice", rename_all = "snake_case")]
+pub enum ComputeDeviceInfo {
+    /// The CPU.
+    Cpu,
+    /// A GPU.
+    Gpu,
+    /// The provider chooses the device and does not report it.
+    Unknown,
+}
+
+impl From<ComputeDevice> for ComputeDeviceInfo {
+    fn from(value: ComputeDevice) -> Self {
+        match value {
+            ComputeDevice::Cpu => Self::Cpu,
+            ComputeDevice::Gpu => Self::Gpu,
+            ComputeDevice::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// The execution provider that runs the active model, and the kind of device
+/// that it runs the model on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct AcceleratorInfo {
+    /// The execution provider.
+    pub provider: ExecutionProviderInfo,
+    /// The kind of device.
+    pub device: ComputeDeviceInfo,
+}
+
+impl From<ExecutionProvider> for AcceleratorInfo {
+    fn from(value: ExecutionProvider) -> Self {
+        Self {
+            provider: value.into(),
+            device: value.device().into(),
+        }
+    }
+}
+
 /// Varlink wire representation of a [`CameraState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "snake_case")]
@@ -529,8 +609,10 @@ pub struct StatusSnapshot {
     pub sink_description: String,
     /// Active effect settings.
     pub active_effect: EffectSettings,
-    /// Active Depth Pro 2 model identifier, if known.
+    /// Active Depth Pro 2 model identifier, once a model is installed.
     pub active_model: Option<String>,
+    /// What runs the active model, once a model is installed.
+    pub accelerator: Option<AcceleratorInfo>,
     /// Total processed frames.
     pub frames_processed: u64,
     /// Total frames read and not published.
@@ -565,7 +647,14 @@ impl From<&PipelineStatus> for StatusSnapshot {
             sink_name: value.sink.name.clone(),
             sink_description: value.sink.description.clone(),
             active_effect: EffectSettings::from(&value.active_effect),
-            active_model: value.active_model.as_ref().map(ToString::to_string),
+            active_model: value
+                .active_model
+                .as_ref()
+                .map(|model| model.id.to_string()),
+            accelerator: value
+                .active_model
+                .as_ref()
+                .map(|model| model.execution_provider.into()),
             frames_processed: value.frames_processed,
             frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
@@ -904,7 +993,9 @@ impl From<ColormapInfo> for Colormap {
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
-    use dp2_core::{JobPhase, JobTarget};
+    use dp2_core::{
+        ActiveModel, EffectRegistry, JobPhase, JobTarget, PipelineController, SinkInfo,
+    };
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -1149,5 +1240,57 @@ mod tests {
         );
 
         assert_matches!(parsed, Err(err) if err.to_string().contains("neon"));
+    }
+
+    #[test]
+    fn execution_providers_use_their_lowercase_names_on_the_wire() -> serde_json::Result<()> {
+        let providers = [
+            ExecutionProviderInfo::Cpu,
+            ExecutionProviderInfo::Cuda,
+            ExecutionProviderInfo::Migraphx,
+            ExecutionProviderInfo::OpenVino,
+            ExecutionProviderInfo::WebGpu,
+            ExecutionProviderInfo::CoreMl,
+        ];
+
+        assert_eq!(
+            serde_json::to_string(&providers)?,
+            r#"["cpu","cuda","migraphx","openvino","webgpu","coreml"]"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_reports_what_runs_the_active_model() -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .build()?;
+        let status = PipelineStatus {
+            active_model: Some(ActiveModel {
+                id: dp2_core::ModelId::new("b"),
+                execution_provider: ExecutionProvider::Migraphx,
+            }),
+            ..controller.status()
+        };
+
+        let snapshot = StatusSnapshot::from(&status);
+
+        assert_eq!(
+            (snapshot.active_model, snapshot.accelerator),
+            (
+                Some("b".to_owned()),
+                Some(AcceleratorInfo {
+                    provider: ExecutionProviderInfo::Migraphx,
+                    device: ComputeDeviceInfo::Gpu,
+                })
+            )
+        );
+        Ok(())
     }
 }

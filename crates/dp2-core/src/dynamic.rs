@@ -428,7 +428,10 @@ mod tests {
             controller.status().source.map(|source| source.name),
             Some(SourceName::new("cam1"))
         );
-        assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+        assert_eq!(
+            controller.status().active_model.map(|model| model.id),
+            Some(ModelId::new("b"))
+        );
         Ok(())
     }
 

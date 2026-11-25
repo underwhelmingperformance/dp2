@@ -15,13 +15,13 @@ use std::{
 };
 
 use crate::{
-    ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
-    DownloadPolicy, ErrorCause, EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind,
-    JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
-    SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind,
-    SourceName, SourceStop, SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource,
+    ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
+    DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, JobBoard, JobEnd, JobHandle,
+    JobId, JobKind, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor,
+    ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier,
+    ModelsSnapshot, PipelineStatus, SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, SourceKind, SourceName, SourceStop, SourceTarget, StateObserver, UserSettings,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -1112,7 +1112,10 @@ impl FakeModelControl {
             .clone();
         if let Some(sink) = sink {
             sink.install_estimator(
-                model.clone(),
+                ActiveModel {
+                    id: model.clone(),
+                    execution_provider: ExecutionProvider::Cpu,
+                },
                 Box::new(FakeDepthEstimator::constant(depth_meters, 500.0)),
             );
         }

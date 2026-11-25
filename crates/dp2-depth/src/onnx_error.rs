@@ -4,9 +4,7 @@
 
 use std::{fmt, path::PathBuf};
 
-use dp2_core::{DepthError, ErrorCause};
-
-use crate::ExecutionProvider;
+use dp2_core::{DepthError, ErrorCause, ExecutionProvider};
 
 /// The ONNX model that a failure concerns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
