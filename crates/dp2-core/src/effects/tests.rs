@@ -223,9 +223,12 @@ fn registry_rejects_unknown_parameter_keys(#[case] id: &str) {
         })
         .map(|_| ());
 
-    assert_matches!(
+    assert_eq!(
         result,
-        Err(EffectError::InvalidParameter(message)) if message.contains("blur_raduis")
+        Err(EffectError::UnknownParameter {
+            effect: EffectId::new(id),
+            key: "blur_raduis".into(),
+        })
     );
 }
 
@@ -366,4 +369,48 @@ fn every_offered_parameter_value_builds(#[case] id: &str) {
         })
         .collect();
     assert_eq!(rejected, Vec::new());
+}
+
+#[rstest]
+#[case::blur_radius(
+    "background-blur",
+    "blur_radius",
+    "100",
+    "a whole number of pixels from 1 to 64"
+)]
+#[case::distance(
+    "depth-of-field",
+    "focus_meters",
+    "-1",
+    "a positive number of metres or auto"
+)]
+#[case::colour(
+    "background-replace",
+    "background",
+    "pink",
+    "gradient or a #RRGGBB colour"
+)]
+fn rejected_values_name_the_effect_parameter_and_accepted_values(
+    #[case] id: &str,
+    #[case] key: &str,
+    #[case] value: &str,
+    #[case] expected: &str,
+) {
+    let registry = EffectRegistry::with_builtin_effects();
+    let result = registry
+        .build(&EffectConfig::Custom {
+            id: EffectId::new(id),
+            parameters: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+        })
+        .map(|_| ());
+
+    assert_eq!(
+        result,
+        Err(EffectError::InvalidParameter {
+            effect: EffectId::new(id),
+            key: key.into(),
+            value: value.into(),
+            expected: expected.into(),
+        })
+    );
 }

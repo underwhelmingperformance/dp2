@@ -10,8 +10,7 @@ use std::{
 };
 
 use dp2_core::{
-    EffectConfig, EffectError, JobHandle, JobId, ModelControlError, ModelId, ModelJob,
-    PipelineController,
+    EffectConfig, JobHandle, JobId, ModelControlError, ModelId, ModelJob, PipelineController,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tracing::{debug, info};
@@ -221,11 +220,11 @@ impl Dp2Interface {
     }
 
     async fn set_effect(&mut self, effect: EffectSettings) -> Result<EffectReply, Dp2ServiceError> {
-        let config = EffectConfig::try_from(effect).map_err(map_effect_error)?;
+        let config = EffectConfig::try_from(effect).map_err(Dp2ServiceError::from)?;
         let applied = self
             .controller
             .set_effect(config)
-            .map_err(map_effect_error)?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(EffectReply {
             effect: EffectSettings::from(&applied),
         })
@@ -416,16 +415,6 @@ impl Dp2Interface {
     url = "https://github.com/underwhelmingperformance/dp2"
 )]
 struct Dp2Service(Dp2Interface);
-
-fn map_effect_error(err: EffectError) -> Dp2ServiceError {
-    match err {
-        EffectError::UnknownEffect(id) => Dp2ServiceError::UnknownEffect { id },
-        EffectError::ModelRequired(id) => Dp2ServiceError::ModelRequired { effect: id.into() },
-        other => Dp2ServiceError::InvalidParameter {
-            message: other.to_string(),
-        },
-    }
-}
 
 /// Serves `uk.org.orangesquash.dp2` on an already-bound Unix listener (for
 /// example one passed by systemd socket activation) until `shutdown` resolves.

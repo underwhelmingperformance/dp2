@@ -198,15 +198,51 @@ pub enum EffectError {
 
     /// Effect identifier is not registered in the effect registry.
     #[error("unknown effect: {0}")]
-    UnknownEffect(String),
+    UnknownEffect(EffectId),
 
     /// The effect needs depth, and no depth model is loaded.
     #[error("effect '{0}' needs a depth model, and no model is loaded")]
     ModelRequired(EffectId),
 
-    /// Effect configuration contains an invalid parameter value.
-    #[error("invalid effect parameter: {0}")]
-    InvalidParameter(String),
+    /// An effect parameter has a value that the effect does not accept.
+    #[error("the {effect} effect does not accept {key} = '{value}': expected {expected}")]
+    InvalidParameter {
+        /// The effect.
+        effect: EffectId,
+        /// The parameter.
+        key: String,
+        /// The rejected value.
+        value: String,
+        /// A description of the values that the effect accepts.
+        expected: String,
+    },
+
+    /// The settings name a parameter that the effect does not have.
+    #[error("the {effect} effect has no parameter named '{key}'")]
+    UnknownParameter {
+        /// The effect.
+        effect: EffectId,
+        /// The unknown parameter.
+        key: String,
+    },
+
+    /// Settings for one effect were given to another effect's factory.
+    #[error("expected settings for the {expected} effect, got settings for {actual}")]
+    WrongEffect {
+        /// The effect that the factory builds.
+        expected: EffectId,
+        /// The effect that the settings are for.
+        actual: EffectId,
+    },
+
+    /// The settings include a field that this effect does not take.
+    #[error("the {effect} effect does not take {field}")]
+    UnexpectedField {
+        /// The effect.
+        effect: EffectId,
+        /// The field.
+        field: String,
+    },
 
     /// Frame construction failed while producing effect output.
     #[error(transparent)]
@@ -215,6 +251,38 @@ pub enum EffectError {
     /// Depth validation failed while configuring or applying an effect.
     #[error(transparent)]
     Depth(#[from] DepthError),
+}
+
+/// A parameter value that its parser rejected. The effect that receives the
+/// value adds the effect and the parameter's key, as
+/// [`EffectError::InvalidParameter`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("'{value}' is not {expected}")]
+pub struct InvalidValue {
+    /// The rejected value.
+    pub value: String,
+    /// A description of the values that the parser accepts.
+    pub expected: String,
+}
+
+impl InvalidValue {
+    /// Describes the rejection of `value`, which is not `expected`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::InvalidValue;
+    ///
+    /// let err = InvalidValue::new("thick", "light, medium or heavy");
+    /// assert_eq!(err.to_string(), "'thick' is not light, medium or heavy");
+    /// ```
+    #[must_use]
+    pub fn new(value: &str, expected: &str) -> Self {
+        Self {
+            value: value.into(),
+            expected: expected.into(),
+        }
+    }
 }
 
 /// Errors returned while running the video processing pipeline.

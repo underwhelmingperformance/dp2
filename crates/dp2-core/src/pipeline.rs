@@ -2044,7 +2044,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
-    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -2380,8 +2379,18 @@ mod tests {
             id: EffectId::new("depth-fog"),
             parameters: BTreeMap::from([("density".to_owned(), "thick".to_owned())]),
         });
-        assert_matches!(err, Err(EffectError::InvalidParameter(_)));
-        assert_eq!(controller.active_effect(), EffectConfig::Passthrough);
+        assert_eq!(
+            (err, controller.active_effect()),
+            (
+                Err(EffectError::InvalidParameter {
+                    effect: EffectId::new("depth-fog"),
+                    key: "density".into(),
+                    value: "thick".into(),
+                    expected: "light, medium or heavy".into(),
+                }),
+                EffectConfig::Passthrough
+            )
+        );
         Ok(())
     }
 }

@@ -41,7 +41,8 @@ pub use effects::{
     auto_subject_depth_meters, box_blur_rgb8, parse_hex_rgb,
 };
 pub use error::{
-    DepthError, EffectError, FrameError, ModelControlError, PipelineError, SinkError, SourceError,
+    DepthError, EffectError, FrameError, InvalidValue, ModelControlError, PipelineError, SinkError,
+    SourceError,
 };
 pub use frame::{Dimensions, PixelFormat, VideoFrame};
 pub use jobs::{

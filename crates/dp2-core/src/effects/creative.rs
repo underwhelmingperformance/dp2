@@ -5,13 +5,12 @@
 use std::str::FromStr;
 
 use super::helpers::{
-    auto_subject_depth_meters, custom_params, depth_cutoff_spec, lerp_rgb, output_frame,
-    parse_optional_positive_f32, parse_param, require_depth, resolve_cutoff_and_feather,
-    smoothstep,
+    auto_subject_depth_meters, check_optional_meters, custom_params, depth_cutoff_spec, lerp_rgb,
+    output_frame, require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
     Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup,
-    EffectId, FrameEffect, ParameterSpec, VideoFrame, effect::colormap_spec,
+    EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame, effect::colormap_spec,
 };
 
 #[expect(
@@ -39,7 +38,7 @@ pub enum ColourPopStyle {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unrecognised names.
+/// Returns [`InvalidValue`] for unrecognised names.
 ///
 /// # Examples
 ///
@@ -47,19 +46,17 @@ pub enum ColourPopStyle {
 /// use dp2_core::ColourPopStyle;
 ///
 /// assert_eq!("sepia".parse::<ColourPopStyle>()?, ColourPopStyle::Sepia);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for ColourPopStyle {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "monochrome" | "bw" | "greyscale" | "grayscale" => Ok(Self::Monochrome),
             "sepia" => Ok(Self::Sepia),
             "dimmed" | "dim" => Ok(Self::Dimmed),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown colour-pop style '{raw}' (expected monochrome, sepia, or dimmed)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "monochrome, sepia or dimmed")),
         }
     }
 }
@@ -137,13 +134,7 @@ impl ColourPopEffect {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn new(config: &ColourPopConfig) -> Result<Self, EffectError> {
-        if let Some(threshold) = config.threshold_meters
-            && (!threshold.is_finite() || threshold <= 0.0)
-        {
-            return Err(EffectError::InvalidParameter(format!(
-                "threshold_meters must be finite and positive, got {threshold}"
-            )));
-        }
+        check_optional_meters(Self::ID, "threshold_meters", config.threshold_meters)?;
         Ok(Self {
             style: config.style,
             threshold_meters: config.threshold_meters,
@@ -245,8 +236,8 @@ impl EffectFactory for ColourPopEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &ColourPopEffect::static_descriptor())?;
-        let style = parse_param::<ColourPopStyle>(params, "style")?;
-        let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
+        let style = params.parse::<ColourPopStyle>("style")?;
+        let threshold_meters = params.optional_meters("threshold_meters")?;
         Ok(Box::new(ColourPopEffect::new(&ColourPopConfig {
             style,
             threshold_meters,
@@ -270,7 +261,7 @@ pub enum FogDensity {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown values.
+/// Returns [`InvalidValue`] for unknown values.
 ///
 /// # Examples
 ///
@@ -278,19 +269,17 @@ pub enum FogDensity {
 /// use dp2_core::FogDensity;
 ///
 /// assert_eq!("heavy".parse::<FogDensity>()?, FogDensity::Heavy);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for FogDensity {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "light" => Ok(Self::Light),
             "medium" => Ok(Self::Medium),
             "heavy" => Ok(Self::Heavy),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown fog density '{raw}' (expected light, medium, or heavy)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "light, medium or heavy")),
         }
     }
 }
@@ -321,7 +310,7 @@ pub enum FogTint {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown values.
+/// Returns [`InvalidValue`] for unknown values.
 ///
 /// # Examples
 ///
@@ -329,19 +318,17 @@ pub enum FogTint {
 /// use dp2_core::FogTint;
 ///
 /// assert_eq!("golden".parse::<FogTint>()?, FogTint::Golden);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for FogTint {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "mist" => Ok(Self::Mist),
             "golden" => Ok(Self::Golden),
             "cyber" => Ok(Self::Cyber),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown fog tint '{raw}' (expected mist, golden, or cyber)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "mist, golden or cyber")),
         }
     }
 }
@@ -497,8 +484,8 @@ impl EffectFactory for DepthFogEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &DepthFogEffect::static_descriptor())?;
-        let density = parse_param::<FogDensity>(params, "density")?;
-        let tint = parse_param::<FogTint>(params, "tint")?;
+        let density = params.parse::<FogDensity>("density")?;
+        let tint = params.parse::<FogTint>("tint")?;
         Ok(Box::new(DepthFogEffect::new(DepthFogConfig {
             density,
             tint,
@@ -522,7 +509,7 @@ pub enum ContourStyle {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown names.
+/// Returns [`InvalidValue`] for unknown names.
 ///
 /// # Examples
 ///
@@ -530,19 +517,17 @@ pub enum ContourStyle {
 /// use dp2_core::ContourStyle;
 ///
 /// assert_eq!("lidar".parse::<ContourStyle>()?, ContourStyle::Lidar);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for ContourStyle {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "overlay" => Ok(Self::Overlay),
             "lidar" => Ok(Self::Lidar),
             "blueprint" => Ok(Self::Blueprint),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown contour style '{raw}' (expected overlay, lidar, or blueprint)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "overlay, lidar or blueprint")),
         }
     }
 }
@@ -563,7 +548,7 @@ pub enum ContourSpacing {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown names.
+/// Returns [`InvalidValue`] for unknown names.
 ///
 /// # Examples
 ///
@@ -571,19 +556,17 @@ pub enum ContourSpacing {
 /// use dp2_core::ContourSpacing;
 ///
 /// assert_eq!("fine".parse::<ContourSpacing>()?, ContourSpacing::Fine);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for ContourSpacing {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "fine" => Ok(Self::Fine),
             "medium" => Ok(Self::Medium),
             "wide" => Ok(Self::Wide),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown contour spacing '{raw}' (expected fine, medium, or wide)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "fine, medium or wide")),
         }
     }
 }
@@ -763,8 +746,8 @@ impl EffectFactory for DepthContoursEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &DepthContoursEffect::static_descriptor())?;
-        let style = parse_param::<ContourStyle>(params, "style")?;
-        let spacing = parse_param::<ContourSpacing>(params, "spacing")?;
+        let style = params.parse::<ContourStyle>("style")?;
+        let spacing = params.parse::<ContourSpacing>("spacing")?;
         Ok(Box::new(DepthContoursEffect::new(DepthContoursConfig {
             style,
             spacing,
@@ -790,7 +773,7 @@ pub enum RelightPreset {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown names.
+/// Returns [`InvalidValue`] for unknown names.
 ///
 /// # Examples
 ///
@@ -798,10 +781,10 @@ pub enum RelightPreset {
 /// use dp2_core::RelightPreset;
 ///
 /// assert_eq!("noir".parse::<RelightPreset>()?, RelightPreset::Noir);
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for RelightPreset {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
@@ -809,9 +792,7 @@ impl FromStr for RelightPreset {
             "warm-rim" | "warm" => Ok(Self::WarmRim),
             "neon" => Ok(Self::Neon),
             "noir" => Ok(Self::Noir),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown relight preset '{raw}' (expected studio, warm-rim, neon, or noir)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "studio, warm-rim, neon or noir")),
         }
     }
 }
@@ -1011,7 +992,7 @@ impl EffectFactory for DepthRelightEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &DepthRelightEffect::static_descriptor())?;
-        let preset = parse_param::<RelightPreset>(params, "preset")?;
+        let preset = params.parse::<RelightPreset>("preset")?;
         Ok(Box::new(DepthRelightEffect::new(DepthRelightConfig {
             preset,
         })))
@@ -1034,7 +1015,7 @@ pub enum AnaglyphStrength {
 ///
 /// # Errors
 ///
-/// Returns [`EffectError::InvalidParameter`] for unknown names.
+/// Returns [`InvalidValue`] for unknown names.
 ///
 /// # Examples
 ///
@@ -1045,19 +1026,17 @@ pub enum AnaglyphStrength {
 ///     "strong".parse::<AnaglyphStrength>()?,
 ///     AnaglyphStrength::Strong
 /// );
-/// # Ok::<(), dp2_core::EffectError>(())
+/// # Ok::<(), dp2_core::InvalidValue>(())
 /// ```
 impl FromStr for AnaglyphStrength {
-    type Err = EffectError;
+    type Err = InvalidValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.to_ascii_lowercase().as_str() {
             "subtle" => Ok(Self::Subtle),
             "medium" => Ok(Self::Medium),
             "strong" => Ok(Self::Strong),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown anaglyph strength '{raw}' (expected subtle, medium, or strong)"
-            ))),
+            _ => Err(InvalidValue::new(raw, "subtle, medium or strong")),
         }
     }
 }
@@ -1217,7 +1196,7 @@ impl EffectFactory for Anaglyph3dEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &Anaglyph3dEffect::static_descriptor())?;
-        let strength = parse_param::<AnaglyphStrength>(params, "strength")?;
+        let strength = params.parse::<AnaglyphStrength>("strength")?;
         Ok(Box::new(Anaglyph3dEffect::new(Anaglyph3dConfig {
             strength,
         })))
@@ -1350,7 +1329,7 @@ impl EffectFactory for SplitViewEffectFactory {
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
         let params = custom_params(config, &SplitViewEffect::static_descriptor())?;
-        let colormap = parse_param::<Colormap>(params, "colormap")?;
+        let colormap = params.parse::<Colormap>("colormap")?;
         Ok(Box::new(SplitViewEffect::new(SplitViewConfig { colormap })))
     }
 }
