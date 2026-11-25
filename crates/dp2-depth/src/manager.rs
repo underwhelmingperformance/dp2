@@ -9,11 +9,11 @@ use std::{
 };
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink,
-    JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobTarget, ModelControl,
-    ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot, SettingsStore,
-    UserSettings,
+    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy, ErrorCause,
+    EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobTarget,
+    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelJobOutcome,
+    ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
+    SettingsStore, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -513,7 +513,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             .remove_model(id)
             .map_err(|err| ModelControlError::RemoveFailed {
                 id: id.clone(),
-                message: err.to_string(),
+                source: ErrorCause::new(err),
             })?;
         if let Some(record) = state.record_mut(id) {
             record.files = CacheFiles::None;

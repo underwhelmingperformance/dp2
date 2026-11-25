@@ -183,9 +183,9 @@ impl From<ModelControlError> for Dp2ServiceError {
             ModelControlError::SettingsNotSaved(message) => Self::SettingsNotSaved { message },
             ModelControlError::NotRemovable(id) => Self::NotRemovable { id: id.into() },
             ModelControlError::ModelInUse(id) => Self::ModelInUse { id: id.into() },
-            ModelControlError::RemoveFailed { id, message } => Self::RemoveFailed {
+            ModelControlError::RemoveFailed { id, source } => Self::RemoveFailed {
                 id: id.into(),
-                message,
+                message: source.to_string(),
             },
             other => Self::ModelFailed {
                 message: other.to_string(),
