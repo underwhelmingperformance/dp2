@@ -299,8 +299,7 @@ async fn verify_depth_and_hot_swap(
     client
         .set_effect(&EffectConfig::DepthMap(DepthMapConfig {
             colormap: Colormap::Grayscale,
-            min_depth_meters: None,
-            max_depth_meters: None,
+            range: None,
             invert: false,
         }))
         .await?;

@@ -2053,14 +2053,14 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::BTreeMap, time::Duration};
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::{
-        Colormap, DepthMapConfig, PixelFormat, VideoFrame,
+        Colormap, DepthMapConfig, DepthRange, EffectId, PixelFormat, VideoFrame,
         testing::{FakeClock, FakeDepthEstimator, FakeVideoSource, SpyObserver, SpyVideoSink},
     };
 
@@ -2082,8 +2082,7 @@ mod tests {
     fn grey_depth_map(invert: bool) -> EffectConfig {
         EffectConfig::DepthMap(DepthMapConfig {
             colormap: Colormap::Grayscale,
-            min_depth_meters: Some(1.0),
-            max_depth_meters: Some(4.0),
+            range: Some(DepthRange::new(1.0, 4.0).expect("1 m to 4 m is a valid range")),
             invert,
         })
     }
@@ -2221,8 +2220,7 @@ mod tests {
             EffectRegistry::with_builtin_effects(),
             EffectConfig::DepthMap(DepthMapConfig {
                 colormap: Colormap::Grayscale,
-                min_depth_meters: Some(1.0),
-                max_depth_meters: Some(4.0),
+                range: Some(DepthRange::new(1.0, 4.0)?),
                 invert: false,
             }),
             sink.info(),
@@ -2364,12 +2362,11 @@ mod tests {
             },
         )?;
 
-        let err = controller.set_effect(EffectConfig::DepthMap(DepthMapConfig {
-            min_depth_meters: Some(5.0),
-            max_depth_meters: Some(1.0),
-            ..DepthMapConfig::default()
-        }));
-        assert_matches!(err, Err(EffectError::Depth(_)));
+        let err = controller.set_effect(EffectConfig::Custom {
+            id: EffectId::new("depth-fog"),
+            parameters: BTreeMap::from([("density".to_owned(), "thick".to_owned())]),
+        });
+        assert_matches!(err, Err(EffectError::InvalidParameter(_)));
         assert_eq!(controller.active_effect(), EffectConfig::Passthrough);
         Ok(())
     }

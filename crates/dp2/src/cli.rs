@@ -10,7 +10,8 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
-    Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectId, ModelId, PixelFormat,
+    Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, ModelId,
+    PixelFormat,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HUGGING_FACE_ENDPOINT,
@@ -280,13 +281,9 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
     pub colormap: Colormap,
 
-    /// Optional fixed near depth bound in metres.
-    #[arg(long)]
-    pub min_depth: Option<f32>,
-
-    /// Optional fixed far depth bound in metres.
-    #[arg(long)]
-    pub max_depth: Option<f32>,
+    /// Fixed depth bounds for the depth map.
+    #[command(flatten)]
+    pub depth_range: DepthRangeArgs,
 
     /// Reverse near and far depth colours.
     #[arg(long, default_value_t = false)]
@@ -569,6 +566,11 @@ impl RunArgs {
 
     /// Builds the initial [`EffectConfig`] selected by these CLI flags.
     ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::InvalidRange`] if the depth bounds do not form a
+    /// valid range.
+    ///
     /// # Examples
     ///
     /// ```
@@ -580,20 +582,18 @@ impl RunArgs {
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// assert_eq!(args.initial_effect(), EffectConfig::Passthrough);
-    /// # Ok::<(), clap::Error>(())
+    /// assert_eq!(args.initial_effect()?, EffectConfig::Passthrough);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    #[must_use]
-    pub const fn initial_effect(&self) -> EffectConfig {
-        match self.effect {
+    pub fn initial_effect(&self) -> Result<EffectConfig, DepthError> {
+        Ok(match self.effect {
             EffectPresetArg::DepthMap => EffectConfig::DepthMap(DepthMapConfig {
                 colormap: self.colormap,
-                min_depth_meters: self.min_depth,
-                max_depth_meters: self.max_depth,
+                range: self.depth_range.range()?,
                 invert: self.invert_depth,
             }),
             EffectPresetArg::Passthrough => EffectConfig::Passthrough,
-        }
+        })
     }
 }
 
@@ -671,35 +671,47 @@ pub enum SetEffectCommand {
 impl SetEffectCommand {
     /// Converts the parsed subcommand into an [`EffectConfig`].
     ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::InvalidRange`] if the depth bounds do not form a
+    /// valid range.
+    ///
     /// # Examples
     ///
     /// ```
-    /// use dp2::{DepthMapEffectArgs, SetEffectCommand};
-    /// use dp2_core::{Colormap, DepthMapConfig, EffectConfig};
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    /// use dp2_core::{Colormap, DepthMapConfig, DepthRange, EffectConfig};
     ///
-    /// let cmd = SetEffectCommand::DepthMap(DepthMapEffectArgs {
-    ///     colormap: Colormap::Magma,
-    ///     min_depth: Some(0.5),
-    ///     max_depth: Some(5.0),
-    ///     invert: false,
-    /// });
+    /// let cli = Cli::try_parse_from([
+    ///     "dp2",
+    ///     "set-effect",
+    ///     "depth-map",
+    ///     "--colormap",
+    ///     "magma",
+    ///     "--min-depth",
+    ///     "0.5",
+    ///     "--max-depth",
+    ///     "5",
+    /// ])?;
+    /// let Command::SetEffect { effect, .. } = cli.command else {
+    ///     panic!("expected set-effect")
+    /// };
     /// assert_eq!(
-    ///     cmd.into_effect_config(),
+    ///     effect.into_effect_config()?,
     ///     EffectConfig::DepthMap(DepthMapConfig {
     ///         colormap: Colormap::Magma,
-    ///         min_depth_meters: Some(0.5),
-    ///         max_depth_meters: Some(5.0),
+    ///         range: Some(DepthRange::new(0.5, 5.0)?),
     ///         invert: false,
     ///     })
     /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    #[must_use]
-    pub fn into_effect_config(self) -> EffectConfig {
-        match self {
+    pub fn into_effect_config(self) -> Result<EffectConfig, DepthError> {
+        Ok(match self {
             Self::DepthMap(args) => EffectConfig::DepthMap(DepthMapConfig {
                 colormap: args.colormap,
-                min_depth_meters: args.min_depth,
-                max_depth_meters: args.max_depth,
+                range: args.depth_range.range()?,
                 invert: args.invert,
             }),
             Self::Passthrough => EffectConfig::Passthrough,
@@ -707,7 +719,7 @@ impl SetEffectCommand {
                 id: EffectId::new(args.id),
                 parameters: args.param.into_iter().collect::<BTreeMap<_, _>>(),
             },
-        }
+        })
     }
 }
 
@@ -717,15 +729,69 @@ pub struct DepthMapEffectArgs {
     /// Colour palette to apply.
     #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
     pub colormap: Colormap,
-    /// Optional fixed near depth bound in metres.
-    #[arg(long)]
-    pub min_depth: Option<f32>,
-    /// Optional fixed far depth bound in metres.
-    #[arg(long)]
-    pub max_depth: Option<f32>,
+    /// Fixed depth bounds.
+    #[command(flatten)]
+    pub depth_range: DepthRangeArgs,
     /// Reverse near and far colours.
     #[arg(long, default_value_t = false)]
     pub invert: bool,
+}
+
+/// Fixed near and far bounds for the depth map. Without them, the depth map
+/// scales each frame to its own nearest and farthest depths.
+#[derive(Debug, Clone, Copy, PartialEq, Args)]
+pub struct DepthRangeArgs {
+    /// Fixed near depth bound in metres. Requires `--max-depth`.
+    #[arg(long, requires = "max_depth")]
+    min_depth: Option<f32>,
+    /// Fixed far depth bound in metres. Requires `--min-depth`.
+    #[arg(long, requires = "min_depth")]
+    max_depth: Option<f32>,
+}
+
+impl DepthRangeArgs {
+    /// Returns the range between the two bounds, or `None` when neither is
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::InvalidRange`] if the near bound is not positive
+    /// or is not nearer than the far bound.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command, SetEffectCommand};
+    /// use dp2_core::DepthRange;
+    ///
+    /// let cli = Cli::try_parse_from([
+    ///     "dp2",
+    ///     "set-effect",
+    ///     "depth-map",
+    ///     "--min-depth",
+    ///     "1",
+    ///     "--max-depth",
+    ///     "4",
+    /// ])?;
+    /// let Command::SetEffect {
+    ///     effect: SetEffectCommand::DepthMap(args),
+    ///     ..
+    /// } = cli.command
+    /// else {
+    ///     panic!("expected set-effect depth-map")
+    /// };
+    /// assert_eq!(args.depth_range.range()?, Some(DepthRange::new(1.0, 4.0)?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn range(&self) -> Result<Option<DepthRange>, DepthError> {
+        // clap rejects one bound without the other, and only clap constructs
+        // this type, so a missing bound means that both are missing.
+        let (Some(min), Some(max)) = (self.min_depth, self.max_depth) else {
+            return Ok(None);
+        };
+        DepthRange::new(min, max).map(Some)
+    }
 }
 
 /// Arguments for `dp2 set-effect custom`.
@@ -839,6 +905,42 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::only_min(&["--min-depth", "0.5"])]
+    #[case::only_max(&["--max-depth", "8"])]
+    fn rejects_half_a_depth_range(#[case] bounds: &[&str]) {
+        let parsed = Cli::try_parse_from(
+            ["dp2", "set-effect", "depth-map"]
+                .into_iter()
+                .chain(bounds.iter().copied()),
+        );
+
+        assert_matches!(parsed, Err(err) if err.kind() == clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rejects_an_inverted_depth_range() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "dp2",
+            "set-effect",
+            "depth-map",
+            "--min-depth",
+            "5",
+            "--max-depth",
+            "1",
+        ])?;
+        let Command::SetEffect { effect, .. } = cli.command else {
+            panic!("expected set-effect");
+        };
+
+        assert_matches!(
+            effect.into_effect_config(),
+            Err(DepthError::InvalidRange { min_meters, max_meters })
+                if (min_meters, max_meters) == (5.0, 1.0)
+        );
+        Ok(())
+    }
+
     #[test]
     fn offers_the_colormap_names() {
         let offered: Vec<String> = Colormap::value_variants()
@@ -874,7 +976,9 @@ mod tests {
         };
         assert_eq!(socket.socket, Some(PathBuf::from("/tmp/dp2.sock")));
         assert_eq!(
-            effect.into_effect_config(),
+            effect
+                .into_effect_config()
+                .expect("a custom effect has no depth range"),
             EffectConfig::Custom {
                 id: EffectId::new("depth-of-field"),
                 parameters: BTreeMap::from([

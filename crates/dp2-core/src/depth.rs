@@ -8,9 +8,25 @@ use crate::{DepthError, Dimensions};
 
 /// Validated inclusive metric depth range in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DepthBounds")]
 pub struct DepthRange {
     min_meters: f32,
     max_meters: f32,
+}
+
+/// The bounds of a [`DepthRange`] before they are checked.
+#[derive(Deserialize)]
+struct DepthBounds {
+    min_meters: f32,
+    max_meters: f32,
+}
+
+impl TryFrom<DepthBounds> for DepthRange {
+    type Error = DepthError;
+
+    fn try_from(bounds: DepthBounds) -> Result<Self, Self::Error> {
+        Self::new(bounds.min_meters, bounds.max_meters)
+    }
 }
 
 impl DepthRange {
@@ -280,6 +296,23 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn deserialising_checks_the_range() -> Result<(), serde_json::Error> {
+        let parsed = (
+            serde_json::from_str::<DepthRange>(r#"{"min_meters": 0.5, "max_meters": 8.0}"#)?,
+            serde_json::from_str::<DepthRange>(r#"{"min_meters": 5.0, "max_meters": 1.0}"#)
+                .map_err(|err| err.to_string()),
+        );
+
+        assert_matches!(
+            parsed,
+            (range, Err(message))
+                if range == DepthRange { min_meters: 0.5, max_meters: 8.0 }
+                    && message.starts_with("depth range [5, 1] must be finite with 0 < min < max")
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::zero_min(0.0, 5.0)]

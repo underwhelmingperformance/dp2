@@ -209,10 +209,9 @@ pub(crate) fn colormap_spec() -> ParameterSpec {
 pub struct DepthMapConfig {
     /// Colour palette applied to normalised inverse depth.
     pub colormap: Colormap,
-    /// Optional fixed near bound in metres.
-    pub min_depth_meters: Option<f32>,
-    /// Optional fixed far bound in metres.
-    pub max_depth_meters: Option<f32>,
+    /// The depths to map onto the ends of the palette. `None` scales each
+    /// frame to its own nearest and farthest depths.
+    pub range: Option<DepthRange>,
     /// When `true`, near and far colours are reversed.
     pub invert: bool,
 }
@@ -221,44 +220,8 @@ impl Default for DepthMapConfig {
     fn default() -> Self {
         Self {
             colormap: Colormap::Turbo,
-            min_depth_meters: None,
-            max_depth_meters: None,
+            range: None,
             invert: false,
-        }
-    }
-}
-
-impl DepthMapConfig {
-    /// Validates optional depth range bounds and returns the resolved
-    /// [`DepthRange`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EffectError::InvalidParameter`] if only one of
-    /// `min_depth_meters` or `max_depth_meters` is set, or
-    /// [`EffectError::Depth`] if the pair is not a valid [`DepthRange`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::{Colormap, DepthMapConfig, DepthRange};
-    ///
-    /// let cfg = DepthMapConfig {
-    ///     colormap: Colormap::Viridis,
-    ///     min_depth_meters: Some(0.5),
-    ///     max_depth_meters: Some(8.0),
-    ///     invert: false,
-    /// };
-    /// assert_eq!(cfg.depth_range()?, Some(DepthRange::new(0.5, 8.0)?));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn depth_range(&self) -> Result<Option<DepthRange>, EffectError> {
-        match (self.min_depth_meters, self.max_depth_meters) {
-            (None, None) => Ok(None),
-            (Some(min_m), Some(max_m)) => Ok(Some(DepthRange::new(min_m, max_m)?)),
-            _ => Err(EffectError::InvalidParameter(
-                "min_depth_meters and max_depth_meters must both be set or both omitted".into(),
-            )),
         }
     }
 }
@@ -515,28 +478,23 @@ impl DepthMapEffect {
     /// Registered identifier for the depth-map visualiser effect.
     pub const ID: &'static str = "depth-map";
 
-    /// Constructs a validated depth-map visualiser effect.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the configured depth bounds are invalid.
+    /// Constructs a depth-map visualiser effect.
     ///
     /// # Examples
     ///
     /// ```
     /// use dp2_core::{DepthMapConfig, DepthMapEffect};
     ///
-    /// let effect = DepthMapEffect::new(&DepthMapConfig::default())?;
+    /// let effect = DepthMapEffect::new(&DepthMapConfig::default());
     /// assert_eq!(effect.colormap(), dp2_core::Colormap::Turbo);
-    /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
-    pub fn new(config: &DepthMapConfig) -> Result<Self, EffectError> {
-        let range = config.depth_range()?;
-        Ok(Self {
+    #[must_use]
+    pub const fn new(config: &DepthMapConfig) -> Self {
+        Self {
             colormap: config.colormap,
-            range,
+            range: config.range,
             invert: config.invert,
-        })
+        }
     }
 
     /// Returns the configured colour palette.
@@ -549,9 +507,8 @@ impl DepthMapEffect {
     /// let effect = DepthMapEffect::new(&DepthMapConfig {
     ///     colormap: Colormap::Grayscale,
     ///     ..DepthMapConfig::default()
-    /// })?;
+    /// });
     /// assert_eq!(effect.colormap(), Colormap::Grayscale);
-    /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     #[must_use]
     pub const fn colormap(&self) -> Colormap {
@@ -637,7 +594,7 @@ impl EffectFactory for DepthMapEffectFactory {
             )));
         };
 
-        Ok(Box::new(DepthMapEffect::new(cfg)?))
+        Ok(Box::new(DepthMapEffect::new(cfg)))
     }
 }
 
@@ -816,10 +773,9 @@ mod tests {
         let depth = DepthMap::new(dims, vec![1.0, 2.0, f32::INFINITY], 500.0)?;
         let effect = DepthMapEffect::new(&DepthMapConfig {
             colormap: Colormap::Grayscale,
-            min_depth_meters: Some(1.0),
-            max_depth_meters: Some(4.0),
+            range: Some(DepthRange::new(1.0, 4.0)?),
             invert: false,
-        })?;
+        });
 
         let output = effect.apply(&input, Some(&depth))?;
         let expected = VideoFrame::packed(
@@ -838,7 +794,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 2)?;
         let input = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 0, vec![0; 12])?;
-        let effect = DepthMapEffect::new(&DepthMapConfig::default())?;
+        let effect = DepthMapEffect::new(&DepthMapConfig::default());
 
         assert_matches!(
             effect.apply(&input, None),
@@ -856,16 +812,6 @@ mod tests {
             })
         );
         Ok(())
-    }
-
-    #[test]
-    fn depth_map_config_rejects_half_range() {
-        let cfg = DepthMapConfig {
-            min_depth_meters: Some(0.5),
-            max_depth_meters: None,
-            ..DepthMapConfig::default()
-        };
-        assert_matches!(cfg.depth_range(), Err(EffectError::InvalidParameter(_)));
     }
 
     #[test]
