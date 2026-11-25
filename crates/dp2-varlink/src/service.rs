@@ -11,7 +11,7 @@ use std::{
 
 use dp2_core::{
     EffectConfig, JobHandle, JobId, ModelControlError, ModelId, ModelJob, PipelineController,
-    PreviewWidth,
+    PreviewStage, PreviewWidth,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tracing::{debug, info};
@@ -27,8 +27,8 @@ use crate::{
     JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
     ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
     ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewReply,
-    RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
-    VarlinkError,
+    PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
+    StatusSnapshot, VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -151,6 +151,71 @@ fn sources_stream(
     Box::pin(first.chain(later))
 }
 
+/// Which preview a client asked for, and how wide.
+#[derive(Debug, Clone, Copy)]
+struct PreviewRequest {
+    stage: PreviewStage,
+    width: PreviewWidth,
+}
+
+/// Reads the optional arguments of `GetPreview` and `WatchPreview`. The
+/// stage defaults to the output.
+fn preview_request(stage: Option<PreviewStageInfo>, max_width: Option<u32>) -> PreviewRequest {
+    PreviewRequest {
+        stage: stage.map_or(PreviewStage::Output, PreviewStage::from),
+        width: max_width.map_or(PreviewWidth::DEFAULT, PreviewWidth::clamped),
+    }
+}
+
+fn preview_reply(
+    controller: &PipelineController,
+    request: PreviewRequest,
+) -> Result<PreviewReply, Dp2ServiceError> {
+    let frame = controller
+        .preview_frame(request.stage, request.width)
+        .map_err(|e| Dp2ServiceError::PreviewFailed {
+            message: e.to_string(),
+        })?
+        .map(PreviewFrameInfo::from);
+    Ok(PreviewReply { frame })
+}
+
+/// Builds the reply stream for `WatchPreview`. It sends the newest frame of
+/// the stage, and with `more` it sends the frame again after every change.
+/// While a stream of the input stage is open, its lease keeps the input open
+/// with the camera off. Changes that arrive while a reply is being sent are
+/// combined into the next reply, so a slow client receives fewer frames.
+fn preview_stream(
+    controller: PipelineController,
+    request: PreviewRequest,
+    more: bool,
+) -> Pin<Box<dyn Stream<Item = Result<Reply<PreviewReply>, Dp2ServiceError>> + Send>> {
+    let reply = move |controller: &PipelineController| {
+        preview_reply(controller, request)
+            .map(|preview| Reply::new(Some(preview)).set_continues(Some(more)))
+    };
+    if !more {
+        return Box::pin(stream::once(future::ready(reply(&controller))));
+    }
+    let lease = match request.stage {
+        PreviewStage::Input => match controller.lease_input() {
+            Ok(lease) => Some(lease),
+            Err(err) => return Box::pin(stream::once(future::ready(Err(err.into())))),
+        },
+        PreviewStage::Output => None,
+    };
+    let changes = controller.subscribe_preview(request.stage);
+    let first = stream::once(future::ready(reply(&controller)));
+    let later = stream::unfold(
+        (controller, changes, lease),
+        move |(controller, mut changes, lease)| async move {
+            changes.changed().await;
+            Some((reply(&controller), (controller, changes, lease)))
+        },
+    );
+    Box::pin(first.chain(later))
+}
+
 fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
     Reply::new(Some(JobReply {
         job: job.clone().into(),
@@ -194,6 +259,7 @@ struct Dp2Interface {
         ParameterChoiceInfo,
         ParameterKindInfo,
         PreviewFrameInfo,
+        PreviewStageInfo,
         RefreshStatusInfo,
         SourceDeviceInfo,
         StatusSnapshot
@@ -367,16 +433,26 @@ impl Dp2Interface {
         Ok(AckReply { ok: true })
     }
 
-    async fn get_preview(&self, max_width: Option<u32>) -> Result<PreviewReply, Dp2ServiceError> {
-        let width = max_width.map_or(PreviewWidth::DEFAULT, PreviewWidth::clamped);
-        let frame = self
-            .controller
-            .preview_frame(width)
-            .map_err(|e| Dp2ServiceError::PreviewFailed {
-                message: e.to_string(),
-            })?
-            .map(PreviewFrameInfo::from);
-        Ok(PreviewReply { frame })
+    async fn get_preview(
+        &self,
+        max_width: Option<u32>,
+        stage: Option<PreviewStageInfo>,
+    ) -> Result<PreviewReply, Dp2ServiceError> {
+        preview_reply(&self.controller, preview_request(stage, max_width))
+    }
+
+    #[zlink(more)]
+    async fn watch_preview(
+        &self,
+        more: bool,
+        stage: Option<PreviewStageInfo>,
+        max_width: Option<u32>,
+    ) -> impl Stream<Item = Result<Reply<PreviewReply>, Dp2ServiceError>> + Unpin {
+        preview_stream(
+            self.controller.clone(),
+            preview_request(stage, max_width),
+            more,
+        )
     }
 
     async fn reset_depth_state(&mut self) -> AckReply {
@@ -684,6 +760,54 @@ mod tests {
                 false,
                 Some("depth-map".to_owned())
             )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_input_preview_stream_keeps_the_input_of_a_stopped_camera_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .build()?;
+        controller.switch_source(&dp2_core::SourceTarget::named("cam0"))?;
+        controller.stop();
+        let request = |stage| PreviewRequest {
+            stage,
+            width: PreviewWidth::DEFAULT,
+        };
+
+        let mut output = preview_stream(controller.clone(), request(PreviewStage::Output), true);
+        let output_first = output.next().await;
+        let open_for_output = factory.open_sources();
+        let mut input = preview_stream(controller.clone(), request(PreviewStage::Input), true);
+        let input_first = output_first.and(input.next().await);
+        let open_for_input = factory.open_sources();
+        drop(input);
+
+        let frame = |reply: Option<Result<Reply<PreviewReply>, Dp2ServiceError>>| {
+            reply
+                .and_then(Result::ok)
+                .and_then(Reply::into_parameters)
+                .map(|preview| preview.frame)
+        };
+        assert_eq!(
+            (
+                frame(input_first),
+                open_for_output,
+                open_for_input,
+                factory.open_sources()
+            ),
+            (Some(None), 0, 1, 0)
         );
         Ok(())
     }

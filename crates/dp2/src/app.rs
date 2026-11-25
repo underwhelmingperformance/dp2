@@ -295,9 +295,9 @@ async fn run_control_command<W: Write>(
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
-        Command::Preview { max_width, .. } => {
-            write_json_line(writer, &client.get_preview(Some(max_width)).await?)
-        }
+        Command::Preview {
+            max_width, stage, ..
+        } => write_json_line(writer, &client.get_preview(stage, Some(max_width)).await?),
         Command::ResetDepth(_) => {
             client.reset_depth_state().await?;
             writeln!(writer, "{{\"ok\":true}}")?;

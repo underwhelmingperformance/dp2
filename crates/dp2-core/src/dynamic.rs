@@ -363,7 +363,7 @@ mod tests {
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
         EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline, PipelineBuilder, PixelFormat,
-        PreviewWidth, SinkInfo, SourceTarget, StepOutcome,
+        PreviewStage, PreviewWidth, SinkInfo, SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -415,7 +415,7 @@ mod tests {
 
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
         let preview1 = controller
-            .preview_frame(PreviewWidth::MIN)?
+            .preview_frame(PreviewStage::Output, PreviewWidth::MIN)?
             .expect("preview should exist after first frame");
         assert_eq!(preview1.dimensions, dims);
         assert_eq!(preview1.rgba, [255, 255, 255, 255].repeat(8));
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
         let preview2 = controller
-            .preview_frame(PreviewWidth::MIN)?
+            .preview_frame(PreviewStage::Output, PreviewWidth::MIN)?
             .expect("preview should update after second frame");
         assert_eq!(preview2.rgba, [0, 0, 0, 255].repeat(8));
         assert_eq!(
@@ -686,7 +686,7 @@ mod tests {
         controller.stop();
         let stopped = (
             controller.status().state,
-            controller.preview_frame(PreviewWidth::MIN)?,
+            controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
         );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -718,6 +718,112 @@ mod tests {
                 2,
                 true,
                 CameraState::Streaming
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_lease_keeps_the_source_open_while_the_camera_is_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            opens,
+            sink,
+        } = stoppable_pipeline(4)?;
+        controller.switch_source(&SourceTarget::named("cam0"))?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+        let lease = controller.lease_input()?;
+
+        controller.stop();
+        let previewed = pipeline.step()?;
+        let while_stopped = (
+            controller.status().state,
+            controller
+                .preview_frame(PreviewStage::Input, PreviewWidth::MIN)?
+                .is_some(),
+            controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
+            factory.open_sources(),
+        );
+        controller.start()?;
+        let resumed = pipeline.step()?;
+        drop(lease);
+
+        assert_eq!(
+            (
+                previewed,
+                while_stopped,
+                resumed,
+                factory.open_sources(),
+                opens.load(Ordering::Acquire),
+                controller.status().state,
+            ),
+            (
+                StepOutcome::Previewed,
+                (CameraState::Stopped, true, None, 1),
+                StepOutcome::Processed,
+                1,
+                2,
+                CameraState::Streaming
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_lease_on_a_stopped_camera_opens_the_selected_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            opens,
+            sink,
+        } = stoppable_pipeline(4)?;
+        controller.switch_source(&SourceTarget::named("cam0"))?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+        controller.stop();
+
+        let lease = controller.lease_input()?;
+        let previewed = pipeline.step()?;
+        let input = controller
+            .preview_frame(PreviewStage::Input, PreviewWidth::MIN)?
+            .is_some();
+        drop(lease);
+        let after_release = controller
+            .preview_frame(PreviewStage::Input, PreviewWidth::MIN)?
+            .is_some();
+
+        assert_eq!(
+            (
+                previewed,
+                input,
+                after_release,
+                factory.open_sources(),
+                opens.load(Ordering::Acquire),
+                controller.status().state,
+            ),
+            (
+                StepOutcome::Previewed,
+                true,
+                false,
+                1,
+                1,
+                CameraState::Stopped
             )
         );
         Ok(())
@@ -766,7 +872,7 @@ mod tests {
             (
                 outcome,
                 controller.status().frames_processed,
-                controller.preview_frame(PreviewWidth::MIN)?,
+                controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
                 sink.is_open(),
             ),
             (StepOutcome::Dropped, 0, None, false)

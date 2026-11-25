@@ -6,6 +6,17 @@ use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use crate::{Dimensions, FrameError, VideoFrame};
 
+/// The point in the pipeline that a preview shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum PreviewStage {
+    /// The frames that the source delivers.
+    Input,
+    /// The frames that the virtual camera publishes.
+    Output,
+}
+
 /// The largest width of a preview image, in pixels, from
 /// [`PreviewWidth::MIN`] to [`PreviewWidth::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

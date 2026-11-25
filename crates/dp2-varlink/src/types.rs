@@ -11,7 +11,8 @@ use dp2_core::{
     EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd, JobKind, JobResult, JobState,
     ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
     ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
-    PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind, VideoDeviceDescriptor,
+    PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage, SourceKind,
+    VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -941,12 +942,41 @@ pub struct JobsReply {
     pub jobs: Vec<ModelJobInfo>,
 }
 
-/// Reply payload for `GetPreview`.
+/// Reply payload for `GetPreview` and `WatchPreview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct PreviewReply {
-    /// Downsampled RGBA8 preview frame, or `None` before the first frame is
-    /// produced.
+    /// Downsampled RGBA8 preview frame, or `None` while the stage has no
+    /// frame.
     pub frame: Option<PreviewFrameInfo>,
+}
+
+/// Varlink wire representation of a [`PreviewStage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "PreviewStage", rename_all = "snake_case")]
+pub enum PreviewStageInfo {
+    /// The frames that the source delivers.
+    Input,
+    /// The frames that the virtual camera publishes.
+    Output,
+}
+
+impl From<PreviewStageInfo> for PreviewStage {
+    fn from(value: PreviewStageInfo) -> Self {
+        match value {
+            PreviewStageInfo::Input => Self::Input,
+            PreviewStageInfo::Output => Self::Output,
+        }
+    }
+}
+
+impl From<PreviewStage> for PreviewStageInfo {
+    fn from(value: PreviewStage) -> Self {
+        match value {
+            PreviewStage::Input => Self::Input,
+            PreviewStage::Output => Self::Output,
+        }
+    }
 }
 
 /// Reply payload for state-mutating control operations.
