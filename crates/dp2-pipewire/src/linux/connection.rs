@@ -265,8 +265,8 @@ impl PipeWireConnection {
         }
     }
 
-    /// Sends the command that `command` builds around a reply channel and
-    /// waits for the reply.
+    /// Creates a reply channel, passes its sender to `command` to build the
+    /// command, sends the command, and waits for the reply.
     fn request<T>(&self, command: impl FnOnce(Sender<T>) -> Command) -> Result<T, PipeWireError> {
         let (reply, reply_rx) = bounded(1);
         self.inner
@@ -292,6 +292,20 @@ impl Streams {
     fn next_id(&mut self) -> StreamId {
         self.next_id += 1;
         StreamId(self.next_id)
+    }
+
+    /// Tells every capture about a new link from `output` to `input`.
+    fn link_added(&self, output: u32, input: u32) {
+        for capture in self.captures.values() {
+            capture.link_added(output, input);
+        }
+    }
+
+    /// Tells every capture that the node `id` was removed.
+    fn node_removed(&self, id: u32) {
+        for capture in self.captures.values() {
+            capture.node_removed(id);
+        }
     }
 
     /// Handles `command` and returns whether the thread keeps running.
@@ -372,22 +386,47 @@ fn run(
         .get_registry_rc()
         .map_err(|e| PipeWireError::Connect(e.to_string()))?;
 
+    let streams = Rc::new(RefCell::new(Streams {
+        core: core.clone(),
+        cameras: Arc::clone(cameras),
+        next_id: 0,
+        captures: HashMap::new(),
+        outputs: HashMap::new(),
+    }));
+
     let _registry_listener = registry
         .add_listener_local()
         .global({
             let cameras = Arc::clone(cameras);
+            let streams = Rc::clone(&streams);
             move |global| {
-                if global.type_ != pw::types::ObjectType::Node {
+                let Some(props) = global.props else {
                     return;
-                }
-                if let Some(props) = global.props {
-                    cameras.add_global(global.id, |key| props.get(key));
+                };
+                match global.type_ {
+                    pw::types::ObjectType::Node => {
+                        cameras.add_global(global.id, |key| props.get(key));
+                    }
+                    pw::types::ObjectType::Link => {
+                        let node = |key| props.get(key).and_then(|id| id.parse::<u32>().ok());
+                        if let (Some(output), Some(input)) = (
+                            node(*pw::keys::LINK_OUTPUT_NODE),
+                            node(*pw::keys::LINK_INPUT_NODE),
+                        ) {
+                            streams.borrow().link_added(output, input);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
         .global_remove({
             let cameras = Arc::clone(cameras);
-            move |id| cameras.remove_global(id)
+            let streams = Rc::clone(&streams);
+            move |id| {
+                cameras.remove_global(id);
+                streams.borrow().node_removed(id);
+            }
         })
         .register();
 
@@ -409,13 +448,6 @@ fn run(
         })
         .register();
 
-    let streams = Rc::new(RefCell::new(Streams {
-        core: core.clone(),
-        cameras: Arc::clone(cameras),
-        next_id: 0,
-        captures: HashMap::new(),
-        outputs: HashMap::new(),
-    }));
     let running = Rc::new(Cell::new(true));
     let _commands = commands.attach(mainloop.loop_(), {
         let streams = Rc::clone(&streams);

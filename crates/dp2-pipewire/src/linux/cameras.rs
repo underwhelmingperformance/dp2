@@ -87,8 +87,8 @@ impl CameraList {
     }
 }
 
-/// Describes the registry global with these properties as a camera, if it is a
-/// `Video/Source` node.
+/// Returns the camera that a `Video/Source` node describes, or `None` for any
+/// other registry global. `property` looks up the global's properties.
 fn camera_from_properties<'a>(
     property: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<VideoDeviceDescriptor> {
