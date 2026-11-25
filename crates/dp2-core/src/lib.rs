@@ -17,6 +17,7 @@ mod pipeline;
 mod ports;
 mod preview;
 mod source_state;
+mod source_stop;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -56,3 +57,4 @@ pub use ports::{
     VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{PreviewFrame, downsample_preview};
+pub use source_stop::SourceStop;
