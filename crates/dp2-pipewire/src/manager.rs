@@ -99,23 +99,19 @@ impl PipeWireSourceManager {
         self.max_import_frames = max_frames.max(1);
         self
     }
+}
 
-    fn unique_node_name(&self, base: &str) -> String {
-        let guard = self
-            .imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.contains_key(base) {
-            return base.to_string();
-        }
-        for idx in 2..1000 {
-            let candidate = format!("{base}-{idx}");
-            if !guard.contains_key(&candidate) {
-                return candidate;
-            }
-        }
-        format!("{base}-overflow")
+fn unique_node_name(imported: &BTreeMap<String, ImportedEntry>, base: &str) -> String {
+    if !imported.contains_key(base) {
+        return base.to_string();
     }
+    for idx in 2..1000 {
+        let candidate = format!("{base}-{idx}");
+        if !imported.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-overflow")
 }
 
 impl SourceFactory for PipeWireSourceManager {
@@ -155,7 +151,13 @@ impl SourceFactory for PipeWireSourceManager {
             .decoder
             .decode(path, self.import_dimensions, self.max_import_frames)?;
         let base_name = slugify_video_node_name(path);
-        let node_name = self.unique_node_name(&base_name);
+        // Keep the map locked until the entry is inserted, so a concurrent
+        // import cannot choose the same node name.
+        let mut imported = self
+            .imported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let node_name = unique_node_name(&imported, &base_name);
         let file_label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -174,16 +176,14 @@ impl SourceFactory for PipeWireSourceManager {
             video_path: Some(path.display().to_string()),
         };
 
-        self.imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                node_name.clone(),
-                ImportedEntry {
-                    descriptor: descriptor.clone(),
-                    _publisher: publisher,
-                },
-            );
+        imported.insert(
+            node_name.clone(),
+            ImportedEntry {
+                descriptor: descriptor.clone(),
+                _publisher: publisher,
+            },
+        );
+        drop(imported);
 
         info!(node = %node_name, path = %path.display(), "imported looping video as PipeWire device");
         Ok(descriptor)

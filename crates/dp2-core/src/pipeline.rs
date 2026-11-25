@@ -20,7 +20,7 @@ use crate::{
     JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
     OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
-    source_state::{SourceSlot, SourceStep},
+    source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
 /// How often the status is published while only metrics change, so following
@@ -414,6 +414,10 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn source_generation(&self) -> u64 {
+        self.inner.source.generation().get()
+    }
+
+    pub(crate) fn current_source_generation(&self) -> SourceGeneration {
         self.inner.source.generation()
     }
 
@@ -517,13 +521,29 @@ impl PipelineController {
 
         let (source, generation) = self.open_source(factory.as_ref(), target)?;
         let info = source.info();
-        drop(
-            self.inner
-                .source
-                .queue(source, generation, info.name.clone()),
-        );
-        self.show_source(&info);
-        info!(source = %info.name, "queued runtime video source switch");
+        match self
+            .inner
+            .source
+            .queue(source, generation, info.name.clone())
+        {
+            Queued::Accepted { replaced } => {
+                drop(replaced);
+                self.show_source(&info);
+                info!(source = %info.name, "queued runtime video source switch");
+            }
+            Queued::Stopped(source) => {
+                drop(source);
+                self.show_source(&info);
+                info!(
+                    source = %info.name,
+                    "the camera stopped while the video source opened, so it opens when the camera starts"
+                );
+            }
+            Queued::Superseded(source) => {
+                drop(source);
+                debug!(source = %info.name, "a newer video source request replaced this one");
+            }
+        }
         Ok(info)
     }
 
@@ -545,11 +565,11 @@ impl PipelineController {
         &self,
         factory: &dyn SourceFactory,
         target: Option<&str>,
-    ) -> Result<(Box<dyn VideoSource>, u64), SourceError> {
-        let generation = self.inner.source.next_generation();
+    ) -> Result<(Box<dyn VideoSource>, SourceGeneration), SourceError> {
+        let generation = self.inner.source.reserve();
         let stop_ctrl = self.clone();
         let should_stop = Box::new(move || {
-            stop_ctrl.is_shutdown_requested() || stop_ctrl.source_generation() != generation
+            stop_ctrl.is_shutdown_requested() || stop_ctrl.current_source_generation() != generation
         });
         Ok((factory.open_source(target, should_stop)?, generation))
     }
@@ -1378,12 +1398,11 @@ impl PipelineController {
         let opened = match self.inner.source.selected() {
             Some(name) => {
                 let factory = self.source_factory()?;
-                let (source, generation) = self.open_source(factory.as_ref(), Some(&name))?;
-                Some((source, generation, name))
+                Some(self.open_source(factory.as_ref(), Some(&name))?)
             }
             None => None,
         };
-        let info = opened.as_ref().map(|(source, _, _)| source.info());
+        let info = opened.as_ref().map(|(source, _)| source.info());
         if !self.inner.source.start(opened) {
             return Ok(());
         }
@@ -1509,7 +1528,7 @@ impl PipelineController {
 
     /// Records that the source of `generation` ended and returns whether the
     /// pipeline waits for another source.
-    pub(crate) fn source_ended(&self, generation: u64) -> bool {
+    pub(crate) fn source_ended(&self, generation: SourceGeneration) -> bool {
         let wait = self.inner.source.ended(generation);
         self.interrupt_frame_stream();
         self.publish_state();
@@ -1552,14 +1571,11 @@ impl PipelineController {
     fn publish_state(&self) {
         let phase = self.inner.source.phase();
         let producing = lock(&self.inner.output).output.is_some();
-        let state = if phase.stopped {
-            CameraState::Stopped
-        } else if !phase.live {
-            CameraState::WaitingForSource
-        } else if producing {
-            CameraState::Streaming
-        } else {
-            CameraState::WaitingForModel
+        let state = match phase {
+            Phase::Stopped => CameraState::Stopped,
+            Phase::WaitingForSource => CameraState::WaitingForSource,
+            Phase::Live if producing => CameraState::Streaming,
+            Phase::Live => CameraState::WaitingForModel,
         };
         self.update_status(|status| std::mem::replace(&mut status.state, state) != state);
     }

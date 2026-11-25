@@ -9,17 +9,71 @@ use std::sync::{
 
 use crate::VideoSource;
 
+/// Identifies one opening of a source. Every open reserves a new generation,
+/// and an opened source keeps running while its generation is the slot's
+/// current generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SourceGeneration(u64);
+
+impl SourceGeneration {
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether the pipeline receives frames from its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Feed {
+    Waiting,
+    Live,
+}
+
+/// An opened source that the pipeline loop has not taken yet.
+struct QueuedSource {
+    source: Box<dyn VideoSource>,
+    generation: SourceGeneration,
+}
+
+/// Whether the camera is on, and what the pipeline loop has to do with its
+/// source.
+enum Activity {
+    /// The camera is on.
+    Running {
+        feed: Feed,
+        queued: Option<QueuedSource>,
+    },
+    /// The camera is off, and the pipeline loop has not yet released a source
+    /// that was delivering frames.
+    Stopping,
+    /// The camera is off.
+    Stopped,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self::Running {
+            feed: Feed::Waiting,
+            queued: None,
+        }
+    }
+}
+
 /// Everything that decides which source the pipeline reads, behind one lock.
 #[derive(Default)]
 struct SourceState {
     /// The source chosen last, which `start` opens again.
     selected: Option<String>,
-    /// An opened source that the pipeline loop has not yet taken.
-    pending: Option<Box<dyn VideoSource>>,
-    /// Whether the pipeline is receiving frames from a source.
-    live: bool,
-    stopped: bool,
+    activity: Activity,
+    /// The newest generation that `reserve` has handed out.
+    reserved: SourceGeneration,
     stay_alive: bool,
+}
+
+impl SourceState {
+    fn reserve(&mut self) -> SourceGeneration {
+        self.reserved = SourceGeneration(self.reserved.0 + 1);
+        self.reserved
+    }
 }
 
 /// What the pipeline loop does next with its source.
@@ -28,17 +82,40 @@ pub(crate) enum SourceStep {
     Read,
     /// Replace the current source with a newly opened one of this
     /// generation.
-    Switch(Box<dyn VideoSource>, u64),
+    Switch(Box<dyn VideoSource>, SourceGeneration),
     /// Drop the current source, because the camera is stopped.
     Release,
     /// Shutdown was requested.
     Shutdown,
 }
 
+/// What [`SourceSlot::queue`] did with an opened source. The sources that it
+/// hands back are for the caller to drop outside the lock.
+pub(crate) enum Queued {
+    /// The pipeline switches to the source. `replaced` is a source that was
+    /// queued earlier and not taken.
+    Accepted {
+        replaced: Option<Box<dyn VideoSource>>,
+    },
+    /// The camera stopped while the source opened. The source is recorded as
+    /// selected, so starting the camera opens it again.
+    Stopped(Box<dyn VideoSource>),
+    /// A source requested later was queued first, so this one is not used.
+    Superseded(Box<dyn VideoSource>),
+}
+
+/// Whether the camera is on and whether the pipeline receives frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Stopped,
+    WaitingForSource,
+    Live,
+}
+
 /// The pipeline's source state and the condition variable that the pipeline
 /// loop waits on.
 ///
-/// `generation` and `shutdown` are atomics because a source's stop predicate
+/// `current` and `shutdown` are atomics because a source's stop predicate
 /// reads them every few milliseconds, but they change only while the state
 /// lock is held, so a waiter that checks them under the lock cannot miss a
 /// change.
@@ -46,15 +123,8 @@ pub(crate) enum SourceStep {
 pub(crate) struct SourceSlot {
     state: Mutex<SourceState>,
     changed: Condvar,
-    generation: AtomicU64,
+    current: AtomicU64,
     shutdown: AtomicBool,
-}
-
-/// Whether the camera is stopped and whether the pipeline receives frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Phase {
-    pub(crate) stopped: bool,
-    pub(crate) live: bool,
 }
 
 impl SourceSlot {
@@ -70,8 +140,13 @@ impl SourceSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    /// Returns the generation of the source that should be running.
+    pub(crate) fn generation(&self) -> SourceGeneration {
+        SourceGeneration(self.current.load(Ordering::Acquire))
+    }
+
+    fn set_current(&self, generation: SourceGeneration) {
+        self.current.store(generation.0, Ordering::Release);
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
@@ -85,10 +160,15 @@ impl SourceSlot {
     }
 
     pub(crate) fn phase(&self) -> Phase {
-        let state = self.lock();
-        Phase {
-            stopped: state.stopped,
-            live: state.live,
+        match self.lock().activity {
+            Activity::Running {
+                feed: Feed::Waiting,
+                ..
+            } => Phase::WaitingForSource,
+            Activity::Running {
+                feed: Feed::Live, ..
+            } => Phase::Live,
+            Activity::Stopping | Activity::Stopped => Phase::Stopped,
         }
     }
 
@@ -104,10 +184,14 @@ impl SourceSlot {
         self.lock().selected.clone()
     }
 
-    /// Whether `name` is the source being read or about to be read.
+    /// Whether the camera is on and `name` is the source being read or about
+    /// to be read.
     pub(crate) fn is_reading(&self, name: &str) -> bool {
         let state = self.lock();
-        state.selected.as_deref() == Some(name) && (state.pending.is_some() || state.live)
+        let Activity::Running { feed, queued } = &state.activity else {
+            return false;
+        };
+        state.selected.as_deref() == Some(name) && (queued.is_some() || *feed == Feed::Live)
     }
 
     /// Records `name` as the source to open when the camera starts.
@@ -115,64 +199,87 @@ impl SourceSlot {
         self.lock().selected = Some(name);
     }
 
-    /// Returns the generation that a source opened now will have once it is
-    /// queued. Its stop predicate compares against this value.
-    pub(crate) fn next_generation(&self) -> u64 {
-        self.generation() + 1
+    /// Reserves the generation for a source that is about to be opened. Its
+    /// stop predicate compares the slot's current generation against it.
+    pub(crate) fn reserve(&self) -> SourceGeneration {
+        self.lock().reserve()
     }
 
-    /// Queues an opened source of `generation` and records `name` as
-    /// selected. The current source sees its generation change and ends, and
-    /// the pipeline switches to the queued one. Returns a source that was
-    /// queued earlier and not taken, for the caller to drop outside the lock.
+    /// Queues an opened source of `generation`, selected as `name`, for the
+    /// pipeline to switch to. The current source sees the generation change
+    /// and ends.
     pub(crate) fn queue(
         &self,
         source: Box<dyn VideoSource>,
-        generation: u64,
+        generation: SourceGeneration,
         name: String,
-    ) -> Option<Box<dyn VideoSource>> {
+    ) -> Queued {
         let mut state = self.lock();
-        let replaced = state.pending.replace(source);
+        let Activity::Running { queued, .. } = &mut state.activity else {
+            state.selected = Some(name);
+            return Queued::Stopped(source);
+        };
+        if generation <= self.generation() {
+            return Queued::Superseded(source);
+        }
+        let replaced = queued
+            .replace(QueuedSource { source, generation })
+            .map(|old| old.source);
         state.selected = Some(name);
-        self.generation.store(generation, Ordering::Release);
+        self.set_current(generation);
         self.changed.notify_all();
-        replaced
+        Queued::Accepted { replaced }
     }
 
-    /// Marks the camera stopped and makes the current source end. Returns
-    /// whether the camera was running, and a queued source to drop outside
-    /// the lock.
+    /// Stops the camera and makes the current source end. Returns whether the
+    /// camera was running, and a queued source to drop outside the lock.
     pub(crate) fn stop(&self) -> (bool, Option<Box<dyn VideoSource>>) {
         let mut state = self.lock();
-        if state.stopped {
+        let next = match &state.activity {
+            Activity::Running {
+                feed: Feed::Live, ..
+            } => Activity::Stopping,
+            Activity::Running {
+                feed: Feed::Waiting,
+                ..
+            } => Activity::Stopped,
+            Activity::Stopping | Activity::Stopped => return (false, None),
+        };
+        let Activity::Running { queued, .. } = std::mem::replace(&mut state.activity, next) else {
             return (false, None);
-        }
-        state.stopped = true;
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        };
+        // A generation that no open has, so the current source and every
+        // source still opening see that they are out of date.
+        let generation = state.reserve();
+        self.set_current(generation);
         self.changed.notify_all();
-        (true, state.pending.take())
+        (true, queued.map(|queued| queued.source))
     }
 
-    /// Marks the camera running. `opened` is a source that the caller opened
-    /// while the camera was stopped, and it is queued. Returns whether the
-    /// camera was stopped.
-    pub(crate) fn start(&self, opened: Option<(Box<dyn VideoSource>, u64, String)>) -> bool {
+    /// Starts a stopped camera. `opened` is a source that the caller opened
+    /// for the selected name, and the pipeline switches to it. Returns
+    /// whether the camera was stopped.
+    pub(crate) fn start(&self, opened: Option<(Box<dyn VideoSource>, SourceGeneration)>) -> bool {
         let mut state = self.lock();
-        if !state.stopped {
+        if matches!(state.activity, Activity::Running { .. }) {
             return false;
         }
-        state.stopped = false;
-        if let Some((source, generation, name)) = opened {
-            state.pending = Some(source);
-            state.selected = Some(name);
-            self.generation.store(generation, Ordering::Release);
+        let queued = opened
+            .filter(|(_, generation)| *generation > self.generation())
+            .map(|(source, generation)| QueuedSource { source, generation });
+        if let Some(queued) = &queued {
+            self.set_current(queued.generation);
         }
+        state.activity = Activity::Running {
+            feed: Feed::Waiting,
+            queued,
+        };
         self.changed.notify_all();
         true
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
-        self.lock().stopped
+        !matches!(self.lock().activity, Activity::Running { .. })
     }
 
     /// Decides what the pipeline loop does next. Blocks while the camera is
@@ -183,18 +290,19 @@ impl SourceSlot {
             if self.is_shutdown() {
                 return SourceStep::Shutdown;
             }
-            if state.stopped {
-                if has_current {
+            match &mut state.activity {
+                Activity::Stopping | Activity::Stopped if has_current => {
                     return SourceStep::Release;
                 }
-                state = self.wait(state);
-                continue;
-            }
-            if let Some(source) = state.pending.take() {
-                return SourceStep::Switch(source, self.generation());
-            }
-            if has_current {
-                return SourceStep::Read;
+                Activity::Running { queued, .. } => {
+                    if let Some(QueuedSource { source, generation }) = queued.take() {
+                        return SourceStep::Switch(source, generation);
+                    }
+                    if has_current {
+                        return SourceStep::Read;
+                    }
+                }
+                Activity::Stopping | Activity::Stopped => {}
             }
             state = self.wait(state);
         }
@@ -203,13 +311,26 @@ impl SourceSlot {
     /// Records that the pipeline receives frames. Returns whether that is new.
     pub(crate) fn set_live(&self) -> bool {
         let mut state = self.lock();
-        !std::mem::replace(&mut state.live, true)
+        let Activity::Running { feed, .. } = &mut state.activity else {
+            return false;
+        };
+        std::mem::replace(feed, Feed::Live) == Feed::Waiting
+    }
+
+    /// Records that the pipeline loop no longer holds a source, because the
+    /// source ended or the camera stopped.
+    fn drop_feed(state: &mut SourceState) {
+        match &mut state.activity {
+            Activity::Running { feed, .. } => *feed = Feed::Waiting,
+            Activity::Stopping => state.activity = Activity::Stopped,
+            Activity::Stopped => {}
+        }
     }
 
     /// Records that the pipeline dropped its source because the camera is
     /// stopped.
     pub(crate) fn released(&self) {
-        self.lock().live = false;
+        Self::drop_feed(&mut self.lock());
     }
 
     /// Records that the source of `generation` ended and returns whether the
@@ -217,13 +338,14 @@ impl SourceSlot {
     /// stopped, when a replacement is queued, when the source ended because a
     /// newer generation replaced it, or when the pipeline stays alive when
     /// idle. Otherwise the pipeline ends.
-    pub(crate) fn ended(&self, generation: u64) -> bool {
+    pub(crate) fn ended(&self, generation: SourceGeneration) -> bool {
         let mut state = self.lock();
-        state.live = false;
-        state.stopped
-            || state.pending.is_some()
-            || self.generation() != generation
-            || state.stay_alive
+        Self::drop_feed(&mut state);
+        let queued = match &state.activity {
+            Activity::Running { queued, .. } => queued.is_some(),
+            Activity::Stopping | Activity::Stopped => return true,
+        };
+        queued || self.generation() != generation || state.stay_alive
     }
 }
 
@@ -255,9 +377,11 @@ mod tests {
         #[case] waits: bool,
     ) {
         let slot = SourceSlot::default();
+        let initial = slot.generation();
         slot.set_stay_alive(stay_alive);
         if newer_generation || queued {
-            drop(slot.queue(source(), 1, "cam0".into()));
+            let generation = slot.reserve();
+            drop(slot.queue(source(), generation, "cam0".into()));
         }
         if newer_generation {
             let SourceStep::Switch(..) = slot.next_step(false) else {
@@ -268,7 +392,7 @@ mod tests {
             drop(slot.stop());
         }
 
-        assert_eq!(slot.ended(0), waits);
+        assert_eq!(slot.ended(initial), waits);
     }
 
     #[test]
@@ -287,6 +411,40 @@ mod tests {
         worker.join().expect("waiting thread panicked");
 
         assert_eq!(woke, Ok(true));
+    }
+
+    /// Each case opens a source and then does something that makes it out of
+    /// date before it is queued.
+    #[rstest]
+    #[case::camera_stopped(|slot: &SourceSlot| drop(slot.stop()), true, "cam1")]
+    #[case::newer_source_queued(
+        |slot: &SourceSlot| {
+            let newer = slot.reserve();
+            drop(slot.queue(source(), newer, "cam2".into()));
+        },
+        false,
+        "cam2"
+    )]
+    fn a_source_that_is_out_of_date_when_it_opens_is_handed_back(
+        #[case] meanwhile: fn(&SourceSlot),
+        #[case] expect_stopped: bool,
+        #[case] selected: &str,
+    ) {
+        let slot = SourceSlot::default();
+        let generation = slot.reserve();
+        meanwhile(&slot);
+
+        let queued = slot.queue(source(), generation, "cam1".into());
+
+        let handed_back = match queued {
+            Queued::Stopped(_) => Some(true),
+            Queued::Superseded(_) => Some(false),
+            Queued::Accepted { .. } => None,
+        };
+        assert_eq!(
+            (handed_back, slot.selected()),
+            (Some(expect_stopped), Some(selected.to_owned()))
+        );
     }
 
     #[test]

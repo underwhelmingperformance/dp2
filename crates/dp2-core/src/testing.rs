@@ -609,6 +609,7 @@ struct RegisteredSource {
 pub struct FakeSourceFactory {
     sources: Mutex<BTreeMap<String, RegisteredSource>>,
     open: Arc<AtomicUsize>,
+    on_next_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A [`FakeVideoSource`] that counts itself as open until it is dropped.
@@ -716,6 +717,36 @@ impl FakeSourceFactory {
     pub fn open_sources(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
+
+    /// Runs `hook` during the next [`SourceFactory::open_source`], after the
+    /// source has opened and before the call returns. A test uses it to
+    /// change the pipeline while a source is opening.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{
+    ///     Arc,
+    ///     atomic::{AtomicBool, Ordering},
+    /// };
+    ///
+    /// use dp2_core::{SourceFactory, testing::FakeSourceFactory};
+    ///
+    /// let factory = FakeSourceFactory::new();
+    /// factory.register_empty("cam0", "Camera");
+    /// let ran = Arc::new(AtomicBool::new(false));
+    /// let flag = Arc::clone(&ran);
+    /// factory.on_next_open(move || flag.store(true, Ordering::Release));
+    /// let _source = factory.open_source(Some("cam0"), Box::new(|| false))?;
+    /// assert!(ran.load(Ordering::Acquire));
+    /// # Ok::<(), dp2_core::SourceError>(())
+    /// ```
+    pub fn on_next_open(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .on_next_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
 }
 
 impl SourceFactory for FakeSourceFactory {
@@ -748,14 +779,24 @@ impl SourceFactory for FakeSourceFactory {
                 .ok_or_else(|| SourceError::Backend("no fake sources registered".into()))?,
         };
         self.open.fetch_add(1, Ordering::AcqRel);
-        Ok(Box::new(CountedSource {
+        let source = Box::new(CountedSource {
             inner: FakeVideoSource::from_frames(
                 entry.descriptor.name.clone(),
                 entry.descriptor.description.clone(),
                 entry.frames.clone(),
             ),
             open: Arc::clone(&self.open),
-        }))
+        });
+        drop(guard);
+        let hook = self
+            .on_next_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(source)
     }
 
     fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {

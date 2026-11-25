@@ -8,7 +8,8 @@ use tracing::{debug, info};
 
 use crate::{
     DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
-    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource, source_state::SourceStep,
+    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource,
+    source_state::{SourceGeneration, SourceStep},
 };
 
 /// [`VideoSource`] decorator that supports runtime source switching and idle
@@ -16,7 +17,7 @@ use crate::{
 pub struct DynamicVideoSource {
     current: Option<Box<dyn VideoSource>>,
     /// The source generation of `current`.
-    generation: u64,
+    generation: SourceGeneration,
     controller: PipelineController,
 }
 
@@ -53,7 +54,7 @@ impl DynamicVideoSource {
     pub fn new(initial: Option<Box<dyn VideoSource>>, controller: PipelineController) -> Self {
         Self {
             current: initial,
-            generation: controller.source_generation(),
+            generation: controller.current_source_generation(),
             controller,
         }
     }
@@ -797,6 +798,68 @@ mod tests {
                 controller.status().source.name,
             ),
             ("cam1".to_owned(), (1, 0), (2, 1), "cam1".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_the_camera_while_a_source_opens_leaves_it_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            ..
+        } = stoppable_pipeline(1)?;
+        let stopper = controller.clone();
+        factory.on_next_open(move || stopper.stop());
+
+        let chosen = controller.switch_source(Some("cam1"))?;
+
+        assert_eq!(
+            (
+                chosen.name,
+                controller.status().state,
+                factory.open_sources(),
+                controller.status().source.name,
+            ),
+            (
+                "cam1".to_owned(),
+                CameraState::Stopped,
+                0,
+                "cam1".to_owned()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_that_opens_after_a_newer_request_is_discarded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            ..
+        } = stoppable_pipeline(1)?;
+        let newer = controller.clone();
+        factory.on_next_open(move || {
+            newer
+                .switch_source(Some("cam1"))
+                .expect("the newer switch succeeds");
+        });
+
+        controller.switch_source(Some("cam0"))?;
+        let queued = match controller.next_source_step(false) {
+            SourceStep::Switch(source, _) => Some(source),
+            _ => None,
+        };
+
+        assert_eq!(
+            (
+                queued.as_ref().map(|source| source.info().name),
+                factory.open_sources(),
+                controller.status().source.name
+            ),
+            (Some("cam1".to_owned()), 1, "cam1".to_owned())
         );
         Ok(())
     }
