@@ -254,12 +254,11 @@ impl Dp2Interface {
     }
 
     async fn set_source(&mut self, name: Option<String>) -> Result<SourceReply, Dp2ServiceError> {
-        let info = self
-            .controller
-            .switch_source(name.as_deref())
-            .map_err(|e| Dp2ServiceError::SourceFailed {
+        let info = self.controller.switch_source(&name.into()).map_err(|e| {
+            Dp2ServiceError::SourceFailed {
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         Ok(SourceReply {
             name: info.name,
             description: info.description,

@@ -5,8 +5,8 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use dp2_core::{
-    ChangeSubscription, Dimensions, SourceError, SourceFactory, SourceStop, VideoDeviceDescriptor,
-    VideoSource,
+    ChangeSubscription, Dimensions, SourceError, SourceFactory, SourceStop, SourceTarget,
+    VideoDeviceDescriptor, VideoSource,
 };
 
 use crate::{
@@ -110,10 +110,10 @@ impl SourceFactory for PipeWireSourceManager {
 
     fn open_source(
         &self,
-        target: Option<&str>,
+        target: &SourceTarget,
         stop: SourceStop,
     ) -> Result<Box<dyn VideoSource>, SourceError> {
-        let cfg = PipeWireSourceConfig::new(target.map(ToOwned::to_owned));
+        let cfg = PipeWireSourceConfig::new(target.clone());
         let source = self.connection.open_capture(cfg)?.with_stop(stop);
         Ok(Box::new(source))
     }

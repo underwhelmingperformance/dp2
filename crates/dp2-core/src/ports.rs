@@ -163,6 +163,74 @@ pub struct VideoDeviceDescriptor {
     pub kind: SourceKind,
 }
 
+/// Which video source to open.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display)]
+pub enum SourceTarget {
+    /// The camera that the media session chooses as its default.
+    #[display("the default camera")]
+    Default,
+    /// The source with this PipeWire `node.name`, serial or object ID.
+    Named(String),
+}
+
+impl SourceTarget {
+    /// Targets the source called `name`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceTarget;
+    ///
+    /// assert_eq!(
+    ///     SourceTarget::named("cam0"),
+    ///     SourceTarget::Named("cam0".into())
+    /// );
+    /// ```
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::Named(name.into())
+    }
+
+    /// The name of the targeted source, or `None` for the default camera.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceTarget;
+    ///
+    /// assert_eq!(SourceTarget::named("cam0").name(), Some("cam0"));
+    /// assert_eq!(SourceTarget::Default.name(), None);
+    /// ```
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Default => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+}
+
+impl From<Option<String>> for SourceTarget {
+    /// Targets the named source, or the default camera when `name` is `None`,
+    /// which is how the command line and the Varlink interface specify a
+    /// source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceTarget;
+    ///
+    /// assert_eq!(SourceTarget::from(None), SourceTarget::Default);
+    /// assert_eq!(
+    ///     SourceTarget::from(Some("cam0".to_owned())),
+    ///     SourceTarget::named("cam0")
+    /// );
+    /// ```
+    fn from(name: Option<String>) -> Self {
+        name.map_or(Self::Default, Self::Named)
+    }
+}
+
 /// What kind of source a [`VideoDeviceDescriptor`] describes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,8 +315,7 @@ pub trait SourceFactory: Send + Sync {
     /// so [`SourceFactory::list_sources`] may return a different list.
     fn subscribe(&self) -> ChangeSubscription;
 
-    /// Opens a [`VideoSource`] targeting `target` (or the default camera when
-    /// `None`).
+    /// Opens a [`VideoSource`] reading from `target`.
     ///
     /// The pipeline requests `stop` when it replaces the source, stops the
     /// camera or shuts down. The source then returns `Ok(None)` from
@@ -259,7 +326,7 @@ pub trait SourceFactory: Send + Sync {
     /// Returns [`SourceError`] if the source cannot be opened.
     fn open_source(
         &self,
-        target: Option<&str>,
+        target: &SourceTarget,
         stop: SourceStop,
     ) -> Result<Box<dyn VideoSource>, SourceError>;
 

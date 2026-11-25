@@ -422,7 +422,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     }
 
     if !args.idle {
-        match controller.switch_source(args.source.as_deref()) {
+        match controller.switch_source(&args.source.clone().into()) {
             Ok(_) => {}
             Err(err) if args.source.is_none() => {
                 warn!(error = %err, "no initial PipeWire camera available; waiting for selection");

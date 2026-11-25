@@ -74,13 +74,13 @@ impl PipeWireVideoSource {
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_core::SourceStop;
+    /// use dp2_core::{SourceStop, SourceTarget};
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
     /// let stop = SourceStop::new();
     /// let _source = connection
-    ///     .open_capture(PipeWireSourceConfig::new(None))?
+    ///     .open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?
     ///     .with_stop(stop.clone());
     /// stop.request();
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
@@ -109,10 +109,11 @@ impl PipeWireVideoSource {
     /// ```no_run
     /// use std::time::Duration;
     ///
+    /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
     /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -236,8 +237,8 @@ pub(super) fn open(
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
     props.insert(*pw::keys::MEDIA_ROLE, "Camera");
-    if let Some(ref target) = config.target {
-        props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+    if let Some(target) = config.target.name() {
+        props.insert(*pw::keys::TARGET_OBJECT, target);
     }
 
     let stream = StreamRc::new(core.clone(), &config.stream_name, props)
@@ -262,7 +263,7 @@ pub(super) fn open(
         .ok_or_else(|| PipeWireError::Pod("failed to construct capture format pod".into()))?;
     let mut params = [pod];
 
-    let numeric_target = config.target.as_deref().and_then(|t| t.parse::<u32>().ok());
+    let numeric_target = config.target.name().and_then(|t| t.parse::<u32>().ok());
     stream
         .connect(
             Direction::Input,

@@ -17,7 +17,7 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceStop,
+    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceStop, SourceTarget,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
@@ -174,8 +174,9 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
         dimensions,
     ))?;
     assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
-    let mut capture =
-        consumer.open_capture(PipeWireSourceConfig::new(Some("test-camera".into())))?;
+    let mut capture = consumer.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
+        "test-camera",
+    )))?;
 
     let published = frame(dimensions)?;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -235,7 +236,9 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
     assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
     let stop = SourceStop::new();
     let mut capture = consumer
-        .open_capture(PipeWireSourceConfig::new(Some("test-camera".into())))?
+        .open_capture(PipeWireSourceConfig::new(SourceTarget::named(
+            "test-camera",
+        )))?
         .with_stop(stop.clone());
 
     let (ended_tx, ended_rx) = mpsc::channel();
@@ -271,7 +274,9 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
     let both_visible = wait_until(&changes, || {
         camera_names(&watcher) == ["dp2-video-clip", "dp2-video-clip-2"]
     });
-    let mut capture = watcher.open_capture(PipeWireSourceConfig::new(Some(first.name.clone())))?;
+    let mut capture = watcher.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
+        first.name.clone(),
+    )))?;
     let received = capture.recv_frame_timeout(Duration::from_secs(5))?;
     drop(capture);
     publisher.remove_video(&first.name)?;

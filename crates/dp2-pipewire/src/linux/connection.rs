@@ -14,7 +14,8 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded};
 use dp2_core::{
-    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, VideoDeviceDescriptor, VideoFrame,
+    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, SourceTarget, VideoDeviceDescriptor,
+    VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -158,25 +159,26 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let _source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let _source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     pub fn open_capture(
         &self,
         config: PipeWireSourceConfig,
     ) -> Result<PipeWireVideoSource, PipeWireError> {
-        let info = SourceInfo {
-            name: config
-                .target
-                .clone()
-                .unwrap_or_else(|| config.stream_name.clone()),
-            description: config.target.clone().map_or_else(
-                || "Default PipeWire Camera".into(),
-                |t| format!("PipeWire source {t}"),
-            ),
+        let info = match &config.target {
+            SourceTarget::Default => SourceInfo {
+                name: config.stream_name.clone(),
+                description: "Default PipeWire Camera".into(),
+            },
+            SourceTarget::Named(name) => SourceInfo {
+                name: name.clone(),
+                description: format!("PipeWire source {name}"),
+            },
         };
         let (frames, frames_rx) = bounded(config.queue_capacity.max(1));
         let oldest = frames_rx.clone();
