@@ -142,7 +142,10 @@ describe("describeFinishedJob", () => {
 });
 
 describe("effectWaitNote", () => {
-  const depthMap = { id: "depth-map", colormap: "turbo" };
+  const depthMap = {
+    id: "depth-map",
+    depth_map: { colormap: "turbo", invert: false },
+  };
   it.each([
     ["a streaming camera", { state: "streaming" as const }, [], null],
     [

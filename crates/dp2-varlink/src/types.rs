@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Choice, Colormap, DepthMapConfig, DepthMapEffect, DepthRange, Dimensions,
-    DownloadPolicy, EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId, JobEnd,
-    JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
+    CameraState, Choice, Colormap, DepthError, DepthMapConfig, DepthMapEffect, DepthRange,
+    Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId,
+    JobEnd, JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind,
     ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind,
     VideoDeviceDescriptor,
@@ -159,22 +159,85 @@ impl From<ParameterSpec> for EffectParameterInfo {
     }
 }
 
-/// Varlink wire representation of an [`EffectConfig`].
+/// Varlink wire representation of an [`EffectConfig`]. The depth map takes
+/// `depth_map`, other effects take `parameters`, and a request that sets the
+/// field for a different effect is rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
 pub struct EffectSettings {
     /// Registered effect identifier (`"depth-map"`, `"passthrough"`, or a
     /// custom identifier).
     pub id: String,
-    /// Optional colour palette.
-    pub colormap: Option<ColormapInfo>,
-    /// Optional fixed near bound in metres.
-    pub min_depth_meters: Option<f64>,
-    /// Optional fixed far bound in metres.
-    pub max_depth_meters: Option<f64>,
-    /// Optional flag reversing near and far colours.
-    pub invert: Option<bool>,
-    /// Optional key-value parameters for custom or extended effects.
+    /// The depth map's settings. Omitting them for the depth map selects the
+    /// default settings.
+    pub depth_map: Option<DepthMapSettings>,
+    /// Key-value parameters for every effect except the depth map and
+    /// passthrough.
     pub parameters: Option<BTreeMap<String, String>>,
+}
+
+/// Varlink wire representation of a [`DepthMapConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::CustomType)]
+pub struct DepthMapSettings {
+    /// Colour palette applied to normalised inverse depth.
+    pub colormap: ColormapInfo,
+    /// The depths to map onto the ends of the palette, or null to scale each
+    /// frame to its own nearest and farthest depths.
+    pub range: Option<DepthRangeInfo>,
+    /// Whether near and far colours are reversed.
+    pub invert: bool,
+}
+
+/// Varlink wire representation of a [`DepthRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::CustomType)]
+#[zlink(rename = "DepthRange")]
+pub struct DepthRangeInfo {
+    /// Near bound in metres.
+    pub min_meters: f64,
+    /// Far bound in metres. It must be greater than `min_meters`.
+    pub max_meters: f64,
+}
+
+impl From<DepthRange> for DepthRangeInfo {
+    fn from(value: DepthRange) -> Self {
+        Self {
+            min_meters: f64::from(value.min_meters()),
+            max_meters: f64::from(value.max_meters()),
+        }
+    }
+}
+
+impl TryFrom<DepthRangeInfo> for DepthRange {
+    type Error = DepthError;
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Varlink floats are f64 while DepthRange bounds are f32 metres"
+    )]
+    fn try_from(value: DepthRangeInfo) -> Result<Self, Self::Error> {
+        Self::new(value.min_meters as f32, value.max_meters as f32)
+    }
+}
+
+impl From<&DepthMapConfig> for DepthMapSettings {
+    fn from(value: &DepthMapConfig) -> Self {
+        Self {
+            colormap: value.colormap.into(),
+            range: value.range.map(DepthRangeInfo::from),
+            invert: value.invert,
+        }
+    }
+}
+
+impl TryFrom<DepthMapSettings> for DepthMapConfig {
+    type Error = DepthError;
+
+    fn try_from(value: DepthMapSettings) -> Result<Self, Self::Error> {
+        Ok(Self {
+            colormap: value.colormap.into(),
+            range: value.range.map(DepthRange::try_from).transpose()?,
+            invert: value.invert,
+        })
+    }
 }
 
 impl From<&EffectConfig> for EffectSettings {
@@ -182,26 +245,17 @@ impl From<&EffectConfig> for EffectSettings {
         match value {
             EffectConfig::DepthMap(cfg) => Self {
                 id: DepthMapEffect::ID.to_string(),
-                colormap: Some(cfg.colormap.into()),
-                min_depth_meters: cfg.range.map(|range| f64::from(range.min_meters())),
-                max_depth_meters: cfg.range.map(|range| f64::from(range.max_meters())),
-                invert: Some(cfg.invert),
+                depth_map: Some(cfg.into()),
                 parameters: None,
             },
             EffectConfig::Passthrough => Self {
                 id: PassthroughEffect::ID.to_string(),
-                colormap: None,
-                min_depth_meters: None,
-                max_depth_meters: None,
-                invert: None,
+                depth_map: None,
                 parameters: None,
             },
             EffectConfig::Custom { id, parameters } => Self {
                 id: id.to_string(),
-                colormap: None,
-                min_depth_meters: None,
-                max_depth_meters: None,
-                invert: None,
+                depth_map: None,
                 parameters: Some(parameters.clone()),
             },
         }
@@ -212,33 +266,29 @@ impl TryFrom<EffectSettings> for EffectConfig {
     type Error = EffectError;
 
     fn try_from(value: EffectSettings) -> Result<Self, Self::Error> {
-        match value.id.as_str() {
-            DepthMapEffect::ID => {
-                let colormap = value.colormap.map_or_default(Colormap::from);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Varlink floats are f64 while DepthRange bounds are f32 metres"
-                )]
-                let range = match (value.min_depth_meters, value.max_depth_meters) {
-                    (None, None) => None,
-                    (Some(min), Some(max)) => Some(DepthRange::new(min as f32, max as f32)?),
-                    _ => {
-                        return Err(EffectError::InvalidParameter(
-                            "min_depth_meters and max_depth_meters must both be set or both omitted"
-                                .into(),
-                        ));
-                    }
-                };
-                Ok(Self::DepthMap(DepthMapConfig {
-                    colormap,
-                    range,
-                    invert: value.invert.unwrap_or(false),
-                }))
-            }
-            PassthroughEffect::ID => Ok(Self::Passthrough),
-            other => Ok(Self::Custom {
+        let mismatch = |field: &str| {
+            Err(EffectError::InvalidParameter(format!(
+                "the {} effect does not take {field}",
+                value.id
+            )))
+        };
+        match (
+            value.id.as_str(),
+            value.depth_map,
+            value.parameters.as_ref(),
+        ) {
+            (DepthMapEffect::ID | PassthroughEffect::ID, _, Some(_)) => mismatch("parameters"),
+            (DepthMapEffect::ID, depth_map, None) => Ok(Self::DepthMap(
+                depth_map
+                    .map(DepthMapConfig::try_from)
+                    .transpose()?
+                    .unwrap_or_default(),
+            )),
+            (_, Some(_), _) => mismatch("depth_map settings"),
+            (PassthroughEffect::ID, None, None) => Ok(Self::Passthrough),
+            (other, None, _) => Ok(Self::Custom {
                 id: EffectId::new(other),
-                parameters: value.parameters.unwrap_or_default(),
+                parameters: value.parameters.clone().unwrap_or_default(),
             }),
         }
     }
@@ -1000,7 +1050,7 @@ mod tests {
                     invert: true,
                 });
                 let wire = EffectSettings::from(&cfg);
-                let name = serde_json::to_value(&wire)?["colormap"].clone();
+                let name = serde_json::to_value(&wire)?["depth_map"]["colormap"].clone();
                 Ok((name, EffectConfig::try_from(wire)?))
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
@@ -1022,46 +1072,69 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::only_min(Some(0.5), None)]
-    #[case::only_max(None, Some(8.0))]
-    fn effect_settings_reject_half_a_depth_range(
-        #[case] min_depth_meters: Option<f64>,
-        #[case] max_depth_meters: Option<f64>,
-    ) {
-        let wire = EffectSettings {
-            id: "depth-map".into(),
-            colormap: None,
-            min_depth_meters,
-            max_depth_meters,
-            invert: None,
-            parameters: None,
-        };
-
-        assert_matches!(
-            EffectConfig::try_from(wire),
-            Err(EffectError::InvalidParameter(message)) if message.contains("both")
-        );
-    }
-
     #[test]
     fn effect_settings_reject_an_inverted_depth_range() {
         let wire = EffectSettings {
             id: "depth-map".into(),
-            colormap: None,
-            min_depth_meters: Some(5.0),
-            max_depth_meters: Some(1.0),
-            invert: None,
+            depth_map: Some(DepthMapSettings {
+                colormap: ColormapInfo::Turbo,
+                range: Some(DepthRangeInfo {
+                    min_meters: 5.0,
+                    max_meters: 1.0,
+                }),
+                invert: false,
+            }),
             parameters: None,
         };
 
         assert_matches!(EffectConfig::try_from(wire), Err(EffectError::Depth(_)));
     }
 
+    #[rstest]
+    #[case::depth_map_with_parameters("depth-map", false, true, "parameters")]
+    #[case::passthrough_with_parameters("passthrough", false, true, "parameters")]
+    #[case::passthrough_with_depth_map("passthrough", true, false, "depth_map")]
+    #[case::custom_with_depth_map("depth-fog", true, false, "depth_map")]
+    fn effect_settings_reject_fields_for_another_effect(
+        #[case] id: &str,
+        #[case] with_depth_map: bool,
+        #[case] with_parameters: bool,
+        #[case] field: &str,
+    ) {
+        let wire = EffectSettings {
+            id: id.into(),
+            depth_map: with_depth_map.then(|| DepthMapSettings::from(&DepthMapConfig::default())),
+            parameters: with_parameters.then(BTreeMap::new),
+        };
+
+        assert_matches!(
+            EffectConfig::try_from(wire),
+            Err(EffectError::InvalidParameter(message))
+                if message.starts_with(&format!("the {id} effect does not take {field}"))
+        );
+    }
+
+    #[test]
+    fn effect_settings_without_depth_map_settings_select_the_default_depth_map()
+    -> Result<(), EffectError> {
+        let wire = EffectSettings {
+            id: "depth-map".into(),
+            depth_map: None,
+            parameters: None,
+        };
+
+        assert_eq!(
+            EffectConfig::try_from(wire)?,
+            EffectConfig::DepthMap(DepthMapConfig::default())
+        );
+        Ok(())
+    }
+
     #[test]
     fn effect_settings_reject_an_unknown_colormap() {
-        let parsed =
-            serde_json::from_str::<EffectSettings>(r#"{"id": "depth-map", "colormap": "neon"}"#);
+        let parsed = serde_json::from_str::<EffectSettings>(
+            r#"{"id": "depth-map", "depth_map": {"colormap": "neon", "invert": false}}"#,
+        );
 
         assert_matches!(parsed, Err(err) if err.to_string().contains("neon"));
     }

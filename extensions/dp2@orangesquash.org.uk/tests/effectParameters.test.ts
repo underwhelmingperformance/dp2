@@ -39,21 +39,21 @@ describe("parameterValue", () => {
     ],
     [
       "the depth map's colour map",
-      { id: "depth-map", colormap: "magma" },
+      { id: "depth-map", depth_map: { colormap: "magma", invert: false } },
       choice("colormap", "turbo"),
       "magma",
     ],
     [
       "the depth map's inversion",
-      { id: "depth-map", invert: true },
+      { id: "depth-map", depth_map: { colormap: "turbo", invert: true } },
       toggle("invert"),
       "true",
     ],
     [
-      "the depth map's unset inversion",
+      "the depth map's colour map without depth map settings",
       { id: "depth-map" },
-      toggle("invert"),
-      "false",
+      choice("colormap", "turbo"),
+      "turbo",
     ],
   ])("reads %s", (_case, settings, parameter, expected) => {
     expect(parameterValue(settings, parameter)).toBe(expected);
@@ -71,17 +71,34 @@ describe("withParameter", () => {
     ],
     [
       "the depth map's colour map",
-      { id: "depth-map", colormap: "turbo", invert: true },
+      {
+        id: "depth-map",
+        depth_map: {
+          colormap: "turbo",
+          range: { min_meters: 1, max_meters: 4 },
+          invert: true,
+        },
+      },
       choice("colormap", "turbo"),
       "viridis",
-      { id: "depth-map", colormap: "viridis", invert: true },
+      {
+        id: "depth-map",
+        depth_map: {
+          colormap: "viridis",
+          range: { min_meters: 1, max_meters: 4 },
+          invert: true,
+        },
+      },
     ],
     [
-      "the depth map's inversion",
-      { id: "depth-map", colormap: "turbo" },
+      "the depth map's inversion without depth map settings",
+      { id: "depth-map" },
       toggle("invert"),
       "true",
-      { id: "depth-map", colormap: "turbo", invert: true },
+      {
+        id: "depth-map",
+        depth_map: { colormap: "turbo", range: null, invert: true },
+      },
     ],
   ])("sets %s", (_case, settings, parameter, value, expected) => {
     expect(withParameter(settings, parameter, value)).toStrictEqual(expected);

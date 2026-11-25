@@ -328,12 +328,12 @@
             machine.screenshot("gnome-extension-sources-open")
             shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.close(false); 'ok'")
 
-            shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {colormap: 'viridis'}); 'ok'")
+            shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {depth_map: {colormap: 'viridis', invert: false}}); 'ok'")
             machine.sleep(3)
             machine.screenshot("gnome-extension-viridis")
 
             status = json.loads(as_alice("dp2 status"))
-            assert status["active_effect"]["colormap"] == "viridis"
+            assert status["active_effect"]["depth_map"]["colormap"] == "viridis"
             assert status["source_name"] == "dp2-video-flower"
 
         with subtest("the Virtual Camera switch stops and starts the camera"):
@@ -1065,7 +1065,6 @@
                 timeout=30,
             )
             wait_new_frames(settle)
-            shell_eval("Main.panel.statusArea['dp2-camera'].refresh(); 'ok'")
             machine.sleep(1)
 
         machine.wait_for_unit("display-manager.service")

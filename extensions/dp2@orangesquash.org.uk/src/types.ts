@@ -33,12 +33,24 @@ export interface EffectInfo {
   parameters: EffectParameter[];
 }
 
+export interface DepthRange {
+  min_meters: number;
+  max_meters: number;
+}
+
+export interface DepthMapSettings {
+  colormap: string;
+  range?: DepthRange | null;
+  invert: boolean;
+}
+
+/**
+ * The settings of an effect. The depth map takes `depth_map`, and every other
+ * effect except passthrough takes `parameters`.
+ */
 export interface EffectSettings {
   id: string;
-  colormap?: string | null;
-  min_depth_meters?: number | null;
-  max_depth_meters?: number | null;
-  invert?: boolean | null;
+  depth_map?: DepthMapSettings | null;
   parameters?: Record<string, string> | null;
 }
 
