@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{FrameError, SinkError, SourceError};
+use dp2_core::{FrameError, SinkError, SourceError, SourceName};
 use thiserror::Error;
 
 /// Errors returned by the PipeWire video source and virtual camera sink
@@ -42,7 +42,7 @@ pub enum PipeWireError {
 
     /// No published video has this node name.
     #[error("no published video is named '{0}'")]
-    UnknownVideo(String),
+    UnknownVideo(SourceName),
 
     /// Background PipeWire worker thread stopped unexpectedly.
     #[error("PipeWire worker thread disconnected")]

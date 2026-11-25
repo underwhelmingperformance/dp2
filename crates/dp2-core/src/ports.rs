@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    borrow::Borrow,
     path::Path,
     time::{Duration, Instant},
 };
@@ -143,11 +144,67 @@ pub enum ModelState {
     Remote,
 }
 
+/// The PipeWire `node.name` of a video source, which dp2 uses to target it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct SourceName(String);
+
+impl SourceName {
+    /// Creates a source name from any string-like value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceName;
+    ///
+    /// let name = SourceName::new("cam0");
+    /// assert_eq!(name.as_str(), "cam0");
+    /// ```
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// Returns the name as a string slice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceName;
+    ///
+    /// assert_eq!(SourceName::new("cam0").as_str(), "cam0");
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for SourceName {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl AsRef<str> for SourceName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SourceName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Identifying metadata for an input video source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceInfo {
-    /// Machine-readable device or node name.
-    pub name: String,
+    /// The name that dp2 uses to target the source.
+    pub name: SourceName,
     /// Human-readable description.
     pub description: String,
 }
@@ -155,8 +212,8 @@ pub struct SourceInfo {
 /// Discovered PipeWire video source device or imported looping video device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoDeviceDescriptor {
-    /// PipeWire `node.name` used to target this device.
-    pub name: String,
+    /// The name that dp2 uses to target the device.
+    pub name: SourceName,
     /// Human-readable label shown in UI menus.
     pub description: String,
     /// What kind of source the device is.
@@ -170,7 +227,7 @@ pub enum SourceTarget {
     #[display("the default camera")]
     Default,
     /// The source with this PipeWire `node.name`, serial or object ID.
-    Named(String),
+    Named(SourceName),
 }
 
 impl SourceTarget {
@@ -179,15 +236,15 @@ impl SourceTarget {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::SourceTarget;
+    /// use dp2_core::{SourceName, SourceTarget};
     ///
     /// assert_eq!(
     ///     SourceTarget::named("cam0"),
-    ///     SourceTarget::Named("cam0".into())
+    ///     SourceTarget::Named(SourceName::new("cam0"))
     /// );
     /// ```
     #[must_use]
-    pub fn named(name: impl Into<String>) -> Self {
+    pub fn named(name: impl Into<SourceName>) -> Self {
         Self::Named(name.into())
     }
 
@@ -196,13 +253,16 @@ impl SourceTarget {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::SourceTarget;
+    /// use dp2_core::{SourceName, SourceTarget};
     ///
-    /// assert_eq!(SourceTarget::named("cam0").name(), Some("cam0"));
+    /// assert_eq!(
+    ///     SourceTarget::named("cam0").name(),
+    ///     Some(&SourceName::new("cam0"))
+    /// );
     /// assert_eq!(SourceTarget::Default.name(), None);
     /// ```
     #[must_use]
-    pub fn name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&SourceName> {
         match self {
             Self::Default => None,
             Self::Named(name) => Some(name),
@@ -227,7 +287,7 @@ impl From<Option<String>> for SourceTarget {
     /// );
     /// ```
     fn from(name: Option<String>) -> Self {
-        name.map_or(Self::Default, Self::Named)
+        name.map_or(Self::Default, Self::named)
     }
 }
 
@@ -343,7 +403,7 @@ pub trait SourceFactory: Send + Sync {
     /// # Errors
     ///
     /// Returns [`SourceError`] if no imported video device with `name` exists.
-    fn remove_video(&self, name: &str) -> Result<(), SourceError>;
+    fn remove_video(&self, name: &SourceName) -> Result<(), SourceError>;
 }
 
 /// Outcome of refreshing one cached model.

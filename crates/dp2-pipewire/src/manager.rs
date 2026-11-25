@@ -5,8 +5,8 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use dp2_core::{
-    ChangeSubscription, Dimensions, SourceError, SourceFactory, SourceStop, SourceTarget,
-    VideoDeviceDescriptor, VideoSource,
+    ChangeSubscription, Dimensions, SourceError, SourceFactory, SourceName, SourceStop,
+    SourceTarget, VideoDeviceDescriptor, VideoSource,
 };
 
 use crate::{
@@ -92,7 +92,7 @@ impl PipeWireSourceManager {
 
 impl SourceFactory for PipeWireSourceManager {
     fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
-        let mut by_name: BTreeMap<String, VideoDeviceDescriptor> = BTreeMap::new();
+        let mut by_name: BTreeMap<SourceName, VideoDeviceDescriptor> = BTreeMap::new();
 
         for device in self.connection.cameras() {
             by_name.insert(device.name.clone(), device);
@@ -132,7 +132,7 @@ impl SourceFactory for PipeWireSourceManager {
         Ok(self.connection.publish_video(config, path, decoded)?)
     }
 
-    fn remove_video(&self, name: &str) -> Result<(), SourceError> {
+    fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {
         Ok(self.connection.remove_video(name)?)
     }
 }

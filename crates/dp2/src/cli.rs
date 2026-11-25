@@ -301,12 +301,13 @@ impl RunArgs {
     /// ```
     /// use clap::Parser;
     /// use dp2::{Cli, Command};
+    /// use dp2_core::SourceTarget;
     ///
     /// let cli = Cli::try_parse_from(["dp2", "run", "--model", "m.onnx", "--source", "cam0"])?;
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// assert_eq!(args.source_config().target.name(), Some("cam0"));
+    /// assert_eq!(args.source_config().target, SourceTarget::named("cam0"));
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]

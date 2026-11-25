@@ -160,7 +160,7 @@ pub struct SourceDeviceInfo {
 impl From<VideoDeviceDescriptor> for SourceDeviceInfo {
     fn from(value: VideoDeviceDescriptor) -> Self {
         Self {
-            name: value.name,
+            name: value.name.into(),
             description: value.description,
             is_imported_video: matches!(value.kind, SourceKind::ImportedVideo { .. }),
             video_path: match value.kind {
@@ -399,7 +399,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
         Self {
             running: value.running,
             state: value.state.into(),
-            source_name: value.source.as_ref().map(|source| source.name.clone()),
+            source_name: value.source.as_ref().map(|source| source.name.to_string()),
             source_description: value
                 .source
                 .as_ref()

@@ -14,8 +14,8 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded};
 use dp2_core::{
-    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, SourceTarget, VideoDeviceDescriptor,
-    VideoFrame,
+    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, SourceName, SourceTarget,
+    VideoDeviceDescriptor, VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -57,7 +57,7 @@ enum Command {
         reply: Sender<Result<VideoDeviceDescriptor, PipeWireError>>,
     },
     RemoveVideo {
-        name: String,
+        name: SourceName,
         reply: Sender<Result<(), PipeWireError>>,
     },
     Close {
@@ -172,7 +172,7 @@ impl PipeWireConnection {
     ) -> Result<PipeWireVideoSource, PipeWireError> {
         let info = match &config.target {
             SourceTarget::Default => SourceInfo {
-                name: config.stream_name.clone(),
+                name: SourceName::new(config.stream_name.clone()),
                 description: "Default PipeWire Camera".into(),
             },
             SourceTarget::Named(name) => SourceInfo {
@@ -303,14 +303,15 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceName;
     /// use dp2_pipewire::PipeWireConnection;
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// connection.remove_video("dp2-video-clip")?;
+    /// connection.remove_video(&SourceName::new("dp2-video-clip"))?;
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
-    pub fn remove_video(&self, name: &str) -> Result<(), PipeWireError> {
-        let name = name.to_owned();
+    pub fn remove_video(&self, name: &SourceName) -> Result<(), PipeWireError> {
+        let name = name.clone();
         self.request(|reply| Command::RemoveVideo { name, reply })?
     }
 
@@ -396,7 +397,7 @@ struct Streams {
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
     outputs: HashMap<StreamId, Output>,
-    videos: BTreeMap<String, Video>,
+    videos: BTreeMap<SourceName, Video>,
 }
 
 impl Streams {
@@ -421,16 +422,16 @@ impl Streams {
 
     /// Returns `base`, or `base` with the first numeric suffix that no
     /// published video uses.
-    fn unique_video_name(&self, base: &str) -> String {
+    fn unique_video_name(&self, base: &str) -> SourceName {
         if !self.videos.contains_key(base) {
-            return base.to_owned();
+            return SourceName::new(base);
         }
         // There are fewer published videos than suffixes in this range, so one
         // of them is free.
         (2..=self.videos.len() + 2)
             .map(|index| format!("{base}-{index}"))
-            .find(|candidate| !self.videos.contains_key(candidate))
-            .unwrap_or_else(|| base.to_owned())
+            .find(|candidate| !self.videos.contains_key(candidate.as_str()))
+            .map_or_else(|| SourceName::new(base), SourceName::new)
     }
 
     fn publish_video(
@@ -444,7 +445,8 @@ impl Streams {
                 "cannot publish a looping video with zero frames".into(),
             ));
         }
-        config.node_name = self.unique_video_name(&config.node_name);
+        let name = self.unique_video_name(&config.node_name);
+        config.node_name = name.to_string();
         self.sources.exclude(&config.node_name);
         let output = match output::open(&self.core, &config, Arc::new(AtomicBool::new(true))) {
             Ok(output) => output,
@@ -454,14 +456,14 @@ impl Streams {
             }
         };
         let descriptor = VideoDeviceDescriptor {
-            name: config.node_name.clone(),
+            name: name.clone(),
             description: config.node_description,
             kind: SourceKind::ImportedVideo {
                 path: path.to_path_buf(),
             },
         };
         self.videos.insert(
-            config.node_name,
+            name,
             Video {
                 output,
                 frames: video.frames.into_iter().map(Rc::new).collect(),
@@ -475,18 +477,18 @@ impl Streams {
         Ok(descriptor)
     }
 
-    fn remove_video(&mut self, name: &str) -> Result<(), PipeWireError> {
+    fn remove_video(&mut self, name: &SourceName) -> Result<(), PipeWireError> {
         if self.videos.remove(name).is_none() {
-            return Err(PipeWireError::UnknownVideo(name.to_owned()));
+            return Err(PipeWireError::UnknownVideo(name.clone()));
         }
-        self.sources.include(name);
+        self.sources.include(name.as_str());
         self.sources.remove_video(name);
         Ok(())
     }
 
     /// Removes the published videos whose stream has failed or disconnected.
     fn remove_ended_videos(&mut self) {
-        let ended: Vec<String> = self
+        let ended: Vec<SourceName> = self
             .videos
             .iter()
             .filter(|(_, video)| video.output.has_ended())

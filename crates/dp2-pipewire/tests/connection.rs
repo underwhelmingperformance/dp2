@@ -17,8 +17,8 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceStop, SourceTarget,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceName, SourceStop,
+    SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
     DecodedVideo, PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig,
@@ -114,7 +114,7 @@ fn camera_names(connection: &PipeWireConnection) -> Vec<String> {
     connection
         .cameras()
         .into_iter()
-        .map(|camera: VideoDeviceDescriptor| camera.name)
+        .map(|camera: VideoDeviceDescriptor| camera.name.to_string())
         .collect()
 }
 
@@ -297,8 +297,8 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
         ),
         (
             (
-                "dp2-video-clip".to_owned(),
-                "dp2-video-clip-2".to_owned(),
+                SourceName::new("dp2-video-clip"),
+                SourceName::new("dp2-video-clip-2"),
                 SourceKind::ImportedVideo {
                     path: "/tmp/clip.webm".into()
                 }
@@ -306,9 +306,9 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
             true,
             Some(dimensions),
             true,
-            vec!["dp2-video-clip-2".to_owned()],
+            vec![SourceName::new("dp2-video-clip-2")],
         )
     );
-    assert_matches!(unknown, Err(PipeWireError::UnknownVideo(name)) if name == "dp2-video-clip");
+    assert_matches!(unknown, Err(PipeWireError::UnknownVideo(name)) if name.as_str() == "dp2-video-clip");
     Ok(())
 }

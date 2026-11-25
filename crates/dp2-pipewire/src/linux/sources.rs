@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use dp2_core::{ChangeNotifier, ChangeSubscription, SourceKind, VideoDeviceDescriptor};
+use dp2_core::{ChangeNotifier, ChangeSubscription, SourceKind, SourceName, VideoDeviceDescriptor};
 
 /// The video sources that a connection can open: the `Video/Source` nodes in
 /// the PipeWire graph, kept up to date from registry events, and the videos
@@ -26,7 +26,7 @@ struct SourceState {
     /// Node names of the outputs that this connection publishes.
     own_nodes: BTreeSet<String>,
     /// Published videos by node name.
-    videos: BTreeMap<String, VideoDeviceDescriptor>,
+    videos: BTreeMap<SourceName, VideoDeviceDescriptor>,
 }
 
 impl SourceList {
@@ -56,7 +56,7 @@ impl SourceList {
     }
 
     /// Forgets the published video `name`.
-    pub(super) fn remove_video(&self, name: &str) {
+    pub(super) fn remove_video(&self, name: &SourceName) {
         let removed = self.lock().videos.remove(name).is_some();
         if removed {
             self.changes.notify();
@@ -73,7 +73,7 @@ impl SourceList {
             return;
         };
         let mut state = self.lock();
-        if state.own_nodes.contains(&camera.name) {
+        if state.own_nodes.contains(camera.name.as_str()) {
             return;
         }
         state.cameras.insert(id, camera);
@@ -95,7 +95,9 @@ impl SourceList {
         let mut state = self.lock();
         state.own_nodes.insert(node_name.to_owned());
         let before = state.cameras.len();
-        state.cameras.retain(|_, camera| camera.name != node_name);
+        state
+            .cameras
+            .retain(|_, camera| camera.name.as_str() != node_name);
         let changed = state.cameras.len() != before;
         drop(state);
         if changed {
@@ -124,7 +126,7 @@ fn camera_from_properties<'a>(
         .or_else(|| property("node.nick"))
         .unwrap_or(name);
     Some(VideoDeviceDescriptor {
-        name: name.to_owned(),
+        name: SourceName::new(name),
         description: description.to_owned(),
         kind: SourceKind::Camera,
     })
@@ -140,7 +142,7 @@ mod tests {
 
     fn camera(name: &str, description: &str) -> VideoDeviceDescriptor {
         VideoDeviceDescriptor {
-            name: name.to_owned(),
+            name: SourceName::new(name),
             description: description.to_owned(),
             kind: SourceKind::Camera,
         }
