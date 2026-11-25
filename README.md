@@ -242,10 +242,10 @@ dp2 start         # open the camera again
 dp2 shutdown      # exit the daemon
 ```
 
-`dp2 download-model s` downloads a model into the same cache without a running
-daemon. A running daemon finds the model there the next time you select it. If
-the daemon is downloading the same model at the same time, `download-model`
-fails with an error saying that another process is downloading it.
+`dp2 download-model s` asks the daemon to download a model without switching to
+it, and waits for the download to finish. The daemon makes the model active only
+if no model is active yet. The daemon is the only process that writes the model
+cache.
 
 `--hub-endpoint` (or `DP2_HUB_ENDPOINT`) points downloads at a Hugging Face
 mirror instead of `https://huggingface.co`.
