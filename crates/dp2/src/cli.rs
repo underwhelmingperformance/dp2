@@ -97,6 +97,15 @@ pub enum Command {
     RefreshModels(SocketArgs),
     /// List unfinished model jobs on a running daemon.
     ListJobs(SocketArgs),
+    /// Follow an unfinished model job until it finishes, for example one
+    /// started from the GNOME extension or by an interrupted `set-model`.
+    WatchJob {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Job identifier from `dp2 list-jobs`.
+        id: u64,
+    },
     /// Remove a downloaded model from the model cache of a running daemon.
     RemoveModel {
         /// Shared Varlink socket option.
