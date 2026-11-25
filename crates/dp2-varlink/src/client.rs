@@ -160,7 +160,7 @@ impl Dp2VarlinkClient {
             .connection
             .get_status()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(reply.status)
     }
 
@@ -187,7 +187,7 @@ impl Dp2VarlinkClient {
             .connection
             .list_effects()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(reply.effects)
     }
 
@@ -213,7 +213,7 @@ impl Dp2VarlinkClient {
             .connection
             .get_effect()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(reply.effect)
     }
 
@@ -527,7 +527,7 @@ impl Dp2VarlinkClient {
             .connection
             .list_jobs(None, None)
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(reply.jobs)
     }
 
@@ -701,7 +701,7 @@ impl Dp2VarlinkClient {
             .connection
             .reset_depth_state()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(())
     }
 
@@ -728,7 +728,7 @@ impl Dp2VarlinkClient {
             .connection
             .stop()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(())
     }
 
@@ -777,7 +777,7 @@ impl Dp2VarlinkClient {
             .connection
             .shutdown()
             .await?
-            .map_err(|()| unexpected_unit_error())?;
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(())
     }
 }
@@ -796,12 +796,6 @@ async fn read_job_updates(
         }
     }
     Err(VarlinkError::Transport(zlink::Error::UnexpectedEof))
-}
-
-fn unexpected_unit_error() -> VarlinkError {
-    VarlinkError::Service(Dp2ServiceError::InvalidParameter {
-        message: "unexpected empty error reply from service".into(),
-    })
 }
 
 #[cfg(test)]
