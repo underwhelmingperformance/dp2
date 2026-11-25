@@ -2,9 +2,77 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::{fmt, path::PathBuf, sync::Arc};
+
 use thiserror::Error;
 
 use crate::{EffectId, JobId, ModelId, SourceName};
+
+/// The underlying error of a failure that an adapter reports through a
+/// dp2-core error. dp2-core cannot name the adapters' error types, so it keeps
+/// the error behind a trait object. [`ErrorCause::downcast_ref`] recovers the
+/// concrete type.
+///
+/// Two causes are equal when they are the same error, which keeps the error
+/// enums that contain a cause comparable.
+#[derive(Debug, Clone)]
+pub struct ErrorCause(Arc<dyn std::error::Error + Send + Sync + 'static>);
+
+impl ErrorCause {
+    /// Wraps `error`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ErrorCause;
+    ///
+    /// let cause = ErrorCause::new(std::io::Error::other("disk on fire"));
+    /// assert_eq!(cause.to_string(), "disk on fire");
+    /// ```
+    pub fn new(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Arc::new(error))
+    }
+
+    /// Returns the underlying error if it is a `T`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    ///
+    /// use dp2_core::ErrorCause;
+    ///
+    /// let cause = ErrorCause::new(io::Error::from(io::ErrorKind::PermissionDenied));
+    /// assert_eq!(
+    ///     cause.downcast_ref::<io::Error>().map(io::Error::kind),
+    ///     Some(io::ErrorKind::PermissionDenied)
+    /// );
+    /// ```
+    #[must_use]
+    pub fn downcast_ref<T: std::error::Error + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl fmt::Display for ErrorCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ErrorCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl PartialEq for ErrorCause {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ErrorCause {}
 
 /// Errors returned when constructing or converting video frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -73,6 +141,16 @@ pub enum DepthError {
     /// No depth model has been loaded yet.
     #[error("no Depth Pro 2 model is loaded")]
     NoModelLoaded,
+
+    /// A model file could not be loaded.
+    #[error("could not load the model '{}': {source}", path.display())]
+    LoadFailed {
+        /// The model file.
+        path: PathBuf,
+        /// Why it could not be loaded.
+        #[source]
+        source: ErrorCause,
+    },
 }
 
 /// Errors returned when a model request cannot be queued.
@@ -120,12 +198,13 @@ pub enum ModelControlError {
     SettingsNotSaved(String),
 
     /// Removing the model's files failed.
-    #[error("could not remove model '{id}': {message}")]
+    #[error("could not remove model '{id}': {source}")]
     RemoveFailed {
         /// The model.
         id: ModelId,
         /// Why the files could not be removed.
-        message: String,
+        #[source]
+        source: ErrorCause,
     },
 }
 
@@ -303,4 +382,45 @@ pub enum PipelineError {
     /// Applying the active frame effect failed.
     #[error(transparent)]
     Effect(#[from] EffectError),
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[derive(Debug, Error)]
+    #[error("outer")]
+    struct Outer(#[source] std::io::Error);
+
+    #[test]
+    fn a_cause_equals_only_itself_and_keeps_the_error_chain() {
+        let cause = ErrorCause::new(Outer(std::io::Error::other("inner")));
+        let same = cause.clone();
+        let similar = ErrorCause::new(Outer(std::io::Error::other("inner")));
+        let err = ModelControlError::RemoveFailed {
+            id: ModelId::new("s"),
+            source: cause.clone(),
+        };
+
+        let chain: Vec<String> =
+            std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |e| {
+                e.source()
+            })
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            (cause == same, cause == similar, chain),
+            (
+                true,
+                false,
+                vec![
+                    "could not remove model 's': outer".to_owned(),
+                    "outer".to_owned(),
+                    "inner".to_owned(),
+                ]
+            )
+        );
+    }
 }

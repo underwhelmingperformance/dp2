@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use assert_matches::assert_matches;
 use dp2_core::{
     DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, JobEnd, JobHandle, JobId, JobPhase,
     JobProgress, JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
@@ -21,7 +22,7 @@ use rstest::rstest;
 
 use super::{CacheFiles, EstimatorLoader, ModelManager, ModelManagerTask};
 use crate::{
-    DepthPro2Config, ModelCache, ModelCatalog, OsStagingStorage, RemoteRevision,
+    DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files},
 };
 
@@ -1038,4 +1039,26 @@ fn cache_files_follow_downloads_and_partial_files() {
             CacheFiles::None,
         ]
     );
+}
+
+#[tokio::test]
+async fn a_failed_removal_keeps_the_cache_error_as_its_cause()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    // A partial download makes the model removable, and a directory where the
+    // model file belongs makes removing the file fail.
+    std::fs::create_dir(dir.path().join("depthpro2-s.onnx"))?;
+    std::fs::write(dir.path().join(".tmp-s@c1.part"), b"part")?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let h = harness(dir.path(), &source, &["s"], true);
+
+    let removed = h.manager.remove_model(&ModelId::new("s"));
+
+    assert_matches!(
+        removed,
+        Err(ModelControlError::RemoveFailed { id, source })
+            if id == ModelId::new("s")
+                && matches!(source.downcast_ref::<ModelStoreError>(), Some(ModelStoreError::Io { .. }))
+    );
+    Ok(())
 }

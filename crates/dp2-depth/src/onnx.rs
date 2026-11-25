@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
-use dp2_core::{DepthError, DepthEstimator, DepthMap, Dimensions, VideoFrame};
+use dp2_core::{DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, VideoFrame};
 use half::f16;
 use ndarray::{Array1, ArrayD, IxDyn};
 use ort::{
@@ -720,12 +720,12 @@ fn build_session(
             .map_err(|e| DepthError::Inference(format!("failed to set intra threads: {e}")))?;
     }
 
-    let session = builder.commit_from_file(model_path).map_err(|e| {
-        DepthError::Inference(format!(
-            "failed to load ONNX model '{}': {e}",
-            model_path.display()
-        ))
-    })?;
+    let session = builder
+        .commit_from_file(model_path)
+        .map_err(|err| DepthError::LoadFailed {
+            path: model_path.to_path_buf(),
+            source: ErrorCause::new(err),
+        })?;
     Ok((session, active_provider))
 }
 
