@@ -106,6 +106,40 @@ impl FromStr for ExecutionProviderPreference {
     }
 }
 
+/// The horizontal field of view, in degrees, that dp2 assumes for a camera
+/// when nothing gives its focal length.
+pub const DEFAULT_FOV_DEGREES: f32 = 60.0;
+
+/// An ONNX Runtime execution provider that runs a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionProvider {
+    /// The CPU.
+    Cpu,
+    /// NVIDIA CUDA.
+    Cuda,
+    /// AMD `MIGraphX`.
+    Migraphx,
+    /// Intel `OpenVINO`.
+    OpenVino,
+    /// The cross-vendor `WebGPU` provider.
+    WebGpu,
+    /// Apple `CoreML`.
+    CoreMl,
+}
+
+impl fmt::Display for ExecutionProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cpu => "CPU",
+            Self::Cuda => "CUDA",
+            Self::Migraphx => "MIGraphX",
+            Self::OpenVino => "OpenVINO",
+            Self::WebGpu => "WebGPU",
+            Self::CoreMl => "CoreML",
+        })
+    }
+}
+
 /// How horizontal focal length in pixels is determined for incoming video
 /// frames.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,7 +156,7 @@ pub enum FocalLengthPolicy {
 
 impl Default for FocalLengthPolicy {
     fn default() -> Self {
-        Self::HorizontalFovDegrees(60.0)
+        Self::HorizontalFovDegrees(DEFAULT_FOV_DEGREES)
     }
 }
 
