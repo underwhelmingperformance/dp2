@@ -304,13 +304,16 @@
             assert indicator == "(true, 'true')", indicator
             assert_no_extension_errors(since)
 
-        with subtest("extension connects via socket activation, imports looping video, and previews inline"):
+        with subtest("opening the menu leaves dp2 stopped, and importing a video starts it"):
             shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+            machine.sleep(3)
+            state = as_alice("systemctl --user is-active dp2.service || true").strip()
+            assert state == "inactive", f"opening the menu started dp2.service: {state}"
+
+            shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
             machine.wait_until_succeeds(
                 "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2.service)\" = \"active\" ]'"
             )
-
-            shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
 
             machine.wait_until_succeeds(
                 "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval \"Main.panel.statusArea[\\\"dp2-camera\\\"].lastPreviewSeq > 0\"' | grep -q 'true,..true'",
@@ -578,6 +581,8 @@
             wait_until("the notification recorder", lambda: shell_json("Array.isArray(globalThis.dp2Notes)"))
 
         with subtest("models that need a download are marked and nothing downloads at start"):
+            # Any Varlink call starts dp2 through socket activation.
+            as_alice("dp2 status > /dev/null")
             shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
             labels = wait_until("the model menu", lambda: model_labels())
             assert labels == [
@@ -1079,12 +1084,12 @@
             "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gnome-extensions info dp2@orangesquash.org.uk' | grep -q 'State: ACTIVE'"
         )
 
-        # Open top-bar menu (triggers socket activation) and import looping video.
-        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+        # Importing a looping video starts dp2 through socket activation.
+        shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
         machine.wait_until_succeeds(
             "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2.service)\" = \"active\" ]'"
         )
-        shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
+        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
         wait_new_frames(2)
 
         # Launch native Adwaita PipeWire virtual camera viewer window on the left of the desktop.
@@ -1105,7 +1110,7 @@
             raise AssertionError("dp2-demo-viewer window did not appear in GNOME Shell")
         machine.sleep(2)
         shell_eval("let w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'); if (w) w.move_frame(false, 48, 96); 'ok'")
-        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); Main.panel.statusArea['dp2-camera'].refresh(); 'ok'")
+        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
         wait_new_frames(2)
         machine.sleep(1)
 

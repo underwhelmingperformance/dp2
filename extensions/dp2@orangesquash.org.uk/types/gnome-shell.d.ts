@@ -47,6 +47,16 @@ declare module "gi://GLib" {
       callback: () => boolean,
     ): number;
     export function source_remove(tag: number): boolean;
+
+    export class VariantType {
+      constructor(typeString: string);
+    }
+
+    export class Variant {
+      constructor(signature: string, value: unknown);
+      unpack(): unknown;
+      deepUnpack(): unknown;
+    }
   }
 
   export default GLib;
@@ -106,6 +116,44 @@ declare module "gi://Gio" {
         callback: (src: SocketClient, res: AsyncResult) => void,
       ): void;
       connect_finish(res: AsyncResult): SocketConnection;
+    }
+
+    export const DBusCallFlags: { NONE: number };
+    export const DBusProxyFlags: { NONE: number };
+
+    export class DBusConnection {
+      call(
+        busName: string,
+        objectPath: string,
+        interfaceName: string,
+        methodName: string,
+        parameters: GLib.Variant | null,
+        replyType: GLib.VariantType | null,
+        flags: number,
+        timeoutMsec: number,
+        cancellable: Cancellable | null,
+        callback: (conn: DBusConnection, res: AsyncResult) => void,
+      ): void;
+      call_finish(res: AsyncResult): GLib.Variant;
+    }
+
+    export const DBus: { readonly session: DBusConnection };
+
+    export class DBusProxy {
+      static new(
+        connection: DBusConnection,
+        flags: number,
+        info: null,
+        name: string,
+        objectPath: string,
+        interfaceName: string,
+        cancellable: Cancellable | null,
+        callback: (source: null, res: AsyncResult) => void,
+      ): void;
+      static new_finish(res: AsyncResult): DBusProxy;
+      get_cached_property(name: string): GLib.Variant | null;
+      connect(signal: "g-properties-changed", callback: () => void): number;
+      disconnect(id: number): void;
     }
 
     export const SubprocessFlags: {

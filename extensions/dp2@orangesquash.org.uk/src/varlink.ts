@@ -14,7 +14,6 @@ import { Dp2ModelClient } from "./modelClient.js";
 import { INTERFACE_NAME } from "./protocol.js";
 import { connectUnixSocket } from "./socket.js";
 import type {
-  DaemonSnapshot,
   EffectInfo,
   EffectSettings,
   PreviewFrameInfo,
@@ -121,6 +120,24 @@ export class Dp2VarlinkClient {
   }
 
   /**
+   * Follows the daemon's sources, passing the list to `onUpdate` at once and
+   * whenever a camera or an imported video appears or disappears, until the
+   * stream ends or `cancellable` is cancelled.
+   */
+  async watchSources(
+    onUpdate: (sources: SourceDeviceInfo[]) => void,
+    cancellable: Gio.Cancellable | null = null,
+  ): Promise<void> {
+    await this.channel.exchange<{ sources?: SourceDeviceInfo[] }>(
+      "WatchSources",
+      {},
+      true,
+      ({ sources }) => onUpdate(sources ?? []),
+      cancellable,
+    );
+  }
+
+  /**
    * Follows the daemon's status, passing every status to `onUpdate`, until
    * the stream ends or `cancellable` is cancelled.
    */
@@ -167,18 +184,5 @@ export class Dp2VarlinkClient {
   /** Starts a stopped camera, opening the selected source again. */
   async start(cancellable: Gio.Cancellable | null = null): Promise<void> {
     await this.channel.call<{ ok: boolean }>("Start", {}, cancellable);
-  }
-
-  async fetchSnapshot(
-    cancellable: Gio.Cancellable | null = null,
-  ): Promise<DaemonSnapshot> {
-    const [status, effects, sources, catalog, jobs] = await Promise.all([
-      this.getStatus(cancellable),
-      this.listEffects(cancellable),
-      this.listSources(cancellable),
-      this.models.listModels(cancellable),
-      this.models.listJobs(cancellable),
-    ]);
-    return { status, effects, sources, catalog, jobs };
   }
 }

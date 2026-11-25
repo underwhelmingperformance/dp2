@@ -15,14 +15,17 @@ import type { ModelMenuController } from "./models.js";
 import { createModelMenuController } from "./modelView.js";
 import { Poller } from "./poller.js";
 import { CameraView } from "./cameraView.js";
+import { DaemonLink } from "./daemonLink.js";
 import { describeError } from "./format.js";
-import {
-  type DaemonSnapshot,
-  type EffectSettings,
-  type StatusSnapshot,
+import { DAEMON_UNIT } from "./presence.js";
+import { SystemdUnit } from "./systemdUnit.js";
+import type {
+  EffectInfo,
+  EffectSettings,
+  SourceDeviceInfo,
+  StatusSnapshot,
 } from "./types.js";
 import { Dp2VarlinkClient } from "./varlink.js";
-import { DaemonWatcher } from "./watch.js";
 
 const PREVIEW_INTERVAL_MS = 250;
 
@@ -42,12 +45,13 @@ export const Dp2Indicator = GObject.registerClass(
     private client!: Dp2VarlinkClient;
     private cancellable!: Gio.Cancellable;
     private previewPoller!: Poller;
-    private refreshInFlight!: boolean;
-    private refreshPending!: boolean;
+    private link!: DaemonLink;
+    private status!: StatusSnapshot | null;
+    private sourceList!: SourceDeviceInfo[];
+    private effectList!: EffectInfo[];
     private sources!: SourceMenuController;
     private models!: ModelMenuController;
     private camera!: CameraView;
-    private watcher!: DaemonWatcher;
     private lastMenuKey!: string;
     private effects!: EffectMenuController;
 
@@ -66,38 +70,45 @@ export const Dp2Indicator = GObject.registerClass(
       this.previewPoller = new Poller(PREVIEW_INTERVAL_MS, () =>
         this.pollPreviewOnce(),
       );
-      this.refreshInFlight = false;
-      this.refreshPending = false;
+      this.status = null;
+      this.sourceList = [];
+      this.effectList = [];
       this.lastMenuKey = "";
 
       this.add_child(buildPanelIconBox());
       this.buildMenu();
-      // Jobs started before the screen was locked may have ended meanwhile.
-      if (this.models.hasStartedJobs()) {
-        this.refresh().catch(this.logFailure("refresh"));
-      }
-      this.watcher = new DaemonWatcher(
-        [
-          (cancellable) =>
-            this.client.watchStatus(
-              (status) => this.applyStatus(status),
-              cancellable,
-            ),
-          (cancellable) => this.models.watch(cancellable),
-        ],
-        (err) => logError(err, "dp2 stream failed"),
+      this.link = new DaemonLink(
+        this.client,
+        new SystemdUnit(DAEMON_UNIT),
+        [(cancellable) => this.models.watch(cancellable)],
+        {
+          status: (status) => this.applyStatus(status),
+          sources: (sources) => this.applySources(sources),
+          effects: (effects) => {
+            this.effectList = effects;
+            this.renderMenus();
+          },
+          started: () => this.togglePreview(),
+          stopped: () => {
+            this.togglePreview();
+            this.status = null;
+            this.camera.showNotRunning();
+          },
+          failed: (action, err) => this.logFailure(action)(err),
+        },
+        this.cancellable,
       );
+      this.link.start();
+      this.menu.connect("open-state-changed", () => this.togglePreview());
+    }
 
-      this.menu.connect("open-state-changed", (_menu, isOpen) => {
-        if (isOpen) {
-          this.refresh().catch(this.logFailure("refresh"));
-          this.previewPoller.start();
-          this.watcher.start();
-        } else {
-          this.previewPoller.stop();
-          this.watcher.stop();
-        }
-      });
+    /** Polls the preview while the menu is open and the daemon runs. */
+    private togglePreview(): void {
+      if (this.menu.isOpen && this.link.daemonPresence === "running") {
+        this.previewPoller.start();
+      } else {
+        this.previewPoller.stop();
+      }
     }
 
     setExtensionPath(path: string): void {
@@ -175,14 +186,13 @@ export const Dp2Indicator = GObject.registerClass(
         {
           client: this.client.models,
           cancellable: this.cancellable,
-          refresh: () => this.refresh(),
           jobsChanged: (jobs) => this.effects.jobsChanged(jobs),
         },
       );
     }
 
     private setCameraOn(on: boolean): Promise<void> {
-      return this.runAndRefresh(() =>
+      return this.runAction(() =>
         on
           ? this.client.start(this.cancellable)
           : this.client.stop(this.cancellable),
@@ -194,55 +204,39 @@ export const Dp2Indicator = GObject.registerClass(
       return this.camera.shownSequence;
     }
 
-    async refresh(): Promise<void> {
-      if (this.refreshInFlight) {
-        this.refreshPending = true;
+    /**
+     * Shows the menus for the latest status, sources, effects and jobs. The
+     * streams deliver each part, and nothing is shown until a status has
+     * arrived.
+     */
+    private renderMenus(): void {
+      if (!this.status) {
         return;
       }
-      this.refreshInFlight = true;
-
-      try {
-        do {
-          this.refreshPending = false;
-          const snapshot = await this.client.fetchSnapshot(this.cancellable);
-          this.applySnapshot(snapshot);
-          await this.pollPreviewOnce();
-        } while (this.refreshPending);
-      } catch (err) {
-        if (this.cancellable.is_cancelled()) {
-          return;
-        }
-        this.camera.showUnavailable(err);
-      } finally {
-        this.refreshInFlight = false;
-      }
-    }
-
-    private applySnapshot(snapshot: DaemonSnapshot): void {
-      const { status, effects, sources, catalog, jobs } = snapshot;
-      this.lastMenuKey = menuKey(status);
-      this.camera.showStatus(status, sources);
-
-      this.effects.show(status, effects, jobs);
-      this.models.showSnapshot(catalog, jobs, status.active_model ?? null);
-      this.sources.show(status, sources);
+      this.lastMenuKey = menuKey(this.status);
+      this.camera.showStatus(this.status, this.sourceList);
+      this.effects.show(this.status, this.effectList, [
+        ...this.models.unfinishedJobs,
+      ]);
+      this.sources.show(this.status, this.sourceList);
     }
 
     /**
-     * Runs `op` and re-reads the daemon afterwards, also when `op` fails, so
-     * the menu shows the daemon's state, for example the camera switch in its
-     * actual position.
+     * Runs `op`. The streams deliver the changes that it makes. If it fails,
+     * the menus show the last state again, so a control that the user moved,
+     * such as the camera switch, returns to the daemon's actual position.
      */
-    private async runAndRefresh(op: () => Promise<unknown>): Promise<void> {
+    private async runAction(op: () => Promise<unknown>): Promise<void> {
       try {
         await op();
-      } finally {
-        await this.refresh();
+      } catch (err) {
+        this.renderMenus();
+        throw err;
       }
     }
 
     private applyEffect(effectSettings: EffectSettings): Promise<void> {
-      return this.runAndRefresh(() =>
+      return this.runAction(() =>
         this.client.setEffect(effectSettings, this.cancellable),
       );
     }
@@ -255,13 +249,13 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     selectSource(name: string): Promise<void> {
-      return this.runAndRefresh(() =>
+      return this.runAction(() =>
         this.client.setSource(name, this.cancellable),
       );
     }
 
     importVideoPath(path: string): Promise<void> {
-      return this.runAndRefresh(() =>
+      return this.runAction(() =>
         this.client.importVideo(path, true, this.cancellable),
       );
     }
@@ -273,20 +267,29 @@ export const Dp2Indicator = GObject.registerClass(
     }
 
     /**
-     * Shows a status from the status stream. A change to what the menus list
-     * reloads the whole snapshot.
+     * Shows a status from the status stream. The menus are drawn again only
+     * when something that they list changes, because the metrics change up
+     * to once a second.
      */
     private applyStatus(status: StatusSnapshot): void {
-      this.camera.showStatus(status, this.sources.sources);
+      this.status = status;
       this.models.setActiveModel(status.active_model ?? null);
-      if (menuKey(status) !== this.lastMenuKey) {
-        this.refresh().catch(this.logFailure("refresh"));
+      if (menuKey(status) === this.lastMenuKey) {
+        this.camera.showStatus(status, this.sourceList);
+        return;
       }
+      this.renderMenus();
+    }
+
+    /** Shows a list of sources from the source stream. */
+    private applySources(sources: SourceDeviceInfo[]): void {
+      this.sourceList = sources;
+      this.renderMenus();
     }
 
     override destroy(): void {
+      this.link.stop();
       this.previewPoller.stop();
-      this.watcher.stop();
       this.cancellable.cancel();
       super.destroy();
     }

@@ -74,7 +74,6 @@ class Harness {
       },
       startedJobs: this.startedJobs,
       notify: (body) => this.notes.push(body),
-      refresh: () => Promise.resolve(),
       jobsChanged: () => {},
     };
     return new ModelMenuController(

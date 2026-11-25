@@ -34,8 +34,6 @@ export interface ModelMenuHost {
    */
   startedJobs: Map<number, ModelJob>;
   notify(body: string): void;
-  /** Re-reads the daemon state once a model job has finished. */
-  refresh(): Promise<void>;
   /** Called with the unfinished jobs whenever they may have changed. */
   jobsChanged(jobs: readonly ModelJob[]): void;
 }
@@ -53,8 +51,6 @@ export class ModelMenuController implements ModelMenuActions {
   private catalog: ModelCatalogInfo;
   private jobs: ModelJob[];
   private activeModel: string | null;
-  /** Whether the model stream has delivered an update and is still open. */
-  private streaming: boolean;
 
   constructor(view: ModelMenuView, host: ModelMenuHost) {
     this.view = view;
@@ -63,7 +59,11 @@ export class ModelMenuController implements ModelMenuActions {
     this.catalog = { models: [], downloads_enabled: false };
     this.jobs = [];
     this.activeModel = null;
-    this.streaming = false;
+  }
+
+  /** The unfinished model jobs that the daemon reported last. */
+  get unfinishedJobs(): readonly ModelJob[] {
+    return this.jobs;
   }
 
   /** Replaces the known models and jobs and redraws the menu. */
@@ -92,36 +92,14 @@ export class ModelMenuController implements ModelMenuActions {
 
   /**
    * Follows the daemon's models and jobs until the stream ends or
-   * `cancellable` is cancelled. The indicator runs this while its menu is
-   * open, so jobs started elsewhere, for example from the command line, also
+   * `cancellable` is cancelled. The indicator runs this while the daemon
+   * runs, so jobs started elsewhere, for example from the command line, also
    * show their progress.
    */
   async watch(cancellable: Gio.Cancellable): Promise<void> {
-    try {
-      await this.host.client.watchModels((catalog, jobs) => {
-        this.streaming = true;
-        this.update(catalog, jobs, this.activeModel);
-      }, cancellable);
-    } finally {
-      this.streaming = false;
-    }
-  }
-
-  /**
-   * Shows the models and jobs of a full snapshot. While the model stream
-   * delivers updates, the snapshot can be older than the latest update, so
-   * only its active model is used.
-   */
-  showSnapshot(
-    catalog: ModelCatalogInfo,
-    jobs: ModelJob[],
-    activeModel: string | null,
-  ): void {
-    if (this.streaming) {
-      this.setActiveModel(activeModel);
-      return;
-    }
-    this.update(catalog, jobs, activeModel);
+    await this.host.client.watchModels((catalog, jobs) => {
+      this.update(catalog, jobs, this.activeModel);
+    }, cancellable);
   }
 
   /**
@@ -166,8 +144,7 @@ export class ModelMenuController implements ModelMenuActions {
     const { client, cancellable } = this.host;
     client
       .removeModel(id, cancellable)
-      .catch((err: unknown) => this.reportError("remove the model", err))
-      .finally(() => this.refreshHost());
+      .catch((err: unknown) => this.reportError("remove the model", err));
   }
 
   cancel(jobId: number): void {
@@ -181,11 +158,6 @@ export class ModelMenuController implements ModelMenuActions {
     this.view.render(modelMenuState(this.catalog, this.jobs, this.activeModel));
   }
 
-  /** Whether this extension started jobs that it has not yet reported. */
-  hasStartedJobs(): boolean {
-    return this.reports.hasStarted();
-  }
-
   private resume(id: number): void {
     const { client, cancellable } = this.host;
     this.reports.resume(id);
@@ -196,8 +168,7 @@ export class ModelMenuController implements ModelMenuActions {
         // The job finished before the stream opened. The next update
         // reports it from the outcome that it left on the models.
         () => this.reports.resumeFailed(id),
-      )
-      .finally(() => this.refreshHost());
+      );
   }
 
   private async run(
@@ -221,7 +192,6 @@ export class ModelMenuController implements ModelMenuActions {
       this.reports.streamFailed(followed);
       this.reportError(action, err);
     }
-    this.refreshHost();
   }
 
   private applyJobUpdate(job: ModelJob): void {
@@ -247,12 +217,5 @@ export class ModelMenuController implements ModelMenuActions {
       return;
     }
     this.host.notify(`Could not ${action}: ${describeError(err)}`);
-  }
-
-  private refreshHost(): void {
-    if (this.host.cancellable.is_cancelled()) {
-      return;
-    }
-    void this.host.refresh();
   }
 }

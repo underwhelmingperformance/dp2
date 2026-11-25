@@ -33,8 +33,9 @@ built-in effects with the live virtual camera window alongside the top-bar menu:
 
 Click the camera icon in the GNOME top bar to open a live preview of your
 virtual camera and switch effects, models, or input sources at any time. The
-background service starts automatically when you open the menu. The **Virtual
-Camera** switch in the menu turns the virtual camera off and on again.
+background service starts automatically when you turn the camera on, import a
+video, or choose an effect from the menu. The **Virtual Camera** switch in the
+menu turns the virtual camera off and on again.
 
 |              Grouped effect menu               |              Depth Pro 2 model sizes              |
 | :--------------------------------------------: | :-----------------------------------------------: |

@@ -140,14 +140,6 @@ export interface ChoiceOption {
   label: string;
 }
 
-export interface DaemonSnapshot {
-  status: StatusSnapshot;
-  effects: EffectInfo[];
-  sources: SourceDeviceInfo[];
-  catalog: ModelCatalogInfo;
-  jobs: ModelJob[];
-}
-
 /**
  * Returns a note for the Effect submenu's label while the camera waits for a
  * depth model: "Waiting for Model" while a model is being loaded, "Needs a
