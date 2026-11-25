@@ -40,7 +40,6 @@ _: {
       postBuild = ''
         wrapProgram "$out/bin/dp2" \
           --set-default ORT_DYLIB_PATH "${pkgs.onnxruntime}/lib/${ortLibName}" \
-          ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [pkgs.pipewire]}"} \
           ${lib.optionalString (runtimePath != []) "--prefix PATH : ${lib.makeBinPath runtimePath}"}
 
         ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''

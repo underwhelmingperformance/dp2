@@ -40,11 +40,9 @@ _: {
             pkgs.reuse
             pkgs.typescript
           ]
-          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.pipewire
-            pkgs.pkg-config
-            pkgs.rustPlatform.bindgenHook
-          ];
+          ++ config.dp2.commonArgs.nativeBuildInputs;
+
+        buildInputs = previous.buildInputs or [] ++ config.dp2.commonArgs.buildInputs;
 
         RUSTFMT = rustfmtBin;
         ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/${ortLibName}";
