@@ -213,6 +213,11 @@ pub enum VarlinkError {
     /// Effect configuration could not be converted to or from wire types.
     #[error(transparent)]
     Effect(#[from] dp2_core::EffectError),
+
+    /// The service answered a method that declares no errors with an error
+    /// reply.
+    #[error("the service returned an error for a method that declares no errors")]
+    EmptyErrorReply,
 }
 
 #[cfg(test)]
