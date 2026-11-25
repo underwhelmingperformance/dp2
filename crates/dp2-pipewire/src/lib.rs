@@ -23,6 +23,5 @@ pub use manager::PipeWireSourceManager;
 #[cfg(not(target_os = "linux"))]
 pub use stub::{PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
 pub use video_import::{
-    DecodedVideo, FfmpegVideoDecoder, LoopingVideoPublisher, VideoFileDecoder,
-    slugify_video_node_name,
+    DecodedVideo, FfmpegVideoDecoder, VideoFileDecoder, slugify_video_node_name,
 };

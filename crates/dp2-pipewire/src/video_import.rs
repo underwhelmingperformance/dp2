@@ -2,19 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{
-    path::Path,
-    process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+use std::{path::Path, process::Command, time::Duration};
 
-use dp2_core::{Dimensions, PixelFormat, VideoFrame, VideoSink};
-use tracing::debug;
+use dp2_core::{Dimensions, PixelFormat, VideoFrame};
 
 use crate::PipeWireError;
 
@@ -189,101 +179,8 @@ pub fn slugify_video_node_name(path: &Path) -> String {
     slug
 }
 
-/// Background thread handle that continuously loops a [`DecodedVideo`] into a
-/// [`VideoSink`] until dropped.
-pub struct LoopingVideoPublisher {
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl LoopingVideoPublisher {
-    /// Starts looping `video.frames` into `sink` on a background thread.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PipeWireError::Buffer`] if `video.frames` is empty or spawning
-    /// the background thread fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    ///
-    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame, testing::SpyVideoSink};
-    /// use dp2_pipewire::{DecodedVideo, LoopingVideoPublisher};
-    ///
-    /// let frame = VideoFrame::packed(
-    ///     Dimensions::new(2, 2)?,
-    ///     PixelFormat::Rgba8,
-    ///     0,
-    ///     1,
-    ///     vec![0; 16],
-    /// )?;
-    /// let video = DecodedVideo {
-    ///     dimensions: Dimensions::new(2, 2)?,
-    ///     frame_interval: Duration::from_millis(5),
-    ///     frames: vec![frame],
-    /// };
-    /// let publisher = LoopingVideoPublisher::start(video, Box::new(SpyVideoSink::new("v", "V")))?;
-    /// drop(publisher);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn start(video: DecodedVideo, mut sink: Box<dyn VideoSink>) -> Result<Self, PipeWireError> {
-        if video.frames.is_empty() {
-            return Err(PipeWireError::Buffer(
-                "cannot publish a looping video with zero frames".into(),
-            ));
-        }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let interval = video.frame_interval.max(Duration::from_millis(1));
-        let frames = video.frames;
-
-        let worker = thread::Builder::new()
-            .name("dp2-video-loop".into())
-            .spawn(move || {
-                let mut idx = 0usize;
-                while !stop_bg.load(Ordering::Acquire) {
-                    let frame = &frames[idx % frames.len()];
-                    if sink.publish_frame(frame).is_err() {
-                        debug!("looping video sink disconnected");
-                        break;
-                    }
-                    idx = idx.wrapping_add(1);
-                    let mut remaining = interval;
-                    while !remaining.is_zero() && !stop_bg.load(Ordering::Acquire) {
-                        let slice = remaining.min(Duration::from_millis(20));
-                        thread::sleep(slice);
-                        remaining = remaining.saturating_sub(slice);
-                    }
-                }
-            })
-            .map_err(|e| {
-                PipeWireError::Stream(format!("failed to spawn video loop thread: {e}"))
-            })?;
-
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for LoopingVideoPublisher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use dp2_core::{SinkError, SinkInfo};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -295,58 +192,5 @@ mod tests {
     #[case::symbols("/tmp/---.mkv", "dp2-video-clip")]
     fn slugifies_video_paths(#[case] path: &str, #[case] expected: &str) {
         assert_eq!(slugify_video_node_name(Path::new(path)), expected);
-    }
-
-    struct CountingSink {
-        count: Arc<Mutex<usize>>,
-    }
-
-    impl VideoSink for CountingSink {
-        fn info(&self) -> SinkInfo {
-            SinkInfo {
-                name: "test".into(),
-                description: "Test".into(),
-            }
-        }
-
-        fn publish_frame(&mut self, _frame: &VideoFrame) -> Result<(), SinkError> {
-            *self
-                .count
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn looping_publisher_publishes_multiple_cycles_and_stops_on_drop()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dims = Dimensions::new(2, 2)?;
-        let f1 = VideoFrame::packed(dims, PixelFormat::Rgba8, 0, 1, vec![1; 16])?;
-        let f2 = VideoFrame::packed(dims, PixelFormat::Rgba8, 0, 2, vec![2; 16])?;
-        let count = Arc::new(Mutex::new(0usize));
-
-        let publisher = LoopingVideoPublisher::start(
-            DecodedVideo {
-                dimensions: dims,
-                frame_interval: Duration::from_millis(5),
-                frames: vec![f1, f2],
-            },
-            Box::new(CountingSink {
-                count: count.clone(),
-            }),
-        )?;
-
-        thread::sleep(Duration::from_millis(40));
-        drop(publisher);
-
-        let total_frames = *count
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            total_frames >= 3,
-            "expected looped playback, got {total_frames} frames"
-        );
-        Ok(())
     }
 }

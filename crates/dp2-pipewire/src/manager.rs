@@ -2,30 +2,16 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use dp2_core::{
     Dimensions, SourceError, SourceFactory, SourceStop, VideoDeviceDescriptor, VideoSource,
 };
-use tracing::info;
 
 use crate::{
-    FfmpegVideoDecoder, LoopingVideoPublisher, PipeWireConnection, PipeWireError,
-    PipeWireSinkConfig, PipeWireSourceConfig, VideoFileDecoder, slugify_video_node_name,
+    FfmpegVideoDecoder, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig,
+    VideoFileDecoder, slugify_video_node_name,
 };
-
-struct ImportedEntry {
-    descriptor: VideoDeviceDescriptor,
-    #[expect(
-        dead_code,
-        reason = "the publisher loops the video until it is dropped, so removing the entry stops it"
-    )]
-    publisher: LoopingVideoPublisher,
-}
 
 /// Manages PipeWire camera discovery, runtime [`crate::PipeWireVideoSource`]
 /// opening, and imported looping video files published as PipeWire
@@ -35,7 +21,6 @@ pub struct PipeWireSourceManager {
     import_dimensions: Dimensions,
     max_import_frames: usize,
     decoder: Arc<dyn VideoFileDecoder>,
-    imported: Mutex<BTreeMap<String, ImportedEntry>>,
 }
 
 impl PipeWireSourceManager {
@@ -60,7 +45,6 @@ impl PipeWireSourceManager {
             import_dimensions,
             max_import_frames: 150,
             decoder: Arc::new(FfmpegVideoDecoder::default()),
-            imported: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -105,19 +89,6 @@ impl PipeWireSourceManager {
     }
 }
 
-fn unique_node_name(imported: &BTreeMap<String, ImportedEntry>, base: &str) -> String {
-    if !imported.contains_key(base) {
-        return base.to_string();
-    }
-    for idx in 2..1000 {
-        let candidate = format!("{base}-{idx}");
-        if !imported.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-    format!("{base}-overflow")
-}
-
 impl SourceFactory for PipeWireSourceManager {
     fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
         let mut by_name: BTreeMap<String, VideoDeviceDescriptor> = BTreeMap::new();
@@ -125,13 +96,8 @@ impl SourceFactory for PipeWireSourceManager {
         for device in self.connection.cameras() {
             by_name.insert(device.name.clone(), device);
         }
-
-        let guard = self
-            .imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (name, entry) in guard.iter() {
-            by_name.insert(name.clone(), entry.descriptor.clone());
+        for video in self.connection.videos() {
+            by_name.insert(video.name.clone(), video);
         }
 
         Ok(by_name.into_values().collect())
@@ -152,55 +118,16 @@ impl SourceFactory for PipeWireSourceManager {
             .decoder
             .decode(path, self.import_dimensions, self.max_import_frames)?;
         let base_name = slugify_video_node_name(path);
-        // Keep the map locked until the entry is inserted, so a concurrent
-        // import cannot choose the same node name.
-        let mut imported = self
-            .imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let node_name = unique_node_name(&imported, &base_name);
-        let file_label = path
+        let description = path
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&node_name);
-        let description = file_label.to_string();
-
-        let sink_cfg = PipeWireSinkConfig::new(&node_name, &description, decoded.dimensions);
-        let sink = self.connection.open_output(sink_cfg)?;
-        let publisher = LoopingVideoPublisher::start(decoded, Box::new(sink))?;
-
-        let descriptor = VideoDeviceDescriptor {
-            name: node_name.clone(),
-            description,
-            is_imported_video: true,
-            video_path: Some(path.display().to_string()),
-        };
-
-        imported.insert(
-            node_name.clone(),
-            ImportedEntry {
-                descriptor: descriptor.clone(),
-                publisher,
-            },
-        );
-        drop(imported);
-
-        info!(node = %node_name, path = %path.display(), "imported looping video as PipeWire device");
-        Ok(descriptor)
+            .and_then(|name| name.to_str())
+            .unwrap_or(&base_name)
+            .to_owned();
+        let config = PipeWireSinkConfig::new(&base_name, description, decoded.dimensions);
+        Ok(self.connection.publish_video(config, path, decoded)?)
     }
 
     fn remove_video(&self, name: &str) -> Result<(), SourceError> {
-        let removed = self
-            .imported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(name);
-        if removed.is_none() {
-            return Err(
-                PipeWireError::Buffer(format!("no imported video device named '{name}'")).into(),
-            );
-        }
-        info!(node = %name, "removed imported looping video device");
-        Ok(())
+        Ok(self.connection.remove_video(name)?)
     }
 }

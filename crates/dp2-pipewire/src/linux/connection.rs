@@ -4,25 +4,27 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, atomic::AtomicBool},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, bounded};
 use dp2_core::{ChangeSubscription, SinkInfo, SourceInfo, VideoDeviceDescriptor, VideoFrame};
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     PipeWireVideoSink, PipeWireVideoSource,
-    cameras::CameraList,
     capture::{self, Capture, FrameMessage},
     output::{self, Output},
+    sources::SourceList,
 };
-use crate::{PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
+use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
 
 /// Identifies a stream on a [`PipeWireConnection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,6 +47,16 @@ enum Command {
         id: StreamId,
         frame: VideoFrame,
     },
+    PublishVideo {
+        config: PipeWireSinkConfig,
+        path: PathBuf,
+        video: DecodedVideo,
+        reply: Sender<Result<VideoDeviceDescriptor, PipeWireError>>,
+    },
+    RemoveVideo {
+        name: String,
+        reply: Sender<Result<(), PipeWireError>>,
+    },
     Close {
         id: StreamId,
         done: Sender<()>,
@@ -53,8 +65,9 @@ enum Command {
 }
 
 /// One connection to a PipeWire daemon, served by one thread with one main
-/// loop. Capture sources and virtual cameras are streams on this connection,
-/// and the connection keeps a list of the cameras in the PipeWire graph.
+/// loop. Capture sources, virtual cameras and looping videos are streams on
+/// this connection, and the connection keeps a list of the cameras in the
+/// PipeWire graph.
 ///
 /// Clones share the connection. The thread stops when the last clone and the
 /// last stream are dropped.
@@ -65,7 +78,7 @@ pub struct PipeWireConnection {
 
 struct Inner {
     commands: pw::channel::Sender<Command>,
-    cameras: Arc<CameraList>,
+    sources: Arc<SourceList>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -103,17 +116,17 @@ impl PipeWireConnection {
     /// ```
     pub fn connect(remote_name: Option<&str>) -> Result<Self, PipeWireError> {
         let remote_name = remote_name.map(ToOwned::to_owned);
-        let cameras = Arc::new(CameraList::default());
+        let sources = Arc::new(SourceList::default());
         let (commands, commands_rx) = pw::channel::channel::<Command>();
         let (ready_tx, ready_rx) = bounded::<Result<(), PipeWireError>>(1);
 
-        let thread_cameras = Arc::clone(&cameras);
+        let thread_sources = Arc::clone(&sources);
         let worker = thread::Builder::new()
             .name("dp2-pipewire".into())
             .spawn(move || {
                 if let Err(err) = run(
                     remote_name.as_deref(),
-                    &thread_cameras,
+                    &thread_sources,
                     commands_rx,
                     &ready_tx,
                 ) {
@@ -124,7 +137,7 @@ impl PipeWireConnection {
 
         let inner = Arc::new(Inner {
             commands,
-            cameras,
+            sources,
             worker: Mutex::new(Some(worker)),
         });
         ready_rx
@@ -226,11 +239,95 @@ impl PipeWireConnection {
     /// ```
     #[must_use]
     pub fn cameras(&self) -> Vec<VideoDeviceDescriptor> {
-        self.inner.cameras.cameras()
+        self.inner.sources.cameras()
     }
 
-    /// Returns a subscription that wakes when a camera appears or
-    /// disappears.
+    /// Publishes `video` as a looping camera node, named after `config`, and
+    /// returns its description. If another published video has that node name,
+    /// the node name gets a numeric suffix. The video stays until
+    /// [`Self::remove_video`] removes it or its stream ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipeWireError`] if `video` has no frames, the stream cannot be
+    /// created, or the PipeWire thread has stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{path::Path, time::Duration};
+    ///
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+    /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
+    ///
+    /// let dimensions = Dimensions::new(2, 2)?;
+    /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
+    /// let video = DecodedVideo {
+    ///     dimensions,
+    ///     frame_interval: Duration::from_millis(40),
+    ///     frames: vec![frame],
+    /// };
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
+    /// let published = connection.publish_video(config, Path::new("clip.webm"), video)?;
+    /// println!("published {}", published.name);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn publish_video(
+        &self,
+        config: PipeWireSinkConfig,
+        path: &Path,
+        video: DecodedVideo,
+    ) -> Result<VideoDeviceDescriptor, PipeWireError> {
+        let path = path.to_path_buf();
+        self.request(|reply| Command::PublishVideo {
+            config,
+            path,
+            video,
+            reply,
+        })?
+    }
+
+    /// Removes the published video `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipeWireError::UnknownVideo`] if no published video has that
+    /// name, or [`PipeWireError::WorkerDisconnected`] if the PipeWire thread
+    /// has stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// connection.remove_video("dp2-video-clip")?;
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    pub fn remove_video(&self, name: &str) -> Result<(), PipeWireError> {
+        let name = name.to_owned();
+        self.request(|reply| Command::RemoveVideo { name, reply })?
+    }
+
+    /// Returns the published videos, sorted by node name.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// assert!(connection.videos().is_empty());
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    #[must_use]
+    pub fn videos(&self) -> Vec<VideoDeviceDescriptor> {
+        self.inner.sources.videos()
+    }
+
+    /// Returns a subscription that wakes when a camera or a published video
+    /// appears or disappears.
     ///
     /// # Examples
     ///
@@ -247,7 +344,7 @@ impl PipeWireConnection {
     /// ```
     #[must_use]
     pub fn subscribe(&self) -> ChangeSubscription {
-        self.inner.cameras.subscribe()
+        self.inner.sources.subscribe()
     }
 
     pub(super) fn publish(&self, id: StreamId, frame: VideoFrame) -> Result<(), PipeWireError> {
@@ -279,13 +376,23 @@ impl PipeWireConnection {
     }
 }
 
+/// A video that the connection publishes in a loop.
+struct Video {
+    output: Output,
+    frames: Vec<Rc<VideoFrame>>,
+    interval: Duration,
+    next_frame: usize,
+    due: Instant,
+}
+
 /// The streams on the PipeWire thread.
 struct Streams {
     core: pw::core::CoreRc,
-    cameras: Arc<CameraList>,
+    sources: Arc<SourceList>,
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
     outputs: HashMap<StreamId, Output>,
+    videos: BTreeMap<String, Video>,
 }
 
 impl Streams {
@@ -306,6 +413,108 @@ impl Streams {
         for capture in self.captures.values() {
             capture.node_removed(id);
         }
+    }
+
+    /// Returns `base`, or `base` with the first numeric suffix that no
+    /// published video uses.
+    fn unique_video_name(&self, base: &str) -> String {
+        if !self.videos.contains_key(base) {
+            return base.to_owned();
+        }
+        // There are fewer published videos than suffixes in this range, so one
+        // of them is free.
+        (2..=self.videos.len() + 2)
+            .map(|index| format!("{base}-{index}"))
+            .find(|candidate| !self.videos.contains_key(candidate))
+            .unwrap_or_else(|| base.to_owned())
+    }
+
+    fn publish_video(
+        &mut self,
+        mut config: PipeWireSinkConfig,
+        path: &Path,
+        video: DecodedVideo,
+    ) -> Result<VideoDeviceDescriptor, PipeWireError> {
+        if video.frames.is_empty() {
+            return Err(PipeWireError::Buffer(
+                "cannot publish a looping video with zero frames".into(),
+            ));
+        }
+        config.node_name = self.unique_video_name(&config.node_name);
+        self.sources.exclude(&config.node_name);
+        let output = match output::open(&self.core, &config, Arc::new(AtomicBool::new(true))) {
+            Ok(output) => output,
+            Err(err) => {
+                self.sources.include(&config.node_name);
+                return Err(err);
+            }
+        };
+        let descriptor = VideoDeviceDescriptor {
+            name: config.node_name.clone(),
+            description: config.node_description,
+            is_imported_video: true,
+            video_path: Some(path.display().to_string()),
+        };
+        self.videos.insert(
+            config.node_name,
+            Video {
+                output,
+                frames: video.frames.into_iter().map(Rc::new).collect(),
+                interval: video.frame_interval.max(Duration::from_millis(1)),
+                next_frame: 0,
+                due: Instant::now(),
+            },
+        );
+        self.sources.add_video(descriptor.clone());
+        info!(node = %descriptor.name, path = %path.display(), "published a looping video");
+        Ok(descriptor)
+    }
+
+    fn remove_video(&mut self, name: &str) -> Result<(), PipeWireError> {
+        if self.videos.remove(name).is_none() {
+            return Err(PipeWireError::UnknownVideo(name.to_owned()));
+        }
+        self.sources.include(name);
+        self.sources.remove_video(name);
+        Ok(())
+    }
+
+    /// Removes the published videos whose stream has failed or disconnected.
+    fn remove_ended_videos(&mut self) {
+        let ended: Vec<String> = self
+            .videos
+            .iter()
+            .filter(|(_, video)| video.output.has_ended())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in ended {
+            warn!(node = %name, "removed a published video because its stream ended");
+            let _ = self.remove_video(&name);
+        }
+    }
+
+    /// Publishes the next frame of every video whose frame is due at `now`.
+    fn advance_videos(&mut self, now: Instant) {
+        for video in self.videos.values_mut() {
+            if video.due > now {
+                continue;
+            }
+            video
+                .output
+                .publish(Rc::clone(&video.frames[video.next_frame]));
+            video.next_frame = (video.next_frame + 1) % video.frames.len();
+            video.due += video.interval;
+            // After a delay, continue from now instead of publishing every
+            // missed frame at once.
+            if video.due <= now {
+                video.due = now + video.interval;
+            }
+        }
+    }
+
+    /// Returns when the next video frame is due, if any video is published.
+    fn next_video_frame(&self) -> Option<Instant> {
+        self.videos.values().map(|video| video.due).min()
     }
 
     /// Handles `command` and returns whether the thread keeps running.
@@ -329,32 +538,44 @@ impl Streams {
                 alive,
                 reply,
             } => {
-                self.cameras.exclude(&config.node_name);
+                self.sources.exclude(&config.node_name);
                 let opened = output::open(&self.core, &config, alive).map(|output| {
                     let id = self.next_id();
                     self.outputs.insert(id, output);
                     id
                 });
                 if opened.is_err() {
-                    self.cameras.include(&config.node_name);
+                    self.sources.include(&config.node_name);
                 }
                 let _ = reply.send(opened);
             }
             Command::Publish { id, frame } => {
                 if let Some(output) = self.outputs.get(&id) {
-                    output.publish(frame);
+                    output.publish(Rc::new(frame));
                 }
+            }
+            Command::PublishVideo {
+                config,
+                path,
+                video,
+                reply,
+            } => {
+                let _ = reply.send(self.publish_video(config, &path, video));
+            }
+            Command::RemoveVideo { name, reply } => {
+                let _ = reply.send(self.remove_video(&name));
             }
             Command::Close { id, done } => {
                 self.captures.remove(&id);
                 if let Some(output) = self.outputs.remove(&id) {
-                    self.cameras.include(output.node_name());
+                    self.sources.include(output.node_name());
                 }
                 let _ = done.send(());
             }
             Command::Quit => {
                 self.captures.clear();
                 self.outputs.clear();
+                self.videos.clear();
                 return false;
             }
         }
@@ -364,7 +585,7 @@ impl Streams {
 
 fn run(
     remote_name: Option<&str>,
-    cameras: &Arc<CameraList>,
+    sources: &Arc<SourceList>,
     commands: pw::channel::Receiver<Command>,
     ready: &Sender<Result<(), PipeWireError>>,
 ) -> Result<(), PipeWireError> {
@@ -388,47 +609,14 @@ fn run(
 
     let streams = Rc::new(RefCell::new(Streams {
         core: core.clone(),
-        cameras: Arc::clone(cameras),
+        sources: Arc::clone(sources),
         next_id: 0,
         captures: HashMap::new(),
         outputs: HashMap::new(),
+        videos: BTreeMap::new(),
     }));
 
-    let _registry_listener = registry
-        .add_listener_local()
-        .global({
-            let cameras = Arc::clone(cameras);
-            let streams = Rc::clone(&streams);
-            move |global| {
-                let Some(props) = global.props else {
-                    return;
-                };
-                match global.type_ {
-                    pw::types::ObjectType::Node => {
-                        cameras.add_global(global.id, |key| props.get(key));
-                    }
-                    pw::types::ObjectType::Link => {
-                        let node = |key| props.get(key).and_then(|id| id.parse::<u32>().ok());
-                        if let (Some(output), Some(input)) = (
-                            node(*pw::keys::LINK_OUTPUT_NODE),
-                            node(*pw::keys::LINK_INPUT_NODE),
-                        ) {
-                            streams.borrow().link_added(output, input);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .global_remove({
-            let cameras = Arc::clone(cameras);
-            let streams = Rc::clone(&streams);
-            move |id| {
-                cameras.remove_global(id);
-                streams.borrow().node_removed(id);
-            }
-        })
-        .register();
+    let _registry_listener = follow_registry(&registry, sources, &streams);
 
     // The registry announces every existing global before the daemon answers
     // this sync, so the camera list is complete when the answer arrives.
@@ -459,8 +647,79 @@ fn run(
         }
     });
 
+    drive(&mainloop, &streams, &running);
+    Ok(())
+}
+
+/// Keeps the camera list current and tells captures about links into them and
+/// about removed nodes.
+fn follow_registry(
+    registry: &pw::registry::RegistryRc,
+    sources: &Arc<SourceList>,
+    streams: &Rc<RefCell<Streams>>,
+) -> pw::registry::Listener {
+    registry
+        .add_listener_local()
+        .global({
+            let sources = Arc::clone(sources);
+            let streams = Rc::clone(streams);
+            move |global| {
+                let Some(props) = global.props else {
+                    return;
+                };
+                match global.type_ {
+                    pw::types::ObjectType::Node => {
+                        sources.add_global(global.id, |key| props.get(key));
+                    }
+                    pw::types::ObjectType::Link => {
+                        let node = |key| props.get(key).and_then(|id| id.parse::<u32>().ok());
+                        if let (Some(output), Some(input)) = (
+                            node(*pw::keys::LINK_OUTPUT_NODE),
+                            node(*pw::keys::LINK_INPUT_NODE),
+                        ) {
+                            streams.borrow().link_added(output, input);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .global_remove({
+            let sources = Arc::clone(sources);
+            let streams = Rc::clone(streams);
+            move |id| {
+                sources.remove_global(id);
+                streams.borrow().node_removed(id);
+            }
+        })
+        .register()
+}
+
+/// Runs the loop until `running` becomes false. One timer publishes the
+/// frames of every video, and after each iteration it is armed for the next
+/// frame that is due.
+fn drive(
+    mainloop: &pw::main_loop::MainLoopRc,
+    streams: &Rc<RefCell<Streams>>,
+    running: &Cell<bool>,
+) {
+    let video_timer = mainloop.loop_().add_timer({
+        let streams = Rc::clone(streams);
+        move |_| streams.borrow_mut().advance_videos(Instant::now())
+    });
     while running.get() {
         mainloop.loop_().iterate(Timeout::Infinite);
+        let next_frame = {
+            let mut streams = streams.borrow_mut();
+            streams.remove_ended_videos();
+            streams.next_video_frame()
+        };
+        // A zero delay disarms the timer, so a frame that is already due waits
+        // one nanosecond.
+        let delay = next_frame.map(|due| {
+            due.saturating_duration_since(Instant::now())
+                .max(Duration::from_nanos(1))
+        });
+        let _ = video_timer.update_timer(delay, None);
     }
-    Ok(())
 }
