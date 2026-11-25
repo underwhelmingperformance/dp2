@@ -8,7 +8,7 @@
 use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::Parser;
-use dp2_test_hub::{HostedFile, TestHub, parse_hosted_file};
+use dp2_test_hub::{HostedFile, HostedFileArg, TestHub};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
@@ -21,8 +21,8 @@ struct Args {
     listen: SocketAddr,
 
     /// File to serve, as `OWNER/NAME:PATH=FILE`. May be repeated.
-    #[arg(long = "file", value_parser = parse_hosted_file)]
-    files: Vec<(String, String, PathBuf)>,
+    #[arg(long = "file")]
+    files: Vec<HostedFileArg>,
 
     /// File containing the mode: normal, slow, corrupt, offline or interrupted.
     #[arg(long)]
@@ -54,7 +54,12 @@ async fn run(args: Args) -> std::io::Result<()> {
     if let Some(mode_file) = args.mode_file {
         hub = hub.with_mode_file(mode_file);
     }
-    for (repository, path, file) in args.files {
+    for HostedFileArg {
+        repository,
+        path,
+        file,
+    } in args.files
+    {
         let hosted = HostedFile::open(&file)?;
         info!(%repository, %path, sha256 = %hosted.sha256, size = hosted.size, "hosting file");
         hub.host(&repository, &path, hosted);

@@ -130,6 +130,17 @@ impl CacheFiles {
     }
 }
 
+/// Why loading a model on the blocking thread failed.
+#[derive(Debug, thiserror::Error)]
+enum LoadError {
+    /// The blocking thread stopped before it returned the model.
+    #[error("the model loader stopped")]
+    Stopped(#[from] tokio::task::JoinError),
+    /// The loader could not load the model.
+    #[error(transparent)]
+    Failed(#[from] DepthError),
+}
+
 /// What the manager knows about one model, kept in memory so listing models
 /// does not read the disk.
 #[derive(Debug, Clone)]
@@ -721,12 +732,9 @@ impl<S> Inner<S> {
     /// Loads a model on a blocking thread. The load cannot be interrupted, so
     /// a job that is cancelled during the load ends after it, and the next
     /// job never loads a model at the same time.
-    async fn load(&self, config: DepthPro2Config) -> Result<Box<dyn DepthEstimator>, String> {
+    async fn load(&self, config: DepthPro2Config) -> Result<Box<dyn DepthEstimator>, LoadError> {
         let loader = Arc::clone(&self.loader);
-        tokio::task::spawn_blocking(move || loader.load(&config))
-            .await
-            .map_err(|err| format!("model loader stopped: {err}"))?
-            .map_err(|err| err.to_string())
+        Ok(tokio::task::spawn_blocking(move || loader.load(&config)).await??)
     }
 }
 
@@ -785,10 +793,9 @@ impl<S: ModelSource> Inner<S> {
             });
         }
 
-        let estimator = self
-            .load(config)
-            .await
-            .map_err(|message| JobEnd::Failed { message })?;
+        let estimator = self.load(config).await.map_err(|err| JobEnd::Failed {
+            message: err.to_string(),
+        })?;
         // Install under the state lock, so a request that arrives at the same
         // time sees either the previous model or this one as installed.
         let mut state = self.change();
@@ -861,8 +868,8 @@ impl<S: ModelSource> Inner<S> {
                 }
                 None
             }
-            Err(message) => Some(format!(
-                "the new version could not be loaded, so the previous version stays active: {message}"
+            Err(err) => Some(format!(
+                "the new version could not be loaded, so the previous version stays active: {err}"
             )),
         }
     }
