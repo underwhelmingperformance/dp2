@@ -158,7 +158,7 @@ export function populateEffectMenu(
 function updateSourceMenuHeader(
   sourceMenu: PopupMenu.PopupSubMenuMenuItem,
   sources: readonly SourceDeviceInfo[],
-  activeSourceName: string,
+  activeSourceName: string | null,
 ): void {
   const activeSource = sources.find((src) => src.name === activeSourceName);
   if (!activeSource) {
@@ -176,7 +176,7 @@ function updateSourceMenuHeader(
 export function populateSourceMenu(
   sourceMenu: PopupMenu.PopupSubMenuMenuItem,
   sources: readonly SourceDeviceInfo[],
-  activeSourceName: string,
+  activeSourceName: string | null,
   onSelectSource: (name: string) => void,
   onChooseVideo: () => void,
 ): void {

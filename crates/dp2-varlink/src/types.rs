@@ -356,10 +356,11 @@ pub struct StatusSnapshot {
     pub running: bool,
     /// What the camera is doing.
     pub state: CameraStateInfo,
-    /// Input PipeWire node name.
-    pub source_name: String,
-    /// Input PipeWire node description.
-    pub source_description: String,
+    /// Input PipeWire node name, once a source has been selected and opened.
+    pub source_name: Option<String>,
+    /// Input PipeWire node description, once a source has been selected and
+    /// opened.
+    pub source_description: Option<String>,
     /// Output virtual camera node name.
     pub sink_name: String,
     /// Output virtual camera node description.
@@ -395,8 +396,11 @@ impl From<&PipelineStatus> for StatusSnapshot {
         Self {
             running: value.running,
             state: value.state.into(),
-            source_name: value.source.name.clone(),
-            source_description: value.source.description.clone(),
+            source_name: value.source.as_ref().map(|source| source.name.clone()),
+            source_description: value
+                .source
+                .as_ref()
+                .map(|source| source.description.clone()),
             sink_name: value.sink.name.clone(),
             sink_description: value.sink.description.clone(),
             active_effect: EffectSettings::from(&value.active_effect),

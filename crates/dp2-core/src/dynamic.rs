@@ -29,17 +29,12 @@ impl DynamicVideoSource {
     ///
     /// ```
     /// use dp2_core::{
-    ///     DynamicVideoSource, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     VideoSource,
+    ///     DynamicVideoSource, EffectConfig, EffectRegistry, PipelineController, SinkInfo, VideoSource,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "none".into(),
-    ///         description: "No source".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Output".into(),
@@ -64,7 +59,12 @@ impl VideoSource for DynamicVideoSource {
     fn info(&self) -> SourceInfo {
         self.current
             .as_ref()
-            .map_or_else(|| self.controller.status().source, |src| src.info())
+            .map(|src| src.info())
+            .or_else(|| self.controller.status().source)
+            .unwrap_or_else(|| SourceInfo {
+                name: String::new(),
+                description: "No video source".into(),
+            })
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
@@ -126,17 +126,12 @@ impl DynamicDepthEstimator {
     /// ```
     /// use dp2_core::{
     ///     DepthEstimator, Dimensions, DynamicDepthEstimator, EffectConfig, EffectRegistry,
-    ///     PipelineController, PixelFormat, SinkInfo, SourceInfo, VideoFrame,
-    ///     testing::FakeDepthEstimator,
+    ///     PipelineController, PixelFormat, SinkInfo, VideoFrame, testing::FakeDepthEstimator,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "Input".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Output".into(),
@@ -378,10 +373,6 @@ mod tests {
                 max_depth_meters: Some(4.0),
                 invert: false,
             }),
-            SourceInfo {
-                name: "none".into(),
-                description: "No source".into(),
-            },
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
@@ -417,7 +408,10 @@ mod tests {
             .preview_frame(2)?
             .expect("preview should update after second frame");
         assert_eq!(preview2.rgba, vec![0, 0, 0, 255, 0, 0, 0, 255]);
-        assert_eq!(controller.status().source.name, "cam1");
+        assert_eq!(
+            controller.status().source.map(|source| source.name),
+            Some("cam1".to_owned())
+        );
         assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
         Ok(())
     }
@@ -438,10 +432,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "No source".into(),
-            },
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
@@ -489,10 +479,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             effect,
-            SourceInfo {
-                name: "none".into(),
-                description: "No source".into(),
-            },
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
@@ -631,10 +617,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "No source".into(),
-            },
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
@@ -803,9 +785,9 @@ mod tests {
                 chosen.name,
                 while_stopped,
                 (controller.source_generation(), factory.open_sources()),
-                controller.status().source.name,
+                controller.status().source.map(|source| source.name),
             ),
-            ("cam1".to_owned(), (1, 0), (2, 1), "cam1".to_owned())
+            ("cam1".to_owned(), (1, 0), (2, 1), Some("cam1".to_owned()))
         );
         Ok(())
     }
@@ -828,13 +810,13 @@ mod tests {
                 chosen.name,
                 controller.status().state,
                 factory.open_sources(),
-                controller.status().source.name,
+                controller.status().source.map(|source| source.name),
             ),
             (
                 "cam1".to_owned(),
                 CameraState::Stopped,
                 0,
-                "cam1".to_owned()
+                Some("cam1".to_owned())
             )
         );
         Ok(())
@@ -865,9 +847,9 @@ mod tests {
             (
                 queued.as_ref().map(|source| source.info().name),
                 factory.open_sources(),
-                controller.status().source.name
+                controller.status().source.map(|source| source.name)
             ),
-            (Some("cam1".to_owned()), 1, "cam1".to_owned())
+            (Some("cam1".to_owned()), 1, Some("cam1".to_owned()))
         );
         Ok(())
     }

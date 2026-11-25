@@ -251,17 +251,13 @@ impl<S: ModelSource> ModelManager<S> {
     ///
     /// use dp2_core::{
     ///     DownloadPolicy, EffectConfig, EffectRegistry, ModelControl, PipelineController, SinkInfo,
-    ///     SourceInfo, testing::FakeSettingsStore,
+    ///     testing::FakeSettingsStore,
     /// };
     /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -530,7 +526,7 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
     ///     testing::FakeSettingsStore,
     /// };
     /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
@@ -540,10 +536,6 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),

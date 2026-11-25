@@ -58,11 +58,11 @@ export function formatPreviewCaption(
       parts.push(latency);
     }
   }
-  if (status.source_name && status.source_name !== "none") {
+  if (status.source_name) {
     const matched = sources.find((src) => src.name === status.source_name);
     const label = matched
       ? cleanSourceLabel(matched.description, matched.name)
-      : cleanSourceLabel(status.source_description, status.source_name);
+      : cleanSourceLabel(status.source_description ?? "", status.source_name);
     parts.push(label);
   }
 
