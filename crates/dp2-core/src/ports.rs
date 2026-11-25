@@ -12,8 +12,8 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChangeSubscription, DepthError, DepthMap, JobEnd, JobHandle, JobId, ModelControlError,
-    ModelsSnapshot, SinkError, SourceError, SourceStop, VideoFrame,
+    ChangeSubscription, DepthError, DepthMap, ErrorCause, JobEnd, JobHandle, JobId,
+    ModelControlError, ModelsSnapshot, SinkError, SourceError, SourceStop, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -548,8 +548,9 @@ pub trait SettingsStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a description of the failure if the settings cannot be saved.
-    fn save(&self, settings: &UserSettings) -> Result<(), String>;
+    /// Returns the store's own error, as an [`ErrorCause`], if the settings
+    /// cannot be saved.
+    fn save(&self, settings: &UserSettings) -> Result<(), ErrorCause>;
 }
 
 /// Receives a loaded depth estimator and makes it active before the next

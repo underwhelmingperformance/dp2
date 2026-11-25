@@ -195,7 +195,7 @@ pub enum ModelControlError {
 
     /// The changed setting could not be saved, so it was not changed.
     #[error("could not save the setting: {0}")]
-    SettingsNotSaved(String),
+    SettingsNotSaved(#[source] ErrorCause),
 
     /// Removing the model's files failed.
     #[error("could not remove model '{id}': {source}")]

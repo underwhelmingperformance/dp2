@@ -16,8 +16,8 @@ use std::{
 
 use crate::{
     ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
-    DownloadPolicy, EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress,
-    JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
+    DownloadPolicy, ErrorCause, EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind,
+    JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
     SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind,
     SourceName, SourceStop, SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor,
@@ -28,7 +28,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct FakeSettingsStore {
     saved: Mutex<Vec<UserSettings>>,
-    failing: bool,
+    failure: Option<ErrorCause>,
 }
 
 impl FakeSettingsStore {
@@ -42,14 +42,15 @@ impl FakeSettingsStore {
     /// let store = FakeSettingsStore::new();
     /// store.save(&UserSettings::default())?;
     /// assert_eq!(store.saved(), vec![UserSettings::default()]);
-    /// # Ok::<(), String>(())
+    /// # Ok::<(), dp2_core::ErrorCause>(())
     /// ```
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a store whose saves fail.
+    /// Creates a store whose saves fail with an I/O error that reports a
+    /// full disk.
     ///
     /// # Examples
     ///
@@ -57,15 +58,32 @@ impl FakeSettingsStore {
     /// use dp2_core::{SettingsStore, UserSettings, testing::FakeSettingsStore};
     ///
     /// let store = FakeSettingsStore::failing();
-    /// assert!(store.save(&UserSettings::default()).is_err());
+    /// assert_eq!(store.save(&UserSettings::default()).err(), store.failure());
     /// assert_eq!(store.saved(), Vec::new());
     /// ```
     #[must_use]
     pub fn failing() -> Self {
         Self {
             saved: Mutex::default(),
-            failing: true,
+            failure: Some(ErrorCause::new(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            ))),
         }
+    }
+
+    /// Returns the error that every save fails with, if the store fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::testing::FakeSettingsStore;
+    ///
+    /// assert_eq!(FakeSettingsStore::new().failure(), None);
+    /// ```
+    #[must_use]
+    pub fn failure(&self) -> Option<ErrorCause> {
+        self.failure.clone()
     }
 
     /// Returns the settings saved so far, oldest first.
@@ -84,9 +102,9 @@ impl FakeSettingsStore {
 }
 
 impl SettingsStore for FakeSettingsStore {
-    fn save(&self, settings: &UserSettings) -> Result<(), String> {
-        if self.failing {
-            return Err("disk full".into());
+    fn save(&self, settings: &UserSettings) -> Result<(), ErrorCause> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
         }
         lock(&self.saved).push(*settings);
         Ok(())

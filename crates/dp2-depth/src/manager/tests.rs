@@ -972,12 +972,6 @@ async fn turning_downloads_off_saves_the_choice_and_cancels_jobs_that_download()
     Err(ModelControlError::DownloadsLocked)
 )]
 #[case::locked_stays_off(DownloadPolicy::Locked, FakeSettingsStore::new(), false, Ok(()))]
-#[case::unsaved_choice_is_not_applied(
-    DownloadPolicy::Allowed,
-    FakeSettingsStore::failing(),
-    false,
-    Err(ModelControlError::SettingsNotSaved("disk full".into()))
-)]
 #[tokio::test]
 async fn a_downloads_change_that_cannot_happen_leaves_the_policy_unchanged(
     #[case] start: DownloadPolicy,
@@ -1001,6 +995,34 @@ async fn a_downloads_change_that_cannot_happen_leaves_the_policy_unchanged(
     assert_eq!(
         (result, manager.snapshot().downloads, settings.saved()),
         (expected, start, Vec::new())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unsaved_downloads_change_is_not_applied() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let settings = Arc::new(FakeSettingsStore::failing());
+    let (manager, _task, _sink) = manager_with(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::clone(&settings)),
+        Arc::new(FakeLoader::default()),
+    );
+
+    let result = manager.set_downloads_allowed(false);
+
+    assert_eq!(
+        (result, manager.snapshot().downloads, settings.saved()),
+        (
+            Err(ModelControlError::SettingsNotSaved(
+                settings.failure().ok_or("the store fails")?
+            )),
+            DownloadPolicy::Allowed,
+            Vec::new()
+        )
     );
     Ok(())
 }
