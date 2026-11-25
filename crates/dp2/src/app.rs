@@ -343,10 +343,10 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     controller.set_output_device(sink.device());
     controller.set_stay_alive_when_idle(args.idle || args.source.is_none());
 
-    let downloads = if args.no_auto_download { None } else { cache };
     let (manager, manager_task) = ModelManager::new(
         catalog,
-        downloads,
+        cache,
+        !args.no_auto_download,
         Arc::new(OnnxEstimatorLoader),
         Arc::new(controller.clone()),
     );

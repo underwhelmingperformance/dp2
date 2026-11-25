@@ -145,6 +145,50 @@ async fn resumes_a_partial_download_with_a_range_request() -> Result<(), Box<dyn
         b"depth ",
     )?;
     let cache = cache(cache_dir.path(), address)?;
+    let first_progress = std::sync::Mutex::new(None);
+
+    let path = cache
+        .ensure_model(&ModelId::new("s"), &|received, total| {
+            first_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert((received, total));
+        })
+        .await?;
+
+    // Progress starting at 6 shows that the hub's 206 reply was appended,
+    // not a whole file downloaded again.
+    assert_eq!(
+        (
+            std::fs::read(&path)?,
+            hub.requests(),
+            *first_progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        ),
+        (
+            b"depth model bytes".to_vec(),
+            vec![
+                format!("HEAD {MODEL_PATH}"),
+                format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx (bytes=6-)"),
+            ],
+            Some((6, 17)),
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_complete_partial_download_needs_no_download_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    std::fs::write(
+        cache_dir.path().join(format!(".tmp-s@{COMMIT}.part")),
+        b"depth model bytes",
+    )?;
+    let cache = cache(cache_dir.path(), address)?;
 
     let path = cache.ensure_model(&ModelId::new("s"), &|_, _| {}).await?;
 
@@ -152,10 +196,7 @@ async fn resumes_a_partial_download_with_a_range_request() -> Result<(), Box<dyn
         (std::fs::read(&path)?, hub.requests()),
         (
             b"depth model bytes".to_vec(),
-            vec![
-                format!("HEAD {MODEL_PATH}"),
-                format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx (bytes=6-)"),
-            ]
+            vec![format!("HEAD {MODEL_PATH}")]
         )
     );
     Ok(())

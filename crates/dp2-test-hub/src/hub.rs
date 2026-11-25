@@ -398,7 +398,10 @@ impl TestHub {
             },
             COMMIT if method == Method::HEAD => Route::Head { file },
             COMMIT => Route::Body {
-                start: range.map_or(0, |range| range_start(range, file.size)),
+                start: match range.map_or(Some(0), |range| range_start(range, file.size)) {
+                    Some(start) => start,
+                    None => return Route::Status(StatusCode::RANGE_NOT_SATISFIABLE),
+                },
                 file,
                 corrupt: mode == HubMode::Corrupt,
                 bytes_per_sec: if mode == HubMode::Slow {
@@ -412,12 +415,16 @@ impl TestHub {
     }
 }
 
-/// Returns the first byte of the first satisfiable range in `range`, or `0`
-/// to send the whole file.
-fn range_start(range: &headers::Range, size: u64) -> u64 {
+/// Returns where to start the body for `range`: its start for a
+/// `bytes=<n>-` range inside the file, `0` (the whole file) for a range that
+/// the hub does not support, and `None` for a range that starts at or after
+/// the end, which the Hub's CDN answers with 416.
+fn range_start(range: &headers::Range, size: u64) -> Option<u64> {
     match range.satisfiable_ranges(size).next() {
-        Some((Bound::Included(start), Bound::Unbounded)) if start < size => start,
-        _ => 0,
+        Some((Bound::Included(start), Bound::Unbounded)) if start < size => Some(start),
+        Some((Bound::Included(start), Bound::Unbounded)) if start >= size => None,
+        None => None,
+        _ => Some(0),
     }
 }
 
@@ -637,12 +644,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::from_an_offset(4.., 4)]
-    #[case::past_the_end(10.., 0)]
-    #[case::bounded(2..6, 0)]
+    #[case::from_an_offset(4.., Some(4))]
+    #[case::at_the_end(10.., None)]
+    #[case::bounded(2..6, Some(0))]
     fn starts_a_body_at_the_requested_offset(
         #[case] requested: impl std::ops::RangeBounds<u64>,
-        #[case] expected: u64,
+        #[case] expected: Option<u64>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let range = headers::Range::bytes(requested)?;
         assert_eq!(range_start(&range, 10), expected);

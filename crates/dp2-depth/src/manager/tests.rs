@@ -161,8 +161,7 @@ fn manager_with(
     let catalog =
         ModelCatalog::new().with_cached_models(&cache, &DepthPro2Config::new("unused.onnx"));
     let sink = Arc::new(SpySink::default());
-    let (manager, task) =
-        ModelManager::new(catalog, downloads.then_some(cache), loader, sink.clone());
+    let (manager, task) = ModelManager::new(catalog, Some(cache), downloads, loader, sink.clone());
     (manager, task, sink)
 }
 
@@ -811,5 +810,61 @@ async fn subscribers_wake_on_changes_but_not_on_reads() -> Result<(), Box<dyn st
     let after_select = changes.changed().now_or_never();
 
     assert_eq!((after_read, after_select), (None, Some(())));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_model_can_be_removed_while_another_downloads_and_a_partial_download_too()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let stalled = b"stalled model".to_vec();
+    source.set_for(
+        "x",
+        Remote::Stalls {
+            revision: RemoteRevision {
+                commit: "c1".into(),
+                sha256: sha256_of(&stalled),
+                size: stalled.len() as u64,
+            },
+            body: stalled,
+        },
+    );
+    let mut h = harness(dir.path(), &source, &["s", "b", "x"], true);
+    for id in ["s", "b"] {
+        h.manager.select_model(&ModelId::new(id))?;
+        h.task.run_pending().await;
+    }
+    let runner = tokio::spawn(h.task.run());
+    let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("x"))?;
+    wait_for(&mut updates, |j| j.progress.is_some()).await;
+
+    let removed_during_download = h.manager.remove_model(&ModelId::new("s"));
+    h.manager.cancel_job(job.id)?;
+    wait_for(&mut updates, |j| j.state == JobState::Finished).await;
+    let partial_removable = h
+        .manager
+        .snapshot()
+        .models
+        .iter()
+        .find(|m| m.id.as_str() == "x")
+        .map(|m| (m.state, m.removable));
+    let removed_partial = h.manager.remove_model(&ModelId::new("x"));
+    runner.abort();
+
+    assert_eq!(
+        (
+            removed_during_download,
+            partial_removable,
+            removed_partial,
+            staging_files(dir.path()),
+        ),
+        (
+            Ok(()),
+            Some((ModelState::Remote, true)),
+            Ok(()),
+            Vec::<String>::new()
+        )
+    );
     Ok(())
 }

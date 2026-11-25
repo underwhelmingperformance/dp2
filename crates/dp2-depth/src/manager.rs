@@ -151,6 +151,8 @@ struct Switch {
 #[derive(Debug, Clone)]
 struct ModelRecord {
     state: ModelState,
+    /// Whether a partial download of the model is in the cache.
+    partial: bool,
     last_job: Option<ModelJobOutcome>,
 }
 
@@ -203,10 +205,13 @@ impl State {
             .is_some_and(|record| record.state == ModelState::Local)
     }
 
-    /// Whether the downloaded copy of `id` can be removed: it is local, not
-    /// installed, has no unfinished job, and no refresh is running.
+    /// Whether the downloaded copy or partial download of `id` can be
+    /// removed: the model has one, is not installed, has no unfinished job,
+    /// and no refresh is running.
     fn can_remove(&self, id: &ModelId) -> bool {
-        self.is_local(id)
+        self.models
+            .get(id)
+            .is_some_and(|record| record.state == ModelState::Local || record.partial)
             && self.selection.installed.as_ref() != Some(id)
             && self.board.active_job_for(id).is_none()
             && self.board.active_of_kind(JobKind::RefreshModels).is_empty()
@@ -236,6 +241,7 @@ impl State {
 struct Inner<S> {
     catalog: ModelCatalog,
     cache: Option<ModelCache<S>>,
+    downloads: bool,
     loader: Arc<dyn EstimatorLoader>,
     sink: Arc<dyn EstimatorSink>,
     state: Mutex<State>,
@@ -299,9 +305,10 @@ impl<S: ModelSource> ModelManager<S> {
     /// Creates a manager for `catalog`, returning the handle and the task that
     /// runs its jobs.
     ///
-    /// When `cache` is `None`, downloads are disabled: the manager selects
-    /// only models with a file on disk and rejects refresh requests. Loaded
-    /// estimators go to `sink`.
+    /// Without `downloads`, the manager selects only models with a file on
+    /// disk and rejects refresh requests, and it can still remove models from
+    /// `cache`. Without a `cache`, it can neither download nor remove models.
+    /// Loaded estimators go to `sink`.
     ///
     /// # Examples
     ///
@@ -328,6 +335,7 @@ impl<S: ModelSource> ModelManager<S> {
     /// let (manager, _task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(),
     ///     None,
+    ///     false,
     ///     Arc::new(OnnxEstimatorLoader),
     ///     Arc::new(controller),
     /// );
@@ -338,6 +346,7 @@ impl<S: ModelSource> ModelManager<S> {
     pub fn new(
         catalog: ModelCatalog,
         cache: Option<ModelCache<S>>,
+        downloads: bool,
         loader: Arc<dyn EstimatorLoader>,
         sink: Arc<dyn EstimatorSink>,
     ) -> (Self, ModelManagerTask<S>) {
@@ -347,6 +356,9 @@ impl<S: ModelSource> ModelManager<S> {
             .map(|entry| {
                 let record = ModelRecord {
                     state: local_state(cache.as_ref(), entry),
+                    partial: cache.as_ref().is_some_and(|cache| {
+                        entry.downloadable && cache.has_partial(&entry.descriptor.id)
+                    }),
                     last_job: None,
                 };
                 (entry.descriptor.id.clone(), record)
@@ -356,6 +368,7 @@ impl<S: ModelSource> ModelManager<S> {
         let inner = Arc::new(Inner {
             catalog,
             cache,
+            downloads,
             loader,
             sink,
             state: Mutex::new(State {
@@ -428,6 +441,14 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             .get(id)
             .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
         let mut state = self.inner.change();
+        if !state.is_local(id) {
+            // Another process, such as `dp2 download-model`, may have
+            // downloaded the model since the record was made.
+            let on_disk = local_state(self.inner.cache.as_ref(), entry);
+            if let Some(record) = state.record_mut(id) {
+                record.state = on_disk;
+            }
+        }
         if !state.is_local(id) && !self.inner.can_download(entry) {
             return Err(ModelControlError::DownloadDisabled(id.clone()));
         }
@@ -475,7 +496,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
     }
 
     fn refresh_models(&self) -> Result<JobHandle, ModelControlError> {
-        if self.inner.cache.is_none() {
+        if self.inner.cache.is_none() || !self.inner.downloads {
             return Err(ModelControlError::RefreshDisabled);
         }
         let mut state = self.inner.change();
@@ -505,7 +526,11 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             return Err(ModelControlError::NotRemovable(id.clone()));
         };
         let mut state = self.inner.change();
-        if !state.is_local(id) {
+        let held = state
+            .models
+            .get(id)
+            .is_some_and(|record| record.state == ModelState::Local || record.partial);
+        if !held {
             return Err(ModelControlError::NotRemovable(id.clone()));
         }
         if !state.can_remove(id) {
@@ -519,6 +544,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             })?;
         if let Some(record) = state.record_mut(id) {
             record.state = ModelState::Remote;
+            record.partial = false;
             record.last_job = None;
         }
         Ok(())
@@ -535,8 +561,8 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
 
 impl<S: ModelSource> ModelManagerTask<S> {
     /// Runs queued jobs until every [`ModelManager`] handle has been dropped.
-    /// Dropping this future cancels the running job and removes its partial
-    /// download.
+    /// Dropping this future stops the running job, and its partial download
+    /// stays in the cache for the next attempt to resume.
     ///
     /// # Examples
     ///
@@ -563,6 +589,7 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// let (manager, task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(),
     ///     None,
+    ///     false,
     ///     Arc::new(OnnxEstimatorLoader),
     ///     Arc::new(controller.clone()),
     /// );
@@ -596,7 +623,7 @@ impl<S> Inner<S> {
     }
 
     fn can_download(&self, entry: &ModelEntry) -> bool {
-        entry.downloadable && self.cache.is_some()
+        entry.downloadable && self.cache.is_some() && self.downloads
     }
 
     fn snapshot(&self) -> ModelsSnapshot {
@@ -620,7 +647,7 @@ impl<S> Inner<S> {
         ModelsSnapshot {
             models,
             jobs: state.board.jobs(),
-            downloads_enabled: self.cache.is_some(),
+            downloads_enabled: self.cache.is_some() && self.downloads,
         }
     }
 
@@ -655,6 +682,15 @@ impl<S> Inner<S> {
                 .finish(id, outcome.result, outcome.message, outcome.refresh_results);
         if let Some(job) = &finished {
             state.record_outcome(job);
+            if let Some(model) = &job.model {
+                let partial = self
+                    .cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.has_partial(model));
+                if let Some(record) = state.record_mut(model) {
+                    record.partial = partial;
+                }
+            }
         }
         drop(state);
         if let Some(job) = finished {

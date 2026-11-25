@@ -507,3 +507,29 @@ async fn removes_stale_staging_files_only() -> Result<(), Box<dyn std::error::Er
     );
     Ok(())
 }
+
+#[rstest]
+#[case::complete_and_correct(&b"complete-model"[..], Vec::new())]
+#[case::complete_but_wrong(&b"complete-mode!"[..], vec![0])]
+#[tokio::test]
+async fn a_partial_download_with_every_byte_is_checked_without_a_range_request(
+    #[case] partial: &[u8],
+    #[case] fetches: Vec<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(".tmp-s@c1.part"), partial)?;
+    let source = FakeSource::new(Remote::serving(b"complete-model", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+
+    let path = cache.ensure_model(&ModelId::new("s"), &no_progress).await?;
+
+    assert_eq!(
+        (
+            source.fetch_offsets(),
+            fs::read(&path)?,
+            staging_files(dir.path())
+        ),
+        (fetches, b"complete-model".to_vec(), Vec::<String>::new())
+    );
+    Ok(())
+}
