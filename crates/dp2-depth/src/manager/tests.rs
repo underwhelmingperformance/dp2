@@ -17,8 +17,9 @@ use dp2_core::{
 };
 use futures_util::FutureExt;
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 
-use super::{EstimatorLoader, ModelManager, ModelManagerTask};
+use super::{CacheFiles, EstimatorLoader, ModelManager, ModelManagerTask};
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, OsStagingStorage, RemoteRevision,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files},
@@ -179,8 +180,7 @@ fn manager_with(
         Arc::clone(source),
         Arc::new(OsStagingStorage),
     );
-    let catalog =
-        ModelCatalog::new().with_cached_models(&cache, &DepthPro2Config::new("unused.onnx"));
+    let catalog = ModelCatalog::new(DepthPro2Config::new("unused.onnx")).with_cached_models(&cache);
     let sink = Arc::new(SpySink::default());
     let (manager, task) = ModelManager::new(
         catalog,
@@ -1004,4 +1004,38 @@ async fn a_downloads_change_that_cannot_happen_leaves_the_policy_unchanged(
         (expected, start, Vec::new())
     );
     Ok(())
+}
+
+#[rstest]
+#[case::nothing(CacheFiles::None, (ModelState::Remote, false))]
+#[case::partial(CacheFiles::Partial, (ModelState::Remote, true))]
+#[case::complete(CacheFiles::Complete, (ModelState::Local, true))]
+#[case::complete_with_partial(CacheFiles::CompleteWithPartial, (ModelState::Local, true))]
+fn cache_files_give_the_state_and_whether_they_can_be_removed(
+    #[case] files: CacheFiles,
+    #[case] expected: (ModelState, bool),
+) {
+    assert_eq!((files.state(), files.removable()), expected);
+}
+
+#[test]
+fn cache_files_follow_downloads_and_partial_files() {
+    let steps = [
+        CacheFiles::None.with_partial(true),
+        CacheFiles::Partial.with_complete(true),
+        CacheFiles::Complete.with_partial(true),
+        CacheFiles::CompleteWithPartial.with_partial(false),
+        CacheFiles::Partial.with_partial(false),
+    ];
+
+    assert_eq!(
+        steps,
+        [
+            CacheFiles::Partial,
+            CacheFiles::CompleteWithPartial,
+            CacheFiles::CompleteWithPartial,
+            CacheFiles::Complete,
+            CacheFiles::None,
+        ]
+    );
 }
