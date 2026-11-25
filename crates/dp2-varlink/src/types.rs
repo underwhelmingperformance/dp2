@@ -434,6 +434,13 @@ impl From<ModelJobOutcome> for ModelJobOutcomeInfo {
                 refresh_status: None,
                 message: end.message().map(ToOwned::to_owned),
             },
+            ModelOutcome::Download(end) => Self {
+                job_id,
+                kind: JobKindInfo::DownloadModel,
+                result: end.result().into(),
+                refresh_status: None,
+                message: end.message().map(ToOwned::to_owned),
+            },
             ModelOutcome::Refresh { status, message } => Self {
                 job_id,
                 kind: JobKindInfo::RefreshModels,
@@ -719,6 +726,8 @@ impl From<ModelRefreshReport> for ModelRefreshInfo {
 pub enum JobKindInfo {
     /// Download the model if necessary, load it, and make it active.
     SelectModel,
+    /// Download the model, and make it active only if no model is active.
+    DownloadModel,
     /// Refresh every cached model from its remote source.
     RefreshModels,
 }
@@ -727,6 +736,7 @@ impl From<JobKind> for JobKindInfo {
     fn from(value: JobKind) -> Self {
         match value {
             JobKind::SelectModel => Self::SelectModel,
+            JobKind::DownloadModel => Self::DownloadModel,
             JobKind::RefreshModels => Self::RefreshModels,
         }
     }

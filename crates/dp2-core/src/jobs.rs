@@ -63,6 +63,8 @@ impl FromStr for JobId {
 pub enum JobKind {
     /// Download the model if necessary, load it, and make it active.
     SelectModel,
+    /// Download the model, and make it active only if no model is active.
+    DownloadModel,
     /// Check every cached model against its remote source and download newer
     /// versions.
     RefreshModels,
@@ -74,6 +76,9 @@ pub enum JobKind {
 pub enum JobTarget {
     /// Download the model if necessary, load it, and make it active.
     SelectModel(ModelId),
+    /// Download the model, and make it active only if no model is active
+    /// and none is being selected.
+    DownloadModel(ModelId),
     /// Check every cached model against its remote source and download newer
     /// versions.
     RefreshModels,
@@ -94,6 +99,7 @@ impl JobTarget {
     pub const fn kind(&self) -> JobKind {
         match self {
             Self::SelectModel(_) => JobKind::SelectModel,
+            Self::DownloadModel(_) => JobKind::DownloadModel,
             Self::RefreshModels => JobKind::RefreshModels,
         }
     }
@@ -112,7 +118,7 @@ impl JobTarget {
     #[must_use]
     pub const fn model(&self) -> Option<&ModelId> {
         match self {
-            Self::SelectModel(model) => Some(model),
+            Self::SelectModel(model) | Self::DownloadModel(model) => Some(model),
             Self::RefreshModels => None,
         }
     }

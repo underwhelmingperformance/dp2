@@ -1084,3 +1084,70 @@ async fn a_failed_removal_keeps_the_cache_error_as_its_cause()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn downloading_a_model_keeps_the_active_model() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut h = harness(dir.path(), &source, &["s", "b"], true);
+    let (s, b) = (ModelId::new("s"), ModelId::new("b"));
+    h.manager.select_model(&s)?;
+    h.task.run_pending(h.sink.as_ref()).await;
+
+    let JobHandle { job, updates } = h.manager.download_model(&b)?;
+    let ((), states) = tokio::join!(h.task.run_pending(h.sink.as_ref()), collect(updates));
+
+    let local: Vec<(String, ModelState)> = h
+        .manager
+        .snapshot()
+        .models
+        .into_iter()
+        .map(|model| (model.id.into(), model.state))
+        .collect();
+    assert_eq!(
+        (
+            job.target,
+            states.last().map(|job| job.phase.clone()),
+            local,
+            h.sink.installed()
+        ),
+        (
+            JobTarget::DownloadModel(b),
+            Some(JobPhase::Finished(JobEnd::Done)),
+            vec![
+                ("b".to_owned(), ModelState::Local),
+                ("s".to_owned(), ModelState::Local)
+            ],
+            vec![s]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn downloading_the_first_model_activates_it() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut h = harness(dir.path(), &source, &["s"], true);
+    let s = ModelId::new("s");
+
+    h.manager.download_model(&s)?;
+    h.task.run_pending(h.sink.as_ref()).await;
+
+    assert_eq!(h.sink.installed(), vec![s]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_is_refused_while_downloads_are_off() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let h = harness(dir.path(), &source, &["s"], false);
+    let s = ModelId::new("s");
+
+    assert_eq!(
+        h.manager.download_model(&s).map(|handle| handle.job),
+        Err(ModelControlError::DownloadDisabled(s))
+    );
+    Ok(())
+}

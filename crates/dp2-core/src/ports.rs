@@ -125,6 +125,8 @@ pub struct ModelJobOutcome {
 pub enum ModelOutcome {
     /// A job that selected the model ended.
     Selection(JobEnd),
+    /// A job that downloaded the model ended.
+    Download(JobEnd),
     /// A refresh job checked the model.
     Refresh {
         /// What the refresh did with the model.
@@ -477,6 +479,21 @@ pub trait ModelControl: Send + Sync {
     /// Returns [`ModelControlError`] if `id` is unknown or cannot be
     /// downloaded.
     fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError>;
+
+    /// Downloads `id` without changing the active model, and returns the job
+    /// with a subscription to its later states. The model becomes active only
+    /// if no model is active and none is being selected when the download
+    /// finishes.
+    ///
+    /// If `id` is already downloaded, the returned job is already finished.
+    /// If a job is already downloading or selecting `id`, that job is
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if `id` is unknown, is a configured file,
+    /// or cannot be downloaded because downloads are off.
+    fn download_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError>;
 
     /// Returns the current state of the unfinished job `id` with a
     /// subscription to its later states.

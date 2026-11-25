@@ -191,7 +191,9 @@ impl State {
             .into_iter()
             .find_map(|(job, cancel)| match job.target {
                 JobTarget::SelectModel(model) if cancel.reason().is_none() => Some((job.id, model)),
-                JobTarget::SelectModel(_) | JobTarget::RefreshModels => None,
+                JobTarget::SelectModel(_)
+                | JobTarget::DownloadModel(_)
+                | JobTarget::RefreshModels => None,
             })
     }
 
@@ -215,21 +217,41 @@ impl State {
 
     /// Records how a finished selection job ended on its model.
     fn record_outcome(&mut self, job: &ModelJob) {
-        let (JobTarget::SelectModel(model), JobPhase::Finished(end)) = (&job.target, &job.phase)
-        else {
+        let JobPhase::Finished(end) = &job.phase else {
             return;
+        };
+        let (model, outcome) = match &job.target {
+            JobTarget::SelectModel(model) => (model, ModelOutcome::Selection(end.clone())),
+            JobTarget::DownloadModel(model) => (model, ModelOutcome::Download(end.clone())),
+            JobTarget::RefreshModels => return,
         };
         if let Some(record) = self.models.get_mut(model) {
             record.last_job = Some(ModelJobOutcome {
                 job_id: job.id,
-                outcome: ModelOutcome::Selection(end.clone()),
+                outcome,
             });
         }
+    }
+
+    /// Whether a finished download may make its model active: no model is
+    /// active and no selection is waiting or running.
+    fn is_idle(&self) -> bool {
+        self.installed.is_none() && self.switching().is_none()
     }
 
     fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
         self.models.get_mut(id)
     }
+}
+
+/// Whether a loaded model replaces the active one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    /// Install the model whatever is active.
+    Always,
+    /// Install the model only if no model is active and no selection is
+    /// pending when it has loaded.
+    IfIdle,
 }
 
 struct Inner<S> {
@@ -449,6 +471,46 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         Ok(handle)
     }
 
+    fn download_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
+        let entry = self
+            .inner
+            .catalog
+            .get(id)
+            .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
+        if !matches!(entry.origin, ModelOrigin::Hub(_)) {
+            return Err(ModelControlError::NotDownloadable(id.clone()));
+        }
+        let mut state = self.inner.change();
+        if !state.is_local(id) {
+            let on_disk = model_files(self.inner.cache.as_ref(), entry);
+            if let Some(record) = state.record_mut(id) {
+                record.files = on_disk;
+            }
+        }
+
+        if let Some(existing) = state
+            .board
+            .active_job_for(id)
+            .and_then(|job| state.board.watch(job))
+        {
+            debug!(model = %id, job = %existing.job.id, "a job is already obtaining this model");
+            return Ok(existing);
+        }
+        if state.is_local(id) {
+            debug!(model = %id, "model is already downloaded");
+            return Ok(state
+                .board
+                .create_done(JobTarget::DownloadModel(id.clone())));
+        }
+        if !state.downloads.allows_downloads() {
+            return Err(ModelControlError::DownloadDisabled(id.clone()));
+        }
+
+        let handle = self.queue(&mut state, JobTarget::DownloadModel(id.clone()))?;
+        info!(model = %id, job = %handle.job.id, "queued model download");
+        Ok(handle)
+    }
+
     fn subscribe(&self) -> ChangeSubscription {
         self.inner.changes.subscribe()
     }
@@ -550,7 +612,9 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
                 .into_iter()
                 .filter(|job| match &job.target {
                     JobTarget::RefreshModels => true,
-                    JobTarget::SelectModel(model) => !state.is_local(model),
+                    JobTarget::SelectModel(model) | JobTarget::DownloadModel(model) => {
+                        !state.is_local(model)
+                    }
                 })
                 .map(|job| job.id)
                 .collect();
@@ -748,6 +812,12 @@ impl<S: ModelSource> Inner<S> {
                 Ok(()) => JobEnd::Done,
                 Err(end) => end,
             },
+            JobTarget::DownloadModel(model) => {
+                match self.download(id, model, &cancel, sink).await {
+                    Ok(()) => JobEnd::Done,
+                    Err(end) => end,
+                }
+            }
             JobTarget::RefreshModels => self.refresh(id, &cancel, sink).await,
         };
         self.finish(id, end);
@@ -762,11 +832,41 @@ impl<S: ModelSource> Inner<S> {
         cancel: &CancelHandle,
         sink: &dyn EstimatorSink,
     ) -> Result<(), JobEnd> {
+        let path = self.obtain(job, model, cancel).await?;
+        self.install(model, path, Activation::Always, cancel, sink)
+            .await
+    }
+
+    /// Downloads `model`, and installs it if no model is active and no
+    /// selection is pending. Returns how the job ended if it did not finish.
+    async fn download(
+        &self,
+        job: JobId,
+        model: &ModelId,
+        cancel: &CancelHandle,
+        sink: &dyn EstimatorSink,
+    ) -> Result<(), JobEnd> {
+        let path = self.obtain(job, model, cancel).await?;
+        if !lock(&self.state).is_idle() {
+            return Ok(());
+        }
+        self.install(model, path, Activation::IfIdle, cancel, sink)
+            .await
+    }
+
+    /// Returns the path of `model`'s file, downloading it first if the model
+    /// comes from the Hub.
+    async fn obtain(
+        &self,
+        job: JobId,
+        model: &ModelId,
+        cancel: &CancelHandle,
+    ) -> Result<PathBuf, JobEnd> {
         let entry = self.catalog.get(model).ok_or_else(|| JobEnd::Failed {
             message: format!("unknown Depth Pro 2 model '{model}'"),
         })?;
-        let path = match &entry.origin {
-            ModelOrigin::File(path) => path.clone(),
+        match &entry.origin {
+            ModelOrigin::File(path) => Ok(path.clone()),
             ModelOrigin::Hub(_) => {
                 let cache = self.cache.as_ref().ok_or_else(|| JobEnd::Failed {
                     message: format!("no model cache is configured to download '{model}'"),
@@ -780,9 +880,20 @@ impl<S: ModelSource> Inner<S> {
                     }
                 };
                 self.downloaded(job, model);
-                path
+                Ok(path)
             }
-        };
+        }
+    }
+
+    /// Loads the model at `path` and installs it as `model`.
+    async fn install(
+        &self,
+        model: &ModelId,
+        path: PathBuf,
+        activation: Activation,
+        cancel: &CancelHandle,
+        sink: &dyn EstimatorSink,
+    ) -> Result<(), JobEnd> {
         let config = self.catalog.config_for(path);
         if !config.model_path.is_file() {
             return Err(JobEnd::Failed {
@@ -801,6 +912,9 @@ impl<S: ModelSource> Inner<S> {
         let mut state = self.change();
         if let Some(reason) = cancel.reason() {
             return Err(JobEnd::Canceled { reason });
+        }
+        if activation == Activation::IfIdle && !state.is_idle() {
+            return Ok(());
         }
         sink.install_estimator(model.clone(), estimator);
         state.installed = Some(model.clone());

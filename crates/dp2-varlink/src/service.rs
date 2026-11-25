@@ -295,6 +295,17 @@ impl Dp2Interface {
     }
 
     #[zlink(more)]
+    async fn download_model(
+        &mut self,
+        more: bool,
+        id: String,
+        notify_job_changes: Option<bool>,
+    ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
+        let queued = self.controller.download_model(&ModelId::new(id));
+        job_stream(queued, more && notify_job_changes.unwrap_or(false))
+    }
+
+    #[zlink(more)]
     async fn refresh_models(
         &mut self,
         more: bool,

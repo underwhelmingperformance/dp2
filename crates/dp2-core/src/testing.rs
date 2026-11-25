@@ -1043,6 +1043,14 @@ impl FakeModelControl {
         let job = lock(&self.board).get(id)?;
         match &job.target {
             JobTarget::SelectModel(model) => self.install(model),
+            JobTarget::DownloadModel(model) => {
+                if let Some(entry) = lock(&self.models).get_mut(model) {
+                    entry.descriptor.state = ModelState::Local;
+                }
+                if lock(&self.installed).is_none() {
+                    self.install(model);
+                }
+            }
             JobTarget::RefreshModels => {
                 let checked: Vec<ModelId> = lock(&self.models).keys().cloned().collect();
                 let mut board = lock(&self.board);
@@ -1165,6 +1173,25 @@ impl ModelControl for FakeModelControl {
         }
         drop(board);
         Ok(self.queue(JobTarget::SelectModel(id.clone())))
+    }
+
+    fn download_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
+        let local = match lock(&self.models).get(id) {
+            Some(entry) => entry.descriptor.state == ModelState::Local,
+            None => return Err(ModelControlError::UnknownModel(id.clone())),
+        };
+        let board = lock(&self.board);
+        if let Some(existing) = board.active_job_for(id).and_then(|job| board.watch(job)) {
+            return Ok(existing);
+        }
+        drop(board);
+        if local {
+            return Ok(lock(&self.board).create_done(JobTarget::DownloadModel(id.clone())));
+        }
+        if !lock(&self.downloads).allows_downloads() {
+            return Err(ModelControlError::DownloadDisabled(id.clone()));
+        }
+        Ok(self.queue(JobTarget::DownloadModel(id.clone())))
     }
 
     fn remove_model(&self, id: &ModelId) -> Result<(), ModelControlError> {

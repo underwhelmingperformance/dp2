@@ -59,6 +59,13 @@ pub enum Dp2ServiceError {
         id: String,
     },
 
+    /// The model is a file that the daemon was configured with, which it
+    /// does not download.
+    NotDownloadable {
+        /// The model.
+        id: String,
+    },
+
     /// The daemon cannot download models, so it cannot refresh them.
     RefreshDisabled,
 
@@ -123,6 +130,12 @@ impl std::fmt::Display for Dp2ServiceError {
             Self::DownloadDisabled { id } => {
                 write!(f, "model {id} is not downloaded and downloads are disabled")
             }
+            Self::NotDownloadable { id } => {
+                write!(
+                    f,
+                    "model {id} is a configured file, which dp2 does not download"
+                )
+            }
             Self::RefreshDisabled => {
                 write!(
                     f,
@@ -178,6 +191,7 @@ impl From<ModelControlError> for Dp2ServiceError {
             ModelControlError::UnknownModel(id) => Self::ModelNotFound { id: id.into() },
             ModelControlError::NoSuchJob(id) => Self::NoSuchJob { id: id.into() },
             ModelControlError::DownloadDisabled(id) => Self::DownloadDisabled { id: id.into() },
+            ModelControlError::NotDownloadable(id) => Self::NotDownloadable { id: id.into() },
             ModelControlError::RefreshDisabled => Self::RefreshDisabled,
             ModelControlError::DownloadsLocked => Self::DownloadsLocked,
             ModelControlError::SettingsNotSaved(cause) => Self::SettingsNotSaved {
