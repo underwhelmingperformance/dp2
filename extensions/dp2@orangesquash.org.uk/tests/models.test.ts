@@ -100,10 +100,28 @@ it("shows a selection job's progress and reports its failure", async () => {
 
   expect([
     h.rendered.map((state) => state.rows[0]?.label),
+    h.rendered[1],
     h.notes,
     h.startedJobs,
   ]).toStrictEqual([
     ["Small (24M) · Download", "Small (24M) · 50%", "Small (24M) · Download"],
+    {
+      title: "Model",
+      activeIconName: null,
+      rows: [
+        {
+          id: "s",
+          label: "Small (24M) · 50%",
+          iconName: "dp2-model-s-symbolic",
+          active: false,
+          sensitive: true,
+        },
+      ],
+      cancels: [{ jobId: 4, label: "Cancel Small (24M)" }],
+      removals: [],
+      refreshSensitive: true,
+      notice: null,
+    },
     ["checksum mismatch"],
     new Map(),
   ]);
