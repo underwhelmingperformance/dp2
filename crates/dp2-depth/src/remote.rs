@@ -351,8 +351,7 @@ fn required_header<H: Header>(url: &str, headers: &HeaderMap) -> Result<H, Remot
             header: name,
             value: headers
                 .get(H::name())
-                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
         }),
     }
 }
