@@ -50,7 +50,7 @@ pub use pipeline::{
     CameraState, Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome,
 };
 pub use ports::{
-    Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId,
+    Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice, SinkInfo,
     SourceFactory, SourceInfo, SystemClock, VideoDeviceDescriptor, VideoSink, VideoSource,
 };

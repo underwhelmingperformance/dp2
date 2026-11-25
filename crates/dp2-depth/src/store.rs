@@ -80,7 +80,7 @@ impl KnownModelSpec {
             streaming: self.streaming,
             state,
             job_id: None,
-            last_error: None,
+            last_job: None,
             removable: false,
         }
     }

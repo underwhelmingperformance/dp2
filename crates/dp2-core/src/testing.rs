@@ -796,7 +796,7 @@ impl FakeModelControl {
             streaming: false,
             state: ModelState::Local,
             job_id: None,
-            last_error: None,
+            last_job: None,
             removable: false,
         };
         lock(&self.models).insert(

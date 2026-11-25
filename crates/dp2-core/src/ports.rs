@@ -11,8 +11,8 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChangeSubscription, DepthError, DepthMap, JobHandle, JobId, ModelControlError, ModelsSnapshot,
-    SinkError, SourceError, VideoFrame,
+    ChangeSubscription, DepthError, DepthMap, JobHandle, JobId, JobKind, JobResult,
+    ModelControlError, ModelsSnapshot, SinkError, SourceError, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -99,13 +99,30 @@ pub struct ModelDescriptor {
     pub state: ModelState,
     /// The unfinished job that selects this model, if there is one.
     pub job_id: Option<JobId>,
-    /// Why the most recent job for this model failed. It is cleared when a
-    /// later job for the model starts.
-    pub last_error: Option<String>,
+    /// How the most recent job for this model ended. Like the `Result` of a
+    /// systemd unit, it stays until the next job for the model ends, so a
+    /// client that was not following the job can still learn its outcome.
+    pub last_job: Option<ModelJobOutcome>,
     /// Whether [`ModelControl::remove_model`] can remove the model now: it is
     /// downloaded into the model cache, is not active, and has no unfinished
     /// job.
     pub removable: bool,
+}
+
+/// How a job ended for one model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelJobOutcome {
+    /// The job, so a client can match the outcome to a job that it started.
+    pub job_id: JobId,
+    /// What the job did.
+    pub kind: JobKind,
+    /// How the job ended. For a refresh it is the result for this model,
+    /// which is [`JobResult::Done`] once the model has been checked.
+    pub result: JobResult,
+    /// What a refresh did with this model.
+    pub refresh: Option<ModelRefreshStatus>,
+    /// Explanation of a failure, a cancellation or a refresh warning.
+    pub message: Option<String>,
 }
 
 /// Whether a model's weights are on disk.

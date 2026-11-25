@@ -18,7 +18,7 @@ pub use service::{
 pub use types::{
     AckReply, CameraStateInfo, DimensionsInfo, EffectInfo, EffectReply, EffectSettings,
     EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo,
-    ModelJobInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
-    PreviewFrameInfo, PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot,
+    ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo,
+    ModelsReply, ModelsStateReply, PreviewFrameInfo, PreviewReply, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
 };

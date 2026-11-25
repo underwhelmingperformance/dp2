@@ -5,46 +5,23 @@
 import { expect, it } from "vitest";
 
 import { ModelMenuController, type ModelMenuHost } from "../src/models.js";
-import { modelMenuState, type ModelMenuState } from "../src/modelState.js";
+import type { ModelMenuState } from "../src/modelState.js";
 import type { ModelCatalogInfo, ModelInfo, ModelJob } from "../src/types.js";
 import { flushMicrotasks } from "./fakes.js";
+import {
+  catalog,
+  failedSelection,
+  job as anyJob,
+  model as localModel,
+} from "./fixtures.js";
 
+/** A Small model that is not downloaded, with `overrides`. */
 function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
-  return {
-    id: "s",
-    name: "Depth Pro 2 S",
-    description: "Fast model",
-    size_label: "24M",
-    tier: "small",
-    streaming: false,
-    state: "remote",
-    job_id: null,
-    last_error: null,
-    removable: false,
-    ...overrides,
-  };
+  return localModel({ state: "remote", ...overrides });
 }
 
 function job(overrides: Partial<ModelJob> = {}): ModelJob {
-  return {
-    id: 4,
-    kind: "select_model",
-    model: "s",
-    state: "running",
-    result: null,
-    received_bytes: null,
-    total_bytes: null,
-    message: null,
-    refresh_results: [],
-    ...overrides,
-  };
-}
-
-function catalog(
-  models: ModelInfo[],
-  downloadsEnabled = true,
-): ModelCatalogInfo {
-  return { models, downloads_enabled: downloadsEnabled };
+  return anyJob({ id: 4, ...overrides });
 }
 
 type JobFollower = (onUpdate: (job: ModelJob) => void) => Promise<ModelJob>;
@@ -101,87 +78,6 @@ class Harness {
     return this.rendered.at(-1);
   }
 }
-
-it("lists models with their status, the active model and job cancellation", () => {
-  const state = modelMenuState(
-    catalog([
-      model({ state: "local", removable: true }),
-      model({ id: "b", tier: "base", size_label: "97M", job_id: 4 }),
-    ]),
-    [
-      job({ model: "b", received_bytes: 25, total_bytes: 100 }),
-      job({ id: 5, kind: "refresh_models", model: null, state: "waiting" }),
-    ],
-    "s",
-  );
-
-  expect(state).toStrictEqual({
-    title: "Model: Small (24M)",
-    activeIconName: "dp2-model-s-symbolic",
-    rows: [
-      {
-        id: "s",
-        label: "Small (24M)",
-        iconName: "dp2-model-s-symbolic",
-        active: true,
-        sensitive: true,
-      },
-      {
-        id: "b",
-        label: "Base (97M) · 25%",
-        iconName: "dp2-model-b-symbolic",
-        active: false,
-        sensitive: true,
-      },
-    ],
-    cancels: [
-      { jobId: 4, label: "Cancel Base (97M)" },
-      { jobId: 5, label: "Cancel Refresh" },
-    ],
-    removals: [{ id: "s", label: "Remove Small (24M) Download" }],
-    refreshSensitive: true,
-    notice: null,
-  });
-});
-
-it("disables what needs a download when downloads are disabled", () => {
-  const state = modelMenuState(
-    catalog(
-      [
-        model({ state: "local" }),
-        model({ id: "b", tier: "base", size_label: "97M" }),
-      ],
-      false,
-    ),
-    [],
-    null,
-  );
-
-  expect(state).toStrictEqual({
-    title: "Model",
-    activeIconName: null,
-    rows: [
-      {
-        id: "s",
-        label: "Small (24M)",
-        iconName: "dp2-model-s-symbolic",
-        active: false,
-        sensitive: true,
-      },
-      {
-        id: "b",
-        label: "Base (97M) · Not Downloaded",
-        iconName: "dp2-model-b-symbolic",
-        active: false,
-        sensitive: false,
-      },
-    ],
-    cancels: [],
-    removals: [],
-    refreshSensitive: false,
-    notice: "Downloads are disabled (--no-auto-download)",
-  });
-});
 
 it("shows a selection job's progress and reports its failure", async () => {
   const h = new Harness();
@@ -253,7 +149,7 @@ it("reports the error of a started job that finished while nothing followed it",
   const controller = h.controller();
 
   controller.update(
-    catalog([model({ last_error: "checksum mismatch" })]),
+    catalog([model({ last_job: failedSelection(4, "checksum mismatch") })]),
     [],
     null,
   );
@@ -295,5 +191,52 @@ it("shows every state from the model stream", async () => {
   expect(h.rendered.map((state) => state.rows[0]?.label)).toStrictEqual([
     "Small (24M) · Download",
     "Small (24M) · 75%",
+  ]);
+});
+
+it("follows nothing new when a downloading model is selected again", async () => {
+  const h = new Harness();
+  let calls = 0;
+  h.setModel = (onUpdate) => {
+    calls += 1;
+    onUpdate(job({ received_bytes: 1, total_bytes: 4 }));
+    return new Promise<ModelJob>(() => {});
+  };
+  const controller = h.controller();
+  controller.update(catalog([model()]), [], null);
+
+  controller.select("s");
+  await flushMicrotasks();
+  controller.select("s");
+  await flushMicrotasks();
+
+  expect(calls).toBe(1);
+});
+
+it("reports a refresh that finished while nothing followed it from its outcomes", () => {
+  const refresh = job({ id: 9, kind: "refresh_models", model: null });
+  const h = new Harness(new Map([[9, refresh]]));
+  const controller = h.controller();
+
+  controller.update(
+    catalog([
+      model({
+        state: "local",
+        last_job: {
+          job_id: 9,
+          kind: "refresh_models",
+          result: "done",
+          refresh_status: "fallback_cached",
+          message: "offline",
+        },
+      }),
+    ]),
+    [],
+    null,
+  );
+
+  expect([h.notes, h.startedJobs]).toStrictEqual([
+    ["1 kept the cached copy\ns: offline"],
+    new Map(),
   ]);
 });

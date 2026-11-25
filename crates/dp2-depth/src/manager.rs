@@ -11,7 +11,8 @@ use std::{
 use dp2_core::{
     ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, EstimatorSink, JobBoard,
     JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
+    ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus,
+    ModelState, ModelsSnapshot,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -51,13 +52,6 @@ impl Command {
     const fn job(&self) -> JobId {
         match self {
             Self::Select { job, .. } | Self::Refresh { job } => *job,
-        }
-    }
-
-    const fn model(&self) -> Option<&ModelId> {
-        match self {
-            Self::Select { model, .. } => Some(model),
-            Self::Refresh { .. } => None,
         }
     }
 }
@@ -157,7 +151,7 @@ struct Switch {
 #[derive(Debug, Clone)]
 struct ModelRecord {
     state: ModelState,
-    last_error: Option<String>,
+    last_job: Option<ModelJobOutcome>,
 }
 
 /// Everything that requests and jobs change, behind one lock so each request
@@ -184,8 +178,12 @@ impl State {
         }
         match self.board.get(id).map(|job| job.state) {
             Some(JobState::Waiting) => {
-                self.board
-                    .finish(id, JobResult::Canceled, Some(reason.into()), Vec::new());
+                if let Some(job) =
+                    self.board
+                        .finish(id, JobResult::Canceled, Some(reason.into()), Vec::new())
+                {
+                    self.record_outcome(&job);
+                }
                 self.cancels.remove(&id);
                 true
             }
@@ -212,6 +210,22 @@ impl State {
             && self.selection.installed.as_ref() != Some(id)
             && self.board.active_job_for(id).is_none()
             && self.board.active_of_kind(JobKind::RefreshModels).is_empty()
+    }
+
+    /// Records how a finished selection job ended on its model.
+    fn record_outcome(&mut self, job: &ModelJob) {
+        let (Some(model), Some(result)) = (&job.model, job.result) else {
+            return;
+        };
+        if let Some(record) = self.models.get_mut(model) {
+            record.last_job = Some(ModelJobOutcome {
+                job_id: job.id,
+                kind: job.kind,
+                result,
+                refresh: None,
+                message: job.message.clone(),
+            });
+        }
     }
 
     fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
@@ -333,7 +347,7 @@ impl<S: ModelSource> ModelManager<S> {
             .map(|entry| {
                 let record = ModelRecord {
                     state: local_state(cache.as_ref(), entry),
-                    last_error: None,
+                    last_job: None,
                 };
                 (entry.descriptor.id.clone(), record)
             })
@@ -505,7 +519,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             })?;
         if let Some(record) = state.record_mut(id) {
             record.state = ModelState::Remote;
-            record.last_error = None;
+            record.last_job = None;
         }
         Ok(())
     }
@@ -597,7 +611,7 @@ impl<S> Inner<S> {
                 ModelDescriptor {
                     state: record.map_or(ModelState::Remote, |record| record.state),
                     job_id: state.board.active_job_for(id),
-                    last_error: record.and_then(|record| record.last_error.clone()),
+                    last_job: record.and_then(|record| record.last_job.clone()),
                     removable: self.cache.is_some() && entry.downloadable && state.can_remove(id),
                     ..entry.descriptor.clone()
                 }
@@ -617,9 +631,6 @@ impl<S> Inner<S> {
         let mut state = self.change();
         let cancel = state.cancels.get(&id).cloned()?;
         state.board.start(id)?;
-        if let Some(record) = command.model().and_then(|model| state.record_mut(model)) {
-            record.last_error = None;
-        }
         Some(cancel)
     }
 
@@ -637,14 +648,14 @@ impl<S> Inner<S> {
         }
         if outcome.result == JobResult::Failed {
             warn!(job = %id, error = ?outcome.message, "model job failed");
-            if let Some(record) = command.model().and_then(|model| state.record_mut(model)) {
-                record.last_error.clone_from(&outcome.message);
-            }
         }
         let finished =
             state
                 .board
                 .finish(id, outcome.result, outcome.message, outcome.refresh_results);
+        if let Some(job) = &finished {
+            state.record_outcome(job);
+        }
         drop(state);
         if let Some(job) = finished {
             info!(job = %job.id, result = ?job.result, "model job finished");
@@ -786,7 +797,7 @@ impl<S: ModelSource> Inner<S> {
                 status,
                 message,
             };
-            self.record_refresh(&report);
+            self.record_refresh(job, &report);
             results.push(report);
         }
         JobOutcome::done(results)
@@ -817,19 +828,24 @@ impl<S: ModelSource> Inner<S> {
         }
     }
 
-    fn record_refresh(&self, report: &ModelRefreshReport) {
+    fn record_refresh(&self, job: JobId, report: &ModelRefreshReport) {
         let mut state = self.change();
         let Some(record) = state.record_mut(&report.id) else {
             return;
         };
-        match report.status {
-            ModelRefreshStatus::Updated | ModelRefreshStatus::UpToDate => {
-                record.state = ModelState::Local;
-                record.last_error = None;
-            }
-            ModelRefreshStatus::Failed => record.last_error.clone_from(&report.message),
-            ModelRefreshStatus::FallbackCached => {}
+        if matches!(
+            report.status,
+            ModelRefreshStatus::Updated | ModelRefreshStatus::UpToDate
+        ) {
+            record.state = ModelState::Local;
         }
+        record.last_job = Some(ModelJobOutcome {
+            job_id: job,
+            kind: JobKind::RefreshModels,
+            result: JobResult::Done,
+            refresh: Some(report.status),
+            message: report.message.clone(),
+        });
     }
 }
 

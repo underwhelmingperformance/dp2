@@ -81,6 +81,10 @@ export const Dp2Indicator = GObject.registerClass(
 
       this.add_child(buildPanelIconBox());
       this.buildMenu();
+      // Jobs started before the screen was locked may have ended meanwhile.
+      if (this.models.hasStartedJobs()) {
+        this.refresh().catch(this.logFailure("refresh"));
+      }
       this.watcher = new DaemonWatcher([
         (cancellable) =>
           this.client.watchStatus(
