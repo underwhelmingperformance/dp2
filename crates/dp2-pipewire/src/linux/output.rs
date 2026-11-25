@@ -32,9 +32,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::{build_buffers_pod, build_sink_format_pod, map_pw_to_pixel_format},
+    pods::{build_buffers_pod, build_sink_format_pod},
 };
-use crate::{PipeWireError, PipeWireSinkConfig, encode_spa_frame};
+use crate::{PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame};
 
 /// PipeWire virtual camera adapter implementing [`VideoSink`].
 ///
@@ -246,7 +246,9 @@ fn handle_param_changed(
     let Ok(dimensions) = Dimensions::new(size.width, size.height) else {
         return;
     };
-    let format = map_pw_to_pixel_format(info.format()).unwrap_or(PixelFormat::Rgba8);
+    let format = SpaVideoFormat::try_from(info.format())
+        .and_then(PixelFormat::try_from)
+        .unwrap_or(PixelFormat::Rgba8);
     {
         let mut state = state.borrow_mut();
         state.dimensions = dimensions;

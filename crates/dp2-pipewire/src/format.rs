@@ -29,28 +29,32 @@ pub enum SpaVideoFormat {
     Nv12,
 }
 
-impl SpaVideoFormat {
-    /// Maps an interleaved [`PixelFormat`] to its corresponding
-    /// [`SpaVideoFormat`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::PixelFormat;
-    /// use dp2_pipewire::SpaVideoFormat;
-    ///
-    /// assert_eq!(
-    ///     SpaVideoFormat::from_pixel_format(PixelFormat::Rgba8),
-    ///     SpaVideoFormat::Rgba
-    /// );
-    /// ```
-    #[must_use]
-    pub const fn from_pixel_format(format: PixelFormat) -> Self {
+impl From<PixelFormat> for SpaVideoFormat {
+    fn from(format: PixelFormat) -> Self {
         match format {
             PixelFormat::Rgba8 => Self::Rgba,
             PixelFormat::Bgra8 => Self::Bgra,
             PixelFormat::Rgb8 => Self::Rgb,
             PixelFormat::Bgr8 => Self::Bgr,
+        }
+    }
+}
+
+/// Converts the interleaved RGB formats. `RGBx` and `BGRx` become the formats
+/// with alpha, because the padding byte has the same layout. The YUV formats
+/// have no [`PixelFormat`].
+impl TryFrom<SpaVideoFormat> for PixelFormat {
+    type Error = PipeWireError;
+
+    fn try_from(format: SpaVideoFormat) -> Result<Self, Self::Error> {
+        match format {
+            SpaVideoFormat::Rgba | SpaVideoFormat::Rgbx => Ok(Self::Rgba8),
+            SpaVideoFormat::Bgra | SpaVideoFormat::Bgrx => Ok(Self::Bgra8),
+            SpaVideoFormat::Rgb => Ok(Self::Rgb8),
+            SpaVideoFormat::Bgr => Ok(Self::Bgr8),
+            SpaVideoFormat::Yuy2 | SpaVideoFormat::I420 | SpaVideoFormat::Nv12 => {
+                Err(PipeWireError::UnsupportedFormat(format!("{format:?}")))
+            }
         }
     }
 }
@@ -402,8 +406,38 @@ fn clamp_u8(value: i32) -> u8 {
 mod tests {
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::rgba(SpaVideoFormat::Rgba, Some(PixelFormat::Rgba8))]
+    #[case::rgbx(SpaVideoFormat::Rgbx, Some(PixelFormat::Rgba8))]
+    #[case::bgra(SpaVideoFormat::Bgra, Some(PixelFormat::Bgra8))]
+    #[case::bgrx(SpaVideoFormat::Bgrx, Some(PixelFormat::Bgra8))]
+    #[case::rgb(SpaVideoFormat::Rgb, Some(PixelFormat::Rgb8))]
+    #[case::bgr(SpaVideoFormat::Bgr, Some(PixelFormat::Bgr8))]
+    #[case::yuy2(SpaVideoFormat::Yuy2, None)]
+    #[case::i420(SpaVideoFormat::I420, None)]
+    #[case::nv12(SpaVideoFormat::Nv12, None)]
+    fn converts_spa_formats_to_pixel_formats(
+        #[case] format: SpaVideoFormat,
+        #[case] expected: Option<PixelFormat>,
+    ) {
+        assert_eq!(PixelFormat::try_from(format).ok(), expected);
+    }
+
+    #[rstest]
+    #[case::rgba(PixelFormat::Rgba8)]
+    #[case::bgra(PixelFormat::Bgra8)]
+    #[case::rgb(PixelFormat::Rgb8)]
+    #[case::bgr(PixelFormat::Bgr8)]
+    fn pixel_formats_survive_a_round_trip(#[case] format: PixelFormat) {
+        assert_eq!(
+            PixelFormat::try_from(SpaVideoFormat::from(format)).ok(),
+            Some(format)
+        );
+    }
 
     #[test]
     fn decode_yuy2_converts_neutral_grey() -> Result<(), Box<dyn std::error::Error>> {
