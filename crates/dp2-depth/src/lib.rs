@@ -19,11 +19,13 @@ mod store;
 
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, UnknownExecutionProvider,
-    default_ort_dylib_name,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProvider, ExecutionProviderPreference,
+    FocalLengthPolicy, UnknownExecutionProvider, default_ort_dylib_name,
 };
 pub use manager::{EstimatorLoader, ModelManager, ModelManagerTask, OnnxEstimatorLoader};
-pub use onnx::{GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, StateDtype, StateTensorSpec};
+pub use onnx::{
+    GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, StateDtype, StateTensorSpec,
+};
 pub use onnx_error::{OnnxError, OnnxModel};
 pub use preprocess::{
     focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,

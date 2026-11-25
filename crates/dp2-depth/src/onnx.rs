@@ -15,9 +15,9 @@ use ort::{
 use tracing::{debug, info, info_span};
 
 use crate::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxError, OnnxModel,
-    default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear,
-    scale_focal_length,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProvider, ExecutionProviderPreference,
+    FocalLengthPolicy, OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov,
+    frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -52,14 +52,23 @@ pub struct StateTensorSpec {
 pub struct GraphSpec {
     /// Input spatial dimensions expected by `pixel_values`.
     pub input_dimensions: Dimensions,
-    /// Whether the graph expects an explicit `f_px` scalar input.
-    pub has_f_px_input: bool,
+    /// How the graph takes or gives the focal length.
+    pub focal: GraphFocal,
     /// Streaming temporal state tensors carried between calls.
     pub state_specs: Vec<StateTensorSpec>,
     /// Output tensor name containing metric depth in metres.
     pub depth_output_name: String,
-    /// Optional output tensor name containing estimated focal length in pixels.
-    pub focal_output_name: Option<String>,
+}
+
+/// How a graph takes or gives the camera's focal length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphFocal {
+    /// The graph takes the focal length in pixels as its `f_px` input.
+    Input,
+    /// The graph estimates the focal length and returns it in this output.
+    Output(String),
+    /// The graph neither takes nor gives the focal length.
+    Absent,
 }
 
 /// Why an ONNX graph's inputs and outputs do not describe a Depth Pro 2
@@ -130,7 +139,7 @@ impl GraphSpec {
     ///
     /// ```
     /// use dp2_core::Dimensions;
-    /// use dp2_depth::{GraphSpec, StateDtype};
+    /// use dp2_depth::{GraphFocal, GraphSpec, StateDtype};
     ///
     /// let inputs = vec![
     ///     (
@@ -143,7 +152,7 @@ impl GraphSpec {
     /// let outputs = vec!["depth_meters".to_string()];
     /// let spec = GraphSpec::from_signatures(&inputs, &outputs)?;
     /// assert_eq!(spec.input_dimensions, Dimensions::new(640, 480)?);
-    /// assert!(spec.has_f_px_input);
+    /// assert_eq!(spec.focal, GraphFocal::Input);
     /// assert!(spec.state_specs.is_empty());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -168,8 +177,6 @@ impl GraphSpec {
                 width: width.into(),
                 height: height.into(),
             })?;
-
-        let has_f_px_input = inputs.iter().any(|(name, _, _)| name == "f_px");
 
         let mut state_specs = Vec::new();
         for (name, shape, dtype) in inputs {
@@ -208,17 +215,21 @@ impl GraphSpec {
             .cloned()
             .ok_or(GraphSpecError::NoOutputs)?;
 
-        let focal_output_name = outputs
+        let focal_output = outputs
             .iter()
             .find(|name| name.as_str() == "f_px" || name.as_str() == "focallength_px")
             .cloned();
+        let focal = if inputs.iter().any(|(name, _, _)| name == "f_px") {
+            GraphFocal::Input
+        } else {
+            focal_output.map_or(GraphFocal::Absent, GraphFocal::Output)
+        };
 
         Ok(Self {
             input_dimensions,
-            has_f_px_input,
+            focal,
             state_specs,
             depth_output_name,
-            focal_output_name,
         })
     }
 
@@ -256,15 +267,27 @@ struct FocalSession {
     output_name: String,
 }
 
+/// Where an estimator gets the camera's focal length.
+enum FocalSource {
+    /// A focal length in pixels that the user gave.
+    Fixed(f32),
+    /// A horizontal field of view in degrees, from which the focal length
+    /// follows for each frame's width.
+    Fov(f32),
+    /// A focal length model, which runs once on the first frame after a reset.
+    Model {
+        session: FocalSession,
+        cached: Option<f32>,
+    },
+}
+
 /// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading.
 pub struct OnnxDepthPro2Estimator {
     _env: Environment,
     session: Session,
     spec: GraphSpec,
-    execution_provider: &'static str,
-    focal_policy: FocalLengthPolicy,
-    focal_session: Option<FocalSession>,
-    cached_focal_px: Option<f32>,
+    execution_provider: ExecutionProvider,
+    focal: FocalSource,
     state: BTreeMap<String, DynValue>,
 }
 
@@ -303,14 +326,18 @@ impl OnnxDepthPro2Estimator {
         )?;
         let spec = parse_session_spec(&session)?;
 
-        let focal_session = match &config.focal_length {
-            FocalLengthPolicy::EstimateWithModel(path) => Some(load_focal_session(
-                &env,
-                path,
-                config.intra_threads,
-                config.execution_provider,
-            )?),
-            FocalLengthPolicy::FixedPx(_) | FocalLengthPolicy::HorizontalFovDegrees(_) => None,
+        let focal = match &config.focal_length {
+            FocalLengthPolicy::FixedPx(f_px) => FocalSource::Fixed(*f_px),
+            FocalLengthPolicy::HorizontalFovDegrees(fov) => FocalSource::Fov(*fov),
+            FocalLengthPolicy::EstimateWithModel(path) => FocalSource::Model {
+                session: load_focal_session(
+                    &env,
+                    path,
+                    config.intra_threads,
+                    config.execution_provider,
+                )?,
+                cached: None,
+            },
         };
 
         let state = zero_state_map(&spec.state_specs)?;
@@ -321,7 +348,7 @@ impl OnnxDepthPro2Estimator {
             model_height = spec.input_dimensions.height(),
             streaming = spec.is_streaming(),
             state_tensors = spec.state_specs.len(),
-            execution_provider,
+            %execution_provider,
             "loaded Depth Pro 2 ONNX model"
         );
 
@@ -330,15 +357,12 @@ impl OnnxDepthPro2Estimator {
             session,
             spec,
             execution_provider,
-            focal_policy: config.focal_length.clone(),
-            focal_session,
-            cached_focal_px: None,
+            focal,
             state,
         })
     }
 
-    /// Returns the active ONNX Runtime execution provider name for this
-    /// session (for example `"CUDA"`, `"MIGraphX"`, or `"CPU"`).
+    /// Returns the ONNX Runtime execution provider that runs this model.
     ///
     /// # Examples
     ///
@@ -350,7 +374,7 @@ impl OnnxDepthPro2Estimator {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     #[must_use]
-    pub const fn active_execution_provider(&self) -> &'static str {
+    pub const fn active_execution_provider(&self) -> ExecutionProvider {
         self.execution_provider
     }
 
@@ -372,8 +396,8 @@ impl OnnxDepthPro2Estimator {
 
     fn resolve_focal_length_for_input(&mut self, frame: &VideoFrame) -> Result<f32, DepthError> {
         let input_width = frame.dimensions().width();
-        match &self.focal_policy {
-            FocalLengthPolicy::FixedPx(f_px) => {
+        match &mut self.focal {
+            FocalSource::Fixed(f_px) => {
                 if !f_px.is_finite() || *f_px <= 0.0 {
                     return Err(DepthError::InvalidFocalLength {
                         focal_length_px: *f_px,
@@ -381,18 +405,14 @@ impl OnnxDepthPro2Estimator {
                 }
                 Ok(*f_px)
             }
-            FocalLengthPolicy::HorizontalFovDegrees(fov) => {
-                focal_length_from_fov(input_width, *fov)
-            }
-            FocalLengthPolicy::EstimateWithModel(_) => {
-                if let Some(cached) = self.cached_focal_px {
-                    return Ok(cached);
+            FocalSource::Fov(fov) => focal_length_from_fov(input_width, *fov),
+            FocalSource::Model {
+                session: focal,
+                cached,
+            } => {
+                if let Some(cached) = cached {
+                    return Ok(*cached);
                 }
-
-                let focal = self
-                    .focal_session
-                    .as_mut()
-                    .ok_or(OnnxError::FocalModelNotLoaded)?;
 
                 let tensor = frame_to_nchw_f32(frame, focal.input_dimensions);
                 let pixel_val = Tensor::from_array(tensor).map_err(|source| OnnxError::Tensor {
@@ -417,7 +437,7 @@ impl OnnxDepthPro2Estimator {
                 let model_f_px = extract_scalar_f32(out_val, OnnxModel::FocalLength)?;
                 let input_f_px =
                     scale_focal_length(model_f_px, focal.input_dimensions.width(), input_width);
-                self.cached_focal_px = Some(input_f_px);
+                *cached = Some(input_f_px);
                 debug!(
                     focal_length_px = input_f_px,
                     "estimated camera focal length"
@@ -454,7 +474,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             SessionInputValue::from(pixel_tensor),
         ));
 
-        let input_f_px = if self.spec.has_f_px_input {
+        let input_f_px = if self.spec.focal == GraphFocal::Input {
             let f_px_input = self.resolve_focal_length_for_input(frame)?;
             let f_px_model = scale_focal_length(f_px_input, input_dims.width(), model_dims.width());
             let f_tensor =
@@ -493,7 +513,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
 
         let resolved_focal_px = if let Some(f_px) = input_f_px {
             f_px
-        } else if let Some(ref focal_name) = self.spec.focal_output_name {
+        } else if let GraphFocal::Output(focal_name) = &self.spec.focal {
             let focal_val =
                 outputs
                     .get(focal_name.as_str())
@@ -504,7 +524,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             let model_f_px = extract_scalar_f32(focal_val, OnnxModel::Depth)?;
             scale_focal_length(model_f_px, model_dims.width(), input_dims.width())
         } else {
-            focal_length_from_fov(input_dims.width(), 60.0)?
+            focal_length_from_fov(input_dims.width(), DEFAULT_FOV_DEGREES)?
         };
 
         let mut next_state = BTreeMap::new();
@@ -534,7 +554,9 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
     }
 
     fn reset(&mut self) {
-        self.cached_focal_px = None;
+        if let FocalSource::Model { cached, .. } = &mut self.focal {
+            *cached = None;
+        }
         if let Ok(fresh) = zero_state_map(&self.spec.state_specs) {
             self.state = fresh;
         }
@@ -564,46 +586,51 @@ fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> 
     Ok(env)
 }
 
-fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> &'static str {
-    use ort::ep::{self, ExecutionProvider};
+fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> ExecutionProvider {
+    use ort::ep::{self, ExecutionProvider as _};
 
-    let candidates: [(&str, bool, ep::ExecutionProviderDispatch); 5] = [
+    let candidates: [(ExecutionProvider, bool, ep::ExecutionProviderDispatch); 5] = [
         (
-            "CUDA",
+            ExecutionProvider::Cuda,
             ep::CUDA::is_available().unwrap_or(false),
             ep::CUDA::default().build(),
         ),
         (
-            "MIGraphX",
+            ExecutionProvider::Migraphx,
             ep::MIGraphX::is_available().unwrap_or(false),
             ep::MIGraphX::default().build(),
         ),
         (
-            "OpenVINO",
+            ExecutionProvider::OpenVino,
             ep::OpenVINO::is_available().unwrap_or(false),
             ep::OpenVINO::default().build(),
         ),
         (
-            "WebGPU",
+            ExecutionProvider::WebGpu,
             ep::WebGPU::is_available().unwrap_or(false),
             ep::WebGPU::default().build(),
         ),
         (
-            "CoreML",
+            ExecutionProvider::CoreMl,
             ep::CoreML::is_available().unwrap_or(false),
             ep::CoreML::default().build(),
         ),
     ];
 
     first_registered(candidates, |dispatch| dispatch.register(builder))
+        .unwrap_or(ExecutionProvider::Cpu)
 }
 
 /// Returns the label of the first available candidate that `register`
-/// accepts, trying candidates in order, or `"CPU"` when none is accepted.
-fn first_registered<C, E: std::fmt::Display>(
-    candidates: impl IntoIterator<Item = (&'static str, bool, C)>,
+/// accepts, trying candidates in order, or `None` when none is accepted.
+fn first_registered<L, C, E>(
+    candidates: impl IntoIterator<Item = (L, bool, C)>,
     mut register: impl FnMut(C) -> Result<(), E>,
-) -> &'static str {
+) -> Option<L>
+where
+    L: Copy + std::fmt::Display,
+    E: std::fmt::Display,
+{
     for (label, available, candidate) in candidates {
         if !available {
             continue;
@@ -611,14 +638,14 @@ fn first_registered<C, E: std::fmt::Display>(
         match register(candidate) {
             Ok(()) => {
                 info!(
-                    execution_provider = label,
+                    execution_provider = %label,
                     "registered GPU execution provider"
                 );
-                return label;
+                return Some(label);
             }
             Err(err) => {
                 debug!(
-                    execution_provider = label,
+                    execution_provider = %label,
                     error = %err,
                     "GPU execution provider unavailable, trying next candidate"
                 );
@@ -626,13 +653,13 @@ fn first_registered<C, E: std::fmt::Display>(
         }
     }
 
-    "CPU"
+    None
 }
 
 fn configure_execution_providers(
     mut builder: ort::session::builder::SessionBuilder,
     preference: ExecutionProviderPreference,
-) -> Result<(ort::session::builder::SessionBuilder, &'static str), DepthError> {
+) -> Result<(ort::session::builder::SessionBuilder, ExecutionProvider), DepthError> {
     use ort::ep;
 
     let cpu = ep::CPU::default().with_arena_allocator(true).build();
@@ -644,7 +671,7 @@ fn configure_execution_providers(
                 builder
                     .with_execution_providers([cpu])
                     .map_err(|err| OnnxError::Provider {
-                        provider: "CPU",
+                        provider: ExecutionProvider::Cpu,
                         source: err.into(),
                     })?;
             gpu
@@ -654,55 +681,55 @@ fn configure_execution_providers(
                 builder
                     .with_execution_providers([cpu])
                     .map_err(|err| OnnxError::Provider {
-                        provider: "CPU",
+                        provider: ExecutionProvider::Cpu,
                         source: err.into(),
                     })?;
-            "CPU"
+            ExecutionProvider::Cpu
         }
         ExecutionProviderPreference::Cuda => {
             builder = builder
                 .with_execution_providers([ep::CUDA::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
-                    provider: "CUDA",
+                    provider: ExecutionProvider::Cuda,
                     source: err.into(),
                 })?;
-            "CUDA"
+            ExecutionProvider::Cuda
         }
         ExecutionProviderPreference::Migraphx => {
             builder = builder
                 .with_execution_providers([ep::MIGraphX::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
-                    provider: "MIGraphX",
+                    provider: ExecutionProvider::Migraphx,
                     source: err.into(),
                 })?;
-            "MIGraphX"
+            ExecutionProvider::Migraphx
         }
         ExecutionProviderPreference::OpenVino => {
             builder = builder
                 .with_execution_providers([ep::OpenVINO::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
-                    provider: "OpenVINO",
+                    provider: ExecutionProvider::OpenVino,
                     source: err.into(),
                 })?;
-            "OpenVINO"
+            ExecutionProvider::OpenVino
         }
         ExecutionProviderPreference::WebGpu => {
             builder = builder
                 .with_execution_providers([ep::WebGPU::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
-                    provider: "WebGPU",
+                    provider: ExecutionProvider::WebGpu,
                     source: err.into(),
                 })?;
-            "WebGPU"
+            ExecutionProvider::WebGpu
         }
         ExecutionProviderPreference::CoreMl => {
             builder = builder
                 .with_execution_providers([ep::CoreML::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
-                    provider: "CoreML",
+                    provider: ExecutionProvider::CoreMl,
                     source: err.into(),
                 })?;
-            "CoreML"
+            ExecutionProvider::CoreMl
         }
     };
 
@@ -714,7 +741,7 @@ fn build_session(
     model_path: &Path,
     intra_threads: Option<usize>,
     preference: ExecutionProviderPreference,
-) -> Result<(Session, &'static str), DepthError> {
+) -> Result<(Session, ExecutionProvider), DepthError> {
     let builder = Session::builder(env)
         .map_err(OnnxError::SessionBuilder)?
         .with_optimization_level(GraphOptimizationLevel::All)
@@ -775,7 +802,10 @@ fn load_focal_session(
 ) -> Result<FocalSession, DepthError> {
     let (session, _) = build_session(env, path, intra_threads, preference)?;
     let spec = parse_session_spec(&session)?;
-    let output_name = spec.focal_output_name.unwrap_or(spec.depth_output_name);
+    let output_name = match spec.focal {
+        GraphFocal::Output(name) => name,
+        GraphFocal::Input | GraphFocal::Absent => spec.depth_output_name,
+    };
 
     Ok(FocalSession {
         session,
@@ -893,7 +923,7 @@ mod tests {
             spec,
             GraphSpec {
                 input_dimensions: Dimensions::new(640, 480)?,
-                has_f_px_input: true,
+                focal: GraphFocal::Input,
                 state_specs: vec![
                     StateTensorSpec {
                         past_name: "past_filled".into(),
@@ -909,7 +939,6 @@ mod tests {
                     },
                 ],
                 depth_output_name: "depth_meters".into(),
-                focal_output_name: None,
             }
         );
         assert!(spec.is_streaming());
@@ -930,10 +959,9 @@ mod tests {
             spec,
             GraphSpec {
                 input_dimensions: Dimensions::new(672, 384)?,
-                has_f_px_input: false,
+                focal: GraphFocal::Output("f_px".into()),
                 state_specs: vec![],
                 depth_output_name: "depth_meters".into(),
-                focal_output_name: Some("f_px".into()),
             }
         );
         assert!(!spec.is_streaming());
@@ -944,27 +972,27 @@ mod tests {
     #[case::first_available(
         &[("CUDA", true, true), ("MIGraphX", true, true)],
         &["CUDA"],
-        "CUDA"
+        Some("CUDA")
     )]
     #[case::skips_unavailable(
         &[("CUDA", false, true), ("MIGraphX", true, true)],
         &["MIGraphX"],
-        "MIGraphX"
+        Some("MIGraphX")
     )]
     #[case::falls_through_failed_registration(
         &[("CUDA", true, false), ("MIGraphX", false, true), ("CoreML", true, true)],
         &["CUDA", "CoreML"],
-        "CoreML"
+        Some("CoreML")
     )]
     #[case::cpu_when_none_registers(
         &[("CUDA", true, false), ("MIGraphX", false, true)],
         &["CUDA"],
-        "CPU"
+        None
     )]
     fn auto_selection_uses_first_registered_provider(
         #[case] candidates: &[(&'static str, bool, bool)],
         #[case] expected_attempts: &[&str],
-        #[case] expected: &str,
+        #[case] expected: Option<&str>,
     ) {
         let mut attempted = Vec::new();
         let chosen = first_registered(

@@ -6,6 +6,8 @@ use std::{fmt, path::PathBuf};
 
 use dp2_core::{DepthError, ErrorCause};
 
+use crate::ExecutionProvider;
+
 /// The ONNX model that a failure concerns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnnxModel {
@@ -58,8 +60,8 @@ pub enum OnnxError {
     /// An execution provider could not be registered.
     #[error("could not enable the {provider} execution provider")]
     Provider {
-        /// The provider's name.
-        provider: &'static str,
+        /// The provider.
+        provider: ExecutionProvider,
         /// Why it could not be registered.
         #[source]
         source: ort::Error,

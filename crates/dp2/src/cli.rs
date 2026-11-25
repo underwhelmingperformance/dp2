@@ -15,9 +15,9 @@ use dp2_core::{
     EndOfStream, JobId, ModelId, PixelFormat, PreviewWidth, SourceName,
 };
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HUGGING_FACE_ENDPOINT,
-    HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError, Url,
-    builtin_model_specs,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
+    HUGGING_FACE_ENDPOINT, HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError,
+    Url, builtin_model_specs,
 };
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
@@ -174,6 +174,11 @@ pub struct SocketArgs {
 
 /// Configuration flags for `dp2 run`.
 #[derive(Debug, Clone, PartialEq, Args)]
+#[command(group(
+    clap::ArgGroup::new("focal_length_source")
+        .args(["focal_model", "focal_length_px", "fov_degrees"])
+        .multiple(false)
+))]
 pub struct RunArgs {
     /// Target PipeWire video node name, serial, or object ID.
     #[arg(long)]
@@ -253,7 +258,7 @@ pub struct RunArgs {
 
     /// Assumed horizontal field of view in degrees when neither focal length
     /// nor focal model is set.
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = DEFAULT_FOV_DEGREES)]
     pub fov_degrees: f32,
 
     /// Path to the ONNX Runtime shared library (`libonnxruntime.so`).
@@ -1040,6 +1045,15 @@ mod tests {
     #[case::empty_path("b=", ExtraModelError::EmptyPath("b=".into()))]
     fn rejects_malformed_extra_models(#[case] raw: &str, #[case] expected: ExtraModelError) {
         assert_eq!(raw.parse::<ExtraModel>(), Err(expected));
+    }
+
+    #[rstest]
+    #[case::length_and_fov(&["--focal-length-px", "500", "--fov-degrees", "70"][..])]
+    #[case::model_and_length(&["--focal-model", "f.onnx", "--focal-length-px", "500"][..])]
+    fn rejects_more_than_one_focal_length_source(#[case] flags: &[&str]) {
+        let parsed = Cli::try_parse_from(["dp2", "run"].into_iter().chain(flags.iter().copied()));
+
+        assert_matches!(parsed, Err(err) if err.kind() == clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
