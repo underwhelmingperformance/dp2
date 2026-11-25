@@ -218,3 +218,241 @@ impl ModelsPage {
         self.updating.set(false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use adw::{gio, prelude::*};
+    use dp2_varlink::{DownloadPolicyInfo, JobKindInfo};
+    use gtk::glib;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::ModelsPage;
+    use crate::{
+        Event, SettingsState,
+        testing::{catalogue, job, status},
+    };
+
+    /// What the page shows, as text that a failed assertion prints in full.
+    #[derive(Debug, PartialEq)]
+    struct Shown {
+        banner: Option<String>,
+        banner_button: Option<String>,
+        sizes: Vec<(String, Vec<String>)>,
+        steady: Steady,
+        downloads: Downloads,
+    }
+
+    /// The Steady Depth switch. The knob shows the request and the track
+    /// shows the running model.
+    #[derive(Debug, PartialEq)]
+    struct Steady {
+        requested: bool,
+        running: bool,
+        sensitive: bool,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Downloads {
+        allowed: bool,
+        switch_sensitive: bool,
+        check_sensitive: bool,
+    }
+
+    fn describe(widget: &gtk::Widget) -> String {
+        let disabled = if widget.is_sensitive() {
+            ""
+        } else {
+            " (disabled)"
+        };
+        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+            let face = button
+                .label()
+                .or_else(|| button.icon_name())
+                .unwrap_or_default();
+            let target = button
+                .action_target_value()
+                .map_or_default(|value| value.print(false).to_string());
+            let action = button.action_name().unwrap_or_default();
+            return format!("button {face} {action}({target}){disabled}");
+        }
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            return format!("label {}{disabled}", label.label());
+        }
+        format!("{}{disabled}", widget.type_().name())
+    }
+
+    fn shown(page: &ModelsPage) -> Shown {
+        let revealed = page.banner.is_revealed();
+        Shown {
+            banner: revealed.then(|| page.banner.title().to_string()),
+            // libadwaita hides the button when its label is empty.
+            banner_button: page
+                .banner
+                .button_label()
+                .filter(|label| revealed && !label.is_empty())
+                .map(|label| label.to_string()),
+            sizes: page
+                .sizes
+                .iter()
+                .map(|view| {
+                    (
+                        view.row.title().to_string(),
+                        view.suffix.borrow().iter().map(describe).collect(),
+                    )
+                })
+                .collect(),
+            steady: Steady {
+                requested: page.steady.is_active(),
+                running: page.steady.state(),
+                sensitive: page.steady_row.is_sensitive(),
+            },
+            downloads: Downloads {
+                allowed: page.downloads.is_active(),
+                switch_sensitive: page.downloads.is_sensitive(),
+                check_sensitive: page.check.is_sensitive(),
+            },
+        }
+    }
+
+    /// A page in a window of an application that has the page's actions,
+    /// as in the settings application, and that records the parameters of
+    /// `set-steady-depth`.
+    fn page() -> (
+        Rc<ModelsPage>,
+        Rc<RefCell<Vec<bool>>>,
+        adw::ApplicationWindow,
+    ) {
+        adw::init().expect("libadwaita initialises");
+        let app = adw::Application::builder()
+            .application_id("uk.org.orangesquash.dp2.Settings.Test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("a non-unique application registers without a bus");
+        for (name, parameter) in [
+            ("download-model", Some(glib::VariantTy::STRING)),
+            ("cancel-job", Some(glib::VariantTy::UINT64)),
+            ("use-size", Some(glib::VariantTy::STRING)),
+            ("remove-size", Some(glib::VariantTy::STRING)),
+            ("check-for-updates", None),
+            ("allow-downloads", Some(glib::VariantTy::BOOLEAN)),
+        ] {
+            app.add_action(&gio::SimpleAction::new(name, parameter));
+        }
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let action = gio::SimpleAction::new("set-steady-depth", Some(glib::VariantTy::BOOLEAN));
+        let recorded = Rc::clone(&requests);
+        action.connect_activate(move |_, parameter| {
+            recorded
+                .borrow_mut()
+                .extend(parameter.and_then(glib::Variant::get::<bool>));
+        });
+        app.add_action(&action);
+        let page = ModelsPage::new(&app);
+        let window = adw::ApplicationWindow::builder()
+            .application(&app)
+            .content(&page.root)
+            .build();
+        (page, requests, window)
+    }
+
+    /// The daemon runs `active`, only `local` models are downloaded, and
+    /// downloads follow `downloads`.
+    fn state(active: &str, local: &[&str], downloads: DownloadPolicyInfo) -> SettingsState {
+        let mut state = SettingsState::default();
+        let mut snapshot = status();
+        snapshot.active_model = Some(active.into());
+        state.apply(Event::Status(Box::new(snapshot)));
+        let mut models = catalogue(local);
+        models.downloads = downloads;
+        state.apply(Event::Models(models));
+        state
+    }
+
+    #[rstest]
+    #[case::allowed(DownloadPolicyInfo::Allowed, None, None)]
+    #[case::off(
+        DownloadPolicyInfo::Off,
+        Some("Model downloads are off"),
+        Some("Turn On")
+    )]
+    #[case::locked(
+        DownloadPolicyInfo::Locked,
+        Some("An administrator has turned off model downloads"),
+        None
+    )]
+    #[gtk::test]
+    #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
+    fn the_page_shows_the_models_and_the_download_policy(
+        #[case] downloads: DownloadPolicyInfo,
+        #[case] banner: Option<&str>,
+        #[case] banner_button: Option<&str>,
+    ) {
+        let (page, requests, _window) = page();
+        let allowed = downloads == DownloadPolicyInfo::Allowed;
+
+        page.render_models(&state("s-stream4", &["s-stream4"], downloads));
+
+        assert_eq!(
+            (shown(&page), requests.borrow().clone()),
+            (
+                Shown {
+                    banner: banner.map(str::to_owned),
+                    banner_button: banner_button.map(str::to_owned),
+                    sizes: vec![
+                        ("Small".into(), vec!["label In Use".into()]),
+                        (
+                            "Base".into(),
+                            vec![if allowed {
+                                "button Download app.download-model('b-stream4')".to_owned()
+                            } else {
+                                "button Download () (disabled)".to_owned()
+                            }]
+                        ),
+                    ],
+                    steady: Steady {
+                        requested: true,
+                        running: true,
+                        sensitive: true,
+                    },
+                    downloads: Downloads {
+                        allowed,
+                        switch_sensitive: downloads != DownloadPolicyInfo::Locked,
+                        check_sensitive: allowed,
+                    },
+                },
+                Vec::new()
+            )
+        );
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
+    fn flipping_steady_depth_asks_for_it_and_the_track_follows_the_daemon() {
+        let (page, requests, _window) = page();
+        page.render_models(&state(
+            "s",
+            &["s", "s-stream4"],
+            DownloadPolicyInfo::Allowed,
+        ));
+
+        page.steady.set_active(true);
+        let flipped = (page.steady.is_active(), page.steady.state());
+        let mut switching = state("s", &["s", "s-stream4"], DownloadPolicyInfo::Allowed);
+        let mut models = catalogue(&["s", "s-stream4"]);
+        models
+            .jobs
+            .push(job(4, JobKindInfo::SelectModel, "s-stream4", None));
+        switching.apply(Event::Models(models));
+        page.render_models(&switching);
+        let while_switching = (page.steady.is_active(), page.steady.state());
+
+        assert_eq!(
+            (flipped, while_switching, requests.borrow().clone()),
+            ((true, false), (true, false), vec![true])
+        );
+    }
+}

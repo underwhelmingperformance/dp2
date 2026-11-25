@@ -65,11 +65,17 @@ pub(crate) fn size_row_suffix(row: &SizeRow, models: &ModelsView) -> Vec<gtk::Wi
             let button = gtk::Button::builder()
                 .label(label)
                 .valign(gtk::Align::Center)
-                .sensitive(downloads_allowed)
-                .action_name("app.download-model")
-                .action_target(&row.wanted.to_variant())
                 .css_classes(["suggested-action"])
                 .build();
+            // GTK sets an actionable widget's sensitivity from its action's
+            // enabled state when the widget joins a window, so `sensitive`
+            // cannot turn the button off while it has the action.
+            if downloads_allowed {
+                button.set_action_name(Some("app.download-model"));
+                button.set_action_target_value(Some(&row.wanted.to_variant()));
+            } else {
+                button.set_sensitive(false);
+            }
             widgets.push(button.upcast());
         }
         SizeState::Busy {
