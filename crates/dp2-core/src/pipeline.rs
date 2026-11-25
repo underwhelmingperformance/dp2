@@ -79,6 +79,9 @@ pub struct PipelineStatus {
     /// again. Depth estimation and effects can fail for a single frame, and
     /// the pipeline drops that frame and continues.
     pub frame_error: Option<String>,
+    /// Why the most recent source failed, until a source delivers a frame
+    /// again. A source fails when, for example, its camera is unplugged.
+    pub source_error: Option<String>,
 }
 
 /// Receives notifications whenever the pipeline's observable status changes.
@@ -222,6 +225,7 @@ impl PipelineController {
             last_focal_length_px: None,
             frame_dimensions: None,
             frame_error: None,
+            source_error: None,
         };
 
         Ok(Self {
@@ -1515,7 +1519,7 @@ impl PipelineController {
     /// Records that a frame arrived from the source.
     pub(crate) fn source_delivered(&self) {
         if self.inner.source.set_live() {
-            self.publish_state();
+            self.publish_state_with(|status| status.source_error.take().is_some());
         }
     }
 
@@ -1532,6 +1536,19 @@ impl PipelineController {
         let wait = self.inner.source.ended(generation);
         self.interrupt_frame_stream();
         self.publish_state();
+        wait
+    }
+
+    /// Records that the source of `generation` failed with `error`, and
+    /// returns whether the pipeline waits for another source, as for a source
+    /// that ended.
+    pub(crate) fn source_failed(&self, generation: SourceGeneration, error: &SourceError) -> bool {
+        let reason = error.to_string();
+        let wait = self.inner.source.ended(generation);
+        self.interrupt_frame_stream();
+        self.publish_state_with(|status| {
+            status.source_error.replace(reason.clone()) != Some(reason)
+        });
         wait
     }
 
@@ -1569,6 +1586,13 @@ impl PipelineController {
     /// Computes the camera state from the source and the output and
     /// publishes it if it changed.
     fn publish_state(&self) {
+        self.publish_state_with(|_| false);
+    }
+
+    /// Computes the camera state and applies `change` in the same status
+    /// update, so observers see both or neither. `change` returns whether it
+    /// changed the status.
+    fn publish_state_with(&self, change: impl FnOnce(&mut PipelineStatus) -> bool) {
         let phase = self.inner.source.phase();
         let producing = lock(&self.inner.output).output.is_some();
         let state = match phase {
@@ -1577,7 +1601,10 @@ impl PipelineController {
             Phase::Live if producing => CameraState::Streaming,
             Phase::Live => CameraState::WaitingForModel,
         };
-        self.update_status(|status| std::mem::replace(&mut status.state, state) != state);
+        self.update_status(|status| {
+            let changed = change(status);
+            std::mem::replace(&mut status.state, state) != state || changed
+        });
     }
 
     /// Applies `change` to the status and notifies the observers if it
@@ -2256,6 +2283,7 @@ mod tests {
                 last_focal_length_px: Some(600.0),
                 frame_dimensions: Some(Dimensions::new(2, 1)?),
                 frame_error: None,
+                source_error: None,
             }
         );
         let published: Vec<(CameraState, String, u64)> = observer

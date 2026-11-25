@@ -132,6 +132,7 @@ export interface StatusSnapshot {
   last_focal_length_px?: number | null;
   frame_dimensions?: DimensionsInfo | null;
   frame_error?: string | null;
+  source_error?: string | null;
 }
 
 export interface ChoiceOption {
