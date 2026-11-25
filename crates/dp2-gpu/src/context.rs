@@ -7,6 +7,8 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
+use std::sync::Arc;
+
 use ash::vk;
 use tracing::info;
 
@@ -22,12 +24,13 @@ pub struct GpuContext {
     queue_family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
+    hardware: bool,
 }
 
 impl GpuContext {
     /// Loads Vulkan and opens the best device that can run compute shaders:
     /// a discrete GPU, then an integrated GPU, then a virtual one, then a
-    /// CPU implementation such as lavapipe.
+    /// CPU implementation such as lavapipe. Passes share the context.
     ///
     /// # Errors
     ///
@@ -44,7 +47,7 @@ impl GpuContext {
     /// println!("computing on {}", context.device_name());
     /// # Ok::<(), dp2_gpu::GpuError>(())
     /// ```
-    pub fn new() -> Result<Self, GpuError> {
+    pub fn new() -> Result<Arc<Self>, GpuError> {
         // SAFETY: loading the loader runs its initialisation code. dp2 loads
         // it only here, so no other code initialises it at the same time.
         let entry = unsafe { ash::Entry::load()? };
@@ -56,11 +59,11 @@ impl GpuContext {
         let instance = unsafe { entry.create_instance(&instance_info, None)? };
 
         match open_device(&instance) {
-            Ok((device, queue_family, memory, name)) => {
+            Ok((device, queue_family, memory, name, hardware)) => {
                 // SAFETY: the device was created with one queue in this family.
                 let queue = unsafe { device.get_device_queue(queue_family, 0) };
                 info!(device = %name, "opened a Vulkan compute device");
-                Ok(Self {
+                Ok(Arc::new(Self {
                     _entry: entry,
                     instance,
                     device,
@@ -68,7 +71,8 @@ impl GpuContext {
                     queue_family,
                     memory,
                     name,
-                })
+                    hardware,
+                }))
             }
             Err(err) => {
                 // SAFETY: nothing was created from the instance.
@@ -92,6 +96,24 @@ impl GpuContext {
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the device is a GPU, not a CPU implementation such as
+    /// lavapipe. On a machine without a GPU, dp2 uses its CPU code, as
+    /// `docs/gpu-frame-path.md` decides.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_gpu::GpuContext;
+    ///
+    /// let context = GpuContext::new()?;
+    /// println!("hardware: {}", context.is_hardware());
+    /// # Ok::<(), dp2_gpu::GpuError>(())
+    /// ```
+    #[must_use]
+    pub const fn is_hardware(&self) -> bool {
+        self.hardware
     }
 
     pub(crate) const fn device(&self) -> &ash::Device {
@@ -152,7 +174,16 @@ fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
 
 fn open_device(
     instance: &ash::Instance,
-) -> Result<(ash::Device, u32, vk::PhysicalDeviceMemoryProperties, String), GpuError> {
+) -> Result<
+    (
+        ash::Device,
+        u32,
+        vk::PhysicalDeviceMemoryProperties,
+        String,
+        bool,
+    ),
+    GpuError,
+> {
     // SAFETY: the instance is valid for the duration of these queries.
     let physical_devices = unsafe { instance.enumerate_physical_devices()? };
     let (physical, queue_family, properties) = physical_devices
@@ -188,5 +219,6 @@ fn open_device(
     let device = unsafe { instance.create_device(physical, &device_info, None)? };
     // SAFETY: `physical` came from this instance.
     let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-    Ok((device, queue_family, memory, name))
+    let hardware = properties.device_type != vk::PhysicalDeviceType::CPU;
+    Ok((device, queue_family, memory, name, hardware))
 }

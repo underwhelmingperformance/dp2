@@ -4,9 +4,9 @@
 
 //! The GPU preprocessing pass against the CPU path that it replaces.
 
-use dp2_core::Dimensions;
+use dp2_core::{Dimensions, FrameError, PixelFormat, VideoFrame};
 use dp2_depth::frame_to_nchw_f32;
-use dp2_gpu::{GpuContext, Nv12Frame, Preprocessor};
+use dp2_gpu::{Frame, FrameLayout, GpuContext, Preprocessor};
 use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -15,43 +15,60 @@ use rstest::rstest;
 /// the shader's division to be less exact than the CPU's.
 const TOLERANCE: f32 = 1e-5;
 
-/// Deterministic NV12 bytes for a frame of `width` by `height`.
-fn nv12(width: u32, height: u32) -> Vec<u8> {
-    let len = (width * height + width.div_ceil(2) * height.div_ceil(2) * 2) as usize;
+/// Deterministic bytes for a frame of `width` by `height` laid out as
+/// `layout`.
+fn bytes(layout: FrameLayout, width: u32, height: u32) -> Result<Vec<u8>, FrameError> {
+    let len = layout.byte_len(Dimensions::new(width, height)?);
     let mut state: u32 = 0x2545_f491;
-    (0..len)
+    Ok((0..len)
         .map(|_| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             state.to_be_bytes()[0]
         })
-        .collect()
+        .collect())
+}
+
+/// The CPU frame for `bytes`, converted as dp2-pipewire converts frames.
+fn cpu_frame(
+    layout: FrameLayout,
+    input: Dimensions,
+    bytes: &[u8],
+) -> Result<VideoFrame, Box<dyn std::error::Error>> {
+    Ok(match layout {
+        FrameLayout::Nv12 => decode_spa_frame(
+            bytes,
+            input.width() as usize,
+            input,
+            SpaVideoFormat::Nv12,
+            0,
+            0,
+        )?,
+        FrameLayout::Rgba8 => VideoFrame::packed(input, PixelFormat::Rgba8, 0, 0, bytes.to_vec())?,
+        FrameLayout::Bgra8 => VideoFrame::packed(input, PixelFormat::Bgra8, 0, 0, bytes.to_vec())?,
+    })
 }
 
 #[rstest]
-#[case::same_size((4, 4), (4, 4))]
-#[case::smaller((64, 48), (32, 24))]
-#[case::larger_from_odd_dimensions((7, 5), (16, 9))]
+#[case::same_size(FrameLayout::Nv12, (4, 4), (4, 4))]
+#[case::smaller(FrameLayout::Nv12, (64, 48), (32, 24))]
+#[case::larger_from_odd_dimensions(FrameLayout::Nv12, (7, 5), (16, 9))]
+#[case::rgba(FrameLayout::Rgba8, (64, 48), (40, 30))]
+#[case::bgra_from_odd_dimensions(FrameLayout::Bgra8, (7, 5), (16, 9))]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn the_gpu_tensor_matches_the_cpu_tensor(
+    #[case] layout: FrameLayout,
     #[case] input: (u32, u32),
     #[case] target: (u32, u32),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = bytes(layout, input.0, input.1)?;
     let input = Dimensions::new(input.0, input.1)?;
     let target = Dimensions::new(target.0, target.1)?;
-    let bytes = nv12(input.width(), input.height());
 
-    let frame = decode_spa_frame(
-        &bytes,
-        input.width() as usize,
-        input,
-        SpaVideoFormat::Nv12,
-        0,
-        0,
-    )?;
+    let frame = cpu_frame(layout, input, &bytes)?;
     let expected: Vec<f32> = frame_to_nchw_f32(&frame, target).iter().copied().collect();
     let context = GpuContext::new()?;
-    let mut pass = Preprocessor::new(&context, input, target)?;
-    let actual = pass.run(&Nv12Frame::new(input, &bytes)?)?.to_vec();
+    let mut pass = Preprocessor::new(&context, layout, input, target)?;
+    let actual = pass.run(&Frame::new(layout, input, &bytes)?)?.to_vec();
 
     let mismatches: Vec<(usize, f32, f32)> = expected
         .iter()

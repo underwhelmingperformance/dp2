@@ -7,24 +7,24 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::Arc};
 
 use ash::vk;
 
 use crate::{GpuContext, GpuError, MemoryPurpose};
 
 /// A buffer in host-visible, coherent memory that stays mapped.
-pub(crate) struct HostBuffer<'context> {
-    context: &'context GpuContext,
+pub(crate) struct HostBuffer {
+    context: Arc<GpuContext>,
     pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size: usize,
     mapped: NonNull<u8>,
 }
 
-impl<'context> HostBuffer<'context> {
+impl HostBuffer {
     pub(crate) fn new(
-        context: &'context GpuContext,
+        context: &Arc<GpuContext>,
         size: usize,
         usage: vk::BufferUsageFlags,
         purpose: MemoryPurpose,
@@ -66,7 +66,7 @@ impl<'context> HostBuffer<'context> {
         });
         match mapped {
             Ok(mapped) => Ok(Self {
-                context,
+                context: Arc::clone(context),
                 buffer,
                 memory,
                 size,
@@ -131,7 +131,7 @@ impl<'context> HostBuffer<'context> {
     }
 }
 
-impl Drop for HostBuffer<'_> {
+impl Drop for HostBuffer {
     fn drop(&mut self) {
         let device = self.context.device();
         // SAFETY: the pass that owns the buffer waits for the GPU before it
@@ -146,16 +146,16 @@ impl Drop for HostBuffer<'_> {
 
 /// A single-plane 2D image that compute shaders sample, in device-local
 /// memory when the device has it.
-pub(crate) struct DeviceImage<'context> {
-    context: &'context GpuContext,
+pub(crate) struct DeviceImage {
+    context: Arc<GpuContext>,
     pub(crate) image: vk::Image,
     pub(crate) view: vk::ImageView,
     memory: vk::DeviceMemory,
 }
 
-impl<'context> DeviceImage<'context> {
+impl DeviceImage {
     pub(crate) fn new(
-        context: &'context GpuContext,
+        context: &Arc<GpuContext>,
         format: vk::Format,
         extent: vk::Extent2D,
     ) -> Result<Self, GpuError> {
@@ -212,7 +212,7 @@ impl<'context> DeviceImage<'context> {
         };
         match view {
             Ok(view) => Ok(Self {
-                context,
+                context: Arc::clone(context),
                 image,
                 view,
                 memory,
@@ -229,7 +229,7 @@ impl<'context> DeviceImage<'context> {
     }
 }
 
-impl Drop for DeviceImage<'_> {
+impl Drop for DeviceImage {
     fn drop(&mut self) {
         let device = self.context.device();
         // SAFETY: the pass that owns the image waits for the GPU before it
@@ -275,14 +275,17 @@ device_object!(
 );
 
 /// A device object that is destroyed when its owner is dropped.
-pub(crate) struct Owned<'context, T: DeviceObject> {
-    context: &'context GpuContext,
+pub(crate) struct Owned<T: DeviceObject> {
+    context: Arc<GpuContext>,
     handle: T,
 }
 
-impl<'context, T: DeviceObject> Owned<'context, T> {
-    pub(crate) const fn new(context: &'context GpuContext, handle: T) -> Self {
-        Self { context, handle }
+impl<T: DeviceObject> Owned<T> {
+    pub(crate) fn new(context: &Arc<GpuContext>, handle: T) -> Self {
+        Self {
+            context: Arc::clone(context),
+            handle,
+        }
     }
 
     pub(crate) const fn get(&self) -> T {
@@ -290,7 +293,7 @@ impl<'context, T: DeviceObject> Owned<'context, T> {
     }
 }
 
-impl<T: DeviceObject> Drop for Owned<'_, T> {
+impl<T: DeviceObject> Drop for Owned<T> {
     fn drop(&mut self) {
         // SAFETY: the pass that owns the object waits for the GPU before it
         // drops its fields.
@@ -308,7 +311,7 @@ pub(crate) const COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
 };
 
 fn allocate(
-    context: &GpuContext,
+    context: &Arc<GpuContext>,
     requirements: vk::MemoryRequirements,
     memory_type: u32,
 ) -> Result<vk::DeviceMemory, GpuError> {

@@ -11,7 +11,7 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::io::Cursor;
+use std::{io::Cursor, sync::Arc};
 
 use ash::vk;
 
@@ -39,17 +39,14 @@ impl Binding {
 
 /// One descriptor set whose bindings are numbered from 0, in the order that
 /// [`DescriptorSet::new`] receives them.
-pub(crate) struct DescriptorSet<'context> {
-    set_layout: Owned<'context, vk::DescriptorSetLayout>,
-    _pool: Owned<'context, vk::DescriptorPool>,
+pub(crate) struct DescriptorSet {
+    set_layout: Owned<vk::DescriptorSetLayout>,
+    _pool: Owned<vk::DescriptorPool>,
     set: vk::DescriptorSet,
 }
 
-impl<'context> DescriptorSet<'context> {
-    pub(crate) fn new(
-        context: &'context GpuContext,
-        bindings: &[Binding],
-    ) -> Result<Self, GpuError> {
+impl DescriptorSet {
+    pub(crate) fn new(context: &Arc<GpuContext>, bindings: &[Binding]) -> Result<Self, GpuError> {
         let device = context.device();
         let layout_bindings: Vec<_> = bindings
             .iter()
@@ -140,18 +137,18 @@ impl<'context> DescriptorSet<'context> {
 
 /// A compute pipeline for a shader whose entry point is `main`. Every
 /// pipeline of a pass uses the pass's descriptor set.
-pub(crate) struct Pipeline<'context> {
+pub(crate) struct Pipeline {
     // Fields drop in this order.
-    handle: Owned<'context, vk::Pipeline>,
-    _shader: Owned<'context, vk::ShaderModule>,
-    layout: Owned<'context, vk::PipelineLayout>,
+    handle: Owned<vk::Pipeline>,
+    _shader: Owned<vk::ShaderModule>,
+    layout: Owned<vk::PipelineLayout>,
 }
 
-impl<'context> Pipeline<'context> {
+impl Pipeline {
     /// Builds a pipeline from `spirv`, which build.rs compiled and validated.
     pub(crate) fn new(
-        context: &'context GpuContext,
-        descriptors: &DescriptorSet<'_>,
+        context: &Arc<GpuContext>,
+        descriptors: &DescriptorSet,
         spirv: &[u8],
     ) -> Result<Self, GpuError> {
         let device = context.device();
@@ -193,7 +190,7 @@ impl<'context> Pipeline<'context> {
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
-        descriptors: &DescriptorSet<'_>,
+        descriptors: &DescriptorSet,
         groups: [u32; 3],
     ) {
         // SAFETY: the command buffer is recording, and the pipeline and the
@@ -219,18 +216,18 @@ impl<'context> Pipeline<'context> {
 
 /// A command buffer that a pass records once and then submits for each
 /// frame, waiting for each submission to finish.
-pub(crate) struct Submission<'context> {
-    context: &'context GpuContext,
+pub(crate) struct Submission {
+    context: Arc<GpuContext>,
     command_buffer: vk::CommandBuffer,
     // Fields drop in this order. The pool frees the command buffer.
-    fence: Owned<'context, vk::Fence>,
-    _pool: Owned<'context, vk::CommandPool>,
+    fence: Owned<vk::Fence>,
+    _pool: Owned<vk::CommandPool>,
 }
 
-impl<'context> Submission<'context> {
+impl Submission {
     /// Allocates the command buffer and calls `record` to fill it.
     pub(crate) fn record(
-        context: &'context GpuContext,
+        context: &Arc<GpuContext>,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<Self, GpuError> {
         let device = context.device();
@@ -258,7 +255,7 @@ impl<'context> Submission<'context> {
             device.create_fence(&vk::FenceCreateInfo::default(), None)?
         });
         Ok(Self {
-            context,
+            context: Arc::clone(context),
             command_buffer,
             fence,
             _pool: pool,
@@ -283,7 +280,7 @@ impl<'context> Submission<'context> {
     }
 }
 
-impl Drop for Submission<'_> {
+impl Drop for Submission {
     fn drop(&mut self) {
         // `run` can fail after submitting. Waiting here keeps the GPU from
         // using the objects that the pass destroys after this.

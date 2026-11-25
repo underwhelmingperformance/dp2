@@ -12,7 +12,14 @@ use naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
-const SHADERS: &[&str] = &["depth_bounds", "depth_colour", "preprocess"];
+/// Each shader and the files that make it up, in order. WGSL has no
+/// `include`, so shared code is a file that goes in front.
+const SHADERS: &[(&str, &[&str])] = &[
+    ("depth_bounds", &["depth_bounds"]),
+    ("depth_colour", &["depth_colour"]),
+    ("preprocess", &["resample", "preprocess"]),
+    ("preprocess_packed", &["resample", "preprocess_packed"]),
+];
 
 /// Why a shader could not be compiled.
 #[derive(Debug, thiserror::Error)]
@@ -53,13 +60,18 @@ enum BuildError {
 
 fn main() -> Result<(), BuildError> {
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::NoOutDir)?);
-    for name in SHADERS {
+    for (name, parts) in SHADERS {
+        let mut source = String::new();
+        for part in *parts {
+            let part_path = format!("shaders/{part}.wgsl");
+            println!("cargo::rerun-if-changed={part_path}");
+            let text = fs::read_to_string(&part_path).map_err(|source| BuildError::Read {
+                path: part_path.clone(),
+                source,
+            })?;
+            source.push_str(&text);
+        }
         let path = format!("shaders/{name}.wgsl");
-        println!("cargo::rerun-if-changed={path}");
-        let source = fs::read_to_string(&path).map_err(|source| BuildError::Read {
-            path: path.clone(),
-            source,
-        })?;
         let module = wgsl::parse_str(&source).map_err(|source| BuildError::Parse {
             path: path.clone(),
             source,

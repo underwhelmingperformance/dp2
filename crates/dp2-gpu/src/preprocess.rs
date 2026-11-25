@@ -7,42 +7,56 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
+use std::sync::Arc;
+
 use ash::vk;
 use dp2_core::Dimensions;
 
 use crate::{
-    GpuContext, GpuError, MemoryPurpose, Nv12Frame,
-    nv12::{chroma_dimensions, chroma_len, luma_len},
+    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    frame::{chroma_dimensions, luma_len},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::{COLOR, DeviceImage, HostBuffer},
 };
 
-const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preprocess.spv"));
+const NV12_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preprocess.spv"));
+const PACKED_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preprocess_packed.spv"));
 const WORKGROUP: u32 = 8;
 
-/// Converts NV12 frames to the depth model's input tensor on the GPU: planar
-/// RGB (NCHW) in `[0, 1]`, resized with bilinear interpolation. It produces
-/// the same tensor as the CPU path in `dp2-depth`, apart from float rounding.
+/// Converts frames to the depth model's input tensor on the GPU: planar RGB
+/// (NCHW) in `[0, 1]`, resized with bilinear interpolation. It produces the
+/// same tensor as the CPU path in `dp2-depth`, apart from float rounding.
 ///
-/// The pass is built for one input size and one tensor size. The tensor
-/// stays in host-visible memory, so ONNX Runtime can read it as a CPU tensor.
-pub struct Preprocessor<'context> {
+/// The pass is built for one frame layout, one input size and one tensor
+/// size. The tensor stays in host-visible memory, so ONNX Runtime can read
+/// it as a CPU tensor without a copy.
+pub struct Preprocessor {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
-    submission: Submission<'context>,
-    _pipeline: Pipeline<'context>,
-    _descriptors: DescriptorSet<'context>,
-    _luma: DeviceImage<'context>,
-    _chroma: DeviceImage<'context>,
-    upload: HostBuffer<'context>,
-    _sizes: HostBuffer<'context>,
-    tensor: HostBuffer<'context>,
+    submission: Submission,
+    _pipeline: Pipeline,
+    _descriptors: DescriptorSet,
+    planes: Vec<Plane>,
+    upload: HostBuffer,
+    _sizes: HostBuffer,
+    tensor: HostBuffer,
+    layout: FrameLayout,
     input: Dimensions,
-    chroma_offset: usize,
 }
 
-impl<'context> Preprocessor<'context> {
-    /// Builds the pass for frames of `input` and a tensor of `target`.
+/// One image that the shader reads, and where its bytes come from.
+struct Plane {
+    image: DeviceImage,
+    extent: vk::Extent2D,
+    /// The plane's bytes in a frame.
+    source: std::ops::Range<usize>,
+    /// Where the plane's bytes go in the upload buffer.
+    offset: usize,
+}
+
+impl Preprocessor {
+    /// Builds the pass for frames of `input` laid out as `layout`, and a
+    /// tensor of `target`.
     ///
     /// # Errors
     ///
@@ -53,23 +67,33 @@ impl<'context> Preprocessor<'context> {
     ///
     /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_gpu::{GpuContext, Preprocessor};
+    /// use dp2_gpu::{FrameLayout, GpuContext, Preprocessor};
     ///
     /// let context = GpuContext::new()?;
     /// let input = Dimensions::new(1280, 720)?;
-    /// let _pass = Preprocessor::new(&context, input, Dimensions::new(512, 512)?)?;
+    /// let _pass = Preprocessor::new(
+    ///     &context,
+    ///     FrameLayout::Nv12,
+    ///     input,
+    ///     Dimensions::new(512, 512)?,
+    /// )?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(
-        context: &'context GpuContext,
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
         input: Dimensions,
         target: Dimensions,
     ) -> Result<Self, GpuError> {
-        let chroma_offset = luma_len(input).next_multiple_of(4);
-        let tensor_len = target.width() as usize * target.height() as usize * 3;
+        let planes = planes(context, layout, input)?;
+        let upload_len = planes
+            .iter()
+            .map(|plane| plane.offset + plane.source.len())
+            .max()
+            .unwrap_or_default();
         let upload = HostBuffer::new(
             context,
-            chroma_offset + chroma_len(input),
+            upload_len,
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryPurpose::Upload,
         )?;
@@ -81,7 +105,7 @@ impl<'context> Preprocessor<'context> {
         )?;
         let tensor = HostBuffer::new(
             context,
-            tensor_len * size_of::<f32>(),
+            target.pixel_count() * 3 * size_of::<f32>(),
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Readback,
         )?;
@@ -97,37 +121,20 @@ impl<'context> Preprocessor<'context> {
             .collect();
         sizes.write(0, &size_bytes);
 
-        let (chroma_width, chroma_height) = chroma_dimensions(input);
-        let luma = DeviceImage::new(
-            context,
-            vk::Format::R8_UNORM,
-            extent(input.width(), input.height()),
-        )?;
-        let chroma = DeviceImage::new(
-            context,
-            vk::Format::R8G8_UNORM,
-            extent(chroma_width, chroma_height),
-        )?;
-
-        let descriptors = DescriptorSet::new(
-            context,
-            &[
-                Binding::SampledImage(luma.view),
-                Binding::SampledImage(chroma.view),
-                Binding::Storage(tensor.buffer),
-                Binding::Uniform(sizes.buffer),
-            ],
-        )?;
-        let pipeline = Pipeline::new(context, &descriptors, SHADER)?;
-        let uploads = Uploads {
-            upload: upload.buffer,
-            chroma_offset,
-            luma: luma.image,
-            chroma: chroma.image,
-            input,
+        let mut bindings: Vec<Binding> = planes
+            .iter()
+            .map(|plane| Binding::SampledImage(plane.image.view))
+            .collect();
+        bindings.push(Binding::Storage(tensor.buffer));
+        bindings.push(Binding::Uniform(sizes.buffer));
+        let descriptors = DescriptorSet::new(context, &bindings)?;
+        let shader = match layout {
+            FrameLayout::Nv12 => NV12_SHADER,
+            FrameLayout::Rgba8 | FrameLayout::Bgra8 => PACKED_SHADER,
         };
+        let pipeline = Pipeline::new(context, &descriptors, shader)?;
         let submission = Submission::record(context, |device, command_buffer| {
-            uploads.record(device, command_buffer);
+            record_uploads(device, command_buffer, upload.buffer, &planes);
             pipeline.record_dispatch(
                 device,
                 command_buffer,
@@ -162,13 +169,12 @@ impl<'context> Preprocessor<'context> {
             submission,
             _pipeline: pipeline,
             _descriptors: descriptors,
-            _luma: luma,
-            _chroma: chroma,
+            planes,
             upload,
             _sizes: sizes,
             tensor,
+            layout,
             input,
-            chroma_offset,
         })
     }
 
@@ -177,34 +183,86 @@ impl<'context> Preprocessor<'context> {
     ///
     /// # Errors
     ///
-    /// Returns [`GpuError::WrongDimensions`] if `frame` is not the size that
-    /// the pass was built for, and [`GpuError::Vulkan`] if the submission
-    /// fails.
+    /// Returns [`GpuError::WrongLayout`] or [`GpuError::WrongDimensions`] if
+    /// `frame` is not the kind of frame that the pass was built for, and
+    /// [`GpuError::Vulkan`] if the submission fails.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_gpu::{GpuContext, Nv12Frame, Preprocessor};
+    /// use dp2_gpu::{Frame, FrameLayout, GpuContext, Preprocessor};
     ///
     /// let context = GpuContext::new()?;
     /// let size = Dimensions::new(2, 2)?;
-    /// let mut pass = Preprocessor::new(&context, size, size)?;
-    /// let tensor = pass.run(&Nv12Frame::new(size, &[235, 235, 235, 235, 128, 128])?)?;
-    /// assert_eq!(tensor.len(), 12);
+    /// let mut pass = Preprocessor::new(&context, FrameLayout::Nv12, size, size)?;
+    /// let frame = Frame::new(FrameLayout::Nv12, size, &[235, 235, 235, 235, 128, 128])?;
+    /// assert_eq!(pass.run(&frame)?.len(), 12);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(&mut self, frame: &Nv12Frame<'_>) -> Result<&[f32], GpuError> {
+    pub fn run(&mut self, frame: &Frame<'_>) -> Result<&[f32], GpuError> {
+        if frame.layout() != self.layout {
+            return Err(GpuError::WrongLayout {
+                expected: self.layout,
+                actual: frame.layout(),
+            });
+        }
         if frame.dimensions() != self.input {
             return Err(GpuError::WrongDimensions {
                 expected: self.input,
                 actual: frame.dimensions(),
             });
         }
-        self.upload.write(0, frame.luma());
-        self.upload.write(self.chroma_offset, frame.chroma());
+        for plane in &self.planes {
+            self.upload
+                .write(plane.offset, &frame.bytes()[plane.source.clone()]);
+        }
         self.submission.run()?;
         Ok(self.tensor.floats())
+    }
+}
+
+/// The images for a frame of `input` laid out as `layout`.
+fn planes(
+    context: &Arc<GpuContext>,
+    layout: FrameLayout,
+    input: Dimensions,
+) -> Result<Vec<Plane>, GpuError> {
+    let full = extent(input.width(), input.height());
+    let plane = |format, extent: vk::Extent2D, source: std::ops::Range<usize>, offset| {
+        Ok::<_, GpuError>(Plane {
+            image: DeviceImage::new(context, format, extent)?,
+            extent,
+            source,
+            offset,
+        })
+    };
+    match layout {
+        FrameLayout::Nv12 => {
+            let (chroma_width, chroma_height) = chroma_dimensions(input);
+            let luma = luma_len(input);
+            Ok(vec![
+                plane(vk::Format::R8_UNORM, full, 0..luma, 0)?,
+                plane(
+                    vk::Format::R8G8_UNORM,
+                    extent(chroma_width, chroma_height),
+                    luma..layout.byte_len(input),
+                    luma.next_multiple_of(4),
+                )?,
+            ])
+        }
+        FrameLayout::Rgba8 => Ok(vec![plane(
+            vk::Format::R8G8B8A8_UNORM,
+            full,
+            0..layout.byte_len(input),
+            0,
+        )?]),
+        FrameLayout::Bgra8 => Ok(vec![plane(
+            vk::Format::B8G8R8A8_UNORM,
+            full,
+            0..layout.byte_len(input),
+            0,
+        )?]),
     }
 }
 
@@ -212,76 +270,68 @@ fn extent(width: u32, height: u32) -> vk::Extent2D {
     vk::Extent2D { width, height }
 }
 
-/// The copies of the planes from the upload buffer into the images.
-struct Uploads {
+/// Records the copies of the planes from the upload buffer into their images
+/// and makes the images readable by the shader.
+fn record_uploads(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
     upload: vk::Buffer,
-    chroma_offset: usize,
-    luma: vk::Image,
-    chroma: vk::Image,
-    input: Dimensions,
-}
-
-impl Uploads {
-    /// Records the copies and makes the images readable by the shader.
-    fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
-        let planes = [self.luma, self.chroma];
-        let to_transfer = planes.map(|image| {
+    planes: &[Plane],
+) {
+    let to_transfer: Vec<_> = planes
+        .iter()
+        .map(|plane| {
             image_barrier(
-                image,
+                plane.image.image,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             )
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        });
-        let to_shader = planes.map(|image| {
+        })
+        .collect();
+    let to_shader: Vec<_> = planes
+        .iter()
+        .map(|plane| {
             image_barrier(
-                image,
+                plane.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             )
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-        });
-        let (chroma_width, chroma_height) = chroma_dimensions(self.input);
-        let luma_copy = plane_copy(0, self.input.width(), self.input.height());
-        let chroma_copy = plane_copy(self.chroma_offset, chroma_width, chroma_height);
+        })
+        .collect();
 
-        // SAFETY: the command buffer is recording, and every object here
-        // lives as long as the pass.
-        unsafe {
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &to_transfer,
-            );
+    // SAFETY: the command buffer is recording, and the buffer and images
+    // live as long as the pass.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_transfer,
+        );
+        for plane in planes {
             device.cmd_copy_buffer_to_image(
                 command_buffer,
-                self.upload,
-                self.luma,
+                upload,
+                plane.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &luma_copy,
-            );
-            device.cmd_copy_buffer_to_image(
-                command_buffer,
-                self.upload,
-                self.chroma,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &chroma_copy,
-            );
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &to_shader,
+                &plane_copy(plane.offset, plane.extent.width, plane.extent.height),
             );
         }
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_shader,
+        );
     }
 }
 
