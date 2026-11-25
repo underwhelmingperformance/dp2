@@ -332,6 +332,18 @@
         def dp2_depth_published() -> bool:
             return '"node.name": "dp2-depth"' in as_alice("pw-dump")
 
+        def varlink(method: str, parameters: dict[str, Any], seconds: int | None = None) -> list[dict[str, Any]]:
+            # With `seconds`, the call follows a stream until `timeout` ends it.
+            call = (
+                "varlinkctl call --json=short"
+                + (" --more" if seconds is not None else "")
+                + f" /run/user/1000/uk.org.orangesquash.dp2 uk.org.orangesquash.dp2.{method}"
+                + f" {shlex.quote(json.dumps(parameters))}"
+            )
+            if seconds is not None:
+                call = f"timeout {seconds} {call} || true"
+            return [json.loads(line) for line in as_alice(call).splitlines() if line.startswith("{")]
+
         with subtest("the Depth Camera toggle appears in Quick Settings without errors"):
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
@@ -356,6 +368,10 @@
             machine.sleep(1)
             machine.screenshot("gnome-extension-quick-settings")
 
+        with subtest("--no-auto-download locks the download setting"):
+            assert varlink("ListModels", {})[0]["downloads"] == "locked"
+            machine.fail("su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; dp2 set-downloads on'")
+
         with subtest("choosing an effect in the menu changes the daemon's effect"):
             item = f"{EFFECT_ITEMS}.find((i) => i.label.text === 'Background Blur')"
             assert shell_json(f"{item}.sensitive") is True
@@ -370,6 +386,13 @@
             wait_until("dp2 to stop", lambda: status()["state"] == "stopped")
             assert not dp2_depth_published(), "dp2-depth is published while the camera is stopped"
             wait_until("the toggle to be unchecked", lambda: shell_json(f"{TOGGLE}.checked") is False)
+
+            # An input preview leases the input, so frames keep arriving while
+            # the camera is stopped.
+            replies = varlink("WatchPreview", {"stage": "input", "max_width": 64}, seconds=10)
+            sequences = {reply["frame"]["sequence"] for reply in replies if reply.get("frame")}
+            assert len(sequences) >= 2, replies
+            assert not dp2_depth_published(), "dp2-depth is published while only the input is previewed"
 
             shell_eval(f"{TOGGLE}.emit('clicked', 1); 'ok'")
             wait_until("dp2 to stream", lambda: status()["state"] == "streaming", timeout=60)
