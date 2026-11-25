@@ -48,7 +48,7 @@ export interface ModelInfo {
   streaming: boolean;
   state: ModelState;
   job_id?: number | null;
-  last_error?: string | null;
+  last_job?: ModelJobOutcome | null;
   removable: boolean;
 }
 
@@ -68,6 +68,15 @@ export interface ModelRefreshInfo {
 }
 
 export type JobKind = "select_model" | "refresh_models";
+
+/** How the most recent job for a model ended. */
+export interface ModelJobOutcome {
+  job_id: number;
+  kind: JobKind;
+  result: JobResult;
+  refresh_status?: RefreshStatus | null;
+  message?: string | null;
+}
 export type JobState = "waiting" | "running" | "finished";
 export type JobResult = "done" | "failed" | "canceled";
 
@@ -165,10 +174,53 @@ export function modelStatusSuffix(
   if (model.state === "remote" && !downloadsEnabled) {
     return " · Not Downloaded";
   }
-  if (model.last_error) {
+  const outcome = model.last_job;
+  if (outcome?.result === "failed") {
     return model.state === "remote" ? " · Download Failed" : " · Failed";
   }
+  if (
+    outcome?.refresh_status === "failed" ||
+    outcome?.refresh_status === "fallback_cached"
+  ) {
+    return " · Update Failed";
+  }
   return model.state === "remote" ? " · Download" : "";
+}
+
+/**
+ * Rebuilds the finished job `id` from the outcomes that it left on the models,
+ * for a job that finished while nothing followed it. Returns null if no model
+ * has an outcome of that job.
+ */
+export function jobFromOutcomes(
+  id: number,
+  models: readonly ModelInfo[],
+): ModelJob | null {
+  const touched = models.flatMap((model) =>
+    model.last_job?.job_id === id ? [{ model, outcome: model.last_job }] : [],
+  );
+  const first = touched[0];
+  if (!first) {
+    return null;
+  }
+  const refresh = first.outcome.kind === "refresh_models";
+  return {
+    id,
+    kind: first.outcome.kind,
+    model: refresh ? null : first.model.id,
+    state: "finished",
+    result: first.outcome.result,
+    received_bytes: null,
+    total_bytes: null,
+    message: refresh ? null : (first.outcome.message ?? null),
+    refresh_results: refresh
+      ? touched.map(({ model, outcome }) => ({
+          id: model.id,
+          status: outcome.refresh_status ?? "failed",
+          message: outcome.message ?? null,
+        }))
+      : [],
+  };
 }
 
 /**

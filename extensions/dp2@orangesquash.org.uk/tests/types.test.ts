@@ -10,46 +10,9 @@ import {
   modelDisplayLabel,
   modelIconName,
   modelStatusSuffix,
-  type ModelInfo,
   type ModelJob,
-  type StatusSnapshot,
 } from "../src/types.js";
-import {
-  cleanSourceLabel,
-  formatFps,
-  formatLatency,
-  formatPreviewCaption,
-} from "../src/format.js";
-
-function model(overrides: Partial<ModelInfo> = {}): ModelInfo {
-  return {
-    id: "s",
-    name: "Depth Pro 2 S",
-    description: "Fast model",
-    size_label: "24M",
-    tier: "small",
-    streaming: false,
-    state: "local",
-    job_id: null,
-    removable: false,
-    ...overrides,
-  };
-}
-
-function job(overrides: Partial<ModelJob> = {}): ModelJob {
-  return {
-    id: 7,
-    kind: "select_model",
-    model: "s",
-    state: "running",
-    result: null,
-    received_bytes: null,
-    total_bytes: null,
-    message: null,
-    refresh_results: [],
-    ...overrides,
-  };
-}
+import { failedSelection, job, model, status } from "./fixtures.js";
 
 describe("modelDisplayLabel and modelIconName", () => {
   it.each([
@@ -106,13 +69,16 @@ describe("modelStatusSuffix", () => {
     ],
     [
       "a failed download",
-      model({ state: "remote", last_error: "checksum mismatch" }),
+      model({
+        state: "remote",
+        last_job: failedSelection(2, "checksum mismatch"),
+      }),
       [],
       " · Download Failed",
     ],
     [
       "a local model whose last job failed",
-      model({ last_error: "corrupt ONNX graph" }),
+      model({ last_job: failedSelection(2, "corrupt ONNX graph") }),
       [],
       " · Failed",
     ],
@@ -135,21 +101,6 @@ it("marks a remote model as not downloaded when downloads are disabled", () => {
 
 function finished(overrides: Partial<ModelJob>): ModelJob {
   return job({ state: "finished", result: "done", ...overrides });
-}
-
-function status(overrides: Partial<StatusSnapshot>): StatusSnapshot {
-  return {
-    running: true,
-    state: "streaming",
-    frames_dropped: 0,
-    source_name: "none",
-    source_description: "No video source selected",
-    sink_name: "dp2-depth",
-    sink_description: "Depth Pro 2 Camera",
-    active_effect: { id: "depth-map" },
-    frames_processed: 0,
-    ...overrides,
-  };
 }
 
 describe("describeFinishedJob", () => {
@@ -188,77 +139,6 @@ describe("describeFinishedJob", () => {
     ],
   ])("describes %s", (_case, finishedJob, expected) => {
     expect(describeFinishedJob(finishedJob)).toBe(expected);
-  });
-});
-
-describe("formatting", () => {
-  it.each([
-    [null, null],
-    [0, null],
-    [Number.NaN, null],
-    [7.25, "7.3 FPS"],
-    [59.6, "60 FPS"],
-  ])("formats %s FPS as %s", (fps, expected) => {
-    expect(formatFps(fps)).toBe(expected);
-  });
-
-  it.each([
-    [undefined, null],
-    [42.4, "42 ms"],
-    [1250, "1.3 s"],
-  ])("formats %s ms latency as %s", (ms, expected) => {
-    expect(formatLatency(ms)).toBe(expected);
-  });
-
-  it.each([
-    ["PipeWire source Front Camera", "cam0", "Front Camera"],
-    ["Video: flower.webm", "dp2-video-flower", "flower.webm"],
-    ["", "cam1", "cam1"],
-  ])("cleans %s", (description, name, expected) => {
-    expect(cleanSourceLabel(description, name)).toBe(expected);
-  });
-});
-
-describe("formatPreviewCaption", () => {
-  it.each([
-    ["an idle daemon", status({}), "Ready: choose a camera or video"],
-    [
-      "a running camera",
-      status({
-        source_name: "cam0",
-        source_description: "PipeWire source cam0",
-        frame_dimensions: { width: 640, height: 480 },
-        current_fps: 29.7,
-      }),
-      "640×480 · 30 FPS · Front Camera",
-    ],
-    [
-      "a source still loading its model",
-      status({
-        source_name: "cam0",
-        current_fps: null,
-        last_inference_ms: 380,
-      }),
-      "380 ms · Front Camera",
-    ],
-    [
-      "a camera whose frames fail",
-      status({
-        source_name: "cam0",
-        frame_dimensions: { width: 640, height: 480 },
-        frame_error: "depth estimation failed: GPU reset",
-      }),
-      "Frames dropped: depth estimation failed: GPU reset",
-    ],
-  ])("captions %s", (_case, snapshot, expected) => {
-    const sources = [
-      {
-        name: "cam0",
-        description: "PipeWire source Front Camera",
-        is_imported_video: false,
-      },
-    ];
-    expect(formatPreviewCaption(snapshot, sources)).toBe(expected);
   });
 });
 

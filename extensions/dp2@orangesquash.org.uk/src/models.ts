@@ -11,6 +11,7 @@ import {
 } from "./modelState.js";
 import {
   describeFinishedJob,
+  jobFromOutcomes,
   type ModelCatalogInfo,
   type ModelInfo,
   type ModelJob,
@@ -53,6 +54,8 @@ export class ModelMenuController implements ModelMenuActions {
   private readonly view: ModelMenuView;
   private readonly host: ModelMenuHost;
   private readonly following: Set<number>;
+  /** Jobs whose end this controller has reported. */
+  private readonly reported: Set<number>;
   private catalog: ModelCatalogInfo;
   private jobs: ModelJob[];
   private activeModel: string | null;
@@ -61,6 +64,7 @@ export class ModelMenuController implements ModelMenuActions {
     this.view = view;
     this.host = host;
     this.following = new Set();
+    this.reported = new Set();
     this.catalog = { models: [], downloads_enabled: false };
     this.jobs = [];
     this.activeModel = null;
@@ -101,14 +105,37 @@ export class ModelMenuController implements ModelMenuActions {
     );
   }
 
+  /**
+   * Makes `id` the active model. While this controller already follows a
+   * job switching to `id`, the daemon would return that job, so the request
+   * is skipped.
+   */
   select(id: string): void {
+    const pending = this.catalog.models.find(
+      (model) => model.id === id,
+    )?.job_id;
+    if (
+      pending !== null &&
+      pending !== undefined &&
+      this.following.has(pending)
+    ) {
+      return;
+    }
     const { client, cancellable } = this.host;
     void this.run("switch the model", (onUpdate) =>
       client.followSetModel(id, onUpdate, cancellable),
     );
   }
 
+  /** Refreshes the cache, unless this controller already follows a refresh. */
   refresh(): void {
+    if (
+      this.jobs.some(
+        (job) => job.kind === "refresh_models" && this.following.has(job.id),
+      )
+    ) {
+      return;
+    }
     const { client, cancellable } = this.host;
     void this.run("refresh the models", (onUpdate) =>
       client.followRefreshModels(onUpdate, cancellable),
@@ -150,14 +177,21 @@ export class ModelMenuController implements ModelMenuActions {
         this.resume(id);
         continue;
       }
-      startedJobs.delete(id);
-      const model = this.catalog.models.find(
-        (candidate) => candidate.id === job.model,
-      );
-      if (job.kind === "select_model" && model?.last_error) {
-        this.host.notify(model.last_error);
+      const ended = jobFromOutcomes(id, this.catalog.models);
+      if (ended) {
+        this.finished(ended);
+      } else if (job.kind === "refresh_models") {
+        // A refresh with no cached models leaves no outcome.
+        this.finished({ ...job, state: "finished", result: "done" });
+      } else {
+        startedJobs.delete(id);
       }
     }
+  }
+
+  /** Whether this extension started jobs that it has not yet reported. */
+  hasStartedJobs(): boolean {
+    return this.host.startedJobs.size > 0;
   }
 
   private resume(id: number): void {
@@ -168,7 +202,7 @@ export class ModelMenuController implements ModelMenuActions {
       .then(
         (job) => this.finished(job),
         // The job finished before the stream opened. The next update
-        // reports it from the model's last error.
+        // reports it from the outcome that it left on the models.
         () => this.following.delete(id),
       )
       .finally(() => this.refreshHost());
@@ -178,9 +212,22 @@ export class ModelMenuController implements ModelMenuActions {
     action: string,
     start: (onUpdate: (job: ModelJob) => void) => Promise<ModelJob>,
   ): Promise<void> {
+    let followed: number | null = null;
     try {
-      this.finished(await start((job) => this.applyJobUpdate(job)));
+      this.finished(
+        await start((job) => {
+          followed = job.id;
+          this.applyJobUpdate(job);
+        }),
+      );
     } catch (err) {
+      // The stream failed, for example because the daemon restarted, and
+      // a restarted daemon numbers its jobs from 1 again.
+      if (followed !== null) {
+        this.following.delete(followed);
+        this.host.startedJobs.delete(followed);
+      }
+      this.reported.clear();
       this.reportError(action, err);
     }
     this.refreshHost();
@@ -188,7 +235,7 @@ export class ModelMenuController implements ModelMenuActions {
 
   private applyJobUpdate(job: ModelJob): void {
     const finished = job.state === "finished";
-    if (!finished) {
+    if (!finished && !this.reported.has(job.id)) {
       this.host.startedJobs.set(job.id, job);
       this.following.add(job.id);
     }
@@ -205,9 +252,18 @@ export class ModelMenuController implements ModelMenuActions {
     this.render();
   }
 
+  /**
+   * Reports the end of `job` once. A second follower of the same job, for
+   * example after selecting a model that is already downloading, reports
+   * nothing.
+   */
   private finished(job: ModelJob): void {
     this.host.startedJobs.delete(job.id);
     this.following.delete(job.id);
+    if (this.reported.has(job.id)) {
+      return;
+    }
+    this.reported.add(job.id);
     const description = describeFinishedJob(job);
     if (description) {
       this.host.notify(description);

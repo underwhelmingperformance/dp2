@@ -8,8 +8,8 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor,
-    ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
-    PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
+    ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier,
+    ModelsSnapshot, PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -215,9 +215,9 @@ pub struct ModelInfo {
     pub state: ModelStateInfo,
     /// The unfinished job that selects this model, if there is one.
     pub job_id: Option<u64>,
-    /// Why the most recent job for this model failed, until a later job for
-    /// it starts.
-    pub last_error: Option<String>,
+    /// How the most recent job for this model ended, until the next job for
+    /// it ends.
+    pub last_job: Option<ModelJobOutcomeInfo>,
     /// Whether `RemoveModel` can remove the model now.
     pub removable: bool,
 }
@@ -245,6 +245,34 @@ impl From<CameraState> for CameraStateInfo {
             CameraState::WaitingForSource => Self::WaitingForSource,
             CameraState::WaitingForModel => Self::WaitingForModel,
             CameraState::Streaming => Self::Streaming,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`ModelJobOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[zlink(rename = "ModelJobOutcome")]
+pub struct ModelJobOutcomeInfo {
+    /// The job, so a client can match the outcome to a job that it started.
+    pub job_id: u64,
+    /// What the job did.
+    pub kind: JobKindInfo,
+    /// How the job ended for this model.
+    pub result: JobResultInfo,
+    /// What a refresh did with this model.
+    pub refresh_status: Option<RefreshStatusInfo>,
+    /// Explanation of a failure, a cancellation or a refresh warning.
+    pub message: Option<String>,
+}
+
+impl From<ModelJobOutcome> for ModelJobOutcomeInfo {
+    fn from(value: ModelJobOutcome) -> Self {
+        Self {
+            job_id: value.job_id.into(),
+            kind: value.kind.into(),
+            result: value.result.into(),
+            refresh_status: value.refresh.map(RefreshStatusInfo::from),
+            message: value.message,
         }
     }
 }
@@ -280,7 +308,7 @@ impl From<ModelDescriptor> for ModelInfo {
             streaming: value.streaming,
             state: value.state.into(),
             job_id: value.job_id.map(u64::from),
-            last_error: value.last_error,
+            last_job: value.last_job.map(ModelJobOutcomeInfo::from),
             removable: value.removable,
         }
     }

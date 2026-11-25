@@ -132,10 +132,18 @@ when it is not active and has no unfinished job, which `ListModels` reports as
 
 `ListJobs` lists unfinished jobs, `GetJob` returns one (and follows it when
 called with `more` and `notify_job_changes`), and `CancelJob` cancels one. In
-`ListModels`, each model has a `state` of `local` or `remote`, the `job_id` of
-an unfinished job that selects it, and the `last_error` of its most recent
-failed job. A job keeps running if the client that started it disconnects, and
-any client can follow it with `GetJob`.
+`ListModels`, each model has a `state` of `local` or `remote` and the `job_id`
+of an unfinished job that selects it. A job keeps running if the client that
+started it disconnects, and any client can follow it with `GetJob`.
+
+Like systemd, the daemon keeps no history of finished jobs: `GetJob` returns
+`NoSuchJob` once a job has finished. The outcome stays on the models instead, as
+the `Result` of a systemd unit does. Each model's `last_job` gives the id, kind
+and result of the most recent job for that model, what a refresh did with it,
+and a message for a failure, a cancellation or a refresh warning. It stays until
+the next job for the model ends. A client that started a job and was not
+following it when it ended, for example because the screen was locked, finds the
+outcome by the job's id.
 
 ## Development commands
 

@@ -10,7 +10,7 @@ use std::{
 
 use dp2_core::{
     DepthError, DepthEstimator, EstimatorSink, JobHandle, JobId, JobKind, JobProgress, JobResult,
-    JobState, JobSubscription, ModelControl, ModelControlError, ModelId, ModelJob,
+    JobState, JobSubscription, ModelControl, ModelControlError, ModelId, ModelJob, ModelJobOutcome,
     ModelRefreshReport, ModelRefreshStatus, ModelState, testing::FakeDepthEstimator,
 };
 use futures_util::FutureExt;
@@ -524,7 +524,7 @@ async fn selecting_the_active_model_cancels_a_switch_to_another_model()
 }
 
 #[tokio::test]
-async fn a_failed_selection_is_recorded_on_the_model_until_it_is_selected_again()
+async fn each_model_keeps_the_outcome_of_its_most_recent_job()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::Serves {
@@ -535,27 +535,58 @@ async fn a_failed_selection_is_recorded_on_the_model_until_it_is_selected_again(
         },
         body: b"tampered".to_vec(),
     });
-    let mut h = harness(dir.path(), &source, &["s"], true);
-    let id = ModelId::new("s");
-    h.manager.select_model(&id)?;
+    let mut h = harness(dir.path(), &source, &["s", "b"], true);
+    let (s, b) = (ModelId::new("s"), ModelId::new("b"));
+    let failed = h.manager.select_model(&s)?.job.id;
     h.task.run_pending().await;
-    let after_failure = h.manager.snapshot().models[0].last_error.clone();
+    let after_failure = h.manager.snapshot();
 
     source.set(Remote::serving(b"expected", "c1"));
-    h.manager.select_model(&id)?;
+    let cancelled = h.manager.select_model(&b)?.job.id;
+    h.manager.select_model(&s)?;
+    h.task.run_pending().await;
+    let refreshed = h.manager.refresh_models()?.job.id;
     h.task.run_pending().await;
 
+    let outcomes = |snapshot: dp2_core::ModelsSnapshot| -> Vec<Option<ModelJobOutcome>> {
+        snapshot.models.into_iter().map(|m| m.last_job).collect()
+    };
     let message = format!(
         "checksum mismatch for model 's': expected {}, got {}",
         sha256_of(b"expected"),
         sha256_of(b"tampered")
     );
+    // The catalogue lists b before s.
     assert_eq!(
+        (outcomes(after_failure), outcomes(h.manager.snapshot())),
         (
-            after_failure,
-            h.manager.snapshot().models[0].last_error.clone()
-        ),
-        (Some(message), None)
+            vec![
+                None,
+                Some(ModelJobOutcome {
+                    job_id: failed,
+                    kind: JobKind::SelectModel,
+                    result: JobResult::Failed,
+                    refresh: None,
+                    message: Some(message),
+                }),
+            ],
+            vec![
+                Some(ModelJobOutcome {
+                    job_id: cancelled,
+                    kind: JobKind::SelectModel,
+                    result: JobResult::Canceled,
+                    refresh: None,
+                    message: Some("replaced by a newer model selection".into()),
+                }),
+                Some(ModelJobOutcome {
+                    job_id: refreshed,
+                    kind: JobKind::RefreshModels,
+                    result: JobResult::Done,
+                    refresh: Some(ModelRefreshStatus::UpToDate),
+                    message: None,
+                }),
+            ],
+        )
     );
     Ok(())
 }
