@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![expect(
+    unsafe_code,
+    reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
+)]
+
+use ash::vk;
+use tracing::info;
+
+use crate::{GpuError, MemoryPurpose};
+
+/// A Vulkan device with one compute queue.
+pub struct GpuContext {
+    // The loader library must stay loaded while the instance exists.
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    queue: vk::Queue,
+    queue_family: u32,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    name: String,
+}
+
+impl GpuContext {
+    /// Loads Vulkan and opens the best device that can run compute shaders:
+    /// a discrete GPU, then an integrated GPU, then a virtual one, then a
+    /// CPU implementation such as lavapipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::Loader`] if the Vulkan library cannot be loaded,
+    /// [`GpuError::NoComputeDevice`] if no device has a compute queue, and
+    /// [`GpuError::Vulkan`] if a Vulkan call fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_gpu::GpuContext;
+    ///
+    /// let context = GpuContext::new()?;
+    /// println!("computing on {}", context.device_name());
+    /// # Ok::<(), dp2_gpu::GpuError>(())
+    /// ```
+    pub fn new() -> Result<Self, GpuError> {
+        // SAFETY: loading the loader runs its initialisation code. dp2 loads
+        // it only here, so no other code initialises it at the same time.
+        let entry = unsafe { ash::Entry::load()? };
+        let application = vk::ApplicationInfo::default()
+            .application_name(c"dp2")
+            .api_version(vk::API_VERSION_1_2);
+        let instance_info = vk::InstanceCreateInfo::default().application_info(&application);
+        // SAFETY: the create info and the application info outlive the call.
+        let instance = unsafe { entry.create_instance(&instance_info, None)? };
+
+        match open_device(&instance) {
+            Ok((device, queue_family, memory, name)) => {
+                // SAFETY: the device was created with one queue in this family.
+                let queue = unsafe { device.get_device_queue(queue_family, 0) };
+                info!(device = %name, "opened a Vulkan compute device");
+                Ok(Self {
+                    _entry: entry,
+                    instance,
+                    device,
+                    queue,
+                    queue_family,
+                    memory,
+                    name,
+                })
+            }
+            Err(err) => {
+                // SAFETY: nothing was created from the instance.
+                unsafe { instance.destroy_instance(None) };
+                Err(err)
+            }
+        }
+    }
+
+    /// The name that the driver reports for the device.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_gpu::GpuContext;
+    ///
+    /// let context = GpuContext::new()?;
+    /// assert!(!context.device_name().is_empty());
+    /// # Ok::<(), dp2_gpu::GpuError>(())
+    /// ```
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) const fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    pub(crate) const fn queue(&self) -> vk::Queue {
+        self.queue
+    }
+
+    pub(crate) const fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// The index of a memory type that `requirements` allows and that has
+    /// all of `flags`.
+    pub(crate) fn memory_type(
+        &self,
+        requirements: vk::MemoryRequirements,
+        flags: vk::MemoryPropertyFlags,
+        purpose: MemoryPurpose,
+    ) -> Result<u32, GpuError> {
+        let count = self.memory.memory_type_count as usize;
+        self.memory.memory_types[..count]
+            .iter()
+            .zip(0_u32..)
+            .find(|(memory_type, index)| {
+                requirements.memory_type_bits & (1 << index) != 0
+                    && memory_type.property_flags.contains(flags)
+            })
+            .map(|(_, index)| index)
+            .ok_or(GpuError::NoMemoryType { purpose })
+    }
+}
+
+impl Drop for GpuContext {
+    fn drop(&mut self) {
+        // SAFETY: every object created from the device belongs to a pass that
+        // borrows this context, so those passes have already been dropped.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// How much `device_type` is preferred. Lower is better.
+fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
+    match device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::CPU => 3,
+        _ => 4,
+    }
+}
+
+fn open_device(
+    instance: &ash::Instance,
+) -> Result<(ash::Device, u32, vk::PhysicalDeviceMemoryProperties, String), GpuError> {
+    // SAFETY: the instance is valid for the duration of these queries.
+    let physical_devices = unsafe { instance.enumerate_physical_devices()? };
+    let (physical, queue_family, properties) = physical_devices
+        .into_iter()
+        .filter_map(|physical| {
+            // SAFETY: `physical` came from this instance.
+            let families =
+                unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            let family = families
+                .iter()
+                .zip(0_u32..)
+                .find(|(family, _)| family.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .map(|(_, index)| index)?;
+            // SAFETY: `physical` came from this instance.
+            let properties = unsafe { instance.get_physical_device_properties(physical) };
+            Some((physical, family, properties))
+        })
+        .min_by_key(|(_, _, properties)| rank(properties.device_type))
+        .ok_or(GpuError::NoComputeDevice)?;
+
+    let name = properties.device_name_as_c_str().map_or_else(
+        |_| String::from("unknown device"),
+        |name| name.to_string_lossy().into_owned(),
+    );
+
+    let priorities = [1.0];
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(queue_family)
+        .queue_priorities(&priorities)];
+    let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    // SAFETY: `physical` came from this instance, and the create infos
+    // outlive the call.
+    let device = unsafe { instance.create_device(physical, &device_info, None)? };
+    // SAFETY: `physical` came from this instance.
+    let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+    Ok((device, queue_family, memory, name))
+}

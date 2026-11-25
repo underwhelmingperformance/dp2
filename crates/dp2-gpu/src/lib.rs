@@ -1,0 +1,18 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Vulkan compute passes for the dp2 frame path. A [`GpuContext`] opens one
+//! compute queue, and each pass, such as the [`Preprocessor`], owns the
+//! buffers, images and pipeline that it needs.
+
+mod context;
+mod error;
+mod nv12;
+mod preprocess;
+mod resources;
+
+pub use context::GpuContext;
+pub use error::{GpuError, MemoryPurpose};
+pub use nv12::Nv12Frame;
+pub use preprocess::Preprocessor;
