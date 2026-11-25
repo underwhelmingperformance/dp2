@@ -263,8 +263,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub ort_threads: Option<usize>,
 
-    /// Hardware execution provider preference (`auto`, `cuda`, `rocm`,
-    /// `migraphx`, `openvino`, `webgpu`, `coreml`, or `cpu`).
+    /// Hardware execution provider preference (`auto`, `cuda`, `migraphx`,
+    /// `openvino`, `webgpu`, `coreml`, or `cpu`).
     #[arg(long, env = "DP2_EXECUTION_PROVIDER", default_value_t = ExecutionProviderPreference::Auto)]
     pub execution_provider: ExecutionProviderPreference,
 

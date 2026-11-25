@@ -54,7 +54,7 @@
     };
 
     executionProvider = lib.mkOption {
-      type = lib.types.enum ["auto" "cuda" "rocm" "migraphx" "openvino" "webgpu" "coreml" "cpu"];
+      type = lib.types.enum ["auto" "cuda" "migraphx" "openvino" "webgpu" "coreml" "cpu"];
       default = "auto";
       description = "ONNX Runtime execution provider preference. Defaults to auto (tries GPU providers before CPU).";
     };
@@ -62,7 +62,7 @@
     onnxruntimePackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      description = "Optional ONNX Runtime package (for example with cudaSupport or rocmSupport enabled) overriding ORT_DYLIB_PATH.";
+      description = "Optional ONNX Runtime package (for example with cudaSupport enabled) overriding ORT_DYLIB_PATH.";
     };
 
     extraArgs = lib.mkOption {

@@ -7,15 +7,13 @@ use std::{fmt, path::PathBuf, str::FromStr};
 /// Hardware execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProviderPreference {
-    /// Try available GPU execution providers (CUDA, `ROCm`, `MIGraphX`,
-    /// `OpenVINO`, `WebGPU`, `CoreML`) in priority order and fall back to CPU
+    /// Try available GPU execution providers (CUDA, `MIGraphX`, `OpenVINO`,
+    /// `WebGPU`, `CoreML`) in priority order and fall back to CPU
     /// automatically.
     #[default]
     Auto,
     /// Require the NVIDIA CUDA execution provider.
     Cuda,
-    /// Require the AMD `ROCm` execution provider.
-    Rocm,
     /// Require the AMD `MIGraphX` execution provider.
     Migraphx,
     /// Require the Intel `OpenVINO` execution provider.
@@ -44,7 +42,6 @@ impl ExecutionProviderPreference {
         match self {
             Self::Auto => "auto",
             Self::Cuda => "cuda",
-            Self::Rocm => "rocm",
             Self::Migraphx => "migraphx",
             Self::OpenVino => "openvino",
             Self::WebGpu => "webgpu",
@@ -67,14 +64,13 @@ impl FromStr for ExecutionProviderPreference {
         match raw.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "cuda" => Ok(Self::Cuda),
-            "rocm" => Ok(Self::Rocm),
             "migraphx" => Ok(Self::Migraphx),
             "openvino" => Ok(Self::OpenVino),
             "webgpu" => Ok(Self::WebGpu),
             "coreml" => Ok(Self::CoreMl),
             "cpu" => Ok(Self::Cpu),
             _ => Err(format!(
-                "unknown execution provider '{raw}' (expected auto, cuda, rocm, migraphx, openvino, webgpu, coreml, or cpu)"
+                "unknown execution provider '{raw}' (expected auto, cuda, migraphx, openvino, webgpu, coreml, or cpu)"
             )),
         }
     }

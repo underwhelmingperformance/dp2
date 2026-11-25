@@ -337,7 +337,7 @@ impl OnnxDepthPro2Estimator {
     }
 
     /// Returns the active ONNX Runtime execution provider name for this
-    /// session (for example `"CUDA"`, `"ROCm"`, or `"CPU"`).
+    /// session (for example `"CUDA"`, `"MIGraphX"`, or `"CPU"`).
     ///
     /// # Examples
     ///
@@ -557,16 +557,11 @@ fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> 
 fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> &'static str {
     use ort::ep::{self, ExecutionProvider};
 
-    let candidates: [(&str, bool, ep::ExecutionProviderDispatch); 6] = [
+    let candidates: [(&str, bool, ep::ExecutionProviderDispatch); 5] = [
         (
             "CUDA",
             ep::CUDA::is_available().unwrap_or(false),
             ep::CUDA::default().build(),
-        ),
-        (
-            "ROCm",
-            ep::ROCm::is_available().unwrap_or(false),
-            ep::ROCm::default().build(),
         ),
         (
             "MIGraphX",
@@ -655,14 +650,6 @@ fn configure_execution_providers(
                     DepthError::Inference(format!("failed to enable CUDA provider: {e}"))
                 })?;
             "CUDA"
-        }
-        ExecutionProviderPreference::Rocm => {
-            builder = builder
-                .with_execution_providers([ep::ROCm::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable ROCm provider: {e}"))
-                })?;
-            "ROCm"
         }
         ExecutionProviderPreference::Migraphx => {
             builder = builder
@@ -921,22 +908,22 @@ mod tests {
 
     #[rstest]
     #[case::first_available(
-        &[("CUDA", true, true), ("ROCm", true, true)],
+        &[("CUDA", true, true), ("MIGraphX", true, true)],
         &["CUDA"],
         "CUDA"
     )]
     #[case::skips_unavailable(
-        &[("CUDA", false, true), ("ROCm", true, true)],
-        &["ROCm"],
-        "ROCm"
+        &[("CUDA", false, true), ("MIGraphX", true, true)],
+        &["MIGraphX"],
+        "MIGraphX"
     )]
     #[case::falls_through_failed_registration(
-        &[("CUDA", true, false), ("ROCm", false, true), ("CoreML", true, true)],
+        &[("CUDA", true, false), ("MIGraphX", false, true), ("CoreML", true, true)],
         &["CUDA", "CoreML"],
         "CoreML"
     )]
     #[case::cpu_when_none_registers(
-        &[("CUDA", true, false), ("ROCm", false, true)],
+        &[("CUDA", true, false), ("MIGraphX", false, true)],
         &["CUDA"],
         "CPU"
     )]
