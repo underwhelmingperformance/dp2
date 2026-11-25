@@ -29,7 +29,12 @@
           env.RUSTDOCFLAGS = "--deny warnings";
         });
 
-      tests = craneLib.cargoTest args;
+      tests = craneLib.cargoTest (args
+        // {
+          # The model cache builds an HTTPS client, which needs the system's
+          # CA certificates.
+          nativeCheckInputs = [pkgs.cacert];
+        });
 
       deny = craneLib.cargoDeny (commonArgs
         // {

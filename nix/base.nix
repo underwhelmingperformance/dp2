@@ -109,6 +109,7 @@
               (craneLib.fileset.commonCargoSources ../.)
               ../crates/dp2-settings/data
               ../crates/dp2-settings/po
+              ../crates/dp2-wire-ts/testdata
             ];
           };
           strictDeps = true;
