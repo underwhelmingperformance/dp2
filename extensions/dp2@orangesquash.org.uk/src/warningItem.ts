@@ -16,7 +16,7 @@ export const WarningItem = GObject.registerClass(
   class WarningItem extends PopupMenu.PopupBaseMenuItem {
     private title!: St.Label;
     private body!: St.Label;
-    private actions!: St.BoxLayout;
+    private actionBox!: St.BoxLayout;
     private onAction!: (action: PerformanceAction) => void;
 
     override _init(): void {
@@ -34,10 +34,10 @@ export const WarningItem = GObject.registerClass(
       this.title = new St.Label({ style_class: "dp2-warning-title" });
       this.body = new St.Label({ style_class: "dp2-warning-body" });
       this.body.clutter_text.line_wrap = true;
-      this.actions = new St.BoxLayout({ style_class: "dp2-warning-actions" });
+      this.actionBox = new St.BoxLayout({ style_class: "dp2-warning-actions" });
       box.add_child(this.title);
       box.add_child(this.body);
-      box.add_child(this.actions);
+      box.add_child(this.actionBox);
       this.add_child(box);
     }
 
@@ -45,21 +45,21 @@ export const WarningItem = GObject.registerClass(
       this.onAction = onAction;
     }
 
-    show(warning: PerformanceWarning | null): void {
+    render(warning: PerformanceWarning | null): void {
       this.visible = warning !== null;
       if (warning === null) {
         return;
       }
       this.title.text = warningTitle(warning);
       this.body.text = warningBody(warning);
-      this.actions.destroy_all_children();
+      this.actionBox.destroy_all_children();
       for (const action of warning.actions) {
         const button = new St.Button({
           label: warningActionText(action),
           style_class: "button dp2-warning-action",
         });
         button.connect("clicked", () => this.onAction(action));
-        this.actions.add_child(button);
+        this.actionBox.add_child(button);
       }
     }
   },

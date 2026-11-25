@@ -91,10 +91,10 @@ export const DepthCameraToggle = GObject.registerClass(
       this.checked = toggle.checked;
       this.subtitle = subtitleText(toggle.subtitle);
       this.menu.setHeader(ICON, _("Depth Camera"), this.subtitle);
-      this.warning.show(warning);
+      this.warning.render(warning);
       this.setup.visible = body?.kind === "setup";
       if (body?.kind === "setup") {
-        this.setup.show(body, (model) => this.handlers.download(model));
+        this.setup.render(body, (model) => this.handlers.download(model));
       }
       this.showEffects(body?.kind === "effects" ? body : null);
     }
