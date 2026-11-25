@@ -111,7 +111,7 @@ export interface ModelRefreshInfo {
   message?: string | null;
 }
 
-export type JobKind = "select_model" | "refresh_models";
+export type JobKind = "select_model" | "download_model" | "refresh_models";
 
 /** How the most recent job for a model ended. */
 export interface ModelJobOutcome {

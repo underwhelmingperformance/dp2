@@ -947,6 +947,45 @@ impl PipelineController {
         self.model_control()?.select_model(id)
     }
 
+    /// Queues a job that downloads `id` without changing the active model,
+    /// and returns the job. See [`ModelControl::download_model`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached or it
+    /// rejects the request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, JobEnd, JobPhase, ModelId, PipelineController, SinkInfo,
+    ///     testing::FakeModelControl,
+    /// };
+    ///
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.register_constant("b", "Depth Pro 2 B", "97M", 3.0);
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .models(control)
+    /// .build()?;
+    ///
+    /// let downloaded = controller.download_model(&ModelId::new("b"))?;
+    /// assert_eq!(downloaded.job.phase, JobPhase::Finished(JobEnd::Done));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn download_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
+        self.model_control()?.download_model(id)
+    }
+
     /// Queues a job that refreshes every cached model and returns the job.
     ///
     /// # Errors

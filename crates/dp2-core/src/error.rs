@@ -168,6 +168,11 @@ pub enum ModelControlError {
     #[error("model '{0}' is not downloaded and downloads are disabled")]
     DownloadDisabled(ModelId),
 
+    /// The model is a file that the user configured, which dp2 does not
+    /// download.
+    #[error("model '{0}' is a configured file, which dp2 does not download")]
+    NotDownloadable(ModelId),
+
     /// This controller cannot download models, so it cannot refresh them.
     #[error("model downloads are disabled, so models cannot be refreshed")]
     RefreshDisabled,

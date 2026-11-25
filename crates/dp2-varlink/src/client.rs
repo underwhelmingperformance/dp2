@@ -57,6 +57,19 @@ trait Dp2Proxy {
     ) -> zlink::Result<
         impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
     >;
+    async fn download_model(
+        &mut self,
+        id: &str,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<Result<JobReply, Dp2ServiceError>>;
+    #[zlink(more, rename = "DownloadModel")]
+    async fn follow_download_model(
+        &mut self,
+        id: &str,
+        notify_job_changes: Option<bool>,
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
+    >;
     async fn refresh_models(
         &mut self,
         notify_job_changes: Option<bool>,
@@ -452,6 +465,67 @@ impl Dp2VarlinkClient {
         read_job_updates(replies, on_update).await
     }
 
+    /// Queues a job that downloads `id` without changing the active model,
+    /// and returns the queued job without waiting for it. The model becomes
+    /// active only if no model is active when the download finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon rejects the request or IPC
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client.download_model("s").await?;
+    /// println!("queued job {}", job.id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn download_model(&mut self, id: &str) -> Result<ModelJobInfo, VarlinkError> {
+        let reply = self.connection.download_model(id, None).await??;
+        Ok(reply.job)
+    }
+
+    /// Queues a job that downloads `id`, calls `on_update` with each state of
+    /// the job, and returns the finished job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the daemon rejects the request, the reply
+    /// stream ends before the job finishes, or IPC fails. A job that finishes
+    /// as failed or cancelled is returned, not reported as an error.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let job = client
+    ///     .follow_download_model("s", |job| println!("{:?}", job.state))
+    ///     .await?;
+    /// println!("finished with {:?}", job.result);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn follow_download_model(
+        &mut self,
+        id: &str,
+        on_update: impl FnMut(&ModelJobInfo),
+    ) -> Result<ModelJobInfo, VarlinkError> {
+        let replies = self
+            .connection
+            .follow_download_model(id, Some(true))
+            .await?;
+        read_job_updates(replies, on_update).await
+    }
+
     /// Queues a job that refreshes every cached model and returns the queued
     /// job without waiting for it.
     ///
@@ -816,7 +890,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{DownloadPolicyInfo, JobResultInfo, serve_on_listener, serve_on_socket};
+    use crate::{
+        DownloadPolicyInfo, JobKindInfo, JobResultInfo, serve_on_listener, serve_on_socket,
+    };
 
     #[tokio::test]
     async fn varlink_round_trip_status_list_swap_and_shutdown()
@@ -927,6 +1003,53 @@ mod tests {
         let (server_res, client_res) = tokio::join!(server_fut, client_fut);
         server_res?;
         client_res?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_model_reports_a_download_job() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("b", "Depth Pro 2 B", "97M", 2.0);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .models(model_control)
+        .build()?;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+        let client_fut = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let downloaded = client.download_model("b").await;
+            let missing = client.download_model("missing").await;
+            let _ = shutdown_tx.send(());
+            Ok::<_, VarlinkError>((downloaded?, missing))
+        };
+
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+        let (downloaded, missing) = client_res?;
+        assert_eq!(
+            (downloaded.kind, downloaded.state, downloaded.result),
+            (
+                JobKindInfo::DownloadModel,
+                JobStateInfo::Finished,
+                Some(JobResultInfo::Done)
+            )
+        );
+        assert_matches!(
+            missing,
+            Err(VarlinkError::Service(Dp2ServiceError::ModelNotFound { id })) if id == "missing"
+        );
         Ok(())
     }
 
