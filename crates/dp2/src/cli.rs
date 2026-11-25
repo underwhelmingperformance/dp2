@@ -106,6 +106,15 @@ pub enum Command {
         /// Job identifier from `dp2 list-jobs`.
         id: u64,
     },
+    /// Allow or forbid model downloads in a running daemon. The daemon saves
+    /// the choice.
+    SetDownloads {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Whether downloads are allowed.
+        downloads: DownloadsArg,
+    },
     /// Remove a downloaded model from the model cache of a running daemon.
     RemoveModel {
         /// Shared Varlink socket option.
@@ -217,8 +226,9 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
 
-    /// Disable downloading and refreshing Depth Pro 2 models. Models already
-    /// in the cache directory remain selectable and can be removed.
+    /// Disable downloading and refreshing Depth Pro 2 models, and stop clients
+    /// from turning downloads on. Models already in the cache directory remain
+    /// selectable and can be removed.
     #[arg(long, default_value_t = false)]
     pub no_auto_download: bool,
 
@@ -589,6 +599,32 @@ impl RunArgs {
     }
 }
 
+/// Whether `dp2 set-downloads` allows model downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DownloadsArg {
+    /// Allow downloads.
+    On,
+    /// Forbid downloads.
+    Off,
+}
+
+impl DownloadsArg {
+    /// Whether this value allows downloads.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2::DownloadsArg;
+    ///
+    /// assert!(DownloadsArg::On.allows());
+    /// assert!(!DownloadsArg::Off.allows());
+    /// ```
+    #[must_use]
+    pub const fn allows(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 /// CLI selector for the initial built-in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EffectPresetArg {
@@ -803,6 +839,25 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::on("on", DownloadsArg::On)]
+    #[case::off("off", DownloadsArg::Off)]
+    fn parses_set_downloads(
+        #[case] value: &str,
+        #[case] downloads: DownloadsArg,
+    ) -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["dp2", "set-downloads", value])?;
+
+        assert_eq!(
+            cli.command,
+            Command::SetDownloads {
+                socket: SocketArgs { socket: None },
+                downloads,
+            }
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_set_effect_custom_parameters() -> Result<(), clap::Error> {

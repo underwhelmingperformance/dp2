@@ -13,7 +13,7 @@ use zlink::{
 
 use crate::{
     AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
-    JobStateInfo, JobsReply, ModelInfo, ModelJobInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
+    JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
     SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
 };
 
@@ -87,6 +87,10 @@ trait Dp2Proxy {
         impl futures_util::Stream<Item = zlink::Result<Result<JobReply, Dp2ServiceError>>>,
     >;
     async fn remove_model(&mut self, id: &str) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
+    async fn set_downloads_allowed(
+        &mut self,
+        allowed: bool,
+    ) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn cancel_job(&mut self, id: u64) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn get_preview(
         &mut self,
@@ -329,7 +333,8 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
-    /// Lists the selectable Depth Pro 2 models, or only the model `id`.
+    /// Lists the selectable Depth Pro 2 models, or only the model `id`, and
+    /// whether the daemon may download models.
     ///
     /// # Errors
     ///
@@ -342,13 +347,13 @@ impl Dp2VarlinkClient {
     ///
     /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
     /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _models = client.list_models(None).await?;
+    /// let catalogue = client.list_models(None).await?;
+    /// println!("{} models", catalogue.models.len());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn list_models(&mut self, id: Option<&str>) -> Result<Vec<ModelInfo>, VarlinkError> {
-        let reply = self.connection.list_models(id).await??;
-        Ok(reply.models)
+    pub async fn list_models(&mut self, id: Option<&str>) -> Result<ModelsReply, VarlinkError> {
+        Ok(self.connection.list_models(id).await??)
     }
 
     /// Queues a job that makes `id` the active model and returns the queued
@@ -564,6 +569,30 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
+    /// Allows or forbids model downloads in the daemon, which saves the
+    /// choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if downloads are locked off, the choice cannot
+    /// be saved, or IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.set_downloads_allowed(false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_downloads_allowed(&mut self, allowed: bool) -> Result<(), VarlinkError> {
+        self.connection.set_downloads_allowed(allowed).await??;
+        Ok(())
+    }
+
     /// Cancels the unfinished model job `id`.
     ///
     /// # Errors
@@ -750,7 +779,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{JobResultInfo, serve_on_listener, serve_on_socket};
+    use crate::{DownloadPolicyInfo, JobResultInfo, serve_on_listener, serve_on_socket};
 
     #[tokio::test]
     async fn varlink_round_trip_status_list_swap_and_shutdown()
@@ -804,8 +833,16 @@ mod tests {
             assert_eq!(imported.name, "dp2-video-sample");
             client.remove_video("dp2-video-sample").await?;
 
-            let models = client.list_models(None).await?;
-            assert_eq!(models.len(), 2);
+            let catalogue = client.list_models(None).await?;
+            assert_eq!(
+                (catalogue.models.len(), catalogue.downloads),
+                (2, DownloadPolicyInfo::Allowed)
+            );
+            client.set_downloads_allowed(false).await?;
+            assert_eq!(
+                client.list_models(None).await?.downloads,
+                DownloadPolicyInfo::Off
+            );
             let job = client.set_model("b-stream4").await?;
             assert_eq!(
                 (job.state, job.result),

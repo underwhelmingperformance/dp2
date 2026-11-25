@@ -16,9 +16,9 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    Clock, DeferredVideoSink, DepthEstimator, DynamicDepthEstimator, DynamicVideoSource,
-    EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus, SinkInfo, SourceInfo,
-    SystemClock, VideoSink, VideoSource,
+    Clock, DeferredVideoSink, DepthEstimator, DownloadPolicy, DynamicDepthEstimator,
+    DynamicVideoSource, EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus,
+    SettingsStore, SinkInfo, SourceInfo, SystemClock, UserSettings, VideoSink, VideoSource,
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
@@ -31,7 +31,10 @@ use dp2_varlink::{
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
-use crate::{AppError, Cli, Command, RunArgs, default_varlink_socket, init_tracing};
+use crate::{
+    AppError, Cli, Command, RunArgs, default_varlink_socket, init_tracing,
+    settings::{FileSettingsStore, NoSettingsDirectory, startup_download_policy},
+};
 
 /// Entry point invoked by `main`.
 ///
@@ -105,6 +108,26 @@ pub async fn run_command<W: Write>(
         } => run_download_model(&id, cache_dir.as_deref(), &hub_endpoint, writer).await,
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
+}
+
+/// Reads the saved settings and returns the download policy to start with and
+/// where to save changes to it.
+fn download_settings(locked: bool) -> (DownloadPolicy, Arc<dyn SettingsStore>) {
+    let xdg_config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let Some(path) = FileSettingsStore::default_path(xdg_config.as_deref(), home.as_deref()) else {
+        warn!("no settings directory, so setting changes last until the daemon exits");
+        return (
+            startup_download_policy(locked, UserSettings::default()),
+            Arc::new(NoSettingsDirectory),
+        );
+    };
+    let store = FileSettingsStore::new(path);
+    let saved = store.load().unwrap_or_else(|err| {
+        warn!(error = %err, "using the default settings");
+        UserSettings::default()
+    });
+    (startup_download_policy(locked, saved), Arc::new(store))
 }
 
 fn resolve_user_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -257,6 +280,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::CancelJob { socket, .. }
         | Command::WatchJob { socket, .. }
         | Command::RemoveModel { socket, .. }
+        | Command::SetDownloads { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
 }
@@ -293,7 +317,7 @@ async fn run_control_command<W: Write>(
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
-        Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?),
+        Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?.models),
         Command::SetModel { id, .. } => {
             let job = client.follow_set_model(&id, job_logger()).await?;
             finish_job(writer, &job)
@@ -309,6 +333,11 @@ async fn run_control_command<W: Write>(
         }
         Command::RemoveModel { id, .. } => {
             client.remove_model(&id).await?;
+            writeln!(writer, "{{\"ok\":true}}")?;
+            Ok(())
+        }
+        Command::SetDownloads { downloads, .. } => {
+            client.set_downloads_allowed(downloads.allows()).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
@@ -383,10 +412,12 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     controller.set_output_device(sink.device());
     controller.set_stay_alive_when_idle(args.idle || args.source.is_none());
 
+    let (downloads, settings) = download_settings(args.no_auto_download || cache.is_none());
     let (manager, manager_task) = ModelManager::new(
         catalog,
         cache,
-        !args.no_auto_download,
+        downloads,
+        settings,
         Arc::new(OnnxEstimatorLoader),
         Arc::new(controller.clone()),
     );

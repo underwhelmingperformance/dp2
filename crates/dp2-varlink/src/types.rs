@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig,
-    EffectDescriptor, EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor,
-    ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier,
-    ModelsSnapshot, PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
+    CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, DownloadPolicy,
+    EffectConfig, EffectDescriptor, EffectError, EffectId, JobKind, JobResult, JobState,
+    ModelDescriptor, ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
+    ModelTier, ModelsSnapshot, PassthroughEffect, PipelineStatus, PreviewFrame,
+    VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -436,16 +437,40 @@ pub struct SourceReply {
     pub description: String,
 }
 
+/// Varlink wire representation of a [`DownloadPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "DownloadPolicy", rename_all = "snake_case")]
+pub enum DownloadPolicyInfo {
+    /// Models are downloaded when they are needed.
+    Allowed,
+    /// The user turned downloads off, and `SetDownloadsAllowed` can turn
+    /// them on again.
+    Off,
+    /// Downloads are off and cannot be turned on.
+    Locked,
+}
+
+impl From<DownloadPolicy> for DownloadPolicyInfo {
+    fn from(value: DownloadPolicy) -> Self {
+        match value {
+            DownloadPolicy::Allowed => Self::Allowed,
+            DownloadPolicy::Off => Self::Off,
+            DownloadPolicy::Locked => Self::Locked,
+        }
+    }
+}
+
 /// Reply payload for `WatchModels`: the models, the unfinished jobs, and
-/// whether downloads are enabled.
+/// whether downloads are allowed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct ModelsStateReply {
     /// Configured Depth Pro 2 model variants.
     pub models: Vec<ModelInfo>,
     /// Unfinished model jobs in creation order.
     pub jobs: Vec<ModelJobInfo>,
-    /// Whether the daemon can download models.
-    pub downloads_enabled: bool,
+    /// Whether the daemon may download models.
+    pub downloads: DownloadPolicyInfo,
 }
 
 impl From<ModelsSnapshot> for ModelsStateReply {
@@ -453,7 +478,7 @@ impl From<ModelsSnapshot> for ModelsStateReply {
         Self {
             models: value.models.into_iter().map(ModelInfo::from).collect(),
             jobs: value.jobs.into_iter().map(ModelJobInfo::from).collect(),
-            downloads_enabled: value.downloads_enabled,
+            downloads: value.downloads.into(),
         }
     }
 }
@@ -463,9 +488,9 @@ impl From<ModelsSnapshot> for ModelsStateReply {
 pub struct ModelsReply {
     /// Configured Depth Pro 2 model variants.
     pub models: Vec<ModelInfo>,
-    /// Whether the daemon can download models. When it cannot, a `remote`
-    /// model cannot be selected and `RefreshModels` fails.
-    pub downloads_enabled: bool,
+    /// Whether the daemon may download models. While it may not, a
+    /// `remote` model cannot be selected and `RefreshModels` fails.
+    pub downloads: DownloadPolicyInfo,
 }
 
 /// Varlink wire representation of a [`ModelRefreshStatus`].

@@ -52,6 +52,19 @@ export interface ModelInfo {
   removable: boolean;
 }
 
+/**
+ * Whether the daemon may download models. `off` is the user's choice and
+ * `SetDownloadsAllowed` can change it; `locked` cannot be changed.
+ */
+export type DownloadPolicy = "allowed" | "off" | "locked";
+
+/** The reply to `ListModels`, and each update from `WatchModels`. */
+export interface ModelsReply {
+  models: ModelInfo[];
+  downloads: DownloadPolicy;
+  jobs?: ModelJob[];
+}
+
 /** The models that `ListModels` returns, and whether downloads are possible. */
 export interface ModelCatalogInfo {
   models: ModelInfo[];

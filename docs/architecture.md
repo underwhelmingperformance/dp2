@@ -121,13 +121,25 @@ producing depth until the new one has loaded. Refreshing the active model loads
 the new version and switches to it in the same way.
 
 `ListModels` lists every known model, including the ones that are not
-downloaded. Its `downloads_enabled` is false under `--no-auto-download`, and
-then a `remote` model cannot be selected and `RefreshModels` fails.
+downloaded, and reports whether the daemon may download models in `downloads`:
+
+- `allowed`: the daemon downloads a model when it is selected or refreshed.
+- `off`: the user turned downloads off. A `remote` model cannot be selected,
+  `RefreshModels` fails, and `SetDownloadsAllowed` can turn downloads on again.
+- `locked`: the daemon was started with `--no-auto-download` or has no model
+  cache. Downloads behave as for `off`, and `SetDownloadsAllowed` with `true`
+  returns `DownloadsLocked`.
+
+`SetDownloadsAllowed` saves the choice in `$XDG_CONFIG_HOME/dp2/settings.toml`
+before applying it, so it applies again when the daemon next starts. If the file
+cannot be written, the call returns `SettingsNotSaved` and the policy does not
+change. Turning downloads off cancels the running refresh and any switch to a
+model that is not downloaded. `dp2 set-downloads on|off` makes the same call.
 
 `WatchModels`, called with `more`, sends the models, the unfinished jobs and
-`downloads_enabled`, and sends them again after every change, including each
-percent of download progress. While its menu is open, the GNOME extension
-follows `WatchModels` and `WatchStatus` for the menus and the caption, and calls
+`downloads`, and sends them again after every change, including each percent of
+download progress. While its menu is open, the GNOME extension follows
+`WatchModels` and `WatchStatus` for the menus and the caption, and calls
 `GetPreview` every 250 ms for the preview image.
 
 `RemoveModel` deletes a model's downloaded file, or its partial download, from

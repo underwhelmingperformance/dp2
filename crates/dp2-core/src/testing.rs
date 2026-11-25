@@ -15,12 +15,82 @@ use std::{
 };
 
 use crate::{
-    ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap, EstimatorSink,
-    JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState,
-    ModelTier, ModelsSnapshot, PipelineStatus, SinkError, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, StateObserver, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
+    DownloadPolicy, EstimatorSink, JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult,
+    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus, SettingsStore,
+    SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, StateObserver, UserSettings,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
+
+/// [`SettingsStore`] that records each save, or fails every save.
+#[derive(Debug, Default)]
+pub struct FakeSettingsStore {
+    saved: Mutex<Vec<UserSettings>>,
+    failing: bool,
+}
+
+impl FakeSettingsStore {
+    /// Creates a store whose saves succeed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SettingsStore, UserSettings, testing::FakeSettingsStore};
+    ///
+    /// let store = FakeSettingsStore::new();
+    /// store.save(&UserSettings::default())?;
+    /// assert_eq!(store.saved(), vec![UserSettings::default()]);
+    /// # Ok::<(), String>(())
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a store whose saves fail.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SettingsStore, UserSettings, testing::FakeSettingsStore};
+    ///
+    /// let store = FakeSettingsStore::failing();
+    /// assert!(store.save(&UserSettings::default()).is_err());
+    /// assert_eq!(store.saved(), Vec::new());
+    /// ```
+    #[must_use]
+    pub fn failing() -> Self {
+        Self {
+            saved: Mutex::default(),
+            failing: true,
+        }
+    }
+
+    /// Returns the settings saved so far, oldest first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::testing::FakeSettingsStore;
+    ///
+    /// assert_eq!(FakeSettingsStore::new().saved(), Vec::new());
+    /// ```
+    #[must_use]
+    pub fn saved(&self) -> Vec<UserSettings> {
+        lock(&self.saved).clone()
+    }
+}
+
+impl SettingsStore for FakeSettingsStore {
+    fn save(&self, settings: &UserSettings) -> Result<(), String> {
+        if self.failing {
+            return Err("disk full".into());
+        }
+        lock(&self.saved).push(*settings);
+        Ok(())
+    }
+}
 
 /// In-memory [`VideoSource`] that yields pre-scripted frames or errors.
 #[derive(Debug)]
@@ -748,6 +818,7 @@ pub struct FakeModelControl {
     sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
     installed: Mutex<Option<ModelId>>,
     manual: AtomicBool,
+    downloads: Mutex<DownloadPolicy>,
     changes: ChangeNotifier,
 }
 
@@ -999,7 +1070,7 @@ impl ModelControl for FakeModelControl {
         ModelsSnapshot {
             models,
             jobs: board.jobs(),
-            downloads_enabled: true,
+            downloads: *lock(&self.downloads),
         }
     }
 
@@ -1058,6 +1129,25 @@ impl ModelControl for FakeModelControl {
         if finished.is_none() {
             return Err(ModelControlError::NoSuchJob(id));
         }
+        self.changes.notify();
+        Ok(())
+    }
+
+    fn set_downloads_allowed(&self, allowed: bool) -> Result<(), ModelControlError> {
+        let mut downloads = lock(&self.downloads);
+        if *downloads == DownloadPolicy::Locked {
+            return if allowed {
+                Err(ModelControlError::DownloadsLocked)
+            } else {
+                Ok(())
+            };
+        }
+        *downloads = if allowed {
+            DownloadPolicy::Allowed
+        } else {
+            DownloadPolicy::Off
+        };
+        drop(downloads);
         self.changes.notify();
         Ok(())
     }

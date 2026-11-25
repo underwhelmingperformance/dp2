@@ -9,9 +9,10 @@ use std::{
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, EstimatorSink, JobHandle, JobId, JobKind, JobProgress, JobResult,
-    JobState, JobSubscription, ModelControl, ModelControlError, ModelId, ModelJob, ModelJobOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, testing::FakeDepthEstimator,
+    DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, JobHandle, JobId, JobKind,
+    JobProgress, JobResult, JobState, JobSubscription, ModelControl, ModelControlError, ModelId,
+    ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, UserSettings,
+    testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
 use pretty_assertions::assert_eq;
@@ -120,6 +121,16 @@ struct Harness {
     sink: Arc<SpySink>,
 }
 
+/// The policy that the `downloads` flag of the harness functions selects:
+/// allowed, or locked off as by `--no-auto-download`.
+fn policy(downloads: bool) -> DownloadPolicy {
+    if downloads {
+        DownloadPolicy::Allowed
+    } else {
+        DownloadPolicy::Locked
+    }
+}
+
 fn harness(dir: &Path, source: &Arc<FakeSource>, ids: &[&str], downloads: bool) -> Harness {
     harness_with_loader(dir, source, ids, downloads, FakeLoader::default())
 }
@@ -132,7 +143,13 @@ fn harness_with_loader(
     loader: FakeLoader,
 ) -> Harness {
     let loader = Arc::new(loader);
-    let (manager, task, sink) = manager_with(dir, source, ids, downloads, loader.clone());
+    let (manager, task, sink) = manager_with(
+        dir,
+        source,
+        ids,
+        (policy(downloads), Arc::new(FakeSettingsStore::new())),
+        loader.clone(),
+    );
     Harness {
         manager,
         task,
@@ -145,7 +162,7 @@ fn manager_with(
     dir: &Path,
     source: &Arc<FakeSource>,
     ids: &[&str],
-    downloads: bool,
+    (downloads, settings): (DownloadPolicy, Arc<FakeSettingsStore>),
     loader: Arc<dyn EstimatorLoader>,
 ) -> (
     ModelManager<Arc<FakeSource>>,
@@ -161,7 +178,14 @@ fn manager_with(
     let catalog =
         ModelCatalog::new().with_cached_models(&cache, &DepthPro2Config::new("unused.onnx"));
     let sink = Arc::new(SpySink::default());
-    let (manager, task) = ModelManager::new(catalog, Some(cache), downloads, loader, sink.clone());
+    let (manager, task) = ModelManager::new(
+        catalog,
+        Some(cache),
+        downloads,
+        settings,
+        loader,
+        sink.clone(),
+    );
     (manager, task, sink)
 }
 
@@ -413,7 +437,7 @@ async fn rejects_requests_that_need_downloads_when_they_are_disabled()
 
     assert_eq!(
         (
-            snapshot.downloads_enabled,
+            snapshot.downloads,
             snapshot.models.iter().map(|m| m.state).collect::<Vec<_>>(),
             offline
                 .manager
@@ -423,7 +447,7 @@ async fn rejects_requests_that_need_downloads_when_they_are_disabled()
             offline.manager.cancel_job(JobId::from(9)),
         ),
         (
-            false,
+            DownloadPolicy::Locked,
             vec![ModelState::Remote],
             Err(ModelControlError::DownloadDisabled(ModelId::new("s"))),
             Err(ModelControlError::RefreshDisabled),
@@ -641,7 +665,13 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
         started: started_tx,
         release: Mutex::new(release_rx),
     });
-    let (manager, task, sink) = manager_with(dir.path(), &source, &["s"], true, loader);
+    let (manager, task, sink) = manager_with(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader,
+    );
     let runner = tokio::spawn(task.run());
 
     let JobHandle { job, mut updates } = manager.select_model(&ModelId::new("s"))?;
@@ -865,6 +895,96 @@ async fn a_model_can_be_removed_while_another_downloads_and_a_partial_download_t
             Ok(()),
             Vec::<String>::new()
         )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn turning_downloads_off_saves_the_choice_and_cancels_jobs_that_download()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let settings = Arc::new(FakeSettingsStore::new());
+    let (manager, _task, _sink) = manager_with(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::clone(&settings)),
+        Arc::new(FakeLoader::default()),
+    );
+    let JobHandle { job, .. } = manager.select_model(&ModelId::new("s"))?;
+
+    manager.set_downloads_allowed(false)?;
+    let off = manager.snapshot();
+    let refused = manager.select_model(&ModelId::new("s")).map(|q| q.job);
+    manager.set_downloads_allowed(true)?;
+
+    assert_eq!(
+        (
+            off.downloads,
+            off.jobs,
+            off.models[0].last_job.as_ref().map(|o| o.result),
+            refused,
+            manager.snapshot().downloads,
+            settings.saved(),
+        ),
+        (
+            DownloadPolicy::Off,
+            Vec::new(),
+            Some(JobResult::Canceled),
+            Err(ModelControlError::DownloadDisabled(ModelId::new("s"))),
+            DownloadPolicy::Allowed,
+            vec![
+                UserSettings {
+                    downloads_allowed: false
+                },
+                UserSettings {
+                    downloads_allowed: true
+                },
+            ],
+        )
+    );
+    assert_eq!(job.state, JobState::Waiting);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::locked_cannot_be_turned_on(
+    DownloadPolicy::Locked,
+    FakeSettingsStore::new(),
+    true,
+    Err(ModelControlError::DownloadsLocked)
+)]
+#[case::locked_stays_off(DownloadPolicy::Locked, FakeSettingsStore::new(), false, Ok(()))]
+#[case::unsaved_choice_is_not_applied(
+    DownloadPolicy::Allowed,
+    FakeSettingsStore::failing(),
+    false,
+    Err(ModelControlError::SettingsNotSaved("disk full".into()))
+)]
+#[tokio::test]
+async fn a_downloads_change_that_cannot_happen_leaves_the_policy_unchanged(
+    #[case] start: DownloadPolicy,
+    #[case] settings: FakeSettingsStore,
+    #[case] allowed: bool,
+    #[case] expected: Result<(), ModelControlError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let settings = Arc::new(settings);
+    let (manager, _task, _sink) = manager_with(
+        dir.path(),
+        &source,
+        &["s"],
+        (start, Arc::clone(&settings)),
+        Arc::new(FakeLoader::default()),
+    );
+
+    let result = manager.set_downloads_allowed(allowed);
+
+    assert_eq!(
+        (result, manager.snapshot().downloads, settings.saved()),
+        (expected, start, Vec::new())
     );
     Ok(())
 }
