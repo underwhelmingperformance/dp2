@@ -137,14 +137,26 @@ impl Colormap {
             0.0
         };
 
+        sample_lut(self.stops(), t)
+    }
+
+    /// The palette's colours at evenly spaced positions from 0 to 1, as RGB
+    /// in `[0, 1]`. [`Colormap::sample`] interpolates linearly between them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::Colormap;
+    ///
+    /// assert_eq!(Colormap::Grayscale.stops(), &[[0.0; 3], [1.0; 3]]);
+    /// ```
+    #[must_use]
+    pub const fn stops(self) -> &'static [[f32; 3]] {
         match self {
-            Self::Grayscale => {
-                let v = float_to_u8(t);
-                [v, v, v]
-            }
-            Self::Turbo => sample_lut(&TURBO_STOPS, t),
-            Self::Viridis => sample_lut(&VIRIDIS_STOPS, t),
-            Self::Magma => sample_lut(&MAGMA_STOPS, t),
+            Self::Grayscale => &GRAYSCALE_STOPS,
+            Self::Turbo => &TURBO_STOPS,
+            Self::Viridis => &VIRIDIS_STOPS,
+            Self::Magma => &MAGMA_STOPS,
         }
     }
 }
@@ -699,6 +711,8 @@ fn float_to_u8(v: f32) -> u8 {
     let byte = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     byte
 }
+
+const GRAYSCALE_STOPS: [[f32; 3]; 2] = [[0.0; 3], [1.0; 3]];
 
 const TURBO_STOPS: [[f32; 3]; 9] = [
     [0.189_95, 0.071_76, 0.232_17],
