@@ -52,6 +52,10 @@ declare module "gi://GLib" {
       constructor(typeString: string);
     }
 
+    export class Error {
+      readonly message: string;
+    }
+
     export class Variant {
       constructor(signature: string, value: unknown);
       unpack(): unknown;
@@ -138,6 +142,10 @@ declare module "gi://Gio" {
     }
 
     export const DBus: { readonly session: DBusConnection };
+
+    export const DBusError: {
+      get_remote_error(error: GLib.Error): string | null;
+    };
 
     export class DBusProxy {
       static new(
