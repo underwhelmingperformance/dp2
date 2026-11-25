@@ -119,10 +119,14 @@ pub(super) fn build_buffers_pod(
     dimensions: Dimensions,
     format: PixelFormat,
 ) -> Result<Vec<u8>, PipeWireError> {
+    let too_large = |_| PipeWireError::FrameTooLarge {
+        width: dimensions.width(),
+        height: dimensions.height(),
+    };
     let stride = i32::try_from((dimensions.width() as usize) * format.bytes_per_pixel())
-        .map_err(|_| PipeWireError::Pod("stride overflow".into()))?;
+        .map_err(too_large)?;
     let size = i32::try_from((dimensions.height() as usize) * usize::try_from(stride).unwrap_or(0))
-        .map_err(|_| PipeWireError::Pod("buffer size overflow".into()))?;
+        .map_err(too_large)?;
 
     let data_types =
         i32::try_from((1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd))
@@ -172,6 +176,6 @@ pub(super) fn build_buffers_pod(
 
 fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
     let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
-        .map_err(|e| PipeWireError::Pod(format!("{e:?}")))?;
+        .map_err(PipeWireError::PodSerialize)?;
     Ok(cursor.into_inner())
 }

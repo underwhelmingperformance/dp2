@@ -2,8 +2,39 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{FrameError, SinkError, SourceError, SourceName};
+use std::fmt;
+
+use dp2_core::{ErrorCause, FrameError, SinkError, SourceError, SourceName};
 use thiserror::Error;
+
+use crate::VideoDecodeError;
+
+/// The layout of a video buffer that dp2 reads or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferLayout {
+    /// Packed YUV 4:2:2.
+    Yuy2,
+    /// Planar YUV 4:2:0.
+    I420,
+    /// Semi-planar YUV 4:2:0.
+    Nv12,
+    /// Packed RGB or RGBA.
+    Packed,
+    /// A buffer of the virtual camera's output stream.
+    Output,
+}
+
+impl fmt::Display for BufferLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Yuy2 => "YUY2",
+            Self::I420 => "I420",
+            Self::Nv12 => "NV12",
+            Self::Packed => "packed video",
+            Self::Output => "output",
+        })
+    }
+}
 
 /// Errors returned by the PipeWire video source and virtual camera sink
 /// adapters.
@@ -14,21 +45,59 @@ pub enum PipeWireError {
     UnsupportedPlatform,
 
     /// Connecting to the PipeWire daemon failed.
-    #[error("failed to connect to PipeWire: {0}")]
-    Connect(String),
+    #[cfg(target_os = "linux")]
+    #[error("could not connect to PipeWire")]
+    Connect(#[source] pipewire::Error),
+
+    /// The thread that runs the PipeWire main loop could not start.
+    #[error("could not start the PipeWire thread")]
+    ThreadSpawn(#[source] std::io::Error),
 
     /// Creating or connecting a PipeWire stream failed.
-    #[error("PipeWire stream error: {0}")]
-    Stream(String),
+    #[cfg(target_os = "linux")]
+    #[error("could not create or connect a PipeWire stream")]
+    Stream(#[source] pipewire::Error),
 
-    /// Serialising or parsing a SPA pod failed.
-    #[error("SPA pod error: {0}")]
-    Pod(String),
+    /// PipeWire reported that a stream failed, with its message.
+    #[error("the PipeWire stream failed: {0}")]
+    StreamFailed(String),
 
-    /// Buffer decoding or encoding encountered a short buffer or unsupported
-    /// pixel format.
-    #[error("video buffer conversion error: {0}")]
-    Buffer(String),
+    /// A SPA pod could not be serialised.
+    #[cfg(target_os = "linux")]
+    #[error("could not serialise a SPA pod")]
+    PodSerialize(#[source] pipewire::spa::pod::serialize::GenError),
+
+    /// A serialised SPA pod could not be read back.
+    #[error("could not read back a serialised SPA pod")]
+    InvalidPod,
+
+    /// A frame is too large to describe in a PipeWire buffer.
+    #[error("a {width}x{height} frame is too large for a PipeWire buffer")]
+    FrameTooLarge {
+        /// The frame's width in pixels.
+        width: u32,
+        /// The frame's height in pixels.
+        height: u32,
+    },
+
+    /// A video buffer is smaller than its format needs.
+    #[error("the {layout} buffer has {actual} bytes, and {required} are needed")]
+    BufferTooSmall {
+        /// The buffer's layout.
+        layout: BufferLayout,
+        /// The buffer's size.
+        actual: usize,
+        /// The size that the format needs.
+        required: usize,
+    },
+
+    /// A looping video has no frames to publish.
+    #[error("cannot publish a looping video without frames")]
+    NoFrames,
+
+    /// A video file could not be decoded.
+    #[error(transparent)]
+    Decode(#[from] VideoDecodeError),
 
     /// A video format cannot be converted to the format that is needed, for
     /// example a YUV format to an interleaved RGB [`dp2_core::PixelFormat`].
@@ -58,7 +127,7 @@ impl From<PipeWireError> for SourceError {
         match value {
             PipeWireError::WorkerDisconnected | PipeWireError::CameraRemoved => Self::Disconnected,
             PipeWireError::UnsupportedFormat(format) => Self::UnsupportedFormat(format),
-            other => Self::Backend(other.to_string()),
+            other => Self::Backend(ErrorCause::new(other)),
         }
     }
 }
@@ -68,7 +137,7 @@ impl From<PipeWireError> for SinkError {
         match value {
             PipeWireError::WorkerDisconnected => Self::Disconnected,
             PipeWireError::UnsupportedFormat(format) => Self::UnsupportedFormat(format),
-            other => Self::Backend(other.to_string()),
+            other => Self::Backend(ErrorCause::new(other)),
         }
     }
 }

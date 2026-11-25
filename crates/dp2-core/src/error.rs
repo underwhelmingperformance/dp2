@@ -221,7 +221,7 @@ pub enum SourceError {
 
     /// Source encountered a backend error.
     #[error("video source error: {0}")]
-    Backend(String),
+    Backend(#[source] ErrorCause),
 
     /// The pipeline has no source factory, so it cannot open, import or
     /// remove sources.
@@ -250,7 +250,7 @@ pub enum SinkError {
 
     /// Sink encountered a backend error.
     #[error("video sink error: {0}")]
-    Backend(String),
+    Backend(#[source] ErrorCause),
 }
 
 /// Errors returned when configuring or applying frame effects.

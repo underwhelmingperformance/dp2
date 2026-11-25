@@ -144,8 +144,8 @@ pub(super) fn open(
     props.insert(*pw::keys::NODE_VIRTUAL, "true");
     props.insert(*pw::keys::NODE_DRIVER, "true");
 
-    let stream = StreamRc::new(core.clone(), &config.node_name, props)
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+    let stream =
+        StreamRc::new(core.clone(), &config.node_name, props).map_err(PipeWireError::Stream)?;
 
     let state = Rc::new(RefCell::new(OutputState {
         latest_frame: None,
@@ -170,11 +170,10 @@ pub(super) fn open(
             move |stream, ()| handle_process(stream, &state)
         })
         .register()
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+        .map_err(PipeWireError::Stream)?;
 
     let pod_bytes = build_sink_format_pod(config)?;
-    let pod = Pod::from_bytes(&pod_bytes)
-        .ok_or_else(|| PipeWireError::Pod("failed to construct sink format pod".into()))?;
+    let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
     let mut params = [pod];
 
     stream
@@ -184,7 +183,7 @@ pub(super) fn open(
             pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
-        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+        .map_err(PipeWireError::Stream)?;
 
     Ok(Output {
         node_name: config.node_name.clone(),
