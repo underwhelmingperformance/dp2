@@ -12,9 +12,6 @@ pub struct PipeWireSourceConfig {
     pub target: Option<String>,
     /// Client stream name registered with PipeWire.
     pub stream_name: String,
-    /// Optional PipeWire remote socket name (for example an isolated test
-    /// daemon socket).
-    pub remote_name: Option<String>,
     /// Maximum buffered frames kept between the PipeWire thread and the
     /// pipeline thread.
     pub queue_capacity: usize,
@@ -38,7 +35,6 @@ impl PipeWireSourceConfig {
         Self {
             target,
             stream_name: "dp2-capture".into(),
-            remote_name: None,
             queue_capacity: 2,
         }
     }
@@ -52,8 +48,6 @@ pub struct PipeWireSinkConfig {
     pub node_name: String,
     /// Human-readable `node.description` shown in video applications.
     pub node_description: String,
-    /// Optional PipeWire remote socket name.
-    pub remote_name: Option<String>,
     /// Video dimensions advertised by the virtual camera stream.
     pub dimensions: Dimensions,
     /// Pixel format advertised by the virtual camera stream.
@@ -92,7 +86,6 @@ impl PipeWireSinkConfig {
         Self {
             node_name: node_name.into(),
             node_description: node_description.into(),
-            remote_name: None,
             dimensions,
             format: PixelFormat::Rgba8,
             framerate_num: 30,

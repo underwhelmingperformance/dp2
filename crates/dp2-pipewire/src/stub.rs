@@ -3,19 +3,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_core::{
-    SinkError, SinkInfo, SourceError, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource,
+    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 use crate::{PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
 
-/// Placeholder PipeWire capture source on non-Linux targets.
-#[derive(Debug)]
-pub struct PipeWireVideoSource {
-    info: SourceInfo,
+/// Placeholder PipeWire connection on non-Linux targets.
+#[derive(Debug, Clone)]
+pub struct PipeWireConnection {
+    changes: ChangeNotifier,
 }
 
-impl PipeWireVideoSource {
+impl PipeWireConnection {
     /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
     ///
     /// # Errors
@@ -26,25 +26,113 @@ impl PipeWireVideoSource {
     /// # Examples
     ///
     /// ```
-    /// use dp2_pipewire::{PipeWireError, PipeWireSourceConfig, PipeWireVideoSource};
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireError};
     ///
-    /// let result = PipeWireVideoSource::connect(PipeWireSourceConfig::new(None));
+    /// let result = PipeWireConnection::connect(None);
     /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
     /// ```
-    pub fn connect(_config: PipeWireSourceConfig) -> Result<Self, PipeWireError> {
+    pub fn connect(_remote_name: Option<&str>) -> Result<Self, PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }
 
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    pub fn open_capture(
+        &self,
+        _config: PipeWireSourceConfig,
+    ) -> Result<PipeWireVideoSource, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let config = PipeWireSinkConfig::new("dp2-depth", "Depth Camera", Dimensions::new(640, 480)?);
+    /// let _sink = connection.open_output(config)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_output(
+        &self,
+        _config: PipeWireSinkConfig,
+    ) -> Result<PipeWireVideoSink, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns no cameras on non-Linux targets.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// assert!(connection.cameras().is_empty());
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    #[must_use]
+    pub fn cameras(&self) -> Vec<VideoDeviceDescriptor> {
+        Vec::new()
+    }
+
+    /// Returns a subscription that never wakes on non-Linux targets.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _changes = connection.subscribe();
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    #[must_use]
+    pub fn subscribe(&self) -> ChangeSubscription {
+        self.changes.subscribe()
+    }
+}
+
+/// Placeholder PipeWire capture source on non-Linux targets.
+#[derive(Debug)]
+pub struct PipeWireVideoSource {
+    info: SourceInfo,
+}
+
+impl PipeWireVideoSource {
     /// Attaches a shutdown predicate (no-op on non-Linux targets).
     ///
     /// # Examples
     ///
-    /// ```
-    /// use dp2_pipewire::{PipeWireError, PipeWireSourceConfig, PipeWireVideoSource};
+    /// ```no_run
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
-    /// let result = PipeWireVideoSource::connect(PipeWireSourceConfig::new(None))
-    ///     .map(|src| src.with_shutdown_check(|| true));
-    /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _source = connection
+    ///     .open_capture(PipeWireSourceConfig::new(None))?
+    ///     .with_shutdown_check(|| true);
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     #[must_use]
     pub fn with_shutdown_check(self, _check: impl Fn() -> bool + Send + 'static) -> Self {
@@ -59,13 +147,15 @@ impl PipeWireVideoSource {
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```no_run
     /// use std::time::Duration;
     ///
-    /// use dp2_pipewire::{PipeWireError, PipeWireSourceConfig, PipeWireVideoSource};
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
-    /// let result = PipeWireVideoSource::connect(PipeWireSourceConfig::new(None));
-    /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn recv_frame_timeout(
         &mut self,
@@ -91,30 +181,6 @@ pub struct PipeWireVideoSink {
     info: SinkInfo,
 }
 
-impl PipeWireVideoSink {
-    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`PipeWireError::UnsupportedPlatform`] when compiled for
-    /// a non-Linux operating system.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::Dimensions;
-    /// use dp2_pipewire::{PipeWireError, PipeWireSinkConfig, PipeWireVideoSink};
-    ///
-    /// let cfg = PipeWireSinkConfig::new("dp2", "Depth", Dimensions::new(640, 480)?);
-    /// let result = PipeWireVideoSink::connect(cfg);
-    /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
-    /// # Ok::<(), dp2_core::FrameError>(())
-    /// ```
-    pub fn connect(_config: PipeWireSinkConfig) -> Result<Self, PipeWireError> {
-        Err(PipeWireError::UnsupportedPlatform)
-    }
-}
-
 impl VideoSink for PipeWireVideoSink {
     fn info(&self) -> SinkInfo {
         self.info.clone()
@@ -123,25 +189,4 @@ impl VideoSink for PipeWireVideoSink {
     fn publish_frame(&mut self, _frame: &VideoFrame) -> Result<(), SinkError> {
         Err(PipeWireError::UnsupportedPlatform.into())
     }
-}
-
-/// Returns an empty device list on non-Linux targets.
-///
-/// # Errors
-///
-/// Never returns an error on non-Linux targets.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_pipewire::list_pipewire_video_sources;
-///
-/// assert!(list_pipewire_video_sources(None, "dp2-depth")?.is_empty());
-/// # Ok::<(), dp2_pipewire::PipeWireError>(())
-/// ```
-pub fn list_pipewire_video_sources(
-    _remote_name: Option<&str>,
-    _exclude_node_name: &str,
-) -> Result<Vec<VideoDeviceDescriptor>, PipeWireError> {
-    Ok(Vec::new())
 }

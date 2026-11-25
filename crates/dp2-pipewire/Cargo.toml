@@ -19,16 +19,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-crossbeam-channel.workspace = true
 dp2-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel.workspace = true
 pipewire.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }
+futures-executor.workspace = true
+futures-util.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
+tempfile.workspace = true

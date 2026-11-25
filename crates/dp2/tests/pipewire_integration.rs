@@ -23,7 +23,7 @@ use dp2_core::{
     Colormap, DepthMapConfig, Dimensions, EffectConfig, PixelFormat, VideoFrame, VideoSink,
 };
 use dp2_pipewire::{
-    PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSink, PipeWireVideoSource,
+    PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSource,
 };
 use dp2_varlink::Dp2VarlinkClient;
 use pretty_assertions::assert_eq;
@@ -364,10 +364,9 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
     let varlink_socket = runtime_dir.path().join("uk.org.orangesquash.dp2");
     let remote_full_path = runtime_dir.path().join(REMOTE_NAME);
 
-    let mut producer_cfg =
-        PipeWireSinkConfig::new(SOURCE_NODE, "Integration Test Video Camera", dims);
-    producer_cfg.remote_name = Some(remote_full_path.to_string_lossy().into_owned());
-    let mut test_camera = PipeWireVideoSink::connect(producer_cfg)?;
+    let connection = PipeWireConnection::connect(Some(&remote_full_path.to_string_lossy()))?;
+    let producer_cfg = PipeWireSinkConfig::new(SOURCE_NODE, "Integration Test Video Camera", dims);
+    let mut test_camera = connection.open_output(producer_cfg)?;
 
     let producer_stop = Arc::new(AtomicBool::new(false));
     let producer_stop_bg = producer_stop.clone();
@@ -406,9 +405,8 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
 
     assert_varlink_introspection(&varlink_socket)?;
 
-    let mut consumer_cfg = PipeWireSourceConfig::new(Some(SINK_NODE.into()));
-    consumer_cfg.remote_name = Some(remote_full_path.to_string_lossy().into_owned());
-    let mut consumer = PipeWireVideoSource::connect(consumer_cfg)?;
+    let mut consumer =
+        connection.open_capture(PipeWireSourceConfig::new(Some(SINK_NODE.into())))?;
 
     verify_depth_and_hot_swap(&varlink_socket, &mut consumer, &source_frames[0], dims).await?;
 

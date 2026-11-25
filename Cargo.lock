@@ -525,9 +525,12 @@ dependencies = [
  "assert_matches",
  "crossbeam-channel",
  "dp2-core",
+ "futures-executor",
+ "futures-util",
  "pipewire",
  "pretty_assertions",
  "rstest",
+ "tempfile",
  "thiserror",
  "tracing",
 ]
