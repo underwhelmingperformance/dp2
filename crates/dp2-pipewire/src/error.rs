@@ -35,6 +35,11 @@ pub enum PipeWireError {
     #[error("unsupported video format: {0}")]
     UnsupportedFormat(String),
 
+    /// A capture stream's camera was removed from the PipeWire graph, for
+    /// example because it was unplugged.
+    #[error("the camera was removed")]
+    CameraRemoved,
+
     /// Background PipeWire worker thread stopped unexpectedly.
     #[error("PipeWire worker thread disconnected")]
     WorkerDisconnected,
@@ -47,7 +52,7 @@ pub enum PipeWireError {
 impl From<PipeWireError> for SourceError {
     fn from(value: PipeWireError) -> Self {
         match value {
-            PipeWireError::WorkerDisconnected => Self::Disconnected,
+            PipeWireError::WorkerDisconnected | PipeWireError::CameraRemoved => Self::Disconnected,
             PipeWireError::UnsupportedFormat(format) => Self::UnsupportedFormat(format),
             other => Self::Backend(other.to_string()),
         }

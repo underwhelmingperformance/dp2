@@ -206,8 +206,12 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
         received.map(|frame| (frame.dimensions(), frame.format())),
         Some((dimensions, PixelFormat::Rgba8))
     );
-    // PipeWire reports the loss of the camera as a stream error, whose
-    // wording comes from PipeWire.
-    assert_matches!(ended, Ok(Err(SourceError::Backend(_))));
+    // If a process cycle runs while PipeWire removes the camera's buffers,
+    // the stream fails with PipeWire's own error before the camera's node is
+    // removed. Either way, the capture ends with an error.
+    assert_matches!(
+        ended,
+        Ok(Err(SourceError::Disconnected | SourceError::Backend(_)))
+    );
     Ok(())
 }

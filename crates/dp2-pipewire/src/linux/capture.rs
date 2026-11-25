@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use dp2_core::{Dimensions, SourceError, SourceInfo, VideoFrame, VideoSource};
 use pipewire as pw;
@@ -157,18 +162,57 @@ impl FrameQueue {
     }
 }
 
+/// The frame queue of a capture stream. It becomes `None` when the stream
+/// ends, which disconnects the handle's receiver.
+type SharedQueue = Rc<RefCell<Option<FrameQueue>>>;
+
+/// Ends the capture and returns whether it was still running. The handle
+/// receives `message`, if there is one, and then the end of the stream.
+fn end(queue: &SharedQueue, message: Option<PipeWireError>) -> bool {
+    let Some(ended) = queue.borrow_mut().take() else {
+        return false;
+    };
+    if let Some(error) = message {
+        ended.push(Err(error));
+    }
+    true
+}
+
 struct CaptureData {
     format: Option<VideoInfoRaw>,
     sequence: u64,
-    /// `None` once the stream has ended, which disconnects the handle's
-    /// receiver.
-    queue: Option<FrameQueue>,
+    queue: SharedQueue,
 }
 
 /// A capture stream on the PipeWire thread.
 pub(super) struct Capture {
+    queue: SharedQueue,
+    /// The node that feeds the stream, once PipeWire has linked one.
+    source_node: Cell<Option<u32>>,
     _listener: StreamListener<CaptureData>,
-    _stream: StreamRc,
+    stream: StreamRc,
+}
+
+impl Capture {
+    /// Records `output` as the capture's camera if the link from `output` to
+    /// `input` ends at the capture's node.
+    pub(super) fn link_added(&self, output: u32, input: u32) {
+        if input == self.stream.node_id() {
+            self.source_node.set(Some(output));
+        }
+    }
+
+    /// Ends the capture if `node` was its camera.
+    pub(super) fn node_removed(&self, node: u32) {
+        if self.source_node.get() == Some(node)
+            && end(&self.queue, Some(PipeWireError::CameraRemoved))
+        {
+            info!(
+                node,
+                "ended a capture stream because its camera was removed"
+            );
+        }
+    }
 }
 
 /// Creates a capture stream for `config` that delivers frames to `frames`.
@@ -191,10 +235,11 @@ pub(super) fn open(
     let stream = StreamRc::new(core.clone(), &config.stream_name, props)
         .map_err(|e| PipeWireError::Stream(e.to_string()))?;
 
+    let queue = Rc::new(RefCell::new(Some(FrameQueue { frames, oldest })));
     let data = CaptureData {
         format: None,
         sequence: 0,
-        queue: Some(FrameQueue { frames, oldest }),
+        queue: Rc::clone(&queue),
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -220,8 +265,10 @@ pub(super) fn open(
         .map_err(|e| PipeWireError::Stream(e.to_string()))?;
 
     Ok(Capture {
+        queue,
+        source_node: Cell::new(None),
         _listener: listener,
-        _stream: stream,
+        stream,
     })
 }
 
@@ -232,12 +279,10 @@ fn handle_state_changed(data: &mut CaptureData, old: &StreamState, new: StreamSt
     match new {
         StreamState::Error(message) => {
             warn!(error = %message, "PipeWire capture stream failed");
-            if let Some(queue) = data.queue.take() {
-                queue.push(Err(PipeWireError::Stream(message)));
-            }
+            end(&data.queue, Some(PipeWireError::Stream(message)));
         }
         StreamState::Unconnected => {
-            if data.queue.take().is_some() {
+            if end(&data.queue, None) {
                 info!("PipeWire capture stream disconnected");
             }
         }
@@ -276,7 +321,8 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
-    let (Some(format), Some(queue)) = (&data.format, &data.queue) else {
+    let queue = data.queue.borrow();
+    let (Some(format), Some(queue)) = (&data.format, queue.as_ref()) else {
         return;
     };
     let datas = buffer.datas_mut();
