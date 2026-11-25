@@ -267,21 +267,42 @@
       };
 
       testScript = ''
+        import ast
         import json
         import shlex
+        from typing import Any, Callable
 
-        def as_alice(cmd):
+        def as_alice(cmd: str) -> str:
             env_cmd = f"export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}"
             return machine.succeed(f"su - alice -c {shlex.quote(env_cmd)}")
 
-        def shell_eval(js):
+        def shell_eval(js: str) -> str:
             out = as_alice(
                 f"gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval {shlex.quote(js)}"
             ).strip()
             assert out.startswith("(true,"), f"GNOME Shell eval failed: {out}"
             return out
 
+        def shell_json(js: str) -> Any:
+            # Shell.Eval returns the JSON encoding of the expression's value,
+            # which gdbus prints as a quoted GVariant string with Python-style
+            # escapes.
+            out = shell_eval(js)
+            prefix = "(true, "
+            assert out.startswith(prefix) and out.endswith(")"), out
+            return json.loads(ast.literal_eval(out[len(prefix) : -1]))
+
+        def wait_until(description: str, check: Callable[[], Any], timeout: int = 120) -> Any:
+            for _ in range(timeout):
+                value = check()
+                if value:
+                    return value
+                machine.sleep(1)
+            raise AssertionError(f"timed out waiting for {description}")
+
         ${extensionErrorsPython}
+
+        ${extensionStatePython}
 
         machine.wait_for_unit("display-manager.service")
         machine.wait_for_file("/run/user/1000/wayland-0")
@@ -294,68 +315,65 @@
         machine.send_key("esc")
         since = machine.succeed("date +%s").strip()
 
-        with subtest("enable dp2 GNOME Shell extension without errors"):
+        QS = "Main.panel.statusArea.quickSettings"
+        TOGGLE = f"{QS}.menu._grid.get_children().find((c) => c.title === 'Depth Camera')"
+        INDICATOR = (
+            f"{QS}._indicators.get_children()"
+            ".find((c) => c.quickSettingsItems && c.quickSettingsItems[0]?.title === 'Depth Camera')"
+        )
+        EFFECT_ITEMS = f"{TOGGLE}.effects._getMenuItems().filter((i) => i.label && i.label.text)"
+
+        def open_menu() -> None:
+            shell_eval(f"{QS}.menu.open(false); {TOGGLE}.menu.open(false); 'ok'")
+
+        def status() -> dict[str, Any]:
+            return json.loads(as_alice("dp2 status"))
+
+        def dp2_depth_published() -> bool:
+            return '"node.name": "dp2-depth"' in as_alice("pw-dump")
+
+        with subtest("the Depth Camera toggle appears in Quick Settings without errors"):
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gnome-extensions info dp2@orangesquash.org.uk' | grep -q 'State: ACTIVE'"
-            )
-            indicator = shell_eval("Boolean(Main.panel.statusArea['dp2-camera'])")
-            assert indicator == "(true, 'true')", indicator
+            wait_for_extension_active()
+            found = shell_json(f"({{toggle: Boolean({TOGGLE}), checked: {TOGGLE}.checked, indicator: {INDICATOR}.visible}})")
+            assert found == {"toggle": True, "checked": False, "indicator": False}, found
             assert_no_extension_errors(since)
 
-        with subtest("opening the menu leaves dp2 stopped, and importing a video starts it"):
-            shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+        with subtest("opening the menu leaves dp2 stopped"):
+            open_menu()
             machine.sleep(3)
             state = as_alice("systemctl --user is-active dp2.service || true").strip()
             assert state == "inactive", f"opening the menu started dp2.service: {state}"
 
-            shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2.service)\" = \"active\" ]'"
-            )
-
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval \"Main.panel.statusArea[\\\"dp2-camera\\\"].lastPreviewSeq > 0\"' | grep -q 'true,..true'",
-                timeout=60,
-            )
+        with subtest("the toggle follows the camera, and the open menu shows the preview"):
+            as_alice("dp2 import-video '${testVideo}'")
+            wait_until("dp2 to stream", lambda: status()["state"] == "streaming", timeout=60)
+            open_menu()
+            wait_until("the preview image", lambda: shell_json(f"{TOGGLE}.previewItem.imageActor.visible"), timeout=60)
+            shown = shell_json(f"({{checked: {TOGGLE}.checked, indicator: {INDICATOR}.visible}})")
+            assert shown == {"checked": True, "indicator": True}, shown
             machine.sleep(1)
-            shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(false); 'ok'")
-            machine.sleep(1)
-            machine.screenshot("gnome-extension-effects-open")
-            shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.open(false); 'ok'")
-            machine.sleep(1)
-            machine.screenshot("gnome-extension-sources-open")
-            shell_eval("Main.panel.statusArea['dp2-camera'].sourceMenu.menu.close(false); 'ok'")
+            machine.screenshot("gnome-extension-quick-settings")
 
-            shell_eval("Main.panel.statusArea['dp2-camera'].selectEffect('depth-map', {depth_map: {colormap: 'viridis', invert: false}}); 'ok'")
-            machine.sleep(3)
-            machine.screenshot("gnome-extension-viridis")
+        with subtest("choosing an effect in the menu changes the daemon's effect"):
+            item = f"{EFFECT_ITEMS}.find((i) => i.label.text === 'Background Blur')"
+            assert shell_json(f"{item}.sensitive") is True
+            shell_eval(f"{item}.activate(null); 'ok'")
+            wait_until("Background Blur to be active", lambda: status()["active_effect"]["id"] == "background-blur")
+            open_menu()
+            wait_until("the toggle's subtitle", lambda: shell_json(f"{TOGGLE}.subtitle") == "Background Blur")
+            machine.screenshot("gnome-extension-effect")
 
-            status = json.loads(as_alice("dp2 status"))
-            assert status["active_effect"]["depth_map"]["colormap"] == "viridis"
-            assert status["source_name"] == "dp2-video-flower"
+        with subtest("clicking the toggle stops and starts the camera"):
+            shell_eval(f"{TOGGLE}.emit('clicked', 1); 'ok'")
+            wait_until("dp2 to stop", lambda: status()["state"] == "stopped")
+            assert not dp2_depth_published(), "dp2-depth is published while the camera is stopped"
+            wait_until("the toggle to be unchecked", lambda: shell_json(f"{TOGGLE}.checked") is False)
 
-        with subtest("the Virtual Camera switch stops and starts the camera"):
-            switch = "Main.panel.statusArea['dp2-camera'].menu._getMenuItems().find((i) => i.label && i.label.text === 'Virtual Camera')"
-            shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
-
-            shell_eval(f"{switch}.toggle(); 'ok'")
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; dp2 status' | jq -e '.state == \"stopped\"'"
-            )
-            assert '"node.name": "dp2-depth"' not in as_alice("pw-dump"), "dp2-depth is published while the camera is stopped"
-            off = shell_eval(f"{switch}.state")
-            assert off == "(true, 'false')", off
-
-            shell_eval(f"{switch}.toggle(); 'ok'")
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; dp2 status' | jq -e '.state == \"streaming\"'",
-                timeout=60,
-            )
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; pw-dump' | grep -q '\"node.name\": \"dp2-depth\"'"
-            )
+            shell_eval(f"{TOGGLE}.emit('clicked', 1); 'ok'")
+            wait_until("dp2 to stream", lambda: status()["state"] == "streaming", timeout=60)
+            wait_until("dp2-depth to be published", dp2_depth_published)
 
         with subtest("GNOME Shell logged no errors from the extension"):
             assert_no_extension_errors(since)
@@ -390,6 +408,20 @@
         ];
       };
     };
+
+    extensionStatePython = ''
+      def extension_state() -> str:
+          info = as_alice("gnome-extensions info dp2@orangesquash.org.uk")
+          return next(line.split(":", 1)[1].strip() for line in info.splitlines() if "State:" in line)
+
+      def wait_for_extension_active() -> None:
+          for _ in range(60):
+              if extension_state() == "ACTIVE":
+                  return
+              machine.sleep(1)
+          mode = shell_json("Main.sessionMode.currentMode")
+          raise AssertionError(f"the extension is {extension_state()} in session mode {mode}, not ACTIVE")
+    '';
 
     extensionErrorsPython = ''
       def assert_no_extension_errors(since):
@@ -462,8 +494,14 @@
         import shlex
         from typing import Any, Callable
 
-        INDICATOR = "Main.panel.statusArea['dp2-camera']"
-        MODEL_ITEMS = f"{INDICATOR}.modelMenu.menu._getMenuItems().filter((i) => i.label && i.label.text)"
+        QS = "Main.panel.statusArea.quickSettings"
+        TOGGLE = f"{QS}.menu._grid.get_children().find((c) => c.title === 'Depth Camera')"
+        INDICATOR = (
+            f"{QS}._indicators.get_children()"
+            ".find((c) => c.quickSettingsItems && c.quickSettingsItems[0]?.title === 'Depth Camera')"
+        )
+        EFFECT_ITEMS = f"{TOGGLE}.effects._getMenuItems().filter((i) => i.label && i.label.text)"
+        SETTINGS = "uk.org.orangesquash.dp2.Settings"
 
 
         def as_alice(cmd: str) -> str:
@@ -503,23 +541,33 @@
             raise AssertionError(f"timed out waiting for {description}")
 
 
-        def model_labels() -> list[str]:
-            return shell_json(f"{MODEL_ITEMS}.map((i) => i.label.text)")
+        def open_menu() -> None:
+            shell_eval(f"{QS}.menu.open(false); {TOGGLE}.menu.open(false); 'ok'")
 
 
-        def activate_model_item(prefix: str) -> None:
-            # `activate` runs the handler of an insensitive item too, so check
-            # first that a user could click it.
-            item = f"{MODEL_ITEMS}.find((i) => i.label.text.startsWith({json.dumps(prefix)}))"
-            assert shell_json(f"{item}.sensitive"), f"{prefix} is not sensitive"
-            shell_eval(f"{item}.activate(null); 'ok'")
+        def close_menu() -> None:
+            shell_eval(f"{QS}.menu.close(false); 'ok'")
+
+
+        def settings_action(name: str, parameter: str | None = None) -> None:
+            argument = "[]" if parameter is None else f"[<{parameter}>]"
+            as_alice(
+                f"gdbus call --session --dest {SETTINGS} --object-path /uk/org/orangesquash/dp2/Settings "
+                f"--method org.gtk.Actions.Activate {name} {shlex.quote(argument)} {{}}"
+            )
 
 
         ${extensionErrorsPython}
 
+        ${extensionStatePython}
+
 
         def status() -> dict[str, Any]:
             return json.loads(as_alice("dp2 status"))
+
+
+        def models() -> dict[str, dict[str, Any]]:
+            return {model["id"]: model for model in json.loads(as_alice("dp2 list-models"))}
 
 
         def notes() -> list[str]:
@@ -533,14 +581,6 @@
 
         def set_hub_mode(mode: str) -> None:
             machine.succeed(f"echo {mode} > ${testHubMode}")
-
-
-        def pipewire_nodes() -> list[str]:
-            return [
-                obj["info"]["props"].get("node.name")
-                for obj in json.loads(as_alice("pw-dump"))
-                if obj.get("type") == "PipeWire:Interface:Node"
-            ]
 
 
         def accept_queue() -> int:
@@ -565,102 +605,87 @@
         since = machine.succeed("date +%s").strip()
 
         with subtest("enable the extension and record its notifications"):
+            # GNOME Shell disables user extensions while the screen is
+            # locked, and this test runs for longer than the idle delay.
+            as_alice("gsettings set org.gnome.desktop.session idle-delay 0")
+            as_alice("gsettings set org.gnome.desktop.screensaver lock-enabled false")
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
-            wait_until(
-                "the extension to be active",
-                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
-            )
+            wait_for_extension_active()
             shell_eval(
-                "import('resource:///org/gnome/shell/ui/messageTray.js').then((tray) => {"
-                " globalThis.dp2Notes = [];"
-                " tray.getSystemSource().connect('notification-added', (_source, n) =>"
-                " globalThis.dp2Notes.push(n.title + ': ' + n.body.split(String.fromCharCode(10)).join(' | ')));"
-                " }); 'ok'"
+                "globalThis.dp2Notes = [];"
+                " Main.messageTray.connect('source-added', (_tray, source) =>"
+                " source.connect('notification-added', (_source, n) =>"
+                " globalThis.dp2Notes.push(n.title + ': ' + n.body))); 'ok'"
             )
-            wait_until("the notification recorder", lambda: shell_json("Array.isArray(globalThis.dp2Notes)"))
 
-        with subtest("models that need a download are marked and nothing downloads at start"):
+        with subtest("the toggle offers the guided setup and nothing downloads at start"):
             # Any Varlink call starts dp2 through socket activation.
             as_alice("dp2 status > /dev/null")
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            labels = wait_until("the model menu", lambda: model_labels())
-            assert labels == [
-                "Small (24M) · Download",
-                "Small · Streaming (24M) · Download",
-                "Base (97M) · Download",
-                "Base · Streaming (97M) · Download",
-                "Refresh Models",
-            ], labels
+            open_menu()
+            wait_until("the guided setup", lambda: shell_json(f"{TOGGLE}.setup.visible"))
+            effects = shell_json(f"{EFFECT_ITEMS}.length")
+            assert effects == 0, effects
             cached = as_alice("ls -A ~/.cache/dp2/models 2>/dev/null || true").split()
             assert cached == [], cached
+            assert not shell_json(f"{INDICATOR}.visible")
+            machine.screenshot("gnome-models-setup")
 
-        with subtest("the virtual camera stays off until a model is loaded"):
-            shell_eval(f"{INDICATOR}.importVideoPath('${testVideo}'); 'ok'")
-            wait_until(
-                "frames from the imported video to be dropped",
-                lambda: status()["frames_dropped"] > 0,
-            )
-            current = status()
-            assert current["active_model"] is None, current
-            assert current["state"] == "waiting_for_model", current
-            assert current["frames_processed"] == 0, current
-            nodes = pipewire_nodes()
-            assert "dp2-depth" not in nodes, nodes
-            effects = dict(
-                shell_json(
-                    f"{INDICATOR}.effectMenu.menu._getMenuItems()"
-                    ".filter((i) => i.label && i.label.text).map((i) => [i.label.text, i.sensitive])"
-                )
-            )
-            assert effects == {name: name == "No Effect" for name in effects}, effects
-
-        with subtest("selecting a model shows its download progress and activates it"):
+        with subtest("the guided setup downloads Small with Steady Depth and activates it"):
             set_hub_mode("slow")
-            activate_model_item("Small (24M)")
-            wait_until(
-                "download progress in the menu",
-                lambda: any(
-                    label.startswith("Small (24M) · ") and label.endswith("%")
-                    for label in model_labels()
-                ),
-            )
+            shell_eval(f"{TOGGLE}.setup.download.emit('clicked', 1); 'ok'")
+            wait_until("the indicator's download ring", lambda: shell_json(f"{INDICATOR}.ring.visible"))
+            wait_until("download progress", lambda: shell_json(f"{TOGGLE}.setup.download.label").endswith("%"))
             machine.screenshot("gnome-models-downloading")
             set_hub_mode("normal")
-            wait_until("model s to become active", lambda: status()["active_model"] == "s", timeout=300)
-            wait_until("the menu to show s as local", lambda: model_labels()[0] == "Small (24M)")
-            wait_until("published frames", lambda: status()["frames_processed"] > 0)
-            assert "dp2-depth" in pipewire_nodes()
+            wait_until(
+                "s-stream4 to become active",
+                lambda: status()["active_model"] == "s-stream4",
+                timeout=300,
+            )
+            open_menu()
+            wait_until("the effect list", lambda: shell_json(f"{EFFECT_ITEMS}.length") > 0)
+            assert not shell_json(f"{TOGGLE}.setup.visible")
+            assert not shell_json(f"{INDICATOR}.ring.visible")
 
-        with subtest("refreshing an unchanged model reports that it is up to date"):
-            seen = len(notes())
-            activate_model_item("Refresh Models")
-            note = next_note(seen)
-            assert note == "Depth Pro 2 Camera: All cached models are up to date.", note
-
-        with subtest("a corrupted download is rejected and reported"):
+        with subtest("a download that fails while the menu is closed is notified and badged"):
+            close_menu()
             set_hub_mode("corrupt")
             seen = len(notes())
-            activate_model_item("Small · Streaming (24M)")
+            as_alice("systemd-run --user --unit=dp2-cli-download --collect dp2 download-model b")
             note = next_note(seen)
-            assert "checksum mismatch for model 's-stream4'" in note, note
-            wait_until(
-                "the menu to mark the failed download",
-                lambda: model_labels()[1] == "Small · Streaming (24M) · Download Failed",
-            )
-            assert status()["active_model"] == "s"
-
-        with subtest("an offline refresh keeps the cached model"):
-            set_hub_mode("offline")
-            seen = len(notes())
-            activate_model_item("Refresh Models")
-            note = next_note(seen)
-            assert "1 kept the cached copy" in note, note
+            assert note.startswith("Model Download Failed: "), note
+            assert shell_json(f"{INDICATOR}.badge.visible")
+            open_menu()
+            wait_until("the badge to clear", lambda: not shell_json(f"{INDICATOR}.badge.visible"))
+            assert status()["active_model"] == "s-stream4"
             set_hub_mode("normal")
-            assert_no_extension_errors(since)
+
+        with subtest("the settings app follows the daemon and makes requests through its actions"):
+            settings_action("show-page", "'models'")
+            machine.wait_until_succeeds("pgrep -u alice -f dp2-settings")
+            machine.sleep(3)
+            machine.screenshot("gnome-models-settings")
+
+            # With the faster file downloaded, turning off Steady Depth
+            # switches straight away. Otherwise the app asks before
+            # downloading, and a D-Bus action cannot answer that dialog.
+            as_alice("dp2 download-model s")
+            settings_action("set-steady-depth", "false")
+            wait_until("s to become active", lambda: status()["active_model"] == "s", timeout=300)
+
+            settings_action("remove-model", "'s-stream4'")
+            wait_until("s-stream4 to be removed", lambda: models()["s-stream4"]["state"] == "remote")
+
+            settings_action("allow-downloads", "false")
+            wait_until(
+                "the saved download setting",
+                lambda: "downloads_allowed = false" in as_alice("cat ~/.config/dp2/settings.toml || true"),
+            )
+            settings_action("allow-downloads", "true")
 
         with subtest("a stopped daemon does not accumulate preview connections"):
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            open_menu()
             machine.sleep(3)
             pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
             machine.succeed(f"kill -STOP {pid}")
@@ -670,114 +695,18 @@
             machine.log(f"connections queued while the daemon was stopped: {queued}")
             assert queued <= 1, f"{queued} connections queued while the daemon was stopped"
 
-        with subtest("an open menu shows and cancels a job started from the command line"):
-            set_hub_mode("slow")
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            as_alice("systemd-run --user --unit=dp2-cli-set-model --collect dp2 set-model b")
-            wait_until(
-                "download progress in the open menu",
-                lambda: any(
-                    label.startswith("Base (97M) · ") and label.endswith("%")
-                    for label in model_labels()
-                ),
-            )
-            assert "Cancel Base (97M)" in model_labels(), model_labels()
-            since = machine.succeed("date +%s").strip()
-            activate_model_item("Cancel Base (97M)")
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            wait_until(
-                "the cancelled download to leave the menu",
-                lambda: "Base (97M) · Download" in model_labels(),
-            )
-            assert json.loads(as_alice("dp2 list-jobs")) == []
-            assert status()["active_model"] == "s"
-            set_hub_mode("normal")
-
         with subtest("disabling the extension mid-download leaves the job to the daemon"):
             set_hub_mode("slow")
-            activate_model_item("Small · Streaming (24M)")
-            wait_until(
-                "download progress in the menu",
-                lambda: any(label.endswith("%") for label in model_labels()),
-            )
+            as_alice("systemd-run --user --unit=dp2-cli-download-b --collect dp2 download-model b")
+            wait_until("the download of b", lambda: shell_json(f"{INDICATOR}.ring.visible"))
             as_alice("gnome-extensions disable dp2@orangesquash.org.uk")
             jobs = json.loads(as_alice("dp2 list-jobs"))
-            assert [job["model"] for job in jobs] == ["s-stream4"], jobs
-            wait_until(
-                "model s-stream4 to become active",
-                lambda: status()["active_model"] == "s-stream4",
-                timeout=300,
-            )
-            assert_no_extension_errors(since)
-
-        with subtest("the menu removes a downloaded model and a partial download"):
-            as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
-            wait_until(
-                "the extension to be active",
-                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
-            )
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
-            removable = {id: m["removable"] for id, m in models.items()}
-            # s is downloaded and inactive. The cancelled download of b left a
-            # partial file.
-            assert removable == {id: id in ("s", "b") for id in removable}, models
-            wait_until(
-                "the remove items",
-                lambda: {"Remove Small (24M) Download", "Remove Base (97M) Download"}
-                <= set(model_labels()),
-            )
-            activate_model_item("Remove Small (24M) Download")
-            activate_model_item("Remove Base (97M) Download")
-            wait_until(
-                "the removed models to leave the cache",
-                lambda: not any(
-                    name == "depthpro2-s.onnx" or name.startswith(".tmp-b@")
-                    for name in as_alice("ls -A ~/.cache/dp2/models").split()
-                ),
-            )
-            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
-            assert (models["s"]["state"], models["b"]["removable"]) == ("remote", False), models
-            wait_until(
-                "the menu to drop the remove items",
-                lambda: not any(label.startswith("Remove ") for label in model_labels()),
-            )
-
-        with subtest("a download that fails while the indicator is gone is reported when it returns"):
-            # GNOME Shell disables an extension without an unlock-dialog
-            # session mode when the screen locks, and enables it again on
-            # unlock. Disabling and enabling it here takes the same path.
-            set_hub_mode("slow")
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            wait_until("the model menu", lambda: "Small (24M) · Download" in model_labels())
-            seen = len(notes())
-            activate_model_item("Small (24M)")
-            wait_until(
-                "download progress in the menu",
-                lambda: any(
-                    label.startswith("Small (24M) · ") and label.endswith("%")
-                    for label in model_labels()
-                ),
-            )
-            as_alice("gnome-extensions disable dp2@orangesquash.org.uk")
-            machine.succeed("systemctl stop dp2-test-hub.service")
-            wait_until("the download to fail", lambda: json.loads(as_alice("dp2 list-jobs")) == [])
-            machine.succeed("systemctl start dp2-test-hub.service")
-            machine.wait_for_open_port(8088)
+            assert [job["model"] for job in jobs] == ["b"], jobs
             set_hub_mode("normal")
-
+            wait_until("b to be downloaded", lambda: models()["b"]["state"] == "local", timeout=300)
+            assert status()["active_model"] == "s"
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
-            wait_until(
-                "the extension to be active",
-                lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
-            )
-            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
-            note = next_note(seen)
-            assert note.startswith("Depth Pro 2 Camera: request to http://127.0.0.1:8088/"), note
-            wait_until(
-                "the menu to mark the failed download",
-                lambda: "Small (24M) · Download Failed" in model_labels(),
-            )
+            wait_for_extension_active()
 
         with subtest("GNOME Shell logged no errors from the extension"):
             assert_no_extension_errors(since)
@@ -1052,14 +981,23 @@
                 if frame_count() >= start + delta:
                     break
                 machine.sleep(1)
-            shell_eval("Main.panel.statusArea['dp2-camera'].pollPreviewOnce(); 'ok'")
             machine.sleep(1)
 
-        def switch_effect(effect_id, extra=None, settle=2):
-            payload = json.dumps(extra or {})
-            shell_eval(
-                f"Main.panel.statusArea['dp2-camera'].selectEffect({json.dumps(effect_id)}, {payload}); 'ok'"
+        QS = "Main.panel.statusArea.quickSettings"
+        TOGGLE = f"{QS}.menu._grid.get_children().find((c) => c.title === 'Depth Camera')"
+
+        def open_menu():
+            shell_eval(f"{QS}.menu.open(false); {TOGGLE}.menu.open(false); 'ok'")
+
+        def switch_effect(effect_id, parameters=None, settle=2):
+            params = " ".join(
+                f"--param {shlex.quote(key)}={shlex.quote(value)}"
+                for key, value in (parameters or {}).items()
             )
+            if effect_id == "passthrough":
+                as_alice("dp2 set-effect passthrough")
+            else:
+                as_alice(f"dp2 set-effect custom {shlex.quote(effect_id)} {params}")
             machine.wait_until_succeeds(
                 f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; dp2 status' | grep -q '\"id\":\"{effect_id}\"'",
                 timeout=30,
@@ -1084,11 +1022,11 @@
         )
 
         # Importing a looping video starts dp2 through socket activation.
-        shell_eval("Main.panel.statusArea['dp2-camera'].importVideoPath('${testVideo}'); 'ok'")
+        as_alice("dp2 import-video '${testVideo}'")
         machine.wait_until_succeeds(
             "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2.service)\" = \"active\" ]'"
         )
-        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+        open_menu()
         wait_new_frames(2)
 
         # Launch native Adwaita PipeWire virtual camera viewer window on the left of the desktop.
@@ -1109,7 +1047,7 @@
             raise AssertionError("dp2-demo-viewer window did not appear in GNOME Shell")
         machine.sleep(2)
         shell_eval("let w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'); if (w) w.move_frame(false, 48, 96); 'ok'")
-        shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+        open_menu()
         wait_new_frames(2)
         machine.sleep(1)
 
@@ -1126,50 +1064,63 @@
         machine.screenshot("gnome-effect-depth-map")
         machine.sleep(2)
 
-        shell_eval("Main.panel.statusArea['dp2-camera'].effectMenu.menu.open(true); 'ok'")
+        open_menu()
         machine.sleep(2)
         machine.screenshot("gnome-effects-menu")
+        shell_eval(f"{QS}.menu.close(false); 'ok'")
 
-        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.open(true); 'ok'")
-        machine.sleep(2)
+        as_alice(
+            "gdbus call --session --dest uk.org.orangesquash.dp2.Settings "
+            "--object-path /uk/org/orangesquash/dp2/Settings "
+            "--method org.gtk.Actions.Activate show-page \"[<'models'>]\" {}"
+        )
+        machine.sleep(4)
         machine.screenshot("gnome-models-menu")
-        shell_eval("Main.panel.statusArea['dp2-camera'].modelMenu.menu.close(true); 'ok'")
+        as_alice(
+            "gdbus call --session --dest uk.org.orangesquash.dp2.Settings "
+            "--object-path /uk/org/orangesquash/dp2/Settings "
+            "--method org.gtk.Actions.Activate show-page \"[<'effects'>]\" {}"
+        )
+        machine.sleep(3)
+        machine.screenshot("gnome-settings-effects")
+        machine.succeed("pkill -u alice -f dp2-settings || true")
+        open_menu()
         machine.sleep(1)
 
         # 2. Background Blur
-        switch_effect("background-blur", {"parameters": {"blur_radius": "16"}})
+        switch_effect("background-blur", {"blur_radius": "16"})
         machine.screenshot("gnome-effect-background-blur")
 
         # 3. Portrait Bokeh (Depth of Field)
-        switch_effect("depth-of-field", {"parameters": {"blur_radius": "16"}})
+        switch_effect("depth-of-field", {"blur_radius": "16"})
         machine.screenshot("gnome-effect-portrait-bokeh")
 
         # 4. Virtual Background (Sunset gradient)
-        switch_effect("background-replace", {"parameters": {"background": "gradient"}})
+        switch_effect("background-replace", {"background": "gradient"})
         machine.screenshot("gnome-effect-virtual-background")
 
         # 5. Colour Pop (Monochrome background)
-        switch_effect("colour-pop", {"parameters": {"style": "monochrome"}})
+        switch_effect("colour-pop", {"style": "monochrome"})
         machine.screenshot("gnome-effect-colour-pop")
 
         # 6. Atmospheric Fog (Golden Hour)
-        switch_effect("depth-fog", {"parameters": {"tint": "golden", "density": "heavy"}})
+        switch_effect("depth-fog", {"tint": "golden", "density": "heavy"})
         machine.screenshot("gnome-effect-atmospheric-fog")
 
         # 7. Lidar Contours (Lidar Dark)
-        switch_effect("depth-contours", {"parameters": {"style": "lidar", "spacing": "medium"}})
+        switch_effect("depth-contours", {"style": "lidar", "spacing": "medium"})
         machine.screenshot("gnome-effect-lidar-contours")
 
         # 8. Depth Relighting (Neon)
-        switch_effect("depth-relight", {"parameters": {"preset": "neon"}})
+        switch_effect("depth-relight", {"preset": "neon"})
         machine.screenshot("gnome-effect-depth-relighting")
 
         # 9. 3D Anaglyph (Strong red-cyan stereo)
-        switch_effect("anaglyph-3d", {"parameters": {"strength": "strong"}})
+        switch_effect("anaglyph-3d", {"strength": "strong"})
         machine.screenshot("gnome-effect-anaglyph-3d")
 
         # 10. Split View (original left, depth map right)
-        switch_effect("split-view", {"parameters": {"colormap": "turbo"}})
+        switch_effect("split-view", {"colormap": "turbo"})
         machine.screenshot("gnome-effect-split-view")
 
         # 11. Passthrough (original feed)
