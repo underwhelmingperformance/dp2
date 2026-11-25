@@ -52,8 +52,9 @@ pub struct PipelineStatus {
     pub running: bool,
     /// What the camera is doing.
     pub state: CameraState,
-    /// Input video source metadata.
-    pub source: SourceInfo,
+    /// The video source that the pipeline reads, or is about to read, once
+    /// one has been selected and opened.
+    pub source: Option<SourceInfo>,
     /// Output video sink metadata.
     pub sink: SinkInfo,
     /// The active frame effect configuration.
@@ -183,15 +184,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "cam0".into(),
-    ///         description: "Camera".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "dp2".into(),
     ///         description: "Depth".into(),
@@ -203,7 +200,6 @@ impl PipelineController {
     pub fn new(
         registry: EffectRegistry,
         initial_effect: EffectConfig,
-        source: SourceInfo,
         sink: SinkInfo,
     ) -> Result<Self, EffectError> {
         let initial = BuiltEffect {
@@ -213,7 +209,7 @@ impl PipelineController {
         let status = PipelineStatus {
             running: false,
             state: CameraState::WaitingForSource,
-            source,
+            source: None,
             sink,
             active_effect: initial_effect,
             active_model: None,
@@ -261,17 +257,12 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "none".into(),
-    ///         description: "None".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -301,17 +292,12 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelControl,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -344,15 +330,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -371,15 +353,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -399,15 +377,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -434,15 +408,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -474,17 +444,12 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -526,8 +491,7 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
     /// let factory = Arc::new(FakeSourceFactory::new());
@@ -535,10 +499,6 @@ impl PipelineController {
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "cam0".into(),
-    ///         description: "First Camera".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -554,9 +514,10 @@ impl PipelineController {
 
         if let Some(name) = target
             && self.inner.source.is_reading(name)
+            && let Some(source) = self.status().source
         {
             debug!(source = %name, "video source is already selected");
-            return Ok(self.status().source);
+            return Ok(source);
         }
 
         if self.is_stopped() {
@@ -620,11 +581,7 @@ impl PipelineController {
 
     /// Publishes `info` as the source in the status.
     fn show_source(&self, info: &SourceInfo) {
-        self.update_status(|status| {
-            let changed = status.source != *info;
-            status.source = info.clone();
-            changed
-        });
+        self.update_status(|status| status.source.replace(info.clone()).as_ref() != Some(info));
     }
 
     /// Imports a video file as a looping PipeWire source device and optionally
@@ -641,17 +598,12 @@ impl PipelineController {
     /// use std::{path::Path, sync::Arc};
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "none".into(),
-    ///         description: "None".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -660,7 +612,10 @@ impl PipelineController {
     /// controller.set_source_factory(Arc::new(FakeSourceFactory::new()));
     /// let device = controller.import_video(Path::new("/tmp/sample.webm"), true)?;
     /// assert!(device.is_imported_video);
-    /// assert_eq!(controller.status().source.name, device.name);
+    /// assert_eq!(
+    ///     controller.status().source.map(|source| source.name),
+    ///     Some(device.name)
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn import_video(
@@ -696,17 +651,12 @@ impl PipelineController {
     /// use std::{path::Path, sync::Arc};
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "none".into(),
-    ///         description: "None".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -734,17 +684,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelsSnapshot, PipelineController, SinkInfo, SourceInfo,
-    /// };
+    /// use dp2_core::{EffectConfig, EffectRegistry, ModelsSnapshot, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -767,15 +711,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -797,15 +737,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -834,16 +770,12 @@ impl PipelineController {
     ///
     /// use dp2_core::{
     ///     EffectConfig, EffectRegistry, JobEnd, JobPhase, ModelId, PipelineController, SinkInfo,
-    ///     SourceInfo, testing::FakeModelControl,
+    ///     testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -873,17 +805,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelControlError, PipelineController, SinkInfo, SourceInfo,
-    /// };
+    /// use dp2_core::{EffectConfig, EffectRegistry, ModelControlError, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -913,16 +839,12 @@ impl PipelineController {
     ///
     /// use dp2_core::{
     ///     EffectConfig, EffectRegistry, ModelControlError, ModelId, PipelineController, SinkInfo,
-    ///     SourceInfo, testing::FakeModelControl,
+    ///     testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -952,17 +874,13 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
     ///     testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -991,17 +909,12 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelControl,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1034,16 +947,12 @@ impl PipelineController {
     ///
     /// use dp2_core::{
     ///     EffectConfig, EffectRegistry, JobId, ModelControlError, PipelineController, SinkInfo,
-    ///     SourceInfo, testing::FakeModelControl,
+    ///     testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1080,15 +989,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1119,8 +1024,7 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, PipelineStatus, SinkInfo, SourceInfo,
-    ///     StateObserver,
+    ///     EffectConfig, EffectRegistry, PipelineController, PipelineStatus, SinkInfo, StateObserver,
     /// };
     ///
     /// struct NoopObserver;
@@ -1131,10 +1035,6 @@ impl PipelineController {
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "cam0".into(),
-    ///         description: "Camera".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "dp2".into(),
     ///         description: "Depth".into(),
@@ -1157,15 +1057,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1188,15 +1084,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1215,15 +1107,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1251,15 +1139,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1296,15 +1180,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1324,17 +1204,13 @@ impl PipelineController {
     ///
     /// ```
     /// use dp2_core::{
-    ///     DeferredVideoSink, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     DeferredVideoSink, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
     ///     testing::SpyVideoSink,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1362,15 +1238,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1414,17 +1286,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{
-    ///     CameraState, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    /// };
+    /// use dp2_core::{CameraState, EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1466,15 +1332,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1501,15 +1363,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1529,15 +1387,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1790,15 +1644,11 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
@@ -1893,7 +1743,6 @@ where
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     dp2_core::VideoSource::info(&source),
     ///     dp2_core::VideoSink::info(&sink),
     /// )?;
     /// let mut pipeline = Pipeline::new(
@@ -1941,7 +1790,6 @@ where
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     dp2_core::VideoSource::info(&source),
     ///     dp2_core::VideoSink::info(&sink),
     /// )?;
     /// let pipeline = Pipeline::new(
@@ -1975,7 +1823,6 @@ where
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     dp2_core::VideoSource::info(&source),
     ///     dp2_core::VideoSink::info(&sink),
     /// )?;
     /// let pipeline = Pipeline::new(
@@ -2017,7 +1864,6 @@ where
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     dp2_core::VideoSource::info(&source),
     ///     dp2_core::VideoSink::info(&sink),
     /// )?;
     /// let mut pipeline = Pipeline::new(
@@ -2147,7 +1993,6 @@ where
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
-    ///     dp2_core::VideoSource::info(&source),
     ///     dp2_core::VideoSink::info(&sink),
     /// )?;
     /// let mut pipeline = Pipeline::new(
@@ -2261,7 +2106,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             grey_depth_map(false),
-            source.info(),
             sink.info(),
         )?;
         controller.set_observer(observer.clone());
@@ -2305,10 +2149,7 @@ mod tests {
             PipelineStatus {
                 running: false,
                 state: CameraState::Streaming,
-                source: SourceInfo {
-                    name: "cam0".into(),
-                    description: "Test Camera".into(),
-                },
+                source: None,
                 sink: SinkInfo {
                     name: "dp2-out".into(),
                     description: "Depth Camera".into(),
@@ -2386,7 +2227,6 @@ mod tests {
                 max_depth_meters: Some(4.0),
                 invert: false,
             }),
-            source.info(),
             sink.info(),
         )?;
         let mut pipeline = Pipeline::new(
@@ -2440,7 +2280,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            source.info(),
             sink.info(),
         )?;
         let observer = Arc::new(SpyObserver::new());
@@ -2477,7 +2316,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            source.info(),
             sink.info(),
         )?;
         controller.request_shutdown();
@@ -2500,10 +2338,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "in".into(),
-                description: "In".into(),
-            },
             SinkInfo {
                 name: "out".into(),
                 description: "Out".into(),
@@ -2526,10 +2360,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "in".into(),
-                description: "In".into(),
-            },
             SinkInfo {
                 name: "out".into(),
                 description: "Out".into(),

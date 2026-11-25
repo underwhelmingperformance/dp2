@@ -288,7 +288,7 @@ async fn verify_depth_and_hot_swap(
     let mut client = Dp2VarlinkClient::connect(varlink_socket).await?;
     let status = client.get_status().await?;
     assert!(status.running);
-    assert_eq!(status.source_name, SOURCE_NODE);
+    assert_eq!(status.source_name.as_deref(), Some(SOURCE_NODE));
     assert_eq!(status.sink_name, SINK_NODE);
     assert_eq!(status.active_effect.id, "depth-map");
     assert!(status.frames_processed >= 1);

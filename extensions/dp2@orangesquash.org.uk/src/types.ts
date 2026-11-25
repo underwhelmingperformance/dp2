@@ -118,8 +118,9 @@ export type CameraState =
 export interface StatusSnapshot {
   running: boolean;
   state: CameraState;
-  source_name: string;
-  source_description: string;
+  /** The source that the daemon reads, once one has been selected and opened. */
+  source_name?: string | null;
+  source_description?: string | null;
   sink_name: string;
   sink_description: string;
   active_effect: EffectSettings;

@@ -471,7 +471,7 @@ fn map_effect_error(err: EffectError) -> Dp2ServiceError {
 /// ```no_run
 /// use std::os::unix::net::UnixListener;
 ///
-/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
 /// use dp2_varlink::serve_on_listener;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -479,10 +479,6 @@ fn map_effect_error(err: EffectError) -> Dp2ServiceError {
 /// let controller = PipelineController::new(
 ///     EffectRegistry::with_builtin_effects(),
 ///     EffectConfig::default(),
-///     SourceInfo {
-///         name: "in".into(),
-///         description: "In".into(),
-///     },
 ///     SinkInfo {
 ///         name: "out".into(),
 ///         description: "Out".into(),
@@ -519,17 +515,13 @@ where
 /// ```no_run
 /// use std::path::Path;
 ///
-/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
 /// use dp2_varlink::serve_from_systemd_or_socket;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let controller = PipelineController::new(
 ///     EffectRegistry::with_builtin_effects(),
 ///     EffectConfig::default(),
-///     SourceInfo {
-///         name: "in".into(),
-///         description: "In".into(),
-///     },
 ///     SinkInfo {
 ///         name: "out".into(),
 ///         description: "Out".into(),
@@ -583,17 +575,13 @@ where
 /// # Examples
 ///
 /// ```no_run
-/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
 /// use dp2_varlink::serve_on_socket;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let controller = PipelineController::new(
 ///     EffectRegistry::with_builtin_effects(),
 ///     EffectConfig::default(),
-///     SourceInfo {
-///         name: "in".into(),
-///         description: "In".into(),
-///     },
 ///     SinkInfo {
 ///         name: "out".into(),
 ///         description: "Out".into(),
@@ -679,7 +667,7 @@ mod tests {
     use std::sync::Arc;
 
     use dp2_core::{
-        EffectRegistry, SinkInfo, SourceInfo,
+        EffectRegistry, SinkInfo,
         testing::{FakeModelControl, FakeSourceFactory},
     };
     use futures_util::FutureExt;
@@ -693,10 +681,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
@@ -734,10 +718,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
@@ -780,10 +760,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),

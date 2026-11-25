@@ -811,7 +811,7 @@ mod tests {
     use assert_matches::assert_matches;
     use dp2_core::{
         Colormap, DepthMapConfig, EffectConfig, EffectId, EffectRegistry, JobId, ModelId,
-        PipelineController, SinkInfo, SourceInfo,
+        PipelineController, SinkInfo,
         testing::{FakeModelControl, FakeSourceFactory},
     };
     use pretty_assertions::assert_eq;
@@ -828,10 +828,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::default(),
-            SourceInfo {
-                name: "cam0".into(),
-                description: "USB Camera".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth Pro 2 Camera".into(),
@@ -945,10 +941,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
@@ -1035,10 +1027,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
@@ -1088,10 +1076,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
@@ -1158,10 +1142,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
-            SourceInfo {
-                name: "none".into(),
-                description: "Idle".into(),
-            },
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),

@@ -18,7 +18,7 @@ use clap::Parser;
 use dp2_core::{
     Clock, DeferredVideoSink, DepthEstimator, DownloadPolicy, DynamicDepthEstimator,
     DynamicVideoSource, EffectRegistry, ModelId, Pipeline, PipelineController, PipelineStatus,
-    SettingsStore, SinkInfo, SourceInfo, SystemClock, UserSettings, VideoSink, VideoSource,
+    SettingsStore, SinkInfo, SystemClock, UserSettings, VideoSink, VideoSource,
 };
 use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
@@ -393,17 +393,9 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let cache = args.model_cache(default_cache.as_deref())?;
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
-    // The status shows a source once `switch_source` has opened it, so an
-    // idle daemon reports no source even when `--source` names one.
-    let initial_source_info = SourceInfo {
-        name: "none".into(),
-        description: "No video source selected".into(),
-    };
-
     let controller = PipelineController::new(
         EffectRegistry::with_builtin_effects(),
         args.initial_effect(),
-        initial_source_info,
         sink.info(),
     )?;
     controller.set_source_factory(source_manager.clone());
@@ -485,7 +477,6 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 /// let controller = PipelineController::new(
 ///     EffectRegistry::with_builtin_effects(),
 ///     EffectConfig::Passthrough,
-///     source.info(),
 ///     sink.info(),
 /// )?;
 /// let status = run_pipeline_with_varlink(
@@ -668,7 +659,6 @@ mod tests {
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::default(),
-            source.info(),
             sink.info(),
         )?;
 

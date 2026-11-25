@@ -37,7 +37,7 @@ export class SourceMenuController {
     populateSourceMenu(
       this.sourceMenu,
       sources,
-      status.source_name,
+      status.source_name ?? null,
       (name) =>
         void this.actions
           .select(name)

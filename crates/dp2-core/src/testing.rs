@@ -937,17 +937,12 @@ impl FakeModelControl {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelControl,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
-    ///     SourceInfo {
-    ///         name: "in".into(),
-    ///         description: "In".into(),
-    ///     },
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
