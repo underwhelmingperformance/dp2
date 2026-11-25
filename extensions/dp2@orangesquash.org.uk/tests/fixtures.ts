@@ -58,7 +58,6 @@ export function catalog(
 /** A streaming daemon with no source, with `overrides`. */
 export function status(overrides: Partial<StatusSnapshot>): StatusSnapshot {
   return {
-    running: true,
     state: "streaming",
     frames_dropped: 0,
     source_name: null,

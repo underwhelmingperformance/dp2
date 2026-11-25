@@ -37,6 +37,9 @@ export function formatPreviewCaption(
   if (status.state === "stopped") {
     return "Camera stopped";
   }
+  if (status.state === "exited") {
+    return "Depth camera exiting";
+  }
   if (status.source_error) {
     return `Source failed: ${status.source_error}`;
   }

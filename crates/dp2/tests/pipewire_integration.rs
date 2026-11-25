@@ -26,7 +26,7 @@ use dp2_core::{
 use dp2_pipewire::{
     PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSource,
 };
-use dp2_varlink::Dp2VarlinkClient;
+use dp2_varlink::{CameraStateInfo, Dp2VarlinkClient};
 use pretty_assertions::assert_eq;
 
 const REMOTE_NAME: &str = "pipewire-dp2-test";
@@ -288,7 +288,7 @@ async fn verify_depth_and_hot_swap(
 
     let mut client = Dp2VarlinkClient::connect(varlink_socket).await?;
     let status = client.get_status().await?;
-    assert!(status.running);
+    assert_eq!(status.state, CameraStateInfo::Streaming);
     assert_eq!(status.source_name.as_deref(), Some(SOURCE_NODE));
     assert_eq!(status.sink_name, SINK_NODE);
     assert_eq!(status.active_effect.id, "depth-map");

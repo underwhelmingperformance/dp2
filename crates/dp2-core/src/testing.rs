@@ -561,11 +561,13 @@ impl SpyObserver {
     /// ```
     /// use std::time::Duration;
     ///
-    /// use dp2_core::testing::SpyObserver;
+    /// use dp2_core::{CameraState, testing::SpyObserver};
     ///
     /// let observer = SpyObserver::new();
     /// assert_eq!(
-    ///     observer.wait_for(Duration::from_millis(1), |status| status.running),
+    ///     observer.wait_for(Duration::from_millis(1), |status| {
+    ///         status.state == CameraState::Exited
+    ///     }),
     ///     None
     /// );
     /// ```

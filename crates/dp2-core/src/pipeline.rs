@@ -44,13 +44,13 @@ pub enum CameraState {
     WaitingForModel,
     /// Processed frames are being published.
     Streaming,
+    /// The pipeline loop has ended, so the camera cannot start again.
+    Exited,
 }
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStatus {
-    /// Whether the processing loop is currently active.
-    pub running: bool,
     /// What the camera is doing.
     pub state: CameraState,
     /// The video source that the pipeline reads, or is about to read, once
@@ -382,7 +382,6 @@ impl PipelineBuilder {
             config: self.initial_effect.clone(),
         };
         let status = PipelineStatus {
-            running: false,
             state: CameraState::WaitingForSource,
             source: None,
             sink: self.sink,
@@ -1559,6 +1558,7 @@ impl PipelineController {
             Phase::WaitingForSource => CameraState::WaitingForSource,
             Phase::Live if producing => CameraState::Streaming,
             Phase::Live => CameraState::WaitingForModel,
+            Phase::Exited => CameraState::Exited,
         };
         self.update_status(|status| {
             let changed = change(status);
@@ -1595,14 +1595,10 @@ impl PipelineController {
         ) == DepthContinuity::Stale
     }
 
-    fn set_running(&self, running: bool) {
-        self.update_status(|status| {
-            status.running = running;
-            if !running {
-                status.current_fps = None;
-            }
-            true
-        });
+    /// Records that the pipeline loop has ended.
+    fn exited(&self) {
+        self.inner.source.exit();
+        self.publish_state_with(|status| status.current_fps.take().is_some());
     }
 
     /// Records that the stream of frames reaching the pipeline has been
@@ -2044,7 +2040,7 @@ where
     ///
     /// ```
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, Pipeline, PipelineController, SystemClock,
+    ///     CameraState, EffectConfig, EffectRegistry, Pipeline, PipelineController, SystemClock,
     ///     testing::{FakeDepthEstimator, FakeVideoSource, SpyVideoSink},
     /// };
     ///
@@ -2063,11 +2059,10 @@ where
     ///     controller,
     /// );
     /// let final_status = pipeline.run()?;
-    /// assert!(!final_status.running);
+    /// assert_eq!(final_status.state, CameraState::Exited);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run(&mut self) -> Result<PipelineStatus, PipelineError> {
-        self.controller.set_running(true);
         let result = loop {
             match self.step() {
                 Ok(StepOutcome::Processed | StepOutcome::Dropped) => {}
@@ -2077,7 +2072,7 @@ where
                 Err(err) => break Err(err),
             }
         };
-        self.controller.set_running(false);
+        self.controller.exited();
         result?;
         Ok(self.controller.status())
     }
@@ -2204,7 +2199,6 @@ mod tests {
         assert_eq!(
             controller.status(),
             PipelineStatus {
-                running: false,
                 state: CameraState::Streaming,
                 source: None,
                 sink: SinkInfo {

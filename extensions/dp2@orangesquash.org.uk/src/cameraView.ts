@@ -53,7 +53,7 @@ export class CameraView {
     status: StatusSnapshot,
     sources: readonly SourceDeviceInfo[],
   ): void {
-    const stopped = status.state === "stopped";
+    const stopped = status.state === "stopped" || status.state === "exited";
     this.showSwitch(!stopped);
     if (stopped) {
       this.showPlaceholder("Camera stopped");

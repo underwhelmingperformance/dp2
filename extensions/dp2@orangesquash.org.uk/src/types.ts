@@ -144,10 +144,13 @@ export interface PreviewFrameInfo {
 }
 
 export type CameraState =
-  "stopped" | "waiting_for_source" | "waiting_for_model" | "streaming";
+  | "stopped"
+  | "waiting_for_source"
+  | "waiting_for_model"
+  | "streaming"
+  | "exited";
 
 export interface StatusSnapshot {
-  running: boolean;
   state: CameraState;
   /** The source that the daemon reads, once one has been selected and opened. */
   source_name?: string | null;

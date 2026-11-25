@@ -43,6 +43,7 @@ describe("formatting", () => {
 
 const captionCases: [string, StatusSnapshot, string][] = [
   ["an idle daemon", status({}), "Ready: choose a camera or video"],
+  ["an exiting daemon", status({ state: "exited" }), "Depth camera exiting"],
   [
     "a running camera",
     status({
