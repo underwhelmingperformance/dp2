@@ -570,12 +570,8 @@ impl PipelineController {
         factory: &dyn SourceFactory,
         target: Option<&str>,
     ) -> Result<(Box<dyn VideoSource>, SourceGeneration), SourceError> {
-        let generation = self.inner.source.reserve();
-        let stop_ctrl = self.clone();
-        let should_stop = Box::new(move || {
-            stop_ctrl.is_shutdown_requested() || stop_ctrl.current_source_generation() != generation
-        });
-        Ok((factory.open_source(target, should_stop)?, generation))
+        let (generation, stop) = self.inner.source.reserve();
+        Ok((factory.open_source(target, stop)?, generation))
     }
 
     /// Publishes `info` as the source in the status.

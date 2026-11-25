@@ -8,7 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use dp2_core::{Dimensions, SourceError, SourceFactory, VideoDeviceDescriptor, VideoSource};
+use dp2_core::{
+    Dimensions, SourceError, SourceFactory, SourceStop, VideoDeviceDescriptor, VideoSource,
+};
 use tracing::info;
 
 use crate::{
@@ -138,13 +140,10 @@ impl SourceFactory for PipeWireSourceManager {
     fn open_source(
         &self,
         target: Option<&str>,
-        should_stop: Box<dyn Fn() -> bool + Send>,
+        stop: SourceStop,
     ) -> Result<Box<dyn VideoSource>, SourceError> {
         let cfg = PipeWireSourceConfig::new(target.map(ToOwned::to_owned));
-        let source = self
-            .connection
-            .open_capture(cfg)?
-            .with_shutdown_check(should_stop);
+        let source = self.connection.open_capture(cfg)?.with_stop(stop);
         Ok(Box::new(source))
     }
 

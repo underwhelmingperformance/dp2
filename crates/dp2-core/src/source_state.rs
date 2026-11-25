@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use crate::VideoSource;
+use crate::{SourceStop, VideoSource};
 
 /// Identifies one opening of a source. Every open reserves a new generation,
 /// and an opened source keeps running while its generation is the slot's
@@ -64,13 +64,16 @@ struct SourceState {
     /// The source chosen last, which `start` opens again.
     selected: Option<String>,
     activity: Activity,
-    /// The newest generation that `reserve` has handed out.
+    /// The newest generation that `next_generation` has handed out.
     reserved: SourceGeneration,
+    /// The stop signals of opened sources, by generation, until each one is
+    /// requested.
+    stops: Vec<(SourceGeneration, SourceStop)>,
     stay_alive: bool,
 }
 
 impl SourceState {
-    fn reserve(&mut self) -> SourceGeneration {
+    fn next_generation(&mut self) -> SourceGeneration {
         self.reserved = SourceGeneration(self.reserved.0 + 1);
         self.reserved
     }
@@ -145,8 +148,18 @@ impl SourceSlot {
         SourceGeneration(self.current.load(Ordering::Acquire))
     }
 
-    fn set_current(&self, generation: SourceGeneration) {
+    /// Makes `generation` current and requests the stop of every source of
+    /// an older generation. Sources of newer generations are still opening and
+    /// keep their signals.
+    fn advance(&self, state: &mut SourceState, generation: SourceGeneration) {
         self.current.store(generation.0, Ordering::Release);
+        state.stops.retain(|(opened, stop)| {
+            if *opened < generation {
+                stop.request();
+                return false;
+            }
+            true
+        });
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
@@ -154,8 +167,11 @@ impl SourceSlot {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        let _state = self.lock();
+        let mut state = self.lock();
         self.shutdown.store(true, Ordering::Release);
+        for (_, stop) in state.stops.drain(..) {
+            stop.request();
+        }
         self.changed.notify_all();
     }
 
@@ -199,10 +215,19 @@ impl SourceSlot {
         self.lock().selected = Some(name);
     }
 
-    /// Reserves the generation for a source that is about to be opened. Its
-    /// stop predicate compares the slot's current generation against it.
-    pub(crate) fn reserve(&self) -> SourceGeneration {
-        self.lock().reserve()
+    /// Reserves the generation for a source that is about to be opened, with
+    /// the signal that tells the source to stop. The slot requests the stop
+    /// when a newer generation becomes current or on shutdown.
+    pub(crate) fn reserve(&self) -> (SourceGeneration, SourceStop) {
+        let mut state = self.lock();
+        let generation = state.next_generation();
+        let stop = SourceStop::new();
+        if self.is_shutdown() {
+            stop.request();
+        } else {
+            state.stops.push((generation, stop.clone()));
+        }
+        (generation, stop)
     }
 
     /// Queues an opened source of `generation`, selected as `name`, for the
@@ -226,7 +251,7 @@ impl SourceSlot {
             .replace(QueuedSource { source, generation })
             .map(|old| old.source);
         state.selected = Some(name);
-        self.set_current(generation);
+        self.advance(&mut state, generation);
         self.changed.notify_all();
         Queued::Accepted { replaced }
     }
@@ -249,9 +274,9 @@ impl SourceSlot {
             return (false, None);
         };
         // A generation that no open has, so the current source and every
-        // source still opening see that they are out of date.
-        let generation = state.reserve();
-        self.set_current(generation);
+        // source still opening are out of date.
+        let generation = state.next_generation();
+        self.advance(&mut state, generation);
         self.changed.notify_all();
         (true, queued.map(|queued| queued.source))
     }
@@ -268,7 +293,7 @@ impl SourceSlot {
             .filter(|(_, generation)| *generation > self.generation())
             .map(|(source, generation)| QueuedSource { source, generation });
         if let Some(queued) = &queued {
-            self.set_current(queued.generation);
+            self.advance(&mut state, queued.generation);
         }
         state.activity = Activity::Running {
             feed: Feed::Waiting,
@@ -380,7 +405,7 @@ mod tests {
         let initial = slot.generation();
         slot.set_stay_alive(stay_alive);
         if newer_generation || queued {
-            let generation = slot.reserve();
+            let (generation, _stop) = slot.reserve();
             drop(slot.queue(source(), generation, "cam0".into()));
         }
         if newer_generation {
@@ -419,7 +444,7 @@ mod tests {
     #[case::camera_stopped(|slot: &SourceSlot| drop(slot.stop()), true, "cam1")]
     #[case::newer_source_queued(
         |slot: &SourceSlot| {
-            let newer = slot.reserve();
+            let (newer, _stop) = slot.reserve();
             drop(slot.queue(source(), newer, "cam2".into()));
         },
         false,
@@ -431,7 +456,7 @@ mod tests {
         #[case] selected: &str,
     ) {
         let slot = SourceSlot::default();
-        let generation = slot.reserve();
+        let (generation, _stop) = slot.reserve();
         meanwhile(&slot);
 
         let queued = slot.queue(source(), generation, "cam1".into());
@@ -445,6 +470,36 @@ mod tests {
             (handed_back, slot.selected()),
             (Some(expect_stopped), Some(selected.to_owned()))
         );
+    }
+
+    #[test]
+    fn stop_signals_are_requested_when_their_generation_is_out_of_date() {
+        let slot = SourceSlot::default();
+        let (first, first_stop) = slot.reserve();
+        drop(slot.queue(source(), first, "cam0".into()));
+        let (second, second_stop) = slot.reserve();
+        let (_third, third_stop) = slot.reserve();
+        let requested = || [&first_stop, &second_stop, &third_stop].map(SourceStop::is_requested);
+
+        drop(slot.queue(source(), second, "cam1".into()));
+        let after_switch = requested();
+        drop(slot.stop());
+        let after_stop = requested();
+
+        assert_eq!(
+            (after_switch, after_stop),
+            ([true, false, false], [true, true, true])
+        );
+    }
+
+    #[test]
+    fn shutdown_requests_every_stop_signal_including_later_ones() {
+        let slot = SourceSlot::default();
+        let (_, before) = slot.reserve();
+        slot.request_shutdown();
+        let (_, after) = slot.reserve();
+
+        assert_eq!((before.is_requested(), after.is_requested()), (true, true));
     }
 
     #[test]

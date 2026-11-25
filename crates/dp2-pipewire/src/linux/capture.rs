@@ -7,8 +7,8 @@ use std::{
     rc::Rc,
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
-use dp2_core::{Dimensions, SourceError, SourceInfo, VideoFrame, VideoSource};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, select};
+use dp2_core::{Dimensions, SourceError, SourceInfo, SourceStop, VideoFrame, VideoSource};
 use pipewire as pw;
 use pw::{
     properties::PropertiesBox,
@@ -44,7 +44,10 @@ pub struct PipeWireVideoSource {
     info: SourceInfo,
     id: StreamId,
     frames: Receiver<FrameMessage>,
-    shutdown_check: Option<Box<dyn Fn() -> bool + Send>>,
+    stop: SourceStop,
+    /// Receives a message when `stop` is requested, which wakes a wait for
+    /// frames.
+    stop_requested: Receiver<()>,
     connection: PipeWireConnection,
 }
 
@@ -59,29 +62,37 @@ impl PipeWireVideoSource {
             info,
             id,
             frames,
-            shutdown_check: None,
+            stop: SourceStop::new(),
+            stop_requested: never(),
             connection,
         }
     }
 
-    /// Attaches a shutdown predicate polled while waiting for incoming frames
-    /// so [`VideoSource::next_frame`] returns `Ok(None)` promptly on
-    /// shutdown.
+    /// Makes [`VideoSource::next_frame`] return `Ok(None)` once `stop` is
+    /// requested, including while it waits for a frame.
     ///
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceStop;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
+    /// let stop = SourceStop::new();
     /// let _source = connection
     ///     .open_capture(PipeWireSourceConfig::new(None))?
-    ///     .with_shutdown_check(|| false);
+    ///     .with_stop(stop.clone());
+    /// stop.request();
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     #[must_use]
-    pub fn with_shutdown_check(mut self, check: impl Fn() -> bool + Send + 'static) -> Self {
-        self.shutdown_check = Some(Box::new(check));
+    pub fn with_stop(mut self, stop: SourceStop) -> Self {
+        let (wake, stop_requested) = bounded(1);
+        stop.on_request(move || {
+            let _ = wake.try_send(());
+        });
+        self.stop = stop;
+        self.stop_requested = stop_requested;
         self
     }
 
@@ -123,19 +134,16 @@ impl VideoSource for PipeWireVideoSource {
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
-        loop {
-            if self.shutdown_check.as_ref().is_some_and(|check| check()) {
-                return Ok(None);
-            }
-            match self
-                .frames
-                .recv_timeout(std::time::Duration::from_millis(50))
-            {
-                Ok(Ok(frame)) => return Ok(Some(frame)),
-                Ok(Err(err)) => return Err(err.into()),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
-            }
+        if self.stop.is_requested() {
+            return Ok(None);
+        }
+        select! {
+            recv(self.frames) -> message => match message {
+                Ok(Ok(frame)) => Ok(Some(frame)),
+                Ok(Err(err)) => Err(err.into()),
+                Err(_) => Ok(None),
+            },
+            recv(self.stop_requested) -> _ => Ok(None),
         }
     }
 }

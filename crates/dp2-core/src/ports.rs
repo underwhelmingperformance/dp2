@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ChangeSubscription, DepthError, DepthMap, JobEnd, JobHandle, JobId, ModelControlError,
-    ModelsSnapshot, SinkError, SourceError, VideoFrame,
+    ModelsSnapshot, SinkError, SourceError, SourceStop, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -235,8 +235,9 @@ pub trait SourceFactory: Send + Sync {
     /// Opens a [`VideoSource`] targeting `target` (or the default camera when
     /// `None`).
     ///
-    /// `should_stop` is polled while waiting for frames so switching sources or
-    /// shutting down interrupts a quiet source promptly.
+    /// The pipeline requests `stop` when it replaces the source, stops the
+    /// camera or shuts down. The source then returns `Ok(None)` from
+    /// [`VideoSource::next_frame`], even while it is waiting for a frame.
     ///
     /// # Errors
     ///
@@ -244,7 +245,7 @@ pub trait SourceFactory: Send + Sync {
     fn open_source(
         &self,
         target: Option<&str>,
-        should_stop: Box<dyn Fn() -> bool + Send>,
+        stop: SourceStop,
     ) -> Result<Box<dyn VideoSource>, SourceError>;
 
     /// Imports a video file and exposes it as a looping PipeWire video device.

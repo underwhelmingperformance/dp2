@@ -17,8 +17,8 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, PixelFormat, SourceError, VideoDeviceDescriptor, VideoFrame,
-    VideoSink, VideoSource,
+    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceStop, VideoDeviceDescriptor,
+    VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig};
 use pretty_assertions::assert_eq;
@@ -213,5 +213,35 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
         ended,
         Ok(Err(SourceError::Disconnected | SourceError::Backend(_)))
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path())?;
+    let consumer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let producer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let changes = consumer.subscribe();
+    let _camera = producer.open_output(PipeWireSinkConfig::new(
+        "test-camera",
+        "Test Camera",
+        Dimensions::new(64, 48)?,
+    ))?;
+    assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
+    let stop = SourceStop::new();
+    let mut capture = consumer
+        .open_capture(PipeWireSourceConfig::new(Some("test-camera".into())))?
+        .with_stop(stop.clone());
+
+    let (ended_tx, ended_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = ended_tx.send(capture.next_frame().map_err(|err| err.to_string()));
+    });
+    stop.request();
+
+    assert_eq!(ended_rx.recv_timeout(Duration::from_secs(1)), Ok(Ok(None)));
     Ok(())
 }

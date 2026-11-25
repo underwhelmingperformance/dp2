@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo,
+    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo, SourceStop,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
@@ -121,21 +121,22 @@ pub struct PipeWireVideoSource {
 }
 
 impl PipeWireVideoSource {
-    /// Attaches a shutdown predicate (no-op on non-Linux targets).
+    /// Attaches a stop signal (no-op on non-Linux targets).
     ///
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceStop;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
     /// let _source = connection
     ///     .open_capture(PipeWireSourceConfig::new(None))?
-    ///     .with_shutdown_check(|| true);
+    ///     .with_stop(SourceStop::new());
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     #[must_use]
-    pub fn with_shutdown_check(self, _check: impl Fn() -> bool + Send + 'static) -> Self {
+    pub fn with_stop(self, _stop: SourceStop) -> Self {
         self
     }
 
