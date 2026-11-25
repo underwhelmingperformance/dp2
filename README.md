@@ -208,7 +208,7 @@ request from the menu or the command line starts it again.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
-`pkgs.onnxruntime.override { cudaSupport = true; }`). `dp2` detects CUDA, ROCm,
+`pkgs.onnxruntime.override { cudaSupport = true; }`). `dp2` detects CUDA,
 MIGraphX, OpenVINO, WebGPU, and CoreML automatically and falls back to CPU when
 no GPU runtime is present.
 
