@@ -9,24 +9,28 @@ use std::{
 
 use dp2_core::{ChangeNotifier, ChangeSubscription, VideoDeviceDescriptor};
 
-/// The `Video/Source` nodes in the PipeWire graph, kept up to date from
-/// registry events. Nodes that this connection publishes itself are left out.
+/// The video sources that a connection can open: the `Video/Source` nodes in
+/// the PipeWire graph, kept up to date from registry events, and the videos
+/// that the connection publishes. The cameras leave out the nodes that the
+/// connection publishes itself.
 #[derive(Debug, Default)]
-pub(super) struct CameraList {
-    state: Mutex<CameraState>,
+pub(super) struct SourceList {
+    state: Mutex<SourceState>,
     changes: ChangeNotifier,
 }
 
 #[derive(Debug, Default)]
-struct CameraState {
+struct SourceState {
     /// Cameras by registry global id.
     cameras: BTreeMap<u32, VideoDeviceDescriptor>,
     /// Node names of the outputs that this connection publishes.
     own_nodes: BTreeSet<String>,
+    /// Published videos by node name.
+    videos: BTreeMap<String, VideoDeviceDescriptor>,
 }
 
-impl CameraList {
-    fn lock(&self) -> MutexGuard<'_, CameraState> {
+impl SourceList {
+    fn lock(&self) -> MutexGuard<'_, SourceState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -38,6 +42,25 @@ impl CameraList {
             self.lock().cameras.values().cloned().collect();
         cameras.sort_by(|a, b| a.name.cmp(&b.name));
         cameras
+    }
+
+    /// Returns the published videos sorted by node name.
+    pub(super) fn videos(&self) -> Vec<VideoDeviceDescriptor> {
+        self.lock().videos.values().cloned().collect()
+    }
+
+    /// Records a published video.
+    pub(super) fn add_video(&self, video: VideoDeviceDescriptor) {
+        self.lock().videos.insert(video.name.clone(), video);
+        self.changes.notify();
+    }
+
+    /// Forgets the published video `name`.
+    pub(super) fn remove_video(&self, name: &str) {
+        let removed = self.lock().videos.remove(name).is_some();
+        if removed {
+            self.changes.notify();
+        }
     }
 
     pub(super) fn subscribe(&self) -> ChangeSubscription {
@@ -158,7 +181,7 @@ mod tests {
 
     #[test]
     fn follows_registry_events_and_leaves_out_its_own_nodes() {
-        let list = CameraList::default();
+        let list = SourceList::default();
         let mut changes = list.subscribe();
         list.add_global(
             7,

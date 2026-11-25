@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::path::Path;
+
 use dp2_core::{
     ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo, SourceStop,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
-use crate::{PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
+use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
 
 /// Placeholder PipeWire connection on non-Linux targets.
 #[derive(Debug, Clone)]
@@ -94,6 +96,76 @@ impl PipeWireConnection {
     /// ```
     #[must_use]
     pub fn cameras(&self) -> Vec<VideoDeviceDescriptor> {
+        Vec::new()
+    }
+
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{path::Path, time::Duration};
+    ///
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+    /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
+    ///
+    /// let dimensions = Dimensions::new(2, 2)?;
+    /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
+    /// let video = DecodedVideo {
+    ///     dimensions,
+    ///     frame_interval: Duration::from_millis(40),
+    ///     frames: vec![frame],
+    /// };
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
+    /// let _published = connection.publish_video(config, Path::new("clip.webm"), video)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn publish_video(
+        &self,
+        _config: PipeWireSinkConfig,
+        _path: &Path,
+        _video: DecodedVideo,
+    ) -> Result<VideoDeviceDescriptor, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// connection.remove_video("dp2-video-clip")?;
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    pub fn remove_video(&self, _name: &str) -> Result<(), PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns no videos on non-Linux targets.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// assert!(connection.videos().is_empty());
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    #[must_use]
+    pub fn videos(&self) -> Vec<VideoDeviceDescriptor> {
         Vec::new()
     }
 

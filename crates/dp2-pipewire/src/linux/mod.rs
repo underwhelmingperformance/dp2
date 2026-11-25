@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-mod cameras;
 mod capture;
 mod connection;
 mod output;
 mod pods;
+mod sources;
 mod video_format;
 
 pub use capture::PipeWireVideoSource;

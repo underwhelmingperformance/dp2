@@ -40,6 +40,10 @@ pub enum PipeWireError {
     #[error("the camera was removed")]
     CameraRemoved,
 
+    /// No published video has this node name.
+    #[error("no published video is named '{0}'")]
+    UnknownVideo(String),
+
     /// Background PipeWire worker thread stopped unexpectedly.
     #[error("PipeWire worker thread disconnected")]
     WorkerDisconnected,

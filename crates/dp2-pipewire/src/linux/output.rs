@@ -86,7 +86,7 @@ impl Drop for PipeWireVideoSink {
 }
 
 struct OutputState {
-    latest_frame: Option<VideoFrame>,
+    latest_frame: Option<Rc<VideoFrame>>,
     dimensions: Dimensions,
     format: PixelFormat,
     streaming: bool,
@@ -96,6 +96,7 @@ struct OutputState {
 pub(super) struct Output {
     node_name: String,
     state: Rc<RefCell<OutputState>>,
+    alive: Arc<AtomicBool>,
     _listener: StreamListener<()>,
     stream: StreamRc,
 }
@@ -105,8 +106,13 @@ impl Output {
         &self.node_name
     }
 
+    /// Whether the stream has failed or disconnected.
+    pub(super) fn has_ended(&self) -> bool {
+        !self.alive.load(Ordering::Acquire)
+    }
+
     /// Makes `frame` the frame that the stream sends next.
-    pub(super) fn publish(&self, frame: VideoFrame) {
+    pub(super) fn publish(&self, frame: Rc<VideoFrame>) {
         let streaming = {
             let mut state = self.state.borrow_mut();
             state.latest_frame = Some(frame);
@@ -152,6 +158,7 @@ pub(super) fn open(
         .add_local_listener_with_user_data(())
         .state_changed({
             let state = Rc::clone(&state);
+            let alive = Arc::clone(&alive);
             move |stream, (), old, new| handle_state_changed(stream, &state, &alive, &old, new)
         })
         .param_changed({
@@ -182,6 +189,7 @@ pub(super) fn open(
     Ok(Output {
         node_name: config.node_name.clone(),
         state,
+        alive,
         _listener: listener,
         stream,
     })

@@ -20,7 +20,9 @@ use dp2_core::{
     ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceStop, VideoDeviceDescriptor,
     VideoFrame, VideoSink, VideoSource,
 };
-use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig};
+use dp2_pipewire::{
+    DecodedVideo, PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig,
+};
 use pretty_assertions::assert_eq;
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
@@ -243,5 +245,63 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
     stop.request();
 
     assert_eq!(ended_rx.recv_timeout(Duration::from_secs(1)), Ok(Ok(None)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path())?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let publisher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let watcher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let changes = watcher.subscribe();
+    let video = || -> Result<DecodedVideo, Box<dyn std::error::Error>> {
+        Ok(DecodedVideo {
+            dimensions,
+            frame_interval: Duration::from_millis(10),
+            frames: vec![frame(dimensions)?],
+        })
+    };
+    let config = || PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
+
+    let first = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), video()?)?;
+    let second = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), video()?)?;
+    let both_visible = wait_until(&changes, || {
+        camera_names(&watcher) == ["dp2-video-clip", "dp2-video-clip-2"]
+    });
+    let mut capture = watcher.open_capture(PipeWireSourceConfig::new(Some(first.name.clone())))?;
+    let received = capture.recv_frame_timeout(Duration::from_secs(5))?;
+    drop(capture);
+    publisher.remove_video(&first.name)?;
+    let one_left = wait_until(&changes, || camera_names(&watcher) == ["dp2-video-clip-2"]);
+    let unknown = publisher.remove_video(&first.name);
+
+    assert_eq!(
+        (
+            (first.name, second.name.clone(), second.video_path.clone()),
+            both_visible,
+            received.map(|frame| frame.dimensions()),
+            one_left,
+            publisher
+                .videos()
+                .into_iter()
+                .map(|video| video.name)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            (
+                "dp2-video-clip".to_owned(),
+                "dp2-video-clip-2".to_owned(),
+                Some("/tmp/clip.webm".to_owned())
+            ),
+            true,
+            Some(dimensions),
+            true,
+            vec!["dp2-video-clip-2".to_owned()],
+        )
+    );
+    assert_matches!(unknown, Err(PipeWireError::UnknownVideo(name)) if name == "dp2-video-clip");
     Ok(())
 }
