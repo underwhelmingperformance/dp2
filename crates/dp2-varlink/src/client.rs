@@ -819,25 +819,24 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let socket_path = dir.path().join("dp2.sock");
-        let controller = PipelineController::new(
+        let source_factory = Arc::new(FakeSourceFactory::new());
+        source_factory.register_empty("cam0", "USB Camera");
+        source_factory.register_empty("cam1", "Desk Camera");
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("s-stream4", "Depth Pro 2 S", "24M", 1.0);
+        model_control.register_constant("b-stream4", "Depth Pro 2 B", "97M", 2.0);
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::default(),
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth Pro 2 Camera".into(),
             },
-        )?;
-
-        let source_factory = Arc::new(FakeSourceFactory::new());
-        source_factory.register_empty("cam0", "USB Camera");
-        source_factory.register_empty("cam1", "Desk Camera");
-        controller.set_source_factory(source_factory);
-
-        let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("s-stream4", "Depth Pro 2 S", "24M", 1.0);
-        model_control.register_constant("b-stream4", "Depth Pro 2 B", "97M", 2.0);
+        )
+        .sources(source_factory)
+        .models(model_control.clone())
+        .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
-        controller.set_model_control(model_control);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_fut = serve_on_socket(&socket_path, controller.clone(), async move {
@@ -932,19 +931,20 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let socket_path = dir.path().join("dp2.sock");
-        let controller = PipelineController::new(
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("b", "Depth Pro 2 B", "97M", 2.0);
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
             },
-        )?;
-        let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("b", "Depth Pro 2 B", "97M", 2.0);
+        )
+        .models(model_control.clone())
+        .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
         model_control.set_manual(true);
-        controller.set_model_control(model_control.clone());
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_fut = serve_on_socket(&socket_path, controller.clone(), async move {
@@ -1018,17 +1018,18 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let socket_path = dir.path().join("dp2.sock");
-        let controller = PipelineController::new(
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
             },
-        )?;
-        let factory = Arc::new(FakeSourceFactory::new());
-        factory.register_empty("cam0", "Front Camera");
-        controller.set_source_factory(factory.clone());
+        )
+        .sources(factory.clone())
+        .build()?;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_fut = serve_on_socket(&socket_path, controller, async move {
@@ -1067,17 +1068,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let socket_path = dir.path().join("dp2.sock");
-        let controller = PipelineController::new(
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.set_manual(true);
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
             },
-        )?;
-        let model_control = Arc::new(FakeModelControl::new());
-        model_control.set_manual(true);
-        controller.set_model_control(model_control.clone());
+        )
+        .models(model_control.clone())
+        .build()?;
         let started = controller.refresh_models()?.job.id;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

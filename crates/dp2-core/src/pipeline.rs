@@ -154,10 +154,10 @@ struct ControllerInner {
     registry: EffectRegistry,
     output: Mutex<OutputState>,
     status: RwLock<PipelineStatus>,
-    observer: RwLock<Option<Arc<dyn StateObserver>>>,
-    source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
-    output_device: RwLock<Option<Arc<dyn OutputDevice>>>,
-    model_control: RwLock<Option<Arc<dyn ModelControl>>>,
+    observer: Option<Arc<dyn StateObserver>>,
+    source_factory: Option<Arc<dyn SourceFactory>>,
+    output_device: Option<Arc<dyn OutputDevice>>,
+    model_control: Option<Arc<dyn ModelControl>>,
     source: SourceSlot,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
     frame_epoch: AtomicU64,
@@ -174,8 +174,298 @@ pub struct PipelineController {
     inner: Arc<ControllerInner>,
 }
 
+/// Builds a [`PipelineController`] with the adapters that it uses. Without a
+/// source factory, the controller cannot list, open, import or remove
+/// sources. Without a model control, depth comes from the estimator that the
+/// pipeline was built with.
+#[must_use = "a builder does nothing until `build` is called"]
+pub struct PipelineBuilder {
+    registry: EffectRegistry,
+    initial_effect: EffectConfig,
+    sink: SinkInfo,
+    source_factory: Option<Arc<dyn SourceFactory>>,
+    output_device: Option<Arc<dyn OutputDevice>>,
+    model_control: Option<Arc<dyn ModelControl>>,
+    observer: Option<Arc<dyn StateObserver>>,
+    stay_alive: bool,
+}
+
+impl PipelineBuilder {
+    /// Uses `factory` to discover, open, import and remove video sources.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
+    /// };
+    ///
+    /// let factory = Arc::new(FakeSourceFactory::new());
+    /// factory.register_empty("cam0", "Camera");
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .sources(factory)
+    /// .build()?;
+    /// assert_eq!(controller.list_sources()?.len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn sources(mut self, factory: Arc<dyn SourceFactory>) -> Self {
+        self.source_factory = Some(factory);
+        self
+    }
+
+    /// Opens and closes the virtual camera through `device` when the camera
+    /// starts and stops.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     DeferredVideoSink, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
+    ///     testing::SpyVideoSink,
+    /// };
+    ///
+    /// let info = SinkInfo {
+    ///     name: "out".into(),
+    ///     description: "Out".into(),
+    /// };
+    /// let sink = DeferredVideoSink::new(info.clone(), || Ok(SpyVideoSink::new("out", "Out")));
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     info,
+    /// )
+    /// .output_device(sink.device())
+    /// .build()?;
+    /// controller.stop();
+    /// assert!(controller.is_stopped());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn output_device(mut self, device: Arc<dyn OutputDevice>) -> Self {
+        self.output_device = Some(device);
+        self
+    }
+
+    /// Takes depth from the models that `control` installs and passes model
+    /// requests to it. An effect that requires depth produces no output until
+    /// the first model is installed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
+    /// };
+    ///
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.register_constant("s", "Small", "24M", 1.0);
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .models(control)
+    /// .build()?;
+    /// assert_eq!(controller.list_models().len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn models(mut self, control: Arc<dyn ModelControl>) -> Self {
+        self.model_control = Some(control);
+        self
+    }
+
+    /// Reports every status change to `observer`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::SpyObserver,
+    /// };
+    ///
+    /// let observer = Arc::new(SpyObserver::new());
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .observer(observer.clone())
+    /// .build()?;
+    /// controller.stop();
+    /// assert!(!observer.snapshots().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn observer(mut self, observer: Arc<dyn StateObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Sets whether [`crate::DynamicVideoSource`] waits for a new source when
+    /// the current source ends, which a socket-activated daemon needs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .stay_alive_when_idle(true)
+    /// .build()?;
+    /// assert!(controller.stays_alive_when_idle());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub const fn stay_alive_when_idle(mut self, stay_alive: bool) -> Self {
+        self.stay_alive = stay_alive;
+        self
+    }
+
+    /// Builds the controller and validates the initial effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EffectError`] if the registry cannot build the initial
+    /// effect.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .build()?;
+    /// assert_eq!(controller.active_effect(), EffectConfig::Passthrough);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn build(self) -> Result<PipelineController, EffectError> {
+        let initial = BuiltEffect {
+            effect: Arc::from(self.registry.build(&self.initial_effect)?),
+            config: self.initial_effect.clone(),
+        };
+        let status = PipelineStatus {
+            running: false,
+            state: CameraState::WaitingForSource,
+            source: None,
+            sink: self.sink,
+            active_effect: self.initial_effect,
+            active_model: None,
+            frames_processed: 0,
+            frames_dropped: 0,
+            current_fps: None,
+            last_inference_ms: None,
+            last_effect_ms: None,
+            last_focal_length_px: None,
+            frame_dimensions: None,
+            frame_error: None,
+            source_error: None,
+        };
+        let depth = if self.model_control.is_some() {
+            DepthSupply::Models(None)
+        } else {
+            DepthSupply::Fixed
+        };
+        let source = SourceSlot::default();
+        source.set_stay_alive(self.stay_alive);
+        let mut output = OutputState {
+            requested: initial,
+            output: None,
+            depth,
+            pending_estimator: None,
+        };
+        output.reconcile();
+
+        Ok(PipelineController {
+            inner: Arc::new(ControllerInner {
+                registry: self.registry,
+                output: Mutex::new(output),
+                status: RwLock::new(status),
+                observer: self.observer,
+                source_factory: self.source_factory,
+                output_device: self.output_device,
+                model_control: self.model_control,
+                source,
+                latest_output: RwLock::new(None),
+                frame_epoch: AtomicU64::new(0),
+                reset_depth: AtomicBool::new(false),
+                status_changes: ChangeNotifier::new(),
+                metrics_published: Mutex::new(None),
+            }),
+        })
+    }
+}
+
 impl PipelineController {
-    /// Creates a controller with `registry` and validates `initial_effect`.
+    /// Starts building a controller with `registry`, `initial_effect` and the
+    /// virtual camera described by `sink`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::default(),
+    ///     SinkInfo {
+    ///         name: "dp2".into(),
+    ///         description: "Depth".into(),
+    ///     },
+    /// )
+    /// .build()?;
+    /// assert_eq!(controller.status().sink.name, "dp2");
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn builder(
+        registry: EffectRegistry,
+        initial_effect: EffectConfig,
+        sink: SinkInfo,
+    ) -> PipelineBuilder {
+        PipelineBuilder {
+            registry,
+            initial_effect,
+            sink,
+            source_factory: None,
+            output_device: None,
+            model_control: None,
+            observer: None,
+            stay_alive: false,
+        }
+    }
+
+    /// Creates a controller with `registry` and validates `initial_effect`,
+    /// without sources, models or an output device. It is
+    /// [`PipelineController::builder`] followed by [`PipelineBuilder::build`].
     ///
     /// # Errors
     ///
@@ -203,150 +493,7 @@ impl PipelineController {
         initial_effect: EffectConfig,
         sink: SinkInfo,
     ) -> Result<Self, EffectError> {
-        let initial = BuiltEffect {
-            effect: Arc::from(registry.build(&initial_effect)?),
-            config: initial_effect.clone(),
-        };
-        let status = PipelineStatus {
-            running: false,
-            state: CameraState::WaitingForSource,
-            source: None,
-            sink,
-            active_effect: initial_effect,
-            active_model: None,
-            frames_processed: 0,
-            frames_dropped: 0,
-            current_fps: None,
-            last_inference_ms: None,
-            last_effect_ms: None,
-            last_focal_length_px: None,
-            frame_dimensions: None,
-            frame_error: None,
-            source_error: None,
-        };
-
-        Ok(Self {
-            inner: Arc::new(ControllerInner {
-                registry,
-                output: Mutex::new(OutputState {
-                    requested: initial.clone(),
-                    output: Some(initial),
-                    depth: DepthSupply::Fixed,
-                    pending_estimator: None,
-                }),
-                status: RwLock::new(status),
-                observer: RwLock::new(None),
-                source_factory: RwLock::new(None),
-                output_device: RwLock::new(None),
-                model_control: RwLock::new(None),
-                source: SourceSlot::default(),
-                latest_output: RwLock::new(None),
-                frame_epoch: AtomicU64::new(0),
-                reset_depth: AtomicBool::new(false),
-                status_changes: ChangeNotifier::new(),
-                metrics_published: Mutex::new(None),
-            }),
-        })
-    }
-
-    /// Attaches a [`SourceFactory`] enabling runtime source discovery, camera
-    /// switching, and looping video file import.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
-    /// };
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::Passthrough,
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// controller.set_source_factory(Arc::new(FakeSourceFactory::new()));
-    /// assert!(controller.list_sources()?.is_empty());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn set_source_factory(&self, factory: Arc<dyn SourceFactory>) {
-        let mut guard = self
-            .inner
-            .source_factory
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(factory);
-    }
-
-    /// Attaches the [`ModelControl`] that lists models and runs model jobs.
-    /// From then on depth comes from the models that the control installs,
-    /// and an effect that requires depth produces no output until the first
-    /// model is installed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
-    /// };
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::default(),
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
-    /// assert!(controller.list_models().is_empty());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn set_model_control(&self, control: Arc<dyn ModelControl>) {
-        let mut guard = self
-            .inner
-            .model_control
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(control);
-        drop(guard);
-
-        self.change_output(|state| {
-            if state.depth == DepthSupply::Fixed {
-                state.depth = DepthSupply::Models(None);
-            }
-        });
-    }
-
-    /// Configures whether [`crate::DynamicVideoSource`] stays alive waiting for
-    /// a new source when the current source ends (useful for socket-activated
-    /// daemons).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::Passthrough,
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// controller.set_stay_alive_when_idle(true);
-    /// assert!(controller.stays_alive_when_idle());
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn set_stay_alive_when_idle(&self, stay_alive: bool) {
-        self.inner.source.set_stay_alive(stay_alive);
+        Self::builder(registry, initial_effect, sink).build()
     }
 
     /// Returns whether the pipeline waits for a new source after end-of-stream.
@@ -423,14 +570,8 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
-        let factory = self
-            .inner
-            .source_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match factory {
-            Some(f) => f.list_sources(),
+        match &self.inner.source_factory {
+            Some(factory) => factory.list_sources(),
             None => Ok(Vec::new()),
         }
     }
@@ -448,16 +589,17 @@ impl PipelineController {
     ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let factory = Arc::new(FakeSourceFactory::new());
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// let factory = Arc::new(FakeSourceFactory::new());
-    /// controller.set_source_factory(factory.clone());
+    /// )
+    /// .sources(factory.clone())
+    /// .build()?;
     /// let mut changes = controller.subscribe_sources();
     /// factory.register_empty("cam0", "Camera");
     /// # futures_executor::block_on(async {
@@ -498,15 +640,16 @@ impl PipelineController {
     ///
     /// let factory = Arc::new(FakeSourceFactory::new());
     /// factory.register_empty("cam1", "Second Camera");
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_source_factory(factory);
+    /// )
+    /// .sources(factory)
+    /// .build()?;
     /// let info = controller.switch_source(&SourceTarget::named("cam1"))?;
     /// assert_eq!(info.name, SourceName::new("cam1"));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -561,8 +704,6 @@ impl PipelineController {
     fn source_factory(&self) -> Result<Arc<dyn SourceFactory>, SourceError> {
         self.inner
             .source_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(SourceError::NotConfigured)
     }
@@ -602,15 +743,16 @@ impl PipelineController {
     ///     testing::FakeSourceFactory,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_source_factory(Arc::new(FakeSourceFactory::new()));
+    /// )
+    /// .sources(Arc::new(FakeSourceFactory::new()))
+    /// .build()?;
     /// let device = controller.import_video(Path::new("/tmp/sample.webm"), true)?;
     /// assert!(matches!(device.kind, SourceKind::ImportedVideo { .. }));
     /// assert_eq!(
@@ -649,15 +791,16 @@ impl PipelineController {
     ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_source_factory(Arc::new(FakeSourceFactory::new()));
+    /// )
+    /// .sources(Arc::new(FakeSourceFactory::new()))
+    /// .build()?;
     /// let device = controller.import_video(Path::new("/tmp/sample.webm"), false)?;
     /// controller.remove_video(&device.name)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -762,18 +905,19 @@ impl PipelineController {
     ///     testing::FakeModelControl,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.register_constant("b", "Depth Pro 2 B", "97M", 3.0);
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// let control = Arc::new(FakeModelControl::new());
-    /// control.register_constant("b", "Depth Pro 2 B", "97M", 3.0);
+    /// )
+    /// .models(control.clone())
+    /// .build()?;
     /// control.set_sink(Arc::new(controller.clone()));
-    /// controller.set_model_control(control);
     ///
     /// let queued = controller.select_model(&ModelId::new("b"))?;
     /// assert_eq!(queued.job.phase, JobPhase::Finished(JobEnd::Done));
@@ -831,15 +975,16 @@ impl PipelineController {
     ///     testing::FakeModelControl,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// )
+    /// .models(Arc::new(FakeModelControl::new()))
+    /// .build()?;
     /// assert_eq!(
     ///     controller.remove_model(&ModelId::new("x")),
     ///     Err(ModelControlError::UnknownModel(ModelId::new("x")))
@@ -867,15 +1012,16 @@ impl PipelineController {
     ///     testing::FakeModelControl,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::Passthrough,
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// )
+    /// .models(Arc::new(FakeModelControl::new()))
+    /// .build()?;
     /// controller.set_downloads_allowed(false)?;
     /// assert_eq!(controller.models_snapshot().downloads, DownloadPolicy::Off);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -901,17 +1047,18 @@ impl PipelineController {
     ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeModelControl,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let control = Arc::new(FakeModelControl::new());
+    /// control.set_manual(true);
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// let control = Arc::new(FakeModelControl::new());
-    /// control.set_manual(true);
-    /// controller.set_model_control(control);
+    /// )
+    /// .models(control)
+    /// .build()?;
     ///
     /// let queued = controller.refresh_models()?;
     /// let watched = controller.watch_model_job(queued.job.id)?;
@@ -939,15 +1086,16 @@ impl PipelineController {
     ///     testing::FakeModelControl,
     /// };
     ///
-    /// let controller = PipelineController::new(
+    /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
     ///     EffectConfig::default(),
     ///     SinkInfo {
     ///         name: "out".into(),
     ///         description: "Out".into(),
     ///     },
-    /// )?;
-    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// )
+    /// .models(Arc::new(FakeModelControl::new()))
+    /// .build()?;
     /// assert_eq!(
     ///     controller.cancel_model_job(JobId::from(7)),
     ///     Err(ModelControlError::NoSuchJob(JobId::from(7)))
@@ -961,8 +1109,6 @@ impl PipelineController {
     fn model_control(&self) -> Result<Arc<dyn ModelControl>, ModelControlError> {
         self.inner
             .model_control
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(ModelControlError::NotConfigured)
     }
@@ -1002,43 +1148,6 @@ impl PipelineController {
             Some(frame) => Ok(Some(downsample_preview(&frame, max_width)?)),
             None => Ok(None),
         }
-    }
-
-    /// Attaches a [`StateObserver`] that receives updated [`PipelineStatus`]
-    /// snapshots.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, PipelineStatus, SinkInfo, StateObserver,
-    /// };
-    ///
-    /// struct NoopObserver;
-    /// impl StateObserver for NoopObserver {
-    ///     fn on_status_changed(&self, _status: &PipelineStatus) {}
-    /// }
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::default(),
-    ///     SinkInfo {
-    ///         name: "dp2".into(),
-    ///         description: "Depth".into(),
-    ///     },
-    /// )?;
-    /// controller.set_observer(Arc::new(NoopObserver));
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn set_observer(&self, observer: Arc<dyn StateObserver>) {
-        let mut guard = self
-            .inner
-            .observer
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(observer);
     }
 
     /// Returns a snapshot of the current pipeline status.
@@ -1186,39 +1295,6 @@ impl PipelineController {
         self.inner.reset_depth.store(true, Ordering::Release);
     }
 
-    /// Attaches the [`OutputDevice`] that [`PipelineController::stop`] closes
-    /// and [`PipelineController::start`] enables again.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::{
-    ///     DeferredVideoSink, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
-    ///     testing::SpyVideoSink,
-    /// };
-    ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::Passthrough,
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
-    /// let sink = DeferredVideoSink::new(controller.status().sink, || {
-    ///     Ok(SpyVideoSink::new("out", "Out"))
-    /// });
-    /// controller.set_output_device(sink.device());
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn set_output_device(&self, device: Arc<dyn OutputDevice>) {
-        *self
-            .inner
-            .output_device
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(device);
-    }
-
     /// Stops the camera: the pipeline releases the input source, the virtual
     /// camera is closed, and the preview is cleared. The effect, the model and
     /// the selected source are kept for [`PipelineController::start`].
@@ -1340,11 +1416,7 @@ impl PipelineController {
     }
 
     fn output_device(&self) -> Option<Arc<dyn OutputDevice>> {
-        self.inner
-            .output_device
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inner.output_device.clone()
     }
 
     /// Requests that the pipeline stop cleanly after the current frame.
@@ -1652,13 +1724,7 @@ impl PipelineController {
     }
 
     fn notify(&self, snapshot: &PipelineStatus) {
-        let observer = self
-            .inner
-            .observer
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(observer) = observer {
+        if let Some(observer) = &self.inner.observer {
             observer.on_status_changed(snapshot);
         }
         self.inner.status_changes.notify();
@@ -2088,12 +2154,13 @@ mod tests {
         let clock = FakeClock::with_step(Duration::from_millis(5));
         let observer = Arc::new(SpyObserver::new());
 
-        let controller = PipelineController::new(
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             grey_depth_map(false),
             sink.info(),
-        )?;
-        controller.set_observer(observer.clone());
+        )
+        .observer(observer.clone())
+        .build()?;
 
         let mut pipeline = Pipeline::new(source, sink, estimator, clock, controller.clone());
 
@@ -2261,13 +2328,14 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
         let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
-        let controller = PipelineController::new(
+        let observer = Arc::new(SpyObserver::new());
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             sink.info(),
-        )?;
-        let observer = Arc::new(SpyObserver::new());
-        controller.set_observer(observer.clone());
+        )
+        .observer(observer.clone())
+        .build()?;
         let clock = FakeClock::with_step(Duration::from_millis(10));
         let mut pipeline = Pipeline::new(
             source,
@@ -2319,16 +2387,17 @@ mod tests {
 
     #[test]
     fn requesting_the_requested_effect_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
-        let controller = PipelineController::new(
+        let observer = Arc::new(SpyObserver::new());
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "out".into(),
                 description: "Out".into(),
             },
-        )?;
-        let observer = Arc::new(SpyObserver::new());
-        controller.set_observer(observer.clone());
+        )
+        .observer(observer.clone())
+        .build()?;
 
         let applied = controller.set_effect(EffectConfig::Passthrough)?;
 
@@ -2349,15 +2418,16 @@ mod tests {
         #[case] target: SourceTarget,
         #[case] expected: SourceError,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let controller = PipelineController::new(
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "out".into(),
                 description: "Out".into(),
             },
-        )?;
-        controller.set_source_factory(Arc::new(crate::testing::FakeSourceFactory::new()));
+        )
+        .sources(Arc::new(crate::testing::FakeSourceFactory::new()))
+        .build()?;
         controller.stop();
 
         assert_eq!(controller.switch_source(&target), Err(expected));

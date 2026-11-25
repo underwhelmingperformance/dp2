@@ -393,15 +393,6 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let cache = args.model_cache(default_cache.as_deref())?;
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
-    let controller = PipelineController::new(
-        EffectRegistry::with_builtin_effects(),
-        args.initial_effect()?,
-        sink.info(),
-    )?;
-    controller.set_source_factory(source_manager.clone());
-    controller.set_output_device(sink.device());
-    controller.set_stay_alive_when_idle(args.idle || args.source.is_none());
-
     let (downloads, settings) = download_settings(args.no_auto_download || cache.is_none());
     let (manager, manager_task) = ModelManager::new(
         catalog,
@@ -409,10 +400,18 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         downloads,
         settings,
         Arc::new(OnnxEstimatorLoader),
-        Arc::new(controller.clone()),
     );
-    let manager_runner = tokio::spawn(manager_task.run());
-    controller.set_model_control(Arc::new(manager));
+    let controller = PipelineController::builder(
+        EffectRegistry::with_builtin_effects(),
+        args.initial_effect()?,
+        sink.info(),
+    )
+    .sources(source_manager)
+    .output_device(sink.device())
+    .models(Arc::new(manager))
+    .stay_alive_when_idle(args.idle || args.source.is_none())
+    .build()?;
+    let manager_runner = tokio::spawn(manager_task.run(Arc::new(controller.clone())));
     if let Some(id) = primary_model_id {
         if let Err(err) = controller.select_model(&id) {
             warn!(model = %id, error = %err, "could not queue the initial model");
