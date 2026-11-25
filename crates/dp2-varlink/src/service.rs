@@ -10,7 +10,7 @@ use std::{
 };
 
 use dp2_core::{
-    EffectConfig, EffectError, JobHandle, JobId, JobState, ModelControlError, ModelId, ModelJob,
+    EffectConfig, EffectError, JobHandle, JobId, ModelControlError, ModelId, ModelJob,
     PipelineController,
 };
 use futures_util::{Stream, StreamExt, future, stream};
@@ -45,7 +45,7 @@ fn job_stream(
         Ok(queued) => queued,
         Err(err) => return Box::pin(stream::once(future::ready(Err(map_model_error(err))))),
     };
-    let follow = follow && job.state != JobState::Finished;
+    let follow = follow && !job.is_finished();
     let first = stream::once(future::ready(Ok(job_reply(&job, follow))));
     if !follow {
         return Box::pin(first);
@@ -53,7 +53,7 @@ fn job_stream(
 
     let changes = stream::unfold(updates, |mut updates| async move {
         let job = updates.next().await?;
-        let reply = job_reply(&job, job.state != JobState::Finished);
+        let reply = job_reply(&job, !job.is_finished());
         Some((Ok(reply), updates))
     });
     Box::pin(first.chain(changes))
@@ -320,7 +320,7 @@ impl Dp2Interface {
             .filter(|job| {
                 model
                     .as_deref()
-                    .is_none_or(|model| job.model.as_ref().is_some_and(|m| m.as_str() == model))
+                    .is_none_or(|model| job.target.model().is_some_and(|m| m.as_str() == model))
             })
             .map(ModelJobInfo::from)
             .collect();

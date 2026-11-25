@@ -769,8 +769,8 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, JobResult, ModelId, PipelineController, SinkInfo, SourceInfo,
-    ///     testing::FakeModelControl,
+    ///     EffectConfig, EffectRegistry, JobEnd, JobPhase, ModelId, PipelineController, SinkInfo,
+    ///     SourceInfo, testing::FakeModelControl,
     /// };
     ///
     /// let controller = PipelineController::new(
@@ -791,7 +791,7 @@ impl PipelineController {
     /// controller.set_model_control(control);
     ///
     /// let queued = controller.select_model(&ModelId::new("b"))?;
-    /// assert_eq!(queued.job.result, Some(JobResult::Done));
+    /// assert_eq!(queued.job.phase, JobPhase::Finished(JobEnd::Done));
     /// assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

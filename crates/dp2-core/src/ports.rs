@@ -11,8 +11,8 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChangeSubscription, DepthError, DepthMap, JobHandle, JobId, JobKind, JobResult,
-    ModelControlError, ModelsSnapshot, SinkError, SourceError, VideoFrame,
+    ChangeSubscription, DepthError, DepthMap, JobEnd, JobHandle, JobId, ModelControlError,
+    ModelsSnapshot, SinkError, SourceError, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -114,15 +114,23 @@ pub struct ModelDescriptor {
 pub struct ModelJobOutcome {
     /// The job, so a client can match the outcome to a job that it started.
     pub job_id: JobId,
-    /// What the job did.
-    pub kind: JobKind,
-    /// How the job ended. For a refresh it is the result for this model,
-    /// which is [`JobResult::Done`] once the model has been checked.
-    pub result: JobResult,
-    /// What a refresh did with this model.
-    pub refresh: Option<ModelRefreshStatus>,
-    /// Explanation of a failure, a cancellation or a refresh warning.
-    pub message: Option<String>,
+    /// What the job did with the model.
+    pub outcome: ModelOutcome,
+}
+
+/// What one job did with one model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelOutcome {
+    /// A job that selected the model ended.
+    Selection(JobEnd),
+    /// A refresh job checked the model.
+    Refresh {
+        /// What the refresh did with the model.
+        status: ModelRefreshStatus,
+        /// A warning or error about the model's refresh.
+        message: Option<String>,
+    },
 }
 
 /// Whether a model's weights are on disk.
