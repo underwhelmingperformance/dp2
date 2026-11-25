@@ -56,6 +56,11 @@
         description = "Commit message linter";
       };
 
+      extensionSrc = lib.mkOption {
+        type = t.package;
+        description = "The GNOME Shell extension's source with its generated wire schemas";
+      };
+
       devShellDigest = lib.mkOption {
         type = t.package;
         description = "Program that prints a digest of the files that define the development shell";

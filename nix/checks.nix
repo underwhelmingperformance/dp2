@@ -9,13 +9,9 @@
   }: let
     inherit (config.dp2) craneLib commonArgs checkArgs checkArtifacts;
     args = checkArgs // {cargoArtifacts = checkArtifacts;};
-    extensionSrc = builtins.path {
-      name = "dp2-gnome-shell-extension-src";
-      path = ../extensions + "/dp2@orangesquash.org.uk";
-      filter = path: _type: baseNameOf path != "node_modules";
-    };
+    inherit (config.dp2) extensionSrc;
     extensionNodeModules = pkgs.importNpmLock.buildNodeModules {
-      npmRoot = extensionSrc;
+      npmRoot = ../extensions + "/dp2@orangesquash.org.uk";
       inherit (pkgs) nodejs;
     };
   in {

@@ -33,12 +33,15 @@ po-update:
         --msgid-bugs-address=https://github.com/underwhelmingperformance/dp2/issues \
         --files-from=po/POTFILES --output=po/dp2-settings.pot
 
-ts-check:
+ts-generate:
+    cargo run --quiet --locked --package dp2-wire-ts -- extensions/dp2@orangesquash.org.uk/src/generated/wire.ts
+
+ts-check: ts-generate
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.json --noEmit
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.test.json
     oxlint --config extensions/dp2@orangesquash.org.uk/oxlint.json --deny-warnings extensions/dp2@orangesquash.org.uk/src extensions/dp2@orangesquash.org.uk/tests
 
-ts-test:
+ts-test: ts-generate
     npm ci --prefix extensions/dp2@orangesquash.org.uk --no-audit --no-fund
     npm test --prefix extensions/dp2@orangesquash.org.uk
 

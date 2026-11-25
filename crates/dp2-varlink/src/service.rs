@@ -34,6 +34,24 @@ use crate::{
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
 pub const INTERFACE_NAME: &str = "uk.org.orangesquash.dp2";
 
+/// Returns the description of the `uk.org.orangesquash.dp2` interface: its
+/// types, methods and errors, as `GetInterfaceDescription` reports them.
+///
+/// # Examples
+///
+/// ```
+/// let description = dp2_varlink::interface_description();
+/// assert!(
+///     description
+///         .methods()
+///         .any(|method| method.name().as_str() == "WatchStatus")
+/// );
+/// ```
+#[must_use]
+pub fn interface_description() -> &'static zlink::idl::Interface<'static> {
+    <Dp2Interface as zlink::service::Interface<zlink::tokio::unix::Stream>>::DESCRIPTION
+}
+
 type JobItem = Result<Reply<JobReply>, Dp2ServiceError>;
 
 /// Builds the reply stream for a model request. Without `follow` it sends the

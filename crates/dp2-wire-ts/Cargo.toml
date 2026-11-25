@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "dp2-wire-ts"
+description = "Generates the GNOME Shell extension's wire schemas from the dp2 Varlink interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+dp2-varlink.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zlink.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+zlink = { workspace = true, features = ["idl-parse"] }
