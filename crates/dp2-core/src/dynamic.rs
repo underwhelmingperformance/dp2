@@ -759,7 +759,7 @@ mod tests {
 
         let started = controller.start();
 
-        assert_matches!(started, Err(crate::SourceError::Backend(_)));
+        assert_matches!(started, Err(crate::SourceError::UnknownSource(name)) if name == video.name);
         assert_eq!(controller.status().state, CameraState::Stopped);
         Ok(())
     }

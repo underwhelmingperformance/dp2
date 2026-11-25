@@ -44,7 +44,7 @@ fn job_stream(
 ) -> Pin<Box<dyn Stream<Item = JobItem> + Send>> {
     let JobHandle { job, updates } = match handle {
         Ok(queued) => queued,
-        Err(err) => return Box::pin(stream::once(future::ready(Err(map_model_error(err))))),
+        Err(err) => return Box::pin(stream::once(future::ready(Err(err.into())))),
     };
     let follow = follow && !job.is_finished();
     let first = stream::once(future::ready(Ok(job_reply(&job, follow))));
@@ -118,9 +118,7 @@ fn models_stream(
 fn sources_reply(controller: &PipelineController) -> Result<SourcesReply, Dp2ServiceError> {
     let sources = controller
         .list_sources()
-        .map_err(|e| Dp2ServiceError::SourceFailed {
-            message: e.to_string(),
-        })?
+        .map_err(Dp2ServiceError::from)?
         .into_iter()
         .map(SourceDeviceInfo::from)
         .collect();
@@ -157,30 +155,6 @@ fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
         job: job.clone().into(),
     }))
     .set_continues(Some(continues))
-}
-
-fn map_model_error(err: ModelControlError) -> Dp2ServiceError {
-    match err {
-        ModelControlError::UnknownModel(id) => Dp2ServiceError::ModelNotFound { id: id.into() },
-        ModelControlError::NoSuchJob(id) => Dp2ServiceError::NoSuchJob { id: id.into() },
-        ModelControlError::DownloadDisabled(id) => {
-            Dp2ServiceError::DownloadDisabled { id: id.into() }
-        }
-        ModelControlError::RefreshDisabled => Dp2ServiceError::RefreshDisabled,
-        ModelControlError::DownloadsLocked => Dp2ServiceError::DownloadsLocked,
-        ModelControlError::SettingsNotSaved(message) => {
-            Dp2ServiceError::SettingsNotSaved { message }
-        }
-        ModelControlError::NotRemovable(id) => Dp2ServiceError::NotRemovable { id: id.into() },
-        ModelControlError::ModelInUse(id) => Dp2ServiceError::ModelInUse { id: id.into() },
-        ModelControlError::RemoveFailed { id, message } => Dp2ServiceError::RemoveFailed {
-            id: id.into(),
-            message,
-        },
-        other => Dp2ServiceError::ModelFailed {
-            message: other.to_string(),
-        },
-    }
 }
 
 struct Dp2Interface {
@@ -262,11 +236,10 @@ impl Dp2Interface {
     }
 
     async fn set_source(&mut self, name: Option<String>) -> Result<SourceReply, Dp2ServiceError> {
-        let info = self.controller.switch_source(&name.into()).map_err(|e| {
-            Dp2ServiceError::SourceFailed {
-                message: e.to_string(),
-            }
-        })?;
+        let info = self
+            .controller
+            .switch_source(&name.into())
+            .map_err(Dp2ServiceError::from)?;
         Ok(SourceReply {
             name: info.name.into(),
             description: info.description,
@@ -281,9 +254,7 @@ impl Dp2Interface {
         let device = self
             .controller
             .import_video(Path::new(&path), select.unwrap_or(true))
-            .map_err(|e| Dp2ServiceError::SourceFailed {
-                message: e.to_string(),
-            })?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(SourceReply {
             name: device.name.into(),
             description: device.description,
@@ -293,9 +264,7 @@ impl Dp2Interface {
     async fn remove_video(&mut self, name: String) -> Result<AckReply, Dp2ServiceError> {
         self.controller
             .remove_video(&name.into())
-            .map_err(|e| Dp2ServiceError::SourceFailed {
-                message: e.to_string(),
-            })?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
 
@@ -366,21 +335,21 @@ impl Dp2Interface {
     async fn set_downloads_allowed(&mut self, allowed: bool) -> Result<AckReply, Dp2ServiceError> {
         self.controller
             .set_downloads_allowed(allowed)
-            .map_err(map_model_error)?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
 
     async fn remove_model(&mut self, id: String) -> Result<AckReply, Dp2ServiceError> {
         self.controller
             .remove_model(&ModelId::new(id))
-            .map_err(map_model_error)?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
 
     async fn cancel_job(&mut self, id: u64) -> Result<AckReply, Dp2ServiceError> {
         self.controller
             .cancel_model_job(JobId::from(id))
-            .map_err(map_model_error)?;
+            .map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
 
@@ -407,11 +376,7 @@ impl Dp2Interface {
     }
 
     async fn start(&mut self) -> Result<AckReply, Dp2ServiceError> {
-        self.controller
-            .start()
-            .map_err(|e| Dp2ServiceError::SourceFailed {
-                message: e.to_string(),
-            })?;
+        self.controller.start().map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
 
