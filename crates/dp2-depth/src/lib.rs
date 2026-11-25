@@ -18,7 +18,8 @@ mod store;
 
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, default_ort_dylib_name,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, UnknownExecutionProvider,
+    default_ort_dylib_name,
 };
 pub use manager::{EstimatorLoader, ModelManager, ModelManagerTask, OnnxEstimatorLoader};
 pub use onnx::{GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, StateDtype, StateTensorSpec};

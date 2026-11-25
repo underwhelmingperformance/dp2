@@ -27,6 +27,17 @@ pub enum ExecutionProviderPreference {
 }
 
 impl ExecutionProviderPreference {
+    /// Every preference, in the order that help text lists them.
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Cuda,
+        Self::Migraphx,
+        Self::OpenVino,
+        Self::WebGpu,
+        Self::CoreMl,
+        Self::Cpu,
+    ];
+
     /// Returns the stable lowercase CLI and configuration name.
     ///
     /// # Examples
@@ -57,22 +68,41 @@ impl fmt::Display for ExecutionProviderPreference {
     }
 }
 
+/// An execution provider name that dp2 does not know.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unknown execution provider '{0}' (expected one of: {names})",
+    names = ExecutionProviderPreference::ALL.map(ExecutionProviderPreference::as_str).join(", ")
+)]
+pub struct UnknownExecutionProvider(pub String);
+
+/// Parses a preference by its [`ExecutionProviderPreference::as_str`] name,
+/// ignoring case.
+///
+/// # Errors
+///
+/// Returns [`UnknownExecutionProvider`] for any other name.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_depth::{ExecutionProviderPreference, UnknownExecutionProvider};
+///
+/// assert_eq!("CUDA".parse(), Ok(ExecutionProviderPreference::Cuda));
+/// assert_eq!(
+///     "rocm".parse::<ExecutionProviderPreference>(),
+///     Err(UnknownExecutionProvider("rocm".into()))
+/// );
+/// ```
 impl FromStr for ExecutionProviderPreference {
-    type Err = String;
+    type Err = UnknownExecutionProvider;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "cuda" => Ok(Self::Cuda),
-            "migraphx" => Ok(Self::Migraphx),
-            "openvino" => Ok(Self::OpenVino),
-            "webgpu" => Ok(Self::WebGpu),
-            "coreml" => Ok(Self::CoreMl),
-            "cpu" => Ok(Self::Cpu),
-            _ => Err(format!(
-                "unknown execution provider '{raw}' (expected auto, cuda, migraphx, openvino, webgpu, coreml, or cpu)"
-            )),
-        }
+        let lower = raw.to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|preference| preference.as_str() == lower)
+            .ok_or_else(|| UnknownExecutionProvider(raw.into()))
     }
 }
 
