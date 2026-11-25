@@ -52,15 +52,17 @@ pub enum HubMode {
     Corrupt,
     /// Answer every request with `503 Service Unavailable`.
     Offline,
+    /// Send the first half of every download, then break the connection.
+    Interrupted,
 }
 
 /// Errors returned when parsing a [`HubMode`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("unknown hub mode '{0}' (expected normal, slow, corrupt or offline)")]
+#[error("unknown hub mode '{0}' (expected normal, slow, corrupt, offline or interrupted)")]
 pub struct UnknownMode(String);
 
-/// Parses `normal`, `slow`, `corrupt` or `offline`, ignoring surrounding
-/// whitespace.
+/// Parses `normal`, `slow`, `corrupt`, `offline` or `interrupted`, ignoring
+/// surrounding whitespace.
 ///
 /// # Errors
 ///
@@ -83,6 +85,7 @@ impl FromStr for HubMode {
             "slow" => Ok(Self::Slow),
             "corrupt" => Ok(Self::Corrupt),
             "offline" => Ok(Self::Offline),
+            "interrupted" => Ok(Self::Interrupted),
             other => Err(UnknownMode(other.to_owned())),
         }
     }
@@ -152,13 +155,16 @@ impl HostedFile {
 enum Route {
     /// Redirect from `main` to the commit, with the version headers.
     Redirect { location: String, file: HostedFile },
+    /// Redirect a download to the CDN path, as the Hub does.
+    CdnRedirect { location: String },
     /// Stream the file from byte `start`. `corrupt` flips the first byte
-    /// sent.
+    /// sent, and `stop_after` breaks the connection after that many bytes.
     Body {
         file: HostedFile,
         start: u64,
         corrupt: bool,
         bytes_per_sec: u64,
+        stop_after: Option<u64>,
     },
     /// The headers of a file response, without a body.
     Head { file: HostedFile },
@@ -376,6 +382,23 @@ impl TestHub {
             return Route::Status(StatusCode::METHOD_NOT_ALLOWED);
         }
 
+        if let Some(cdn_path) = path.strip_prefix("/cdn/") {
+            let mut parts = cdn_path.splitn(3, '/');
+            let (Some(owner), Some(name), Some(file_path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Route::Status(StatusCode::NOT_FOUND);
+            };
+            return match self
+                .files
+                .get(&(format!("{owner}/{name}"), file_path.to_owned()))
+            {
+                Some(file) if method == Method::GET => self.body(file.clone(), range, mode),
+                Some(file) => Route::Head { file: file.clone() },
+                None => Route::Status(StatusCode::NOT_FOUND),
+            };
+        }
+
         let mut parts = path.trim_start_matches('/').splitn(5, '/');
         let (Some(owner), Some(name), Some("resolve"), Some(revision), Some(file_path)) = (
             parts.next(),
@@ -397,20 +420,28 @@ impl TestHub {
                 file,
             },
             COMMIT if method == Method::HEAD => Route::Head { file },
-            COMMIT => Route::Body {
-                start: match range.map_or(Some(0), |range| range_start(range, file.size)) {
-                    Some(start) => start,
-                    None => return Route::Status(StatusCode::RANGE_NOT_SATISFIABLE),
-                },
-                file,
-                corrupt: mode == HubMode::Corrupt,
-                bytes_per_sec: if mode == HubMode::Slow {
-                    self.slow_bytes_per_sec
-                } else {
-                    self.bytes_per_sec
-                },
+            COMMIT => Route::CdnRedirect {
+                location: format!("/cdn/{owner}/{name}/{file_path}"),
             },
             _ => Route::Status(StatusCode::NOT_FOUND),
+        }
+    }
+
+    /// The body of a download of `file` for `range` in `mode`.
+    fn body(&self, file: HostedFile, range: Option<&headers::Range>, mode: HubMode) -> Route {
+        let Some(start) = range.map_or(Some(0), |range| range_start(range, file.size)) else {
+            return Route::Status(StatusCode::RANGE_NOT_SATISFIABLE);
+        };
+        Route::Body {
+            start,
+            corrupt: mode == HubMode::Corrupt,
+            bytes_per_sec: if mode == HubMode::Slow {
+                self.slow_bytes_per_sec
+            } else {
+                self.bytes_per_sec
+            },
+            stop_after: (mode == HubMode::Interrupted).then(|| file.size.saturating_sub(start) / 2),
+            file,
         }
     }
 }
@@ -449,6 +480,11 @@ async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
             .header("x-linked-etag", format!("\"{}\"", file.sha256))
             .body(empty())
             .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
+        Route::CdnRedirect { location } => Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, location)
+            .body(empty())
+            .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR)),
         Route::Head { file } => Response::builder()
             .header(header::CONTENT_LENGTH, file.size)
             .body(empty())
@@ -458,6 +494,7 @@ async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
             start,
             corrupt,
             bytes_per_sec,
+            stop_after,
         } => {
             let opened = async {
                 let mut handle = tokio::fs::File::open(&file.path).await?;
@@ -468,7 +505,7 @@ async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
                 Ok(handle) => {
                     let mut response = Response::builder()
                         .header(header::CONTENT_LENGTH, file.size - start)
-                        .body(throttled_body(handle, corrupt, bytes_per_sec))
+                        .body(throttled_body(handle, corrupt, bytes_per_sec, stop_after))
                         .unwrap_or_else(|_| with_status(StatusCode::INTERNAL_SERVER_ERROR));
                     if start > 0
                         && let Ok(range) = headers::ContentRange::bytes(start..file.size, file.size)
@@ -488,31 +525,47 @@ async fn respond(route: Route) -> Response<UnsyncBoxBody<Bytes, io::Error>> {
 }
 
 /// Streams `file` in chunks, pausing after each chunk so the transfer runs
-/// at about `bytes_per_sec`.
+/// at about `bytes_per_sec`. With `stop_after`, the stream ends after that
+/// many bytes, before the length in `Content-Length`, and hyper then closes
+/// the connection.
 fn throttled_body(
     file: tokio::fs::File,
     corrupt: bool,
     bytes_per_sec: u64,
+    stop_after: Option<u64>,
 ) -> UnsyncBoxBody<Bytes, io::Error> {
     #[expect(
         clippy::cast_precision_loss,
         reason = "the rate only paces a test transfer, so approximate arithmetic is enough"
     )]
     let pause = Duration::from_secs_f64(CHUNK_BYTES as f64 / bytes_per_sec as f64);
-    let chunks = stream::unfold((file, corrupt), move |(mut file, flip)| async move {
-        let mut buf = vec![0_u8; CHUNK_BYTES];
-        let n = match file.read(&mut buf).await {
-            Ok(0) => return None,
-            Ok(n) => n,
-            Err(err) => return Some((Err(err), (file, false))),
-        };
-        buf.truncate(n);
-        if flip {
-            buf[0] ^= 0xff;
-        }
-        tokio::time::sleep(pause).await;
-        Some((Ok(Frame::data(Bytes::from(buf))), (file, false)))
-    });
+    let chunks = stream::unfold(
+        (file, corrupt, stop_after),
+        move |(mut file, flip, remaining)| async move {
+            if remaining == Some(0) {
+                // Hyper flushes the bytes sent so far while the body is
+                // pending, and drops them if the body ends first.
+                tokio::time::sleep(pause).await;
+                return None;
+            }
+            let limit = remaining.map_or(CHUNK_BYTES, |left| {
+                usize::try_from(left).unwrap_or(usize::MAX).min(CHUNK_BYTES)
+            });
+            let mut buf = vec![0_u8; limit];
+            let n = match file.read(&mut buf).await {
+                Ok(0) => return None,
+                Ok(n) => n,
+                Err(err) => return Some((Err(err), (file, false, None))),
+            };
+            buf.truncate(n);
+            if flip {
+                buf[0] ^= 0xff;
+            }
+            tokio::time::sleep(pause).await;
+            let remaining = remaining.map(|left| left - n as u64);
+            Some((Ok(Frame::data(Bytes::from(buf))), (file, false, remaining)))
+        },
+    );
     StreamBody::new(chunks).boxed_unsync()
 }
 
@@ -592,6 +645,14 @@ mod tests {
         Method::GET,
         "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
     )]
+    #[case::get_cdn_normal(HubMode::Normal, Method::GET, "/cdn/owner/repo/onnx/model.onnx")]
+    #[case::get_cdn_slow(HubMode::Slow, Method::GET, "/cdn/owner/repo/onnx/model.onnx")]
+    #[case::get_cdn_corrupt(HubMode::Corrupt, Method::GET, "/cdn/owner/repo/onnx/model.onnx")]
+    #[case::get_cdn_interrupted(
+        HubMode::Interrupted,
+        Method::GET,
+        "/cdn/owner/repo/onnx/model.onnx"
+    )]
     #[case::head_commit(
         HubMode::Normal,
         Method::HEAD,
@@ -623,6 +684,7 @@ mod tests {
         hub.set_mode(mode);
         let commit_path =
             "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx";
+        let cdn_path = "/cdn/owner/repo/onnx/model.onnx";
 
         let expected = match (mode, method.as_str(), path) {
             (HubMode::Offline, _, _) => Route::Status(StatusCode::SERVICE_UNAVAILABLE),
@@ -632,11 +694,15 @@ mod tests {
                 file: file.clone(),
             },
             (_, "HEAD", p) if p == commit_path => Route::Head { file: file.clone() },
-            (_, "GET", p) if p == commit_path => Route::Body {
+            (_, "GET", p) if p == commit_path => Route::CdnRedirect {
+                location: cdn_path.to_owned(),
+            },
+            (_, "GET", p) if p == cdn_path => Route::Body {
                 file: file.clone(),
                 start: 0,
                 corrupt: mode == HubMode::Corrupt,
                 bytes_per_sec: if mode == HubMode::Slow { 10 } else { 1000 },
+                stop_after: (mode == HubMode::Interrupted).then_some(1),
             },
             _ => Route::Status(StatusCode::NOT_FOUND),
         };

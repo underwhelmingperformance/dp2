@@ -84,6 +84,7 @@ async fn downloads_once_and_refreshes_with_a_single_head_request()
             vec![
                 format!("HEAD {MODEL_PATH}"),
                 format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx"),
+                "GET /cdn/owner/repo/onnx/model.onnx".to_owned(),
                 format!("HEAD {MODEL_PATH}"),
             ]
         )
@@ -171,6 +172,7 @@ async fn resumes_a_partial_download_with_a_range_request() -> Result<(), Box<dyn
             vec![
                 format!("HEAD {MODEL_PATH}"),
                 format!("GET /owner/repo/resolve/{COMMIT}/onnx/model.onnx (bytes=6-)"),
+                "GET /cdn/owner/repo/onnx/model.onnx (bytes=6-)".to_owned(),
             ],
             Some((6, 17)),
         )
@@ -197,6 +199,37 @@ async fn a_complete_partial_download_needs_no_download_request()
         (
             b"depth model bytes".to_vec(),
             vec![format!("HEAD {MODEL_PATH}")]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_cut_off_mid_body_is_resumed_from_where_it_stopped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let hub_dir = tempfile::tempdir()?;
+    let cache_dir = tempfile::tempdir()?;
+    let (hub, address) = start_hub(hub_dir.path(), b"depth model bytes").await?;
+    let cache = cache(cache_dir.path(), address)?;
+    let id = ModelId::new("s");
+    hub.set_mode(HubMode::Interrupted);
+
+    let interrupted = cache.ensure_model(&id, &|_, _| {}).await;
+    let partial = std::fs::read(cache_dir.path().join(format!(".tmp-s@{COMMIT}.part")))?;
+    hub.set_mode(HubMode::Normal);
+    let path = cache.ensure_model(&id, &|_, _| {}).await?;
+
+    assert_matches!(interrupted, Err(ModelStoreError::Remote(_)));
+    assert_eq!(
+        (
+            partial,
+            std::fs::read(&path)?,
+            hub.requests().last().cloned()
+        ),
+        (
+            b"depth mo".to_vec(),
+            b"depth model bytes".to_vec(),
+            Some("GET /cdn/owner/repo/onnx/model.onnx (bytes=8-)".to_owned()),
         )
     );
     Ok(())
