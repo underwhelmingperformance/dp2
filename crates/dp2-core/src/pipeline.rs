@@ -564,9 +564,7 @@ impl PipelineController {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| {
-                SourceError::Backend("runtime source switching is not configured".into())
-            })
+            .ok_or(SourceError::NotConfigured)
     }
 
     /// Opens `target` and returns it with the generation that it gets when it
@@ -626,13 +624,7 @@ impl PipelineController {
         path: &Path,
         select: bool,
     ) -> Result<VideoDeviceDescriptor, SourceError> {
-        let factory = self
-            .inner
-            .source_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| SourceError::Backend("video import is not configured".into()))?;
+        let factory = self.source_factory()?;
 
         let device = factory.import_video(path)?;
         if select {
@@ -671,13 +663,7 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {
-        let factory = self
-            .inner
-            .source_factory
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| SourceError::Backend("video import is not configured".into()))?;
+        let factory = self.source_factory()?;
         factory.remove_video(name)
     }
 
@@ -2042,7 +2028,10 @@ fn describe_source(
             name: source.name,
             description: source.description,
         })
-        .ok_or_else(|| SourceError::Backend(format!("no video source matches {target}")))
+        .ok_or_else(|| match target {
+            SourceTarget::Named(name) => SourceError::UnknownSource(name.clone()),
+            SourceTarget::Default => SourceError::NoDefaultSource,
+        })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2348,6 +2337,31 @@ mod tests {
             (applied, observer.snapshots()),
             (EffectConfig::Passthrough, Vec::new())
         );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_name(
+        SourceTarget::named("missing"),
+        SourceError::UnknownSource(SourceName::new("missing"))
+    )]
+    #[case::no_default(SourceTarget::Default, SourceError::NoDefaultSource)]
+    fn selecting_a_missing_source_while_stopped_names_the_problem(
+        #[case] target: SourceTarget,
+        #[case] expected: SourceError,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        controller.set_source_factory(Arc::new(crate::testing::FakeSourceFactory::new()));
+        controller.stop();
+
+        assert_eq!(controller.switch_source(&target), Err(expected));
         Ok(())
     }
 

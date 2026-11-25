@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use dp2_core::{ModelControlError, SourceError};
 use thiserror::Error;
 use zlink::introspect;
 
@@ -26,6 +27,12 @@ pub enum Dp2ServiceError {
     InvalidParameter {
         /// Explanation of the validation failure.
         message: String,
+    },
+
+    /// No video source has the requested name.
+    SourceNotFound {
+        /// The requested name.
+        name: String,
     },
 
     /// Discovering, switching, importing, or removing a video source failed.
@@ -109,6 +116,7 @@ impl std::fmt::Display for Dp2ServiceError {
                 )
             }
             Self::InvalidParameter { message } => write!(f, "invalid parameter: {message}"),
+            Self::SourceNotFound { name } => write!(f, "no video source is named {name}"),
             Self::SourceFailed { message } => write!(f, "source error: {message}"),
             Self::ModelNotFound { id } => write!(f, "unknown model: {id}"),
             Self::NoSuchJob { id } => write!(f, "no unfinished model job with id {id}"),
@@ -141,6 +149,39 @@ impl std::fmt::Display for Dp2ServiceError {
 
 impl std::error::Error for Dp2ServiceError {}
 
+impl From<SourceError> for Dp2ServiceError {
+    fn from(err: SourceError) -> Self {
+        match err {
+            SourceError::UnknownSource(name) => Self::SourceNotFound { name: name.into() },
+            other => Self::SourceFailed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+impl From<ModelControlError> for Dp2ServiceError {
+    fn from(err: ModelControlError) -> Self {
+        match err {
+            ModelControlError::UnknownModel(id) => Self::ModelNotFound { id: id.into() },
+            ModelControlError::NoSuchJob(id) => Self::NoSuchJob { id: id.into() },
+            ModelControlError::DownloadDisabled(id) => Self::DownloadDisabled { id: id.into() },
+            ModelControlError::RefreshDisabled => Self::RefreshDisabled,
+            ModelControlError::DownloadsLocked => Self::DownloadsLocked,
+            ModelControlError::SettingsNotSaved(message) => Self::SettingsNotSaved { message },
+            ModelControlError::NotRemovable(id) => Self::NotRemovable { id: id.into() },
+            ModelControlError::ModelInUse(id) => Self::ModelInUse { id: id.into() },
+            ModelControlError::RemoveFailed { id, message } => Self::RemoveFailed {
+                id: id.into(),
+                message,
+            },
+            other => Self::ModelFailed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
 /// Transport, protocol, and service errors returned by
 /// [`crate::Dp2VarlinkClient`] and [`crate::serve_on_socket`].
 #[derive(Debug, Error)]
@@ -160,4 +201,45 @@ pub enum VarlinkError {
     /// Effect configuration could not be converted to or from wire types.
     #[error(transparent)]
     Effect(#[from] dp2_core::EffectError),
+}
+
+#[cfg(test)]
+mod tests {
+    use dp2_core::{ModelId, SourceName};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::unknown(
+        SourceError::UnknownSource(SourceName::new("cam9")),
+        Dp2ServiceError::SourceNotFound { name: "cam9".into() }
+    )]
+    #[case::no_default(
+        SourceError::NoDefaultSource,
+        Dp2ServiceError::SourceFailed { message: "no video source is available".into() }
+    )]
+    fn source_errors_map_to_service_errors(
+        #[case] err: SourceError,
+        #[case] expected: Dp2ServiceError,
+    ) {
+        assert_eq!(Dp2ServiceError::from(err), expected);
+    }
+
+    #[rstest]
+    #[case::unknown(
+        ModelControlError::UnknownModel(ModelId::new("x")),
+        Dp2ServiceError::ModelNotFound { id: "x".into() }
+    )]
+    #[case::stopped(
+        ModelControlError::Stopped,
+        Dp2ServiceError::ModelFailed { message: "the model manager has stopped".into() }
+    )]
+    fn model_errors_map_to_service_errors(
+        #[case] err: ModelControlError,
+        #[case] expected: Dp2ServiceError,
+    ) {
+        assert_eq!(Dp2ServiceError::from(err), expected);
+    }
 }

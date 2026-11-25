@@ -778,11 +778,8 @@ impl SourceFactory for FakeSourceFactory {
         let entry = match target {
             SourceTarget::Named(name) => guard
                 .get(name)
-                .ok_or_else(|| SourceError::Backend(format!("unknown source '{name}'")))?,
-            SourceTarget::Default => guard
-                .values()
-                .next()
-                .ok_or_else(|| SourceError::Backend("no fake sources registered".into()))?,
+                .ok_or_else(|| SourceError::UnknownSource(name.clone()))?,
+            SourceTarget::Default => guard.values().next().ok_or(SourceError::NoDefaultSource)?,
         };
         self.open.fetch_add(1, Ordering::AcqRel);
         let source = Box::new(CountedSource {
@@ -841,9 +838,7 @@ impl SourceFactory for FakeSourceFactory {
                 self.changes.notify();
                 Ok(())
             }
-            _ => Err(SourceError::Backend(format!(
-                "no imported video named '{name}'"
-            ))),
+            _ => Err(SourceError::UnknownSource(name.clone())),
         }
     }
 }

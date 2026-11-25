@@ -4,7 +4,7 @@
 
 use thiserror::Error;
 
-use crate::{EffectId, JobId, ModelId};
+use crate::{EffectId, JobId, ModelId, SourceName};
 
 /// Errors returned when constructing or converting video frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -143,6 +143,19 @@ pub enum SourceError {
     /// Source encountered a backend error.
     #[error("video source error: {0}")]
     Backend(String),
+
+    /// The pipeline has no source factory, so it cannot open, import or
+    /// remove sources.
+    #[error("video sources are not configured")]
+    NotConfigured,
+
+    /// No video source has this name.
+    #[error("no video source is named '{0}'")]
+    UnknownSource(SourceName),
+
+    /// The default camera was requested, and there is no video source.
+    #[error("no video source is available")]
+    NoDefaultSource,
 }
 
 /// Errors returned when publishing frames to a video sink.
