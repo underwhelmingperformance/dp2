@@ -20,7 +20,8 @@ use std::{
 };
 
 use dp2_core::{
-    Colormap, DepthMapConfig, Dimensions, EffectConfig, PixelFormat, VideoFrame, VideoSink,
+    Colormap, DepthMapConfig, Dimensions, EffectConfig, PixelFormat, SourceTarget, VideoFrame,
+    VideoSink,
 };
 use dp2_pipewire::{
     PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSource,
@@ -406,7 +407,7 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
     assert_varlink_introspection(&varlink_socket)?;
 
     let mut consumer =
-        connection.open_capture(PipeWireSourceConfig::new(Some(SINK_NODE.into())))?;
+        connection.open_capture(PipeWireSourceConfig::new(SourceTarget::named(SINK_NODE)))?;
 
     verify_depth_and_hot_swap(&varlink_socket, &mut consumer, &source_frames[0], dims).await?;
 

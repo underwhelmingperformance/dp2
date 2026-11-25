@@ -2,14 +2,13 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{Dimensions, PixelFormat};
+use dp2_core::{Dimensions, PixelFormat, SourceTarget};
 
 /// Configuration for capturing video frames from an existing PipeWire node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeWireSourceConfig {
-    /// Target PipeWire node name, serial, or object ID. When `None`, PipeWire
-    /// selects the default camera source.
-    pub target: Option<String>,
+    /// The node to capture from.
+    pub target: SourceTarget,
     /// Client stream name registered with PipeWire.
     pub stream_name: String,
     /// Maximum buffered frames kept between the PipeWire thread and the
@@ -24,14 +23,15 @@ impl PipeWireSourceConfig {
     /// # Examples
     ///
     /// ```
+    /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::PipeWireSourceConfig;
     ///
-    /// let cfg = PipeWireSourceConfig::new(Some("my-camera".into()));
-    /// assert_eq!(cfg.target.as_deref(), Some("my-camera"));
+    /// let cfg = PipeWireSourceConfig::new(SourceTarget::named("my-camera"));
+    /// assert_eq!(cfg.target, SourceTarget::named("my-camera"));
     /// assert_eq!(cfg.queue_capacity, 2);
     /// ```
     #[must_use]
-    pub fn new(target: Option<String>) -> Self {
+    pub fn new(target: SourceTarget) -> Self {
         Self {
             target,
             stream_name: "dp2-capture".into(),

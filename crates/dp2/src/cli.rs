@@ -306,12 +306,12 @@ impl RunArgs {
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// assert_eq!(args.source_config().target.as_deref(), Some("cam0"));
+    /// assert_eq!(args.source_config().target.name(), Some("cam0"));
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]
     pub fn source_config(&self) -> PipeWireSourceConfig {
-        PipeWireSourceConfig::new(self.source.clone())
+        PipeWireSourceConfig::new(self.source.clone().into())
     }
 
     /// Builds the validated [`PipeWireSinkConfig`] corresponding to these CLI

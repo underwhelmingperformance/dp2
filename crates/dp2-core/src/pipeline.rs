@@ -19,7 +19,7 @@ use crate::{
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect, FrameError,
     JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
     OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -491,7 +491,8 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceTarget,
+    ///     testing::FakeSourceFactory,
     /// };
     ///
     /// let factory = Arc::new(FakeSourceFactory::new());
@@ -505,14 +506,14 @@ impl PipelineController {
     ///     },
     /// )?;
     /// controller.set_source_factory(factory);
-    /// let info = controller.switch_source(Some("cam1"))?;
+    /// let info = controller.switch_source(&SourceTarget::named("cam1"))?;
     /// assert_eq!(info.name, "cam1");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn switch_source(&self, target: Option<&str>) -> Result<SourceInfo, SourceError> {
+    pub fn switch_source(&self, target: &SourceTarget) -> Result<SourceInfo, SourceError> {
         let factory = self.source_factory()?;
 
-        if let Some(name) = target
+        if let Some(name) = target.name()
             && self.inner.source.is_reading(name)
             && let Some(source) = self.status().source
         {
@@ -573,7 +574,7 @@ impl PipelineController {
     fn open_source(
         &self,
         factory: &dyn SourceFactory,
-        target: Option<&str>,
+        target: &SourceTarget,
     ) -> Result<(Box<dyn VideoSource>, SourceGeneration), SourceError> {
         let (generation, stop) = self.inner.source.reserve();
         Ok((factory.open_source(target, stop)?, generation))
@@ -634,7 +635,7 @@ impl PipelineController {
 
         let device = factory.import_video(path)?;
         if select {
-            let _ = self.switch_source(Some(&device.name))?;
+            let _ = self.switch_source(&SourceTarget::named(device.name.clone()))?;
         }
         Ok(device)
     }
@@ -1309,7 +1310,7 @@ impl PipelineController {
         let opened = match self.inner.source.selected() {
             Some(name) => {
                 let factory = self.source_factory()?;
-                Some(self.open_source(factory.as_ref(), Some(&name))?)
+                Some(self.open_source(factory.as_ref(), &SourceTarget::Named(name))?)
             }
             None => None,
         };
@@ -2028,24 +2029,19 @@ where
 /// `target` is `None`, without opening it.
 fn describe_source(
     factory: &dyn SourceFactory,
-    target: Option<&str>,
+    target: &SourceTarget,
 ) -> Result<SourceInfo, SourceError> {
     let sources = factory.list_sources()?;
     let found = match target {
-        Some(name) => sources.into_iter().find(|source| source.name == name),
-        None => sources.into_iter().next(),
+        SourceTarget::Named(name) => sources.into_iter().find(|source| &source.name == name),
+        SourceTarget::Default => sources.into_iter().next(),
     };
     found
         .map(|source| SourceInfo {
             name: source.name,
             description: source.description,
         })
-        .ok_or_else(|| {
-            SourceError::Backend(format!(
-                "no video source named '{}'",
-                target.unwrap_or("default")
-            ))
-        })
+        .ok_or_else(|| SourceError::Backend(format!("no video source matches {target}")))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

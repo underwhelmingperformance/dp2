@@ -46,10 +46,11 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let _source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let _source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     pub fn open_capture(
@@ -198,12 +199,12 @@ impl PipeWireVideoSource {
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_core::SourceStop;
+    /// use dp2_core::{SourceStop, SourceTarget};
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
     /// let _source = connection
-    ///     .open_capture(PipeWireSourceConfig::new(None))?
+    ///     .open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?
     ///     .with_stop(SourceStop::new());
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
@@ -223,10 +224,11 @@ impl PipeWireVideoSource {
     /// ```no_run
     /// use std::time::Duration;
     ///
+    /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
     /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

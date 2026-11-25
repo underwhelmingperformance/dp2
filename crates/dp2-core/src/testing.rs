@@ -20,8 +20,8 @@ use crate::{
     JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
     SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind,
-    SourceStop, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource,
+    SourceStop, SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame,
+    VideoSink, VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -705,11 +705,11 @@ impl FakeSourceFactory {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{SourceFactory, SourceStop, testing::FakeSourceFactory};
+    /// use dp2_core::{SourceFactory, SourceStop, SourceTarget, testing::FakeSourceFactory};
     ///
     /// let factory = FakeSourceFactory::new();
     /// factory.register_empty("cam0", "Camera");
-    /// let source = factory.open_source(Some("cam0"), SourceStop::new())?;
+    /// let source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
     /// assert_eq!(factory.open_sources(), 1);
     /// drop(source);
     /// assert_eq!(factory.open_sources(), 0);
@@ -732,14 +732,14 @@ impl FakeSourceFactory {
     ///     atomic::{AtomicBool, Ordering},
     /// };
     ///
-    /// use dp2_core::{SourceFactory, SourceStop, testing::FakeSourceFactory};
+    /// use dp2_core::{SourceFactory, SourceStop, SourceTarget, testing::FakeSourceFactory};
     ///
     /// let factory = FakeSourceFactory::new();
     /// factory.register_empty("cam0", "Camera");
     /// let ran = Arc::new(AtomicBool::new(false));
     /// let flag = Arc::clone(&ran);
     /// factory.on_next_open(move || flag.store(true, Ordering::Release));
-    /// let _source = factory.open_source(Some("cam0"), SourceStop::new())?;
+    /// let _source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
     /// assert!(ran.load(Ordering::Acquire));
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
@@ -768,7 +768,7 @@ impl SourceFactory for FakeSourceFactory {
 
     fn open_source(
         &self,
-        target: Option<&str>,
+        target: &SourceTarget,
         _stop: SourceStop,
     ) -> Result<Box<dyn VideoSource>, SourceError> {
         let guard = self
@@ -776,10 +776,10 @@ impl SourceFactory for FakeSourceFactory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = match target {
-            Some(name) => guard
+            SourceTarget::Named(name) => guard
                 .get(name)
                 .ok_or_else(|| SourceError::Backend(format!("unknown source '{name}'")))?,
-            None => guard
+            SourceTarget::Default => guard
                 .values()
                 .next()
                 .ok_or_else(|| SourceError::Backend("no fake sources registered".into()))?,
