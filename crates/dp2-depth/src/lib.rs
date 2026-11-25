@@ -13,6 +13,7 @@ mod fakes;
 mod manager;
 mod onnx;
 mod onnx_error;
+mod pixel_input;
 mod preprocess;
 mod remote;
 mod revision;

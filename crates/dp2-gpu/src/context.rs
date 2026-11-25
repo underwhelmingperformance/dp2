@@ -7,7 +7,7 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use tracing::info;
@@ -20,7 +20,8 @@ pub struct GpuContext {
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
-    queue: vk::Queue,
+    // Vulkan requires submissions to a queue to be externally synchronised.
+    queue: Mutex<vk::Queue>,
     queue_family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
@@ -67,7 +68,7 @@ impl GpuContext {
                     _entry: entry,
                     instance,
                     device,
-                    queue,
+                    queue: Mutex::new(queue),
                     queue_family,
                     memory,
                     name,
@@ -120,8 +121,28 @@ impl GpuContext {
         &self.device
     }
 
-    pub(crate) const fn queue(&self) -> vk::Queue {
-        self.queue
+    /// Submits `submits` to the queue, signalling `fence` when they finish.
+    ///
+    /// # Safety
+    ///
+    /// The command buffers must be fully recorded, refer only to live
+    /// objects, and not be pending, and `fence` must be unsignalled.
+    pub(crate) unsafe fn submit(
+        &self,
+        submits: &[vk::SubmitInfo<'_>],
+        fence: vk::Fence,
+    ) -> Result<(), vk::Result> {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the lock keeps other submissions out, and the caller
+        // guarantees the rest.
+        unsafe { self.device.queue_submit(*queue, submits, fence) }
+    }
+
+    /// Waits until the queue has finished all submitted work.
+    pub(crate) fn wait_idle(&self) -> Result<(), vk::Result> {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the lock keeps submissions out while waiting.
+        unsafe { self.device.queue_wait_idle(*queue) }
     }
 
     pub(crate) const fn queue_family(&self) -> u32 {
