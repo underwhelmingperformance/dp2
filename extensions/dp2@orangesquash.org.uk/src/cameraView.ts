@@ -52,6 +52,16 @@ export class CameraView {
     }
   }
 
+  /**
+   * Shows that the daemon is not running. Turning the camera on starts it
+   * through socket activation.
+   */
+  showNotRunning(): void {
+    this.cameraSwitch.setToggleState(false);
+    this.showPlaceholder("Camera stopped");
+    this.previewItem.setCaption("dp2 is not running");
+  }
+
   /** Shows that the daemon could not be reached, and why. */
   showUnavailable(err: unknown): void {
     this.showPlaceholder("dp2 service unavailable");

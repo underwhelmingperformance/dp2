@@ -151,9 +151,16 @@ model that is not downloaded. `dp2 set-downloads on|off` makes the same call.
 
 `WatchModels`, called with `more`, sends the models, the unfinished jobs and
 `downloads`, and sends them again after every change, including each percent of
-download progress. While its menu is open, the GNOME extension follows
-`WatchModels` and `WatchStatus` for the menus and the caption, and calls
-`GetPreview` every 250 ms for the preview image.
+download progress.
+
+The GNOME extension follows the `ActiveState` of the `dp2.service` user unit
+through systemd's D-Bus interface. While the unit is active, the extension
+follows `WatchStatus`, `WatchSources` and `WatchModels`, and lists the effects
+once. While the unit is inactive, the extension opens no connection, because
+connecting to the socket would start the daemon. A user action, such as turning
+the camera on or importing a video, starts the daemon through socket activation.
+While its menu is open and the daemon runs, the extension calls `GetPreview`
+every 250 ms for the preview image.
 
 `RemoveModel` deletes a model's downloaded file, or its partial download, from
 the cache. `ListModels` reports a model as `removable` when all of these hold:

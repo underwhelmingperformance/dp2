@@ -31,11 +31,6 @@ export class JobReporter {
     this.reported = new Set();
   }
 
-  /** Whether jobs were started that have not been reported yet. */
-  hasStarted(): boolean {
-    return this.started.size > 0;
-  }
-
   isFollowing(id: number): boolean {
     return this.following.has(id);
   }
