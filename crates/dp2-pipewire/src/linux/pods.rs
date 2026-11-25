@@ -174,8 +174,107 @@ pub(super) fn build_buffers_pod(
     serialize_object(obj)
 }
 
+/// Builds the `SPA_PARAM_Buffers` param that a capture stream sends once its
+/// format is negotiated. It accepts the buffer types that the stream can map
+/// into memory, so the camera allocates buffers that the stream can read.
+pub(super) fn build_capture_buffers_pod() -> Result<Vec<u8>, PipeWireError> {
+    let data_types =
+        i32::try_from((1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd))
+            .unwrap_or(1);
+    let obj = Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
+        id: spa::sys::SPA_PARAM_Buffers,
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_buffers,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 16,
+                    },
+                ))),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_blocks,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(1),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Flags {
+                        default: data_types,
+                        flags: Vec::new(),
+                    },
+                ))),
+            },
+        ],
+    };
+
+    serialize_object(obj)
+}
+
 fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
     let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
         .map_err(PipeWireError::PodSerialize)?;
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use spa::{
+        pod::{ChoiceValue, deserialize::PodDeserializer},
+        utils::{Choice, ChoiceEnum, ChoiceFlags},
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_capture_accepts_buffers_that_it_can_map() -> Result<(), PipeWireError> {
+        let bytes = build_capture_buffers_pod()?;
+
+        let (_, value) = PodDeserializer::deserialize_any_from(&bytes)
+            .expect("the buffer params are a valid pod");
+
+        let int_choice =
+            |choice| Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), choice)));
+        let property = |key, value| Property {
+            key,
+            flags: PropertyFlags::empty(),
+            value,
+        };
+        assert_eq!(
+            value,
+            Value::Object(Object {
+                type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
+                id: spa::sys::SPA_PARAM_Buffers,
+                properties: vec![
+                    property(
+                        spa::sys::SPA_PARAM_BUFFERS_buffers,
+                        int_choice(ChoiceEnum::Range {
+                            default: 4,
+                            min: 2,
+                            max: 16,
+                        }),
+                    ),
+                    property(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+                    property(
+                        spa::sys::SPA_PARAM_BUFFERS_dataType,
+                        int_choice(ChoiceEnum::Flags {
+                            default: (1 << spa::sys::SPA_DATA_MemPtr)
+                                | (1 << spa::sys::SPA_DATA_MemFd),
+                            flags: Vec::new(),
+                        }),
+                    ),
+                ],
+            })
+        );
+        Ok(())
+    }
 }
