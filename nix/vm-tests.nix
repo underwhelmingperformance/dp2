@@ -360,6 +360,34 @@
     };
     testHubMode = "/run/dp2-test-hub/mode";
 
+    testHubService = {
+      description = "Hugging Face Hub stand-in for the dp2 model tests";
+      wantedBy = ["multi-user.target"];
+      serviceConfig = {
+        # The test writes the mode file as soon as `systemctl start`
+        # returns. With `Type=simple` that can happen before systemd has
+        # created the runtime directory in the forked child.
+        Type = "exec";
+        DynamicUser = true;
+        RuntimeDirectory = "dp2-test-hub";
+        ExecStart = lib.escapeShellArgs [
+          (lib.getExe config.packages.dp2-test-hub)
+          "--mode-file"
+          testHubMode
+          "--rate"
+          "16777216"
+          "--slow-rate"
+          "2097152"
+          "--file"
+          "christianengel/DepthPro2-S-ONNX:onnx/model.onnx=${modelSingle}"
+          "--file"
+          "christianengel/DepthPro2-S-ONNX:onnx/model_stream4.onnx=${modelStream4}"
+          "--file"
+          "christianengel/DepthPro2-B-ONNX:onnx/model.onnx=${modelBase}"
+        ];
+      };
+    };
+
     extensionErrorsPython = ''
       def assert_no_extension_errors(since):
           # The journal keeps GLib's domain and level in separate fields, so a
@@ -407,33 +435,7 @@
           wireplumber.enable = true;
         };
 
-        systemd.services.dp2-test-hub = {
-          description = "Hugging Face Hub stand-in for the dp2 model tests";
-          wantedBy = ["multi-user.target"];
-          serviceConfig = {
-            # The test writes the mode file as soon as `systemctl start`
-            # returns. With `Type=simple` that can happen before systemd has
-            # created the runtime directory in the forked child.
-            Type = "exec";
-            DynamicUser = true;
-            RuntimeDirectory = "dp2-test-hub";
-            ExecStart = lib.escapeShellArgs [
-              (lib.getExe config.packages.dp2-test-hub)
-              "--mode-file"
-              testHubMode
-              "--rate"
-              "16777216"
-              "--slow-rate"
-              "2097152"
-              "--file"
-              "christianengel/DepthPro2-S-ONNX:onnx/model.onnx=${modelSingle}"
-              "--file"
-              "christianengel/DepthPro2-S-ONNX:onnx/model_stream4.onnx=${modelStream4}"
-              "--file"
-              "christianengel/DepthPro2-B-ONNX:onnx/model.onnx=${modelBase}"
-            ];
-          };
-        };
+        systemd.services.dp2-test-hub = testHubService;
 
         services.dp2 = {
           enable = true;
@@ -990,8 +992,12 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--no-auto-download"];
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088"];
         };
+
+        # Downloads are enabled, as in a normal installation, so the model menu
+        # shows models that are not downloaded yet.
+        systemd.services.dp2-test-hub = testHubService;
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
           ""
