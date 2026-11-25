@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::{
-    DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
-    SourceError, SourceInfo, SourceName, VideoFrame, VideoSink, VideoSource,
+    DepthError, DepthEstimator, DepthMap, FrameRate, OutputDevice, PipelineController, SinkError,
+    SinkInfo, SourceError, SourceInfo, SourceName, VideoFrame, VideoSink, VideoSource,
     source_state::{SourceGeneration, SourceStep},
 };
 
@@ -107,6 +107,10 @@ impl VideoSource for DynamicVideoSource {
             }
             debug!("video source ended; waiting for another source");
         }
+    }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        self.current.as_ref().and_then(|source| source.frame_rate())
     }
 }
 

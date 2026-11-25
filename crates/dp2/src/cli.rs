@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -12,7 +13,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId,
-    EndOfStream, JobId, ModelId, PixelFormat, PreviewWidth, SourceName,
+    EndOfStream, FrameRate, JobId, ModelId, PixelFormat, PreviewWidth, SourceName,
 };
 use dp2_depth::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
@@ -205,8 +206,8 @@ pub struct RunArgs {
     pub height: u32,
 
     /// Output virtual camera nominal framerate in frames per second.
-    #[arg(long, default_value_t = 30)]
-    pub framerate: u32,
+    #[arg(long, default_value_t = NonZeroU32::new(30).expect("30 is not zero"))]
+    pub framerate: NonZeroU32,
 
     /// Output virtual camera pixel format.
     #[arg(long, value_enum, default_value_t = PixelFormatArg::Rgba)]
@@ -347,7 +348,7 @@ impl RunArgs {
             dimensions,
         );
         cfg.format = self.format.into();
-        cfg.framerate_num = self.framerate.max(1);
+        cfg.framerate = FrameRate::whole(self.framerate);
         Ok(cfg)
     }
 

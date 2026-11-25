@@ -17,10 +17,10 @@ use tracing::{debug, info, info_span, warn};
 use crate::{
     ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions,
     EffectConfig, EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect,
-    FrameError, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId,
-    ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo, SourceError,
-    SourceFactory, SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
-    VideoSink, VideoSource, downsample_preview,
+    FrameError, FrameRate, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor,
+    ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo,
+    SourceError, SourceFactory, SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor,
+    VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -83,6 +83,9 @@ pub struct PipelineStatus {
     pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
+    /// The nominal frame rate of the source, while frames arrive and once the
+    /// source knows it.
+    pub input_frame_rate: Option<FrameRate>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
     /// Most recent frame effect duration in milliseconds.
@@ -404,6 +407,7 @@ impl PipelineBuilder {
             frames_processed: 0,
             frames_dropped: 0,
             current_fps: None,
+            input_frame_rate: None,
             last_inference_ms: None,
             last_effect_ms: None,
             last_focal_length_px: None,
@@ -1401,6 +1405,7 @@ impl PipelineController {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.update_status(|status| {
             status.current_fps = None;
+            status.input_frame_rate = None;
             true
         });
         self.publish_state();
@@ -1539,11 +1544,23 @@ impl PipelineController {
         self.inner.source.next_step(has_current)
     }
 
-    /// Records that a frame arrived from the source.
-    pub(crate) fn source_delivered(&self) {
+    /// Records that a frame arrived from the source, which reports `rate` as
+    /// its frame rate.
+    pub(crate) fn source_delivered(&self, rate: Option<FrameRate>) {
         if self.inner.source.set_live() {
-            self.publish_state_with(|status| status.source_error.take().is_some());
+            self.publish_state_with(|status| {
+                let had_error = status.source_error.take().is_some();
+                let rate_changed = status.input_frame_rate != rate;
+                status.input_frame_rate = rate;
+                had_error || rate_changed
+            });
+            return;
         }
+        self.update_status(|status| {
+            let changed = status.input_frame_rate != rate;
+            status.input_frame_rate = rate;
+            changed
+        });
     }
 
     /// Records that the source was dropped because the camera stopped.
@@ -1669,7 +1686,11 @@ impl PipelineController {
     /// frame starts a new frame-rate measurement.
     pub(crate) fn interrupt_frame_stream(&self) {
         self.inner.frame_epoch.fetch_add(1, Ordering::AcqRel);
-        self.update_status(|status| status.current_fps.take().is_some());
+        self.update_status(|status| {
+            let had_fps = status.current_fps.take().is_some();
+            let had_rate = status.input_frame_rate.take().is_some();
+            had_fps || had_rate
+        });
     }
 
     fn frame_epoch(&self) -> u64 {
@@ -2014,7 +2035,7 @@ where
         let Some(frame) = self.source.next_frame()? else {
             return Ok(StepOutcome::EndOfStream);
         };
-        self.controller.source_delivered();
+        self.controller.source_delivered(self.source.frame_rate());
         let epoch = self.controller.frame_epoch();
 
         let _span = info_span!(
@@ -2277,6 +2298,7 @@ mod tests {
                 frames_processed: 3,
                 frames_dropped: 0,
                 current_fps: Some(82.5),
+                input_frame_rate: None,
                 last_inference_ms: Some(5.0),
                 last_effect_ms: Some(5.0),
                 last_focal_length_px: Some(600.0),
@@ -2425,6 +2447,37 @@ mod tests {
             .map(|status| status.frames_processed)
             .collect();
         assert_eq!(published, vec![0, 1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_reports_the_sources_frame_rate_until_the_camera_stops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rate = FrameRate::new(30_000, 1001);
+        let source =
+            FakeVideoSource::from_frames("cam0", "Test Camera", vec![test_frame(1, [1, 2, 3])?])
+                .with_frame_rate(rate);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )
+        .build()?;
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(10)),
+            controller.clone(),
+        );
+
+        pipeline.step()?;
+        let streaming = controller.status().input_frame_rate;
+        controller.stop();
+        let stopped = controller.status().input_frame_rate;
+
+        assert_eq!((streaming, stopped), (rate, None));
         Ok(())
     }
 

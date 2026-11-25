@@ -174,6 +174,8 @@ export interface StatusSnapshot {
   frames_processed: number;
   frames_dropped: number;
   current_fps?: number | null;
+  /** The source's nominal frame rate, while frames arrive and once known. */
+  input_fps?: number | null;
   last_inference_ms?: number | null;
   last_effect_ms?: number | null;
   last_focal_length_px?: number | null;
