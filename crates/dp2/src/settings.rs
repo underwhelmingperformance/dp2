@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dp2_core::{DownloadPolicy, SettingsStore, UserSettings};
+use dp2_core::{DownloadPolicy, ErrorCause, SettingsStore, UserSettings};
 use thiserror::Error;
 
 /// Errors returned when the saved settings cannot be read.
@@ -31,11 +31,22 @@ pub(crate) enum SettingsLoadError {
 
 /// Errors returned when the settings cannot be written.
 #[derive(Debug, Error)]
-enum SettingsSaveError {
-    #[error(transparent)]
+pub(crate) enum SettingsSaveError {
+    /// The settings could not be written as TOML.
+    #[error("could not write the settings as TOML")]
     Serialize(#[from] toml::ser::Error),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    /// The settings file could not be written.
+    #[error("could not write '{}'", path.display())]
+    Write {
+        /// The settings file.
+        path: PathBuf,
+        /// Why it could not be written.
+        source: io::Error,
+    },
+    /// Neither `XDG_CONFIG_HOME` nor `HOME` is set, so there is no settings
+    /// file.
+    #[error("neither XDG_CONFIG_HOME nor HOME is set, so there is no settings file")]
+    NoSettingsDirectory,
 }
 
 /// Keeps [`UserSettings`] as TOML in one file.
@@ -83,16 +94,20 @@ impl FileSettingsStore {
 
     fn write(&self, settings: UserSettings) -> Result<(), SettingsSaveError> {
         let text = toml::to_string(&settings)?;
+        let failed = |source| SettingsSaveError::Write {
+            path: self.path.clone(),
+            source,
+        };
         if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir).map_err(failed)?;
         }
         // Readers see either the old file or the new one, never a partly
         // written file, because the rename replaces it in one step.
         let staging = self.path.with_extension("toml.tmp");
-        fs::write(&staging, text)?;
+        fs::write(&staging, text).map_err(failed)?;
         if let Err(err) = fs::rename(&staging, &self.path) {
             let _ = fs::remove_file(&staging);
-            return Err(err.into());
+            return Err(failed(err));
         }
         Ok(())
     }
@@ -117,15 +132,14 @@ pub(crate) fn startup_download_policy(locked: bool, saved: UserSettings) -> Down
 pub(crate) struct NoSettingsDirectory;
 
 impl SettingsStore for NoSettingsDirectory {
-    fn save(&self, _settings: &UserSettings) -> Result<(), String> {
-        Err("neither XDG_CONFIG_HOME nor HOME is set".into())
+    fn save(&self, _settings: &UserSettings) -> Result<(), ErrorCause> {
+        Err(ErrorCause::new(SettingsSaveError::NoSettingsDirectory))
     }
 }
 
 impl SettingsStore for FileSettingsStore {
-    fn save(&self, settings: &UserSettings) -> Result<(), String> {
-        self.write(*settings)
-            .map_err(|err| format!("{}: {err}", self.path.display()))
+    fn save(&self, settings: &UserSettings) -> Result<(), ErrorCause> {
+        self.write(*settings).map_err(ErrorCause::new)
     }
 }
 
@@ -164,6 +178,25 @@ mod tests {
             startup_download_policy(locked, UserSettings { downloads_allowed }),
             expected
         );
+    }
+
+    #[test]
+    fn a_failed_save_names_the_settings_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // A file where the settings directory belongs makes the save fail.
+        std::fs::write(dir.path().join("dp2"), b"")?;
+        let path = dir.path().join("dp2/settings.toml");
+        let store = FileSettingsStore::new(&path);
+
+        let cause = store
+            .save(&UserSettings::default())
+            .expect_err("the settings directory is a file");
+
+        assert_matches::assert_matches!(
+            cause.downcast_ref::<SettingsSaveError>(),
+            Some(SettingsSaveError::Write { path: failed, .. }) if *failed == path
+        );
+        Ok(())
     }
 
     #[test]
