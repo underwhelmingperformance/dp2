@@ -21,10 +21,11 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraStateInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError, EffectInfo,
-    EffectReply, EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
-    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
-    ModelTierInfo, ModelsReply, ModelsStateReply, PreviewFrameInfo, PreviewReply,
+    AckReply, CameraStateInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError,
+    EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
+    JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
+    ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
+    ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewReply,
     RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
     VarlinkError,
 };
@@ -196,7 +197,9 @@ struct Dp2Interface {
     types = [
         DimensionsInfo,
         DownloadPolicyInfo,
+        EffectGroupInfo,
         EffectInfo,
+        EffectParameterInfo,
         EffectSettings,
         JobKindInfo,
         JobResultInfo,
@@ -208,6 +211,8 @@ struct Dp2Interface {
         ModelStateInfo,
         ModelTierInfo,
         CameraStateInfo,
+        ParameterChoiceInfo,
+        ParameterKindInfo,
         PreviewFrameInfo,
         RefreshStatusInfo,
         SourceDeviceInfo,

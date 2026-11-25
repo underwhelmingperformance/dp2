@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, DownloadPolicy,
-    EffectConfig, EffectDescriptor, EffectError, EffectId, JobEnd, JobKind, JobResult, JobState,
-    ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PassthroughEffect, PipelineStatus,
-    PreviewFrame, SourceKind, VideoDeviceDescriptor,
+    CameraState, Choice, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, DownloadPolicy,
+    EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId, JobEnd, JobKind, JobResult,
+    JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
+    PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -44,6 +44,11 @@ pub struct EffectInfo {
     pub description: String,
     /// Whether the effect requires Depth Pro 2 inference.
     pub requires_depth: bool,
+    /// The group in which a user interface lists the effect, or null for an
+    /// effect listed on its own.
+    pub group: Option<EffectGroupInfo>,
+    /// The parameters that the effect accepts.
+    pub parameters: Vec<EffectParameterInfo>,
 }
 
 impl From<EffectDescriptor> for EffectInfo {
@@ -53,6 +58,102 @@ impl From<EffectDescriptor> for EffectInfo {
             name: value.name,
             description: value.description,
             requires_depth: value.requires_depth,
+            group: value.group.map(EffectGroupInfo::from),
+            parameters: value
+                .parameters
+                .into_iter()
+                .map(EffectParameterInfo::from)
+                .collect(),
+        }
+    }
+}
+
+/// Varlink wire representation of an [`EffectGroup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "EffectGroup", rename_all = "snake_case")]
+pub enum EffectGroupInfo {
+    /// Effects that change what is behind the subject.
+    Background,
+    /// Effects that restyle the whole scene.
+    Scene,
+    /// Effects that show the depth map itself.
+    DepthView,
+}
+
+impl From<EffectGroup> for EffectGroupInfo {
+    fn from(value: EffectGroup) -> Self {
+        match value {
+            EffectGroup::Background => Self::Background,
+            EffectGroup::Scene => Self::Scene,
+            EffectGroup::DepthView => Self::DepthView,
+        }
+    }
+}
+
+/// How a user interface offers the values of an effect parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "ParameterKind", rename_all = "snake_case")]
+pub enum ParameterKindInfo {
+    /// The user picks one of the parameter's `choices`.
+    Choice,
+    /// The user turns the parameter on or off, which sets it to `true` or
+    /// `false`.
+    Toggle,
+}
+
+/// Varlink wire representation of a [`Choice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[zlink(rename = "ParameterChoice")]
+pub struct ParameterChoiceInfo {
+    /// The value that the effect receives.
+    pub value: String,
+    /// The label that a user interface shows.
+    pub label: String,
+}
+
+impl From<Choice> for ParameterChoiceInfo {
+    fn from(value: Choice) -> Self {
+        Self {
+            value: value.value,
+            label: value.label,
+        }
+    }
+}
+
+/// Varlink wire representation of a [`ParameterSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[zlink(rename = "EffectParameter")]
+pub struct EffectParameterInfo {
+    /// The key under which the effect receives the value.
+    pub key: String,
+    /// The label that a user interface shows.
+    pub label: String,
+    /// The value that the effect uses when the parameter is not set.
+    pub default: String,
+    /// How a user interface offers the values.
+    pub kind: ParameterKindInfo,
+    /// The values to offer when `kind` is `choice`. The list is empty for a
+    /// toggle.
+    pub choices: Vec<ParameterChoiceInfo>,
+}
+
+impl From<ParameterSpec> for EffectParameterInfo {
+    fn from(value: ParameterSpec) -> Self {
+        let (kind, choices) = match value.kind {
+            ParameterKind::Choice(choices) => (
+                ParameterKindInfo::Choice,
+                choices.into_iter().map(ParameterChoiceInfo::from).collect(),
+            ),
+            ParameterKind::Toggle => (ParameterKindInfo::Toggle, Vec::new()),
+        };
+        Self {
+            key: value.key,
+            label: value.label,
+            default: value.default,
+            kind,
+            choices,
         }
     }
 }
@@ -719,6 +820,47 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn effect_info_flattens_choice_and_toggle_parameters() {
+        let choice = |value: &str, label: &str| ParameterChoiceInfo {
+            value: value.into(),
+            label: label.into(),
+        };
+
+        assert_eq!(
+            EffectInfo::from(DepthMapEffect::static_descriptor()),
+            EffectInfo {
+                id: "depth-map".into(),
+                name: "Depth Map".into(),
+                description:
+                    "Renders the Depth Pro 2 metric depth map with a configurable colormap".into(),
+                requires_depth: true,
+                group: Some(EffectGroupInfo::DepthView),
+                parameters: vec![
+                    EffectParameterInfo {
+                        key: "colormap".into(),
+                        label: "Color Map".into(),
+                        default: "turbo".into(),
+                        kind: ParameterKindInfo::Choice,
+                        choices: vec![
+                            choice("turbo", "Turbo"),
+                            choice("viridis", "Viridis"),
+                            choice("magma", "Magma"),
+                            choice("grayscale", "Grayscale"),
+                        ],
+                    },
+                    EffectParameterInfo {
+                        key: "invert".into(),
+                        label: "Inverted Depth".into(),
+                        default: "false".into(),
+                        kind: ParameterKindInfo::Toggle,
+                        choices: Vec::new(),
+                    },
+                ],
+            }
+        );
+    }
 
     #[rstest]
     #[case::selection_failed(

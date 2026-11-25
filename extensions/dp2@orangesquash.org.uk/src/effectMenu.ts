@@ -51,8 +51,11 @@ export class EffectMenuController {
   ): void {
     this.shown = { status, effects };
     this.draw(effectWaitNote(status, jobs));
-    populateEffectOptions(this.optionsSection, status.active_effect, (next) =>
-      this.actions.apply(next),
+    populateEffectOptions(
+      this.optionsSection,
+      status.active_effect,
+      effects.find((effect) => effect.id === status.active_effect.id),
+      (next) => this.actions.apply(next),
     );
   }
 

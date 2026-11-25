@@ -5,12 +5,13 @@
 use std::str::FromStr;
 
 use super::helpers::{
-    auto_subject_depth_meters, custom_params, lerp_rgb, output_frame, parse_optional_positive_f32,
-    parse_param, require_depth, resolve_cutoff_and_feather, smoothstep,
+    auto_subject_depth_meters, custom_params, depth_cutoff_spec, lerp_rgb, output_frame,
+    parse_optional_positive_f32, parse_param, require_depth, resolve_cutoff_and_feather,
+    smoothstep,
 };
 use crate::{
-    Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectId,
-    FrameEffect, VideoFrame,
+    Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup,
+    EffectId, FrameEffect, ParameterSpec, VideoFrame, effect::colormap_spec,
 };
 
 #[expect(
@@ -184,10 +185,24 @@ impl ColourPopEffect {
     pub fn static_descriptor() -> EffectDescriptor {
         EffectDescriptor {
             id: EffectId::new(Self::ID),
-            name: "Colour Pop".into(),
+            name: "Color Pop".into(),
             description: "Keeps the subject in colour while turning the background monochrome"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Background),
+            parameters: vec![
+                ParameterSpec::choice(
+                    "style",
+                    "Background Style",
+                    "monochrome",
+                    &[
+                        ("monochrome", "Monochrome"),
+                        ("sepia", "Sepia"),
+                        ("dimmed", "Dimmed"),
+                    ],
+                ),
+                depth_cutoff_spec(),
+            ],
         }
     }
 }
@@ -229,7 +244,7 @@ impl EffectFactory for ColourPopEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, ColourPopEffect::ID, &["style", "threshold_meters"])?;
+        let params = custom_params(config, &ColourPopEffect::static_descriptor())?;
         let style = parse_param::<ColourPopStyle>(params, "style")?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         Ok(Box::new(ColourPopEffect::new(&ColourPopConfig {
@@ -414,6 +429,25 @@ impl DepthFogEffect {
             description: "Adds physically motivated exponential haze based on scene distance"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Scene),
+            parameters: vec![
+                ParameterSpec::choice(
+                    "tint",
+                    "Fog Color",
+                    "mist",
+                    &[
+                        ("mist", "Mist"),
+                        ("golden", "Golden Hour"),
+                        ("cyber", "Cyber"),
+                    ],
+                ),
+                ParameterSpec::choice(
+                    "density",
+                    "Density",
+                    "medium",
+                    &[("light", "Light"), ("medium", "Medium"), ("heavy", "Heavy")],
+                ),
+            ],
         }
     }
 }
@@ -462,7 +496,7 @@ impl EffectFactory for DepthFogEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthFogEffect::ID, &["density", "tint"])?;
+        let params = custom_params(config, &DepthFogEffect::static_descriptor())?;
         let density = parse_param::<FogDensity>(params, "density")?;
         let tint = parse_param::<FogTint>(params, "tint")?;
         Ok(Box::new(DepthFogEffect::new(DepthFogConfig {
@@ -639,6 +673,25 @@ impl DepthContoursEffect {
             name: "Lidar Contours".into(),
             description: "Draws topographic iso-depth contour lines across the 3D scene".into(),
             requires_depth: true,
+            group: Some(EffectGroup::Scene),
+            parameters: vec![
+                ParameterSpec::choice(
+                    "style",
+                    "Style",
+                    "overlay",
+                    &[
+                        ("overlay", "Overlay"),
+                        ("lidar", "Lidar Dark"),
+                        ("blueprint", "Blueprint"),
+                    ],
+                ),
+                ParameterSpec::choice(
+                    "spacing",
+                    "Ring Spacing",
+                    "medium",
+                    &[("fine", "Fine"), ("medium", "Medium"), ("wide", "Wide")],
+                ),
+            ],
         }
     }
 }
@@ -709,7 +762,7 @@ impl EffectFactory for DepthContoursEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthContoursEffect::ID, &["style", "spacing"])?;
+        let params = custom_params(config, &DepthContoursEffect::static_descriptor())?;
         let style = parse_param::<ContourStyle>(params, "style")?;
         let spacing = parse_param::<ContourSpacing>(params, "spacing")?;
         Ok(Box::new(DepthContoursEffect::new(DepthContoursConfig {
@@ -884,6 +937,18 @@ impl DepthRelightEffect {
             description: "Computes 3D surface normals from depth and applies virtual lighting"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Scene),
+            parameters: vec![ParameterSpec::choice(
+                "preset",
+                "Lighting",
+                "neon",
+                &[
+                    ("neon", "Neon"),
+                    ("studio", "Studio"),
+                    ("warm-rim", "Warm Rim"),
+                    ("noir", "Noir"),
+                ],
+            )],
         }
     }
 }
@@ -945,7 +1010,7 @@ impl EffectFactory for DepthRelightEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, DepthRelightEffect::ID, &["preset"])?;
+        let params = custom_params(config, &DepthRelightEffect::static_descriptor())?;
         let preset = parse_param::<RelightPreset>(params, "preset")?;
         Ok(Box::new(DepthRelightEffect::new(DepthRelightConfig {
             preset,
@@ -1078,6 +1143,17 @@ impl Anaglyph3dEffect {
             name: "3D Anaglyph".into(),
             description: "Synthesises a red-cyan stereoscopic 3D image from live depth".into(),
             requires_depth: true,
+            group: Some(EffectGroup::Scene),
+            parameters: vec![ParameterSpec::choice(
+                "strength",
+                "3D Depth",
+                "medium",
+                &[
+                    ("subtle", "Subtle"),
+                    ("medium", "Medium"),
+                    ("strong", "Strong"),
+                ],
+            )],
         }
     }
 }
@@ -1140,7 +1216,7 @@ impl EffectFactory for Anaglyph3dEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, Anaglyph3dEffect::ID, &["strength"])?;
+        let params = custom_params(config, &Anaglyph3dEffect::static_descriptor())?;
         let strength = parse_param::<AnaglyphStrength>(params, "strength")?;
         Ok(Box::new(Anaglyph3dEffect::new(Anaglyph3dConfig {
             strength,
@@ -1220,6 +1296,8 @@ impl SplitViewEffect {
             description: "Shows the original feed on the left and the live depth map on the right"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::DepthView),
+            parameters: vec![colormap_spec()],
         }
     }
 }
@@ -1271,7 +1349,7 @@ impl EffectFactory for SplitViewEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(config, SplitViewEffect::ID, &["colormap"])?;
+        let params = custom_params(config, &SplitViewEffect::static_descriptor())?;
         let colormap = parse_param::<Colormap>(params, "colormap")?;
         Ok(Box::new(SplitViewEffect::new(SplitViewConfig { colormap })))
     }

@@ -5,13 +5,13 @@
 use std::str::FromStr;
 
 use super::helpers::{
-    auto_subject_depth_meters, box_blur_rgb8, custom_params, lerp_rgb, output_frame, parse_hex_rgb,
-    parse_optional_positive_f32, parse_param, require_depth, resolve_cutoff_and_feather,
-    smoothstep,
+    auto_subject_depth_meters, blur_strength_spec, box_blur_rgb8, custom_params, depth_cutoff_spec,
+    lerp_rgb, output_frame, parse_hex_rgb, parse_optional_positive_f32, parse_param, require_depth,
+    resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
-    DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectId, FrameEffect,
-    VideoFrame,
+    DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup, EffectId,
+    FrameEffect, ParameterSpec, VideoFrame,
 };
 
 fn parse_blur_radius(
@@ -139,6 +139,21 @@ impl DepthOfFieldEffect {
             description: "Optical depth-of-field blur scaled by distance from the focus plane"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Background),
+            parameters: vec![
+                ParameterSpec::choice(
+                    "focus_meters",
+                    "Focus Distance",
+                    "auto",
+                    &[
+                        ("auto", "Automatic"),
+                        ("1.0", "Near"),
+                        ("2.5", "Middle"),
+                        ("5.0", "Far"),
+                    ],
+                ),
+                blur_strength_spec(),
+            ],
         }
     }
 }
@@ -201,11 +216,7 @@ impl EffectFactory for DepthOfFieldEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(
-            config,
-            DepthOfFieldEffect::ID,
-            &["blur_radius", "focus_meters"],
-        )?;
+        let params = custom_params(config, &DepthOfFieldEffect::static_descriptor())?;
         let blur_radius = parse_blur_radius(params, DepthOfFieldConfig::default().blur_radius)?;
         let focus_meters = parse_optional_positive_f32(params, "focus_meters")?;
         let effect = DepthOfFieldEffect::new(&DepthOfFieldConfig {
@@ -321,6 +332,8 @@ impl BackgroundBlurEffect {
             description: "Keeps the foreground subject sharp and softly blurs the background"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Background),
+            parameters: vec![blur_strength_spec(), depth_cutoff_spec()],
         }
     }
 }
@@ -364,11 +377,7 @@ impl EffectFactory for BackgroundBlurEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(
-            config,
-            BackgroundBlurEffect::ID,
-            &["blur_radius", "threshold_meters"],
-        )?;
+        let params = custom_params(config, &BackgroundBlurEffect::static_descriptor())?;
         let blur_radius = parse_blur_radius(params, BackgroundBlurConfig::default().blur_radius)?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         let effect = BackgroundBlurEffect::new(&BackgroundBlurConfig {
@@ -539,6 +548,21 @@ impl BackgroundReplaceEffect {
             description: "Replaces the background with a gradient, solid colour, or chroma key"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::Background),
+            parameters: vec![
+                ParameterSpec::choice(
+                    "background",
+                    "Background",
+                    "gradient",
+                    &[
+                        ("gradient", "Sunset"),
+                        ("#1b3a57", "Studio"),
+                        ("#1f2428", "Dark"),
+                        ("#00b140", "Green Screen"),
+                    ],
+                ),
+                depth_cutoff_spec(),
+            ],
         }
     }
 }
@@ -591,11 +615,7 @@ impl EffectFactory for BackgroundReplaceEffectFactory {
     }
 
     fn build(&self, config: &EffectConfig) -> Result<Box<dyn FrameEffect>, EffectError> {
-        let params = custom_params(
-            config,
-            BackgroundReplaceEffect::ID,
-            &["background", "threshold_meters"],
-        )?;
+        let params = custom_params(config, &BackgroundReplaceEffect::static_descriptor())?;
         let backdrop = parse_param::<BackdropStyle>(params, "background")?;
         let threshold_meters = parse_optional_positive_f32(params, "threshold_meters")?;
         let effect = BackgroundReplaceEffect::new(&BackgroundReplaceConfig {

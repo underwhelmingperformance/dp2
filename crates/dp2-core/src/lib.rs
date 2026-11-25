@@ -13,6 +13,7 @@ mod effects;
 mod error;
 mod frame;
 mod jobs;
+mod parameters;
 mod pipeline;
 mod ports;
 mod preview;
@@ -47,6 +48,7 @@ pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
 };
+pub use parameters::{Choice, EffectGroup, ParameterKind, ParameterSpec};
 pub use pipeline::{
     CameraState, Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome,
 };

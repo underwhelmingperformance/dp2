@@ -14,8 +14,8 @@ use crate::{
     ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
     DepthContoursConfig, DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthMap,
     DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions,
-    EffectConfig, EffectError, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
-    PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+    EffectConfig, EffectError, EffectGroup, EffectId, EffectRegistry, FogDensity, FogTint,
+    FrameEffect, PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
     auto_subject_depth_meters,
 };
 
@@ -256,4 +256,114 @@ fn registry_builds_and_applies_each_builtin_effect(
     let out = effect.apply(&frame, Some(&depth))?;
     assert_eq!(out.dimensions(), frame.dimensions());
     Ok(())
+}
+
+#[test]
+fn builtin_effects_list_their_groups_and_parameters() {
+    let registry = EffectRegistry::with_builtin_effects();
+    let listed: Vec<(String, Option<EffectGroup>, Vec<String>)> = registry
+        .descriptors()
+        .into_iter()
+        .map(|descriptor| {
+            (
+                descriptor.id.to_string(),
+                descriptor.group,
+                descriptor
+                    .parameters
+                    .into_iter()
+                    .map(|parameter| parameter.key)
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let expected: Vec<(String, Option<EffectGroup>, Vec<String>)> = [
+        ("anaglyph-3d", Some(EffectGroup::Scene), &["strength"][..]),
+        (
+            "background-blur",
+            Some(EffectGroup::Background),
+            &["blur_radius", "threshold_meters"],
+        ),
+        (
+            "background-replace",
+            Some(EffectGroup::Background),
+            &["background", "threshold_meters"],
+        ),
+        (
+            "colour-pop",
+            Some(EffectGroup::Background),
+            &["style", "threshold_meters"],
+        ),
+        (
+            "depth-contours",
+            Some(EffectGroup::Scene),
+            &["style", "spacing"],
+        ),
+        ("depth-fog", Some(EffectGroup::Scene), &["tint", "density"]),
+        (
+            "depth-map",
+            Some(EffectGroup::DepthView),
+            &["colormap", "invert"],
+        ),
+        (
+            "depth-of-field",
+            Some(EffectGroup::Background),
+            &["focus_meters", "blur_radius"],
+        ),
+        ("depth-relight", Some(EffectGroup::Scene), &["preset"]),
+        ("passthrough", None, &[]),
+        ("split-view", Some(EffectGroup::DepthView), &["colormap"]),
+    ]
+    .into_iter()
+    .map(|(id, group, keys)| {
+        (
+            id.to_owned(),
+            group,
+            keys.iter().map(|key| (*key).to_owned()).collect(),
+        )
+    })
+    .collect();
+    assert_eq!(listed, expected);
+}
+
+#[rstest]
+#[case::dof("depth-of-field")]
+#[case::bg_blur("background-blur")]
+#[case::bg_replace("background-replace")]
+#[case::colour_pop("colour-pop")]
+#[case::fog("depth-fog")]
+#[case::contours("depth-contours")]
+#[case::relight("depth-relight")]
+#[case::anaglyph("anaglyph-3d")]
+#[case::split("split-view")]
+fn every_offered_parameter_value_builds(#[case] id: &str) {
+    let registry = EffectRegistry::with_builtin_effects();
+    let descriptor = registry
+        .descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.id.as_str() == id)
+        .expect("the effect is registered");
+
+    let rejected: Vec<(String, String, String)> = descriptor
+        .parameters
+        .iter()
+        .flat_map(|parameter| {
+            let mut values = parameter.values();
+            values.push(&parameter.default);
+            values
+                .into_iter()
+                .map(|value| (parameter.key.clone(), value.to_owned()))
+        })
+        .filter_map(|(key, value)| {
+            let config = EffectConfig::Custom {
+                id: EffectId::new(id),
+                parameters: BTreeMap::from([(key.clone(), value.clone())]),
+            };
+            registry
+                .build(&config)
+                .err()
+                .map(|err| (key, value, err.to_string()))
+        })
+        .collect();
+    assert_eq!(rejected, Vec::new());
 }
