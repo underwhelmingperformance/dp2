@@ -107,7 +107,6 @@ in {
         environment.systemPackages =
           [
             cfg.package
-            pkgs.zenity
           ]
           ++ lib.optional cfg.installSettings cfg.settingsPackage
           ++ lib.optional cfg.installGnomeExtension cfg.extensionPackage;
@@ -161,7 +160,6 @@ in {
         home.packages =
           [
             cfg.package
-            pkgs.zenity
           ]
           ++ lib.optional cfg.installSettings cfg.settingsPackage;
 
