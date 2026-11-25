@@ -4,7 +4,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     fs::{self, File},
     future::Future,
     io::{self, Read},
@@ -22,7 +21,10 @@ use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
-use crate::{Download, ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision};
+use crate::{
+    Commit, Download, ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision,
+    Sha256Digest,
+};
 
 /// A partial download is kept so the next attempt can resume it. One that
 /// nothing has resumed for this long is removed.
@@ -227,9 +229,9 @@ pub enum ModelStoreError {
         /// Identifier of the model.
         id: ModelId,
         /// SHA-256 reported by the server.
-        expected: String,
+        expected: Sha256Digest,
         /// SHA-256 of the received bytes.
-        actual: String,
+        actual: Sha256Digest,
     },
     /// Failed to serialise the local cache manifest.
     #[error("invalid model cache manifest: {0}")]
@@ -284,14 +286,14 @@ pub type ProgressFn<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 /// space.
 pub trait StagingStorage: Send + Sync {
     /// Opens a writable staging file at `path` and locks it for this process
-    /// until it is closed. With `append`, writes go after the existing
-    /// contents. Otherwise the file is created or truncated.
+    /// until it is closed. `mode` says whether writes go after the existing
+    /// contents or the file starts empty.
     ///
     /// # Errors
     ///
     /// Returns [`io::Error`] if the staging file cannot be opened, with
     /// [`io::ErrorKind::WouldBlock`] if another process has it locked.
-    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>>;
+    fn open_staging(&self, path: &Path, mode: StagingMode) -> io::Result<Box<dyn StagingFile>>;
 
     /// Returns the bytes that an unprivileged process can still write to the
     /// filesystem containing `dir`.
@@ -323,12 +325,53 @@ impl StagingFile for tokio::fs::File {
     }
 }
 
+/// How [`StagingStorage::open_staging`] treats an existing staging file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingMode {
+    /// Keep the contents and write after them, to resume a download.
+    Resume,
+    /// Start from an empty file.
+    Truncate,
+}
+
+/// The name of a partial download in the cache directory:
+/// `.tmp-ID@COMMIT.part`. The commit ties the bytes to one revision, because
+/// resuming with another revision's bytes would corrupt the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartialFile {
+    id: ModelId,
+    commit: Commit,
+}
+
+impl PartialFile {
+    fn file_name(&self) -> String {
+        format!(
+            "{STAGING_PREFIX}{}@{}{STAGING_SUFFIX}",
+            self.id, self.commit
+        )
+    }
+
+    /// Parses a file name, or returns `None` for any other staging file, such
+    /// as the manifest's.
+    fn parse(name: &str) -> Option<Self> {
+        let inner = name
+            .strip_prefix(STAGING_PREFIX)?
+            .strip_suffix(STAGING_SUFFIX)?;
+        let (id, commit) = inner.rsplit_once('@')?;
+        Some(Self {
+            id: ModelId::new(id),
+            commit: commit.parse().ok()?,
+        })
+    }
+}
+
 /// Default filesystem-backed [`StagingStorage`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsStagingStorage;
 
 impl StagingStorage for OsStagingStorage {
-    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>> {
+    fn open_staging(&self, path: &Path, mode: StagingMode) -> io::Result<Box<dyn StagingFile>> {
+        let append = mode == StagingMode::Resume;
         let file = File::options()
             .create(true)
             .write(true)
@@ -378,8 +421,8 @@ pub enum RefreshOutcome {
     Updated {
         /// Local filesystem path to the installed model.
         path: PathBuf,
-        /// Lowercase hexadecimal SHA-256 digest of the installed file.
-        sha256: String,
+        /// SHA-256 digest of the installed file.
+        sha256: Sha256Digest,
     },
     /// The cached file already matches the remote SHA-256.
     UpToDate {
@@ -423,16 +466,16 @@ impl RefreshOutcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct CacheManifest {
-    models: BTreeMap<String, CachedModelMetadata>,
+    models: BTreeMap<ModelId, CachedModelMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct CachedModelMetadata {
     filename: String,
-    sha256: String,
+    sha256: Sha256Digest,
     size_bytes: u64,
     #[serde(default)]
-    commit: Option<String>,
+    commit: Option<Commit>,
     updated_unix_secs: u64,
 }
 
@@ -602,7 +645,7 @@ impl<S> ModelCache<S> {
         let recorded_size = self
             .load_manifest()
             .models
-            .get(id.as_str())
+            .get(id)
             .map(|entry| entry.size_bytes);
         if recorded_size.is_some_and(|size| size != meta.len()) {
             return None;
@@ -649,7 +692,7 @@ impl<S> ModelCache<S> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(classify_io_error(&target, err)),
         }
-        self.update_manifest(|manifest| manifest.models.remove(id.as_str()).is_some())?;
+        self.update_manifest(|manifest| manifest.models.remove(id).is_some())?;
         self.remove_partials(spec, None);
         info!(model = %id, path = %target.display(), "removed Depth Pro 2 model from cache");
         Ok(())
@@ -678,12 +721,10 @@ impl<S> ModelCache<S> {
     /// ```
     #[must_use]
     pub fn has_partial(&self, id: &ModelId) -> bool {
-        let prefix = format!("{STAGING_PREFIX}{id}@");
         fs::read_dir(&self.cache_dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with(&prefix) && name.ends_with(STAGING_SUFFIX)
+                PartialFile::parse(&entry.file_name().to_string_lossy())
+                    .is_some_and(|partial| partial.id == *id)
             })
         })
     }
@@ -737,14 +778,10 @@ impl<S> ModelCache<S> {
         let Ok(entries) = fs::read_dir(&self.cache_dir) else {
             return;
         };
-        let prefix = format!("{STAGING_PREFIX}{}@", spec.id);
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix)
-                && name.ends_with(STAGING_SUFFIX)
-                && Some(entry.path().as_path()) != keep
-            {
+            let is_this_model = PartialFile::parse(&entry.file_name().to_string_lossy())
+                .is_some_and(|partial| partial.id == spec.id);
+            if is_this_model && Some(entry.path().as_path()) != keep {
                 remove_partial(&entry.path());
             }
         }
@@ -912,8 +949,8 @@ impl<S: ModelSource> ModelCache<S> {
                 .await?;
             let up_to_date = local.sha256 == revision.sha256;
             self.update_manifest(|manifest| {
-                let changed = manifest.models.get(spec.id.as_str()) != Some(&local);
-                manifest.models.insert(spec.id.to_string(), local);
+                let changed = manifest.models.get(&spec.id) != Some(&local);
+                manifest.models.insert(spec.id.clone(), local);
                 changed
             })?;
             if up_to_date {
@@ -927,13 +964,13 @@ impl<S: ModelSource> ModelCache<S> {
             .await?;
         let entry = CachedModelMetadata {
             filename: spec.filename.clone(),
-            sha256: revision.sha256.clone(),
+            sha256: revision.sha256,
             size_bytes: revision.size,
             commit: Some(revision.commit.clone()),
             updated_unix_secs: unix_now_secs(),
         };
         if let Err(err) = self.update_manifest(|manifest| {
-            manifest.models.insert(spec.id.to_string(), entry);
+            manifest.models.insert(spec.id.clone(), entry);
             true
         }) {
             warn!(model = %spec.id, error = %err, "failed to persist model cache manifest");
@@ -961,7 +998,7 @@ impl<S: ModelSource> ModelCache<S> {
         manifest: &CacheManifest,
         revision: &RemoteRevision,
     ) -> Result<CachedModelMetadata, ModelStoreError> {
-        if let Some(entry) = manifest.models.get(spec.id.as_str()) {
+        if let Some(entry) = manifest.models.get(&spec.id) {
             return Ok(entry.clone());
         }
         let path = target_path.to_path_buf();
@@ -997,11 +1034,11 @@ impl<S: ModelSource> ModelCache<S> {
         let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
         // Opening the partial file locks it, so another process cannot write
         // to it while this download runs.
-        let mut file = self.open_partial(spec, &partial_path, true)?;
+        let mut file = self.open_partial(spec, &partial_path, StagingMode::Resume)?;
         if resumed == revision.size {
             // Every byte is here already, and a server answers a range that
             // starts at the end with 416, so check the file without a request.
-            let sha256 = hex(&hash_prefix(&partial_path, resumed).await?.finalize());
+            let sha256 = digest(hash_prefix(&partial_path, resumed).await?);
             if sha256 == revision.sha256 {
                 progress(resumed, revision.size);
                 return install(file, &partial_path, target_path).await;
@@ -1010,7 +1047,7 @@ impl<S: ModelSource> ModelCache<S> {
         if resumed >= revision.size {
             drop(file);
             remove_partial(&partial_path);
-            file = self.open_partial(spec, &partial_path, false)?;
+            file = self.open_partial(spec, &partial_path, StagingMode::Truncate)?;
             resumed = 0;
         }
 
@@ -1037,7 +1074,7 @@ impl<S: ModelSource> ModelCache<S> {
             if resumed > 0 {
                 // The server sent the whole file, so start the file again.
                 drop(file);
-                file = self.open_partial(spec, &partial_path, false)?;
+                file = self.open_partial(spec, &partial_path, StagingMode::Truncate)?;
             }
             Sha256::new()
         };
@@ -1076,12 +1113,12 @@ impl<S: ModelSource> ModelCache<S> {
             });
         }
 
-        let sha256 = hex(&hasher.finalize());
+        let sha256 = digest(hasher);
         if sha256 != revision.sha256 {
             remove_partial(&partial_path);
             return Err(ModelStoreError::ChecksumMismatch {
                 id: spec.id.clone(),
-                expected: revision.sha256.clone(),
+                expected: revision.sha256,
                 actual: sha256,
             });
         }
@@ -1093,10 +1130,10 @@ impl<S: ModelSource> ModelCache<S> {
         &self,
         spec: &KnownModelSpec,
         path: &Path,
-        append: bool,
+        mode: StagingMode,
     ) -> Result<Box<dyn StagingFile>, ModelStoreError> {
         self.storage
-            .open_staging(path, append)
+            .open_staging(path, mode)
             .map_err(|err| match err.kind() {
                 io::ErrorKind::WouldBlock => ModelStoreError::Locked {
                     id: spec.id.clone(),
@@ -1106,10 +1143,13 @@ impl<S: ModelSource> ModelCache<S> {
     }
 
     fn partial_path(&self, spec: &KnownModelSpec, revision: &RemoteRevision) -> PathBuf {
-        self.cache_dir.join(format!(
-            "{STAGING_PREFIX}{}@{}{STAGING_SUFFIX}",
-            spec.id, revision.commit
-        ))
+        self.cache_dir.join(
+            PartialFile {
+                id: spec.id.clone(),
+                commit: revision.commit.clone(),
+            }
+            .file_name(),
+        )
     }
 }
 
@@ -1168,7 +1208,7 @@ async fn hash_prefix(path: &Path, len: u64) -> Result<Sha256, ModelStoreError> {
     .map_err(|err: io::Error| classify_io_error(path, err))
 }
 
-fn hash_file(path: &Path) -> io::Result<(String, u64)> {
+fn hash_file(path: &Path) -> io::Result<(Sha256Digest, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 1024 * 1024];
@@ -1181,15 +1221,12 @@ fn hash_file(path: &Path) -> io::Result<(String, u64)> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
-    Ok((hex(&hasher.finalize()), size))
+    Ok((digest(hasher), size))
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+/// Finishes `hasher` and returns its digest.
+pub(crate) fn digest(hasher: Sha256) -> Sha256Digest {
+    Sha256Digest::new(hasher.finalize().into())
 }
 
 fn unix_now_secs() -> u64 {

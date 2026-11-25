@@ -19,12 +19,12 @@ use rstest::rstest;
 use tokio::io::AsyncWrite;
 
 use super::{
-    ModelCache, ModelStoreError, OsStagingStorage, RefreshOutcome, StagingFile, StagingStorage,
-    is_disk_full_error,
+    ModelCache, ModelStoreError, OsStagingStorage, PartialFile, RefreshOutcome, StagingFile,
+    StagingStorage, is_disk_full_error,
 };
 use crate::{
-    RemoteRevision,
-    fakes::{FakeSource, Remote, sha256_of, spec, staging_files},
+    RemoteRevision, StagingMode,
+    fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
 /// Staging storage whose files accept `limit` bytes and then fail with
@@ -96,7 +96,8 @@ impl StagingFile for LimitedFile {
 }
 
 impl StagingStorage for EnospcAfterBytes {
-    fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>> {
+    fn open_staging(&self, path: &Path, mode: StagingMode) -> io::Result<Box<dyn StagingFile>> {
+        let append = mode == StagingMode::Resume;
         let remaining = *self
             .limit
             .lock()
@@ -216,7 +217,7 @@ async fn reports_download_progress() -> Result<(), Box<dyn std::error::Error>> {
 fn corrupt_remote(kind: &str) -> Remote {
     let good = b"good-model-v2";
     let revision = RemoteRevision {
-        commit: "c2".into(),
+        commit: test_commit("c2"),
         sha256: sha256_of(good),
         size: good.len() as u64,
     };
@@ -333,7 +334,7 @@ async fn enospc_on_initial_download_reports_the_staging_path()
 
 fn revision_of(body: &[u8], commit: &str) -> RemoteRevision {
     RemoteRevision {
-        commit: commit.into(),
+        commit: test_commit(commit),
         sha256: sha256_of(body),
         size: body.len() as u64,
     }
@@ -424,8 +425,8 @@ async fn a_corrupt_partial_download_is_removed_and_the_next_attempt_restarts()
 async fn removes_the_partial_download_of_an_older_revision()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join(".tmp-s@old.part"), b"older")?;
-    fs::write(dir.path().join(".tmp-s-stream4@old.part"), b"other model")?;
+    fs::write(dir.path().join(".tmp-s@c0.part"), b"older")?;
+    fs::write(dir.path().join(".tmp-s-stream4@c0.part"), b"other model")?;
     let source = FakeSource::new(Remote::serving(b"complete-model", "c1"));
     let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
 
@@ -433,7 +434,7 @@ async fn removes_the_partial_download_of_an_older_revision()
 
     assert_eq!(
         (staging_files(dir.path()), source.fetch_offsets()),
-        (vec![".tmp-s-stream4@old.part".to_owned()], vec![0])
+        (vec![".tmp-s-stream4@c0.part".to_owned()], vec![0])
     );
     Ok(())
 }
@@ -532,4 +533,25 @@ async fn a_partial_download_with_every_byte_is_checked_without_a_range_request(
         (fetches, b"complete-model".to_vec(), Vec::<String>::new())
     );
     Ok(())
+}
+
+#[rstest::rstest]
+#[case::partial(".tmp-s-stream4@c0ffee.part", Some(("s-stream4", "c0ffee")))]
+#[case::manifest_staging(".tmp-manifest-4242.part", None)]
+#[case::not_a_commit(".tmp-s@main.part", None)]
+#[case::not_staging("depthpro2-s.onnx", None)]
+fn partial_files_are_recognised_by_their_name(
+    #[case] name: &str,
+    #[case] expected: Option<(&str, &str)>,
+) {
+    let expected = expected.map(|(id, commit)| PartialFile {
+        id: ModelId::new(id),
+        commit: test_commit(commit),
+    });
+    let parsed = PartialFile::parse(name);
+
+    assert_eq!(
+        (parsed.as_ref().map(PartialFile::file_name), parsed),
+        (expected.as_ref().map(|_| name.to_owned()), expected)
+    );
 }

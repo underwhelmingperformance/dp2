@@ -14,6 +14,8 @@ use reqwest::{
 };
 use thiserror::Error;
 
+use crate::{Commit, Sha256Digest};
+
 /// Hugging Face Hub endpoint used by [`HfModelSource::new`].
 pub const HUGGING_FACE_ENDPOINT: &str = "https://huggingface.co";
 
@@ -44,9 +46,9 @@ pub struct RemoteFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRevision {
     /// Commit that `main` resolved to.
-    pub commit: String,
-    /// Lowercase hexadecimal SHA-256 of the file contents.
-    pub sha256: String,
+    pub commit: Commit,
+    /// SHA-256 of the file contents.
+    pub sha256: Sha256Digest,
     /// Size of the file in bytes.
     pub size: u64,
 }
@@ -260,7 +262,7 @@ impl ModelSource for HfModelSource {
         revision: &RemoteRevision,
         offset: u64,
     ) -> Result<Download, RemoteError> {
-        let url = self.url(file, &revision.commit);
+        let url = self.url(file, revision.commit.as_str());
         let mut range = HeaderMap::new();
         if offset > 0
             && let Ok(header) = headers::Range::bytes(offset..)
@@ -375,7 +377,7 @@ fn encode_str<E: Extend<HeaderValue>>(value: &str, values: &mut E) {
 /// or Xet. Small files stored in git have a 40-character blob hash here, which
 /// the decoder rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LinkedEtag(String);
+struct LinkedEtag(Sha256Digest);
 
 impl Header for LinkedEtag {
     fn name() -> &'static HeaderName {
@@ -387,15 +389,12 @@ impl Header for LinkedEtag {
         I: Iterator<Item = &'i HeaderValue>,
     {
         let raw = single_str(values)?;
-        let sha256 = raw
-            .strip_prefix("W/")
+        raw.strip_prefix("W/")
             .unwrap_or(raw)
             .trim_matches('"')
-            .to_ascii_lowercase();
-        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(headers::Error::invalid());
-        }
-        Ok(Self(sha256))
+            .parse()
+            .map(Self)
+            .map_err(|_| headers::Error::invalid())
     }
 
     fn encode<E: Extend<HeaderValue>>(&self, values: &mut E) {
@@ -429,7 +428,7 @@ impl Header for LinkedSize {
 
 /// `X-Repo-Commit`: the commit that the requested revision resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RepoCommit(String);
+struct RepoCommit(Commit);
 
 impl Header for RepoCommit {
     fn name() -> &'static HeaderName {
@@ -440,15 +439,14 @@ impl Header for RepoCommit {
     where
         I: Iterator<Item = &'i HeaderValue>,
     {
-        let commit = single_str(values)?;
-        if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(headers::Error::invalid());
-        }
-        Ok(Self(commit.to_owned()))
+        single_str(values)?
+            .parse()
+            .map(Self)
+            .map_err(|_| headers::Error::invalid())
     }
 
     fn encode<E: Extend<HeaderValue>>(&self, values: &mut E) {
-        encode_str(&self.0, values);
+        encode_str(self.0.as_str(), values);
     }
 }
 
@@ -470,7 +468,9 @@ mod tests {
         );
         headers.typed_insert(LinkedSize(98_538_392));
         headers.typed_insert(RepoCommit(
-            "feb41e6075fd295590ea47619c039aef59cfb929".into(),
+            "feb41e6075fd295590ea47619c039aef59cfb929"
+                .parse()
+                .expect("a valid commit"),
         ));
         headers
     }
@@ -482,8 +482,10 @@ mod tests {
         assert_eq!(
             revision,
             RemoteRevision {
-                commit: "feb41e6075fd295590ea47619c039aef59cfb929".into(),
-                sha256: SHA.into(),
+                commit: "feb41e6075fd295590ea47619c039aef59cfb929"
+                    .parse()
+                    .expect("a valid commit"),
+                sha256: SHA.parse().expect("a valid digest"),
                 size: 98_538_392,
             }
         );
