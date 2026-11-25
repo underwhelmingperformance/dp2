@@ -55,7 +55,13 @@ export function activeTimers(): number {
   return timers.size;
 }
 
+/** Stand-in for `GLib.Error`, which GJS throws for a failed GIO call. */
+class GError extends globalThis.Error {}
+
+export { GError as Error };
+
 export default {
+  Error: GError,
   PRIORITY_DEFAULT,
   SOURCE_CONTINUE,
   SOURCE_REMOVE,

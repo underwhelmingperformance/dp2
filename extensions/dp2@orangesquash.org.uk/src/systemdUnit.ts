@@ -11,6 +11,7 @@ const SYSTEMD = "org.freedesktop.systemd1";
 const MANAGER_PATH = "/org/freedesktop/systemd1";
 const MANAGER = "org.freedesktop.systemd1.Manager";
 const UNIT = "org.freedesktop.systemd1.Unit";
+const ALREADY_SUBSCRIBED = "org.freedesktop.systemd1.AlreadySubscribed";
 
 /** Calls `method` on the systemd manager and returns its reply. */
 function callManager(
@@ -39,6 +40,25 @@ function callManager(
       },
     );
   });
+}
+
+/**
+ * Asks systemd to send unit signals to GNOME Shell's session bus connection.
+ * The connection lasts as long as GNOME Shell, so an earlier enabling of the
+ * extension may already have subscribed it. systemd then returns
+ * `AlreadySubscribed`, and the signals still arrive.
+ */
+export async function subscribe(cancellable: Gio.Cancellable): Promise<void> {
+  try {
+    await callManager("Subscribe", null, null, cancellable);
+  } catch (err) {
+    if (
+      !(err instanceof GLib.Error) ||
+      Gio.DBusError.get_remote_error(err) !== ALREADY_SUBSCRIBED
+    ) {
+      throw err;
+    }
+  }
 }
 
 /** Creates a proxy for the systemd unit object at `path`. */
@@ -111,7 +131,7 @@ export class SystemdUnit implements UnitStateSource {
     // clients. The subscription belongs to GNOME Shell's whole bus
     // connection, so it is not cancelled when this follower stops: other code
     // in the shell may rely on it.
-    await callManager("Subscribe", null, null, cancellable);
+    await subscribe(cancellable);
     const reply = await callManager(
       "LoadUnit",
       new GLib.Variant("(s)", [this.unit]),
