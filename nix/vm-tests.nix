@@ -411,6 +411,10 @@
           description = "Hugging Face Hub stand-in for the dp2 model tests";
           wantedBy = ["multi-user.target"];
           serviceConfig = {
+            # The test writes the mode file as soon as `systemctl start`
+            # returns. With `Type=simple` that can happen before systemd has
+            # created the runtime directory in the forked child.
+            Type = "exec";
             DynamicUser = true;
             RuntimeDirectory = "dp2-test-hub";
             ExecStart = lib.escapeShellArgs [
@@ -752,6 +756,7 @@
             machine.succeed("systemctl stop dp2-test-hub.service")
             wait_until("the download to fail", lambda: json.loads(as_alice("dp2 list-jobs")) == [])
             machine.succeed("systemctl start dp2-test-hub.service")
+            machine.wait_for_open_port(8088)
             set_hub_mode("normal")
 
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
