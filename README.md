@@ -33,8 +33,8 @@ built-in effects with the live virtual camera window alongside the top-bar menu:
 
 Click the camera icon in the GNOME top bar to open a live preview of your
 virtual camera and switch effects, models, or input sources at any time. The
-background service starts automatically when you open the menu and stops cleanly
-whenever you click **Stop Virtual Camera**.
+background service starts automatically when you open the menu. The **Virtual
+Camera** switch in the menu turns the virtual camera off and on again.
 
 |              Grouped effect menu               |              Depth Pro 2 model sizes              |
 | :--------------------------------------------: | :-----------------------------------------------: |
@@ -176,22 +176,34 @@ camera service and the GNOME Shell extension together:
 
 A Home Manager module (`inputs.dp2.homeManagerModules.default`) is also
 provided. Once enabled, turn on the **Depth Pro 2 Camera** extension in GNOME
-Extensions, open the top-bar menu, and choose your webcam or any video file. The
-Model menu marks models that are not downloaded yet. Selecting one downloads it
-from Hugging Face into your user cache, showing the progress in the menu, and
-checks the file against its published SHA-256 before using it. The previous
+Extensions, open the top-bar menu, and choose your webcam or any video file.
+
+The Model menu marks models that are not downloaded yet. Selecting one downloads
+it from Hugging Face into `~/.cache/dp2/models`, shows the progress in the menu,
+and checks the file against its published SHA-256 before using it. The previous
 model keeps running until the new one has loaded, and the menu offers to cancel
-a download in progress. **Refresh Models** downloads a cached model again only
-when Hugging Face publishes a different version. If a download fails because you
-are offline or low on disk space, `dp2` keeps the previous version and the menu
-marks the model as failed. An interrupted download continues where it stopped
-the next time you select the model, and `dp2` checks for enough free disk space
-before it starts. Effects that need depth can be chosen once a model has loaded.
-Until then, the start-up effect publishes no frames and the virtual camera does
-not appear. With `--no-auto-download`, the menu lists the models that are not
-downloaded but disables them. The **Virtual Camera** switch releases your webcam
-and removes the virtual camera without stopping `dp2`, so the effect and model
-stay as they are when you switch it back on.
+a download in progress. `dp2` checks for enough free disk space before it starts
+a download. **Refresh Models** downloads a cached model again only when Hugging
+Face publishes a different version.
+
+If the first download of a model fails, for example because you are offline or
+low on disk space, the menu marks the model **Download Failed**. If a refresh
+fails, `dp2` keeps using the cached version and the menu marks the model
+**Update Failed**. An interrupted or cancelled download keeps its partial file
+in the cache, and the next download of the same version continues where it
+stopped. `dp2` deletes a partial file that has not been resumed for seven days.
+The menu's **Remove** items delete a downloaded model, or a partial download,
+that is not in use.
+
+Effects that need depth can be chosen once a model has loaded. Until then, the
+start-up effect publishes no frames and the virtual camera does not appear. With
+`--no-auto-download`, the menu lists the models that are not downloaded but
+disables them, and downloaded models can still be removed.
+
+The **Virtual Camera** switch releases your webcam and removes the virtual
+camera. `dp2` keeps running with its effect and model loaded, so switching the
+camera back on is quick. To stop `dp2` completely, run `dp2 shutdown`. The next
+request from the menu or the command line starts it again.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
@@ -222,10 +234,20 @@ dp2 set-model s-stream4
 dp2 refresh-models
 dp2 list-jobs
 dp2 cancel-job 3
+dp2 watch-job 3   # follow a job started elsewhere until it ends
 dp2 remove-model b
-dp2 stop     # release the camera and remove the virtual camera
-dp2 start    # open the camera again
+dp2 stop          # release the camera and remove the virtual camera
+dp2 start         # open the camera again
+dp2 shutdown      # exit the daemon
 ```
+
+`dp2 download-model s` downloads a model into the same cache without a running
+daemon. A running daemon finds the model there the next time you select it. If
+the daemon is downloading the same model at the same time, `download-model`
+fails with an error saying that another process is downloading it.
+
+`--hub-endpoint` (or `DP2_HUB_ENDPOINT`) points downloads at a Hugging Face
+mirror instead of `https://huggingface.co`.
 
 ## Performance notes
 
