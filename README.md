@@ -222,6 +222,13 @@ via `services.dp2.onnxruntimePackage` (for example
 MIGraphX, OpenVINO, WebGPU, and CoreML automatically and falls back to CPU when
 no GPU runtime is present.
 
+ONNX Runtime 1.23 and later also load execution providers from plugin libraries,
+such as the WebGPU provider, which runs on any GPU with a Vulkan driver. `dp2`
+registers each library passed with `--provider-library` or listed in
+`DP2_PROVIDER_LIBRARIES`, separated by colons, and the plugins that it knows
+when they are in the same directory as the ONNX Runtime library. A GPU device
+from a plugin comes before the built-in providers.
+
 ### From the command line
 
 You can also run and control `dp2` from a terminal:

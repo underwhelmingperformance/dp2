@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use dp2_core::{
     DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, VideoFrame,
@@ -10,16 +14,20 @@ use dp2_core::{
 use half::f16;
 use ndarray::{Array1, ArrayD, IxDyn};
 use ort::{
+    device::Device,
     environment::Environment,
+    memory::DeviceType,
     session::{Session, SessionInputValue, builder::GraphOptimizationLevel},
     value::{DynValue, Tensor, TensorElementType, TensorRef, ValueType},
 };
-use tracing::{debug, info, info_span};
+use tracing::{debug, info, info_span, warn};
 
 use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
-    pixel_input::Preprocessing, resize_depth_bilinear, scale_focal_length,
+    pixel_input::Preprocessing,
+    provider_library::{plugin_provider, provider_libraries},
+    resize_depth_bilinear, scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -319,7 +327,7 @@ impl OnnxDepthPro2Estimator {
             .as_deref()
             .unwrap_or_else(|| Path::new(default_ort_dylib_name()));
 
-        let env = shared_ort_environment(dylib_path)?;
+        let env = shared_ort_environment(dylib_path, &config.provider_libraries)?;
 
         let (session, execution_provider) = build_session(
             &env,
@@ -574,7 +582,13 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
 
 static SHARED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
 
-fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> {
+/// The process's ONNX Runtime environment. Creating it registers the
+/// provider plugin libraries, so the first configuration's libraries apply to
+/// every session.
+fn shared_ort_environment(
+    dylib_path: &Path,
+    configured_libraries: &[PathBuf],
+) -> Result<Environment, DepthError> {
     let mut guard = SHARED_ORT_ENV
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -590,9 +604,66 @@ fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> 
         .with_name("dp2")
         .build()
         .map_err(OnnxError::Environment)?;
+    for library in provider_libraries(configured_libraries, dylib_path, Path::is_file) {
+        match env.register_ep_library(&library.name, &library.path) {
+            Ok(()) => info!(
+                library = %library.path.display(),
+                "registered an execution provider plugin library"
+            ),
+            Err(err) => warn!(
+                library = %library.path.display(),
+                error = %err,
+                "could not register an execution provider plugin library"
+            ),
+        }
+    }
 
     *guard = Some(env.clone());
     Ok(env)
+}
+
+/// A device that a plugin library reports as a GPU, for a provider that dp2
+/// knows.
+fn plugin_gpu(env: &Environment) -> Option<(ExecutionProvider, Device<'_>)> {
+    env.devices().find_map(|device| {
+        let provider = device.ep().ok().and_then(plugin_provider)?;
+        (device.hardware_device().ty() == DeviceType::GPU).then_some((provider, device))
+    })
+}
+
+/// A device that a plugin library offers for `wanted`.
+fn plugin_device(env: &Environment, wanted: ExecutionProvider) -> Option<Device<'_>> {
+    env.devices()
+        .find(|device| device.ep().ok().and_then(plugin_provider) == Some(wanted))
+}
+
+/// Whether a session builder took a plugin's device.
+enum PluginDevice {
+    Used(ort::session::builder::SessionBuilder),
+    Unused(ort::session::builder::SessionBuilder),
+}
+
+/// Adds `device` to `builder`. On failure, logs why and returns the
+/// builder unchanged.
+fn with_plugin_device(
+    builder: ort::session::builder::SessionBuilder,
+    provider: ExecutionProvider,
+    device: Device<'_>,
+) -> PluginDevice {
+    match builder.with_devices([device], None) {
+        Ok(builder) => {
+            info!(execution_provider = %provider, "using a device from an execution provider plugin");
+            PluginDevice::Used(builder)
+        }
+        Err(err) => {
+            debug!(
+                execution_provider = %provider,
+                error = %err,
+                "could not use the plugin's device, trying the built-in providers"
+            );
+            PluginDevice::Unused(err.recover())
+        }
+    }
 }
 
 fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> ExecutionProvider {
@@ -667,6 +738,7 @@ where
 
 fn configure_execution_providers(
     mut builder: ort::session::builder::SessionBuilder,
+    env: &Environment,
     preference: ExecutionProviderPreference,
 ) -> Result<(ort::session::builder::SessionBuilder, ExecutionProvider), DepthError> {
     use ort::ep;
@@ -675,6 +747,14 @@ fn configure_execution_providers(
 
     let active = match preference {
         ExecutionProviderPreference::Auto => {
+            // A plugin's GPU device comes first. OpenVINO counts as available
+            // on machines where it can only use the CPU.
+            if let Some((provider, device)) = plugin_gpu(env) {
+                match with_plugin_device(builder, provider, device) {
+                    PluginDevice::Used(with_device) => return Ok((with_device, provider)),
+                    PluginDevice::Unused(unchanged) => builder = unchanged,
+                }
+            }
             let gpu = try_register_auto_gpu(&mut builder);
             builder =
                 builder
@@ -723,6 +803,14 @@ fn configure_execution_providers(
             ExecutionProvider::OpenVino
         }
         ExecutionProviderPreference::WebGpu => {
+            if let Some(device) = plugin_device(env, ExecutionProvider::WebGpu) {
+                match with_plugin_device(builder, ExecutionProvider::WebGpu, device) {
+                    PluginDevice::Used(with_device) => {
+                        return Ok((with_device, ExecutionProvider::WebGpu));
+                    }
+                    PluginDevice::Unused(unchanged) => builder = unchanged,
+                }
+            }
             builder = builder
                 .with_execution_providers([ep::WebGPU::default().build().error_on_failure(), cpu])
                 .map_err(|err| OnnxError::Provider {
@@ -759,7 +847,7 @@ fn build_session(
             source: err.into(),
         })?;
 
-    let (mut builder, active_provider) = configure_execution_providers(builder, preference)?;
+    let (mut builder, active_provider) = configure_execution_providers(builder, env, preference)?;
 
     if let Some(threads) = intra_threads {
         builder = builder

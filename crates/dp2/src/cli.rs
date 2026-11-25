@@ -276,6 +276,18 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_EXECUTION_PROVIDER", default_value_t = ExecutionProviderPreference::Auto)]
     pub execution_provider: ExecutionProviderPreference,
 
+    /// An ONNX Runtime execution provider plugin library to register, such
+    /// as `libonnxruntime_providers_webgpu.so`. The option can be repeated,
+    /// and the environment variable takes paths separated by colons. dp2
+    /// also registers the plugins that it knows when they are in the same
+    /// directory as the ONNX Runtime library.
+    #[arg(
+        long = "provider-library",
+        env = "DP2_PROVIDER_LIBRARIES",
+        value_delimiter = ':'
+    )]
+    pub provider_libraries: Vec<PathBuf>,
+
     /// Path where the Varlink control Unix socket will be bound when not
     /// inherited from systemd socket activation (`LISTEN_FDS`).
     #[arg(long, env = "DP2_VARLINK_SOCKET")]
@@ -410,6 +422,7 @@ impl RunArgs {
             focal_length: self.focal_policy(),
             intra_threads: self.ort_threads,
             execution_provider: self.execution_provider,
+            provider_libraries: self.provider_libraries.clone(),
         }
     }
 
@@ -1155,6 +1168,29 @@ mod tests {
         });
 
         assert_eq!(parsed.as_deref().map_err(|_| ()), expected);
+    }
+
+    #[rstest]
+    #[case::none(&[][..], &[][..])]
+    #[case::repeated(
+        &["--provider-library", "/opt/a.so", "--provider-library", "/opt/b.so"][..],
+        &["/opt/a.so", "/opt/b.so"][..]
+    )]
+    fn passes_the_provider_libraries_to_the_depth_estimator(
+        #[case] flags: &[&str],
+        #[case] expected: &[&str],
+    ) -> Result<(), clap::Error> {
+        let mut argv = vec!["dp2", "run"];
+        argv.extend_from_slice(flags);
+        let Command::Run(args) = Cli::try_parse_from(argv)?.command else {
+            panic!("expected run");
+        };
+
+        assert_eq!(
+            args.depth_template().provider_libraries,
+            expected.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+        Ok(())
     }
 
     #[test]

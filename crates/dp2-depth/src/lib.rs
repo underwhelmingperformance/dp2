@@ -15,6 +15,7 @@ mod onnx;
 mod onnx_error;
 mod pixel_input;
 mod preprocess;
+mod provider_library;
 mod remote;
 mod revision;
 mod store;
