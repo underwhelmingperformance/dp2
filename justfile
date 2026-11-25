@@ -32,6 +32,11 @@ po-update:
         --add-comments=TRANSLATORS --package-name=dp2-settings \
         --msgid-bugs-address=https://github.com/underwhelmingperformance/dp2/issues \
         --files-from=po/POTFILES --output=po/dp2-settings.pot
+    cd extensions/dp2@orangesquash.org.uk && find src -name '*.ts' -not -path 'src/generated/*' | LC_ALL=C sort > po/POTFILES
+    cd extensions/dp2@orangesquash.org.uk && xgettext --language=TypeScript --keyword=_ --keyword=gettext \
+        --from-code=UTF-8 --package-name=dp2-shell-extension \
+        --msgid-bugs-address=https://github.com/underwhelmingperformance/dp2/issues \
+        --files-from=po/POTFILES --output=po/dp2-shell-extension.pot
 
 ts-generate:
     cargo run --quiet --locked --package dp2-wire-ts -- extensions/dp2@orangesquash.org.uk/src/generated/wire.ts

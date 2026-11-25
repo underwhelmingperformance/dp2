@@ -6,6 +6,7 @@ import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
 import type { VarlinkConnection } from "./channel.js";
+import { INTERFACE_NAME } from "./protocol.js";
 
 function connectAsync(
   socketPath: string,
@@ -94,4 +95,16 @@ export async function connectUnixSocket(
       }
     },
   };
+}
+
+/**
+ * Returns the path of the daemon's Varlink socket: `DP2_VARLINK_SOCKET` when
+ * it is set, otherwise the interface's name in the user's runtime directory.
+ */
+export function resolveSocketPath(): string {
+  const explicit = GLib.getenv("DP2_VARLINK_SOCKET");
+  if (explicit !== null && explicit.length > 0) {
+    return explicit;
+  }
+  return GLib.build_filenamev([GLib.get_user_runtime_dir(), INTERFACE_NAME]);
 }

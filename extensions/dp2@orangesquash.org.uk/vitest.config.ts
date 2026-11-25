@@ -9,6 +9,7 @@ export default defineConfig({
     alias: {
       "gi://Gio": `${import.meta.dirname}/tests/stubs/gio.ts`,
       "gi://GLib": `${import.meta.dirname}/tests/stubs/glib.ts`,
+      "resource:///org/gnome/shell/extensions/extension.js": `${import.meta.dirname}/tests/stubs/extension.ts`,
     },
   },
   test: {

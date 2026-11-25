@@ -1,8 +1,9 @@
 {
   "uuid": "dp2@orangesquash.org.uk",
-  "name": "Depth Pro 2 Camera",
-  "description": "Control Depth Pro 2 PipeWire virtual camera effects, models, sources, and inline live preview from the top bar",
+  "name": "Depth Camera",
+  "description": "A Quick Settings toggle for the dp2 depth camera, with a live preview, effects and model downloads",
   "shell-version": ["48", "49", "50", "51"],
   "version": 1,
-  "url": "https://github.com/underwhelmingperformance/dp2"
+  "url": "https://github.com/underwhelmingperformance/dp2",
+  "gettext-domain": "dp2-shell-extension"
 }

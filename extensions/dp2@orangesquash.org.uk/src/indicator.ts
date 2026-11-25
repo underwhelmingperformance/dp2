@@ -2,279 +2,72 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Gio from "gi://Gio";
 import GObject from "gi://GObject";
+import St from "gi://St";
 
-import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
-import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
+import * as QuickSettings from "resource:///org/gnome/shell/ui/quickSettings.js";
 
-import { EffectMenuController } from "./effectMenu.js";
-import { SourceMenuController } from "./sourceMenu.js";
-import { buildIndicatorMenu, notifyUser, buildPanelIconBox } from "./menus.js";
-import type { ModelMenuController } from "./models.js";
-import { createModelMenuController } from "./modelView.js";
-import { Poller } from "./poller.js";
-import { CameraView } from "./cameraView.js";
-import { DaemonLink } from "./daemonLink.js";
-import { Failures } from "./failures.js";
-import { DAEMON_UNIT } from "./presence.js";
-import { SystemdUnit } from "./systemdUnit.js";
-import type {
-  EffectInfo,
-  EffectSettings,
-  SourceDeviceInfo,
-  StatusSnapshot,
-} from "./types.js";
-import { Dp2VarlinkClient } from "./varlink.js";
+import { ICON } from "./icon.js";
+import type { IndicatorView } from "./views.js";
 
-const PREVIEW_INTERVAL_MS = 250;
-
-/** The parts of a status that the menus list. */
-function menuKey(status: StatusSnapshot): string {
-  return JSON.stringify([
-    status.active_effect,
-    status.state,
-    status.active_model ?? null,
-    status.source_name,
-  ]);
-}
-
-export const Dp2Indicator = GObject.registerClass(
-  class Dp2Indicator extends PanelMenu.Button {
-    private extensionPath!: string;
-    private client!: Dp2VarlinkClient;
-    private cancellable!: Gio.Cancellable;
-    private failures!: Failures;
-    private previewPoller!: Poller;
-    private link!: DaemonLink;
-    private status!: StatusSnapshot | null;
-    private sourceList!: SourceDeviceInfo[];
-    private effectList!: EffectInfo[];
-    private sources!: SourceMenuController;
-    private models!: ModelMenuController;
-    private camera!: CameraView;
-    private lastMenuKey!: string;
-    private effects!: EffectMenuController;
-
-    effectMenu!: PopupMenu.PopupSubMenuMenuItem;
-    modelMenu!: PopupMenu.PopupSubMenuMenuItem;
-    sourceMenu!: PopupMenu.PopupSubMenuMenuItem;
-
-    private optionsSection!: PopupMenu.PopupMenuSection;
+/**
+ * The top-bar indicator. It shows the camera icon while the camera publishes
+ * video, a ring with the progress of a model download, and a badge after a
+ * download fails until the user opens the menu.
+ */
+export const DepthCameraIndicator = GObject.registerClass(
+  class DepthCameraIndicator extends QuickSettings.SystemIndicator {
+    private camera!: St.Icon;
+    private ring!: St.DrawingArea;
+    private badge!: St.Icon;
+    private fraction!: number | null;
 
     override _init(): void {
-      super._init(0.5, "Depth Pro 2 Camera", false);
-
-      this.extensionPath = "";
-      this.client = new Dp2VarlinkClient();
-      this.cancellable = new Gio.Cancellable();
-      this.failures = new Failures(this.cancellable, notifyUser);
-      this.previewPoller = new Poller(PREVIEW_INTERVAL_MS, () =>
-        this.pollPreviewOnce(),
-      );
-      this.status = null;
-      this.sourceList = [];
-      this.effectList = [];
-      this.lastMenuKey = "";
-
-      this.add_child(buildPanelIconBox());
-      this.buildMenu();
-      this.link = new DaemonLink(
-        this.client,
-        new SystemdUnit(DAEMON_UNIT),
-        [(cancellable) => this.models.watch(cancellable)],
-        {
-          status: (status) => this.applyStatus(status),
-          sources: (sources) => this.applySources(sources),
-          effects: (effects) => {
-            this.effectList = effects;
-            this.renderMenus();
-          },
-          started: () => this.togglePreview(),
-          stopped: () => {
-            this.togglePreview();
-            this.status = null;
-            this.camera.showNotRunning();
-          },
-          failed: (action, err) => this.failures.logged(action)(err),
-        },
-        this.cancellable,
-      );
-      this.link.start();
-      this.menu.connect("open-state-changed", () => this.togglePreview());
-    }
-
-    /** Polls the preview while the menu is open and the daemon runs. */
-    private togglePreview(): void {
-      if (this.menu.isOpen && this.link.daemonPresence === "running") {
-        this.previewPoller.start();
-      } else {
-        this.previewPoller.stop();
-      }
-    }
-
-    setExtensionPath(path: string): void {
-      this.extensionPath = path;
-    }
-
-    private buildMenu(): void {
-      const items = buildIndicatorMenu(
-        this.menu,
-        () =>
-          void this.client
-            .resetDepthState(this.cancellable)
-            .catch(this.failures.reported("reset the depth state")),
-      );
-      ({
-        effectMenu: this.effectMenu,
-        optionsSection: this.optionsSection,
-        modelMenu: this.modelMenu,
-        sourceMenu: this.sourceMenu,
-      } = items);
-      this.camera = new CameraView(
-        items.previewItem,
-        items.cameraSwitch,
-        (on) =>
-          void this.setCameraOn(on).catch(
-            this.failures.reported("switch the camera"),
-          ),
-      );
-      this.createSubmenuControllers();
-    }
-
-    /** Creates the controllers that fill the effect, source and model submenus. */
-    private createSubmenuControllers(): void {
-      this.sources = new SourceMenuController(this.sourceMenu, {
-        select: (name) => this.selectSource(name),
-        importVideo: (path) => this.importVideoPath(path),
-        onFailure: (action) => this.failures.reported(action),
+      super._init();
+      this.fraction = null;
+      this.camera = this._addIndicator();
+      this.camera.icon_name = ICON;
+      this.ring = new St.DrawingArea({ style_class: "dp2-download-ring" });
+      this.ring.connect("repaint", (area) => this.paintRing(area));
+      this.add_child(this.ring);
+      this.badge = this._addIndicator();
+      this.badge.icon_name = "dialog-warning-symbolic";
+      this.render({
+        visible: false,
+        streaming: false,
+        download: null,
+        failed: false,
       });
-      this.effects = new EffectMenuController(
-        this.effectMenu,
-        this.optionsSection,
-        {
-          select: (id) =>
-            void this.selectEffect(id).catch(
-              this.failures.reported("change the effect"),
-            ),
-          apply: (next) =>
-            void this.applyEffect(next).catch(
-              this.failures.reported("change the effect's option"),
-            ),
-        },
-      );
-      this.models = createModelMenuController(
-        this.modelMenu,
-        () => this.extensionPath,
-        {
-          client: this.client.models,
-          cancellable: this.cancellable,
-          jobsChanged: (jobs) => this.effects.jobsChanged(jobs),
-        },
-      );
     }
 
-    private setCameraOn(on: boolean): Promise<void> {
-      return this.runAction(() =>
-        on
-          ? this.client.start(this.cancellable)
-          : this.client.stop(this.cancellable),
-      );
+    render(view: IndicatorView): void {
+      this.visible = view.visible;
+      this.camera.visible = view.streaming || view.download === null;
+      this.ring.visible = view.download !== null;
+      this.badge.visible = view.failed;
+      this.fraction = view.download?.fraction ?? null;
+      this.ring.queue_repaint();
     }
 
-    /** The sequence number of the preview frame shown, or -1. */
-    get lastPreviewSeq(): number {
-      return this.camera.shownSequence;
-    }
-
-    /**
-     * Shows the menus for the latest status, sources, effects and jobs. The
-     * streams deliver each part, and nothing is shown until a status has
-     * arrived.
-     */
-    private renderMenus(): void {
-      if (!this.status) {
-        return;
-      }
-      this.lastMenuKey = menuKey(this.status);
-      this.camera.showStatus(this.status, this.sourceList);
-      this.effects.show(this.status, this.effectList, [
-        ...this.models.unfinishedJobs,
-      ]);
-      this.sources.show(this.status, this.sourceList);
-    }
-
-    /**
-     * Runs `op`. The streams deliver the changes that it makes. If it fails,
-     * the menus show the last state again, so a control that the user moved,
-     * such as the camera switch, returns to the daemon's actual position.
-     */
-    private async runAction(op: () => Promise<unknown>): Promise<void> {
-      try {
-        await op();
-      } catch (err) {
-        this.renderMenus();
-        throw err;
-      }
-    }
-
-    private applyEffect(effectSettings: EffectSettings): Promise<void> {
-      return this.runAction(() =>
-        this.client.setEffect(effectSettings, this.cancellable),
-      );
-    }
-
-    selectEffect(
-      id: string,
-      extra: Partial<EffectSettings> = {},
-    ): Promise<void> {
-      return this.applyEffect({ id, ...extra });
-    }
-
-    selectSource(name: string): Promise<void> {
-      return this.runAction(() =>
-        this.client.setSource(name, this.cancellable),
-      );
-    }
-
-    importVideoPath(path: string): Promise<void> {
-      return this.runAction(() =>
-        this.client.importVideo(path, true, this.cancellable),
-      );
-    }
-
-    async pollPreviewOnce(): Promise<void> {
-      this.camera.showFrame(
-        await this.client.getPreview(288, this.cancellable),
-      );
-    }
-
-    /**
-     * Shows a status from the status stream. The menus are drawn again only
-     * when something that they list changes, because the metrics change up
-     * to once a second.
-     */
-    private applyStatus(status: StatusSnapshot): void {
-      this.status = status;
-      this.models.setActiveModel(status.active_model ?? null);
-      if (menuKey(status) === this.lastMenuKey) {
-        this.camera.showStatus(status, this.sourceList);
-        return;
-      }
-      this.renderMenus();
-    }
-
-    /** Shows a list of sources from the source stream. */
-    private applySources(sources: SourceDeviceInfo[]): void {
-      this.sourceList = sources;
-      this.renderMenus();
-    }
-
-    override destroy(): void {
-      this.link.stop();
-      this.previewPoller.stop();
-      this.cancellable.cancel();
-      super.destroy();
+    /** Draws a faint full circle and, over it, the download's progress. */
+    private paintRing(area: St.DrawingArea): void {
+      const cr = area.get_context();
+      const [width, height] = area.get_surface_size();
+      const { red, green, blue, alpha } = area
+        .get_theme_node()
+        .get_foreground_color();
+      const radius = Math.min(width, height) / 2 - 2;
+      const start = -Math.PI / 2;
+      cr.setLineWidth(2);
+      cr.setSourceRGBA(red / 255, green / 255, blue / 255, (alpha / 255) * 0.3);
+      cr.arc(width / 2, height / 2, radius, 0, 2 * Math.PI);
+      cr.stroke();
+      // An unknown size draws a quarter, so the ring still shows activity.
+      const share = this.fraction ?? 0.25;
+      cr.setSourceRGBA(red / 255, green / 255, blue / 255, alpha / 255);
+      cr.arc(width / 2, height / 2, radius, start, start + share * 2 * Math.PI);
+      cr.stroke();
+      cr.$dispose();
     }
   },
 );

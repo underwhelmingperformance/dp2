@@ -4,14 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-.dp2-menu {
-  min-width: 312px;
-}
-
-.dp2-panel-box {
-  spacing: 4px;
-}
-
 .dp2-preview-item {
   padding: 8px 12px 4px 12px;
 }
@@ -42,4 +34,30 @@
 .dp2-preview-caption {
   color: rgba(255, 255, 255, 0.68);
   font-size: 0.8em;
+}
+
+.dp2-download-ring {
+  width: 16px;
+  height: 16px;
+}
+
+.dp2-warning-box,
+.dp2-setup-box {
+  spacing: 6px;
+}
+
+.dp2-warning-title,
+.dp2-setup-title {
+  font-weight: bold;
+}
+
+.dp2-warning-body,
+.dp2-setup-body {
+  font-size: 0.9em;
+}
+
+.dp2-warning-actions,
+.dp2-setup-actions {
+  spacing: 6px;
+  padding-top: 4px;
 }

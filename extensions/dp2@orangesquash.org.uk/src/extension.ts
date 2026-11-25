@@ -3,26 +3,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
-import * as Main from "resource:///org/gnome/shell/ui/main.js";
 
-import { Dp2Indicator } from "./indicator.js";
+import { DepthCamera } from "./depthCamera.js";
 
-/**
- * GNOME Shell extension entry point for the Depth Pro 2 virtual camera.
- */
+/** GNOME Shell extension entry point for the dp2 depth camera. */
 export default class Dp2Extension extends Extension {
-  private indicator: InstanceType<typeof Dp2Indicator> | null = null;
+  private camera: DepthCamera | null = null;
 
   override enable(): void {
-    this.indicator = new Dp2Indicator();
-    this.indicator.setExtensionPath(this.path);
-    Main.panel.addToStatusArea("dp2-camera", this.indicator);
+    this.initTranslations();
+    this.camera = new DepthCamera();
   }
 
   override disable(): void {
-    if (this.indicator) {
-      this.indicator.destroy();
-      this.indicator = null;
-    }
+    this.camera?.destroy();
+    this.camera = null;
   }
 }

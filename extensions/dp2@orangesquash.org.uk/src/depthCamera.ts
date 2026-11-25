@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Gio from "gi://Gio";
+
+import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
+
+import { REPLY_TIMEOUT_MS, VarlinkChannel } from "./channel.js";
+import { Dp2Client } from "./client.js";
+import { DaemonLink } from "./daemonLink.js";
+import type { DownloadFailure } from "./jobLedger.js";
+import { JobLedger } from "./jobLedger.js";
+import { Notifier } from "./notifications.js";
+import { DAEMON_UNIT } from "./presence.js";
+import { DepthCameraIndicator } from "./indicator.js";
+import { DepthCameraToggle } from "./quickSettings.js";
+import { openSettings, type SettingsPage } from "./settingsApp.js";
+import { connectUnixSocket, resolveSocketPath } from "./socket.js";
+import {
+  applyEvent,
+  type DaemonEvent,
+  type DaemonState,
+  INITIAL_STATE,
+} from "./state.js";
+import { SystemdUnit } from "./systemdUnit.js";
+import { failureTitle, type UserAction } from "./text.js";
+import {
+  indicatorView,
+  menuBody,
+  type PerformanceAction,
+  performanceWarning,
+  toggleView,
+} from "./views.js";
+
+/**
+ * The extension's Quick Settings toggle and top-bar indicator, driven by the
+ * daemon's streams. Requests that fail are reported in a notification. A
+ * model download that fails is notified only while the Quick Settings menu
+ * is closed, because the menu shows the failure itself.
+ */
+export class DepthCamera {
+  private readonly cancellable = new Gio.Cancellable();
+  private readonly client: Dp2Client;
+  private readonly ledger = new JobLedger();
+  private readonly notifier = new Notifier();
+  private readonly indicator: InstanceType<typeof DepthCameraIndicator>;
+  private readonly toggle: InstanceType<typeof DepthCameraToggle>;
+  private readonly link: DaemonLink;
+  private state: DaemonState = INITIAL_STATE;
+
+  constructor() {
+    this.client = new Dp2Client(
+      new VarlinkChannel(
+        resolveSocketPath(),
+        connectUnixSocket,
+        REPLY_TIMEOUT_MS,
+      ),
+    );
+    this.indicator = new DepthCameraIndicator();
+    this.toggle = new DepthCameraToggle();
+    this.toggle.setHandlers({
+      setCamera: (on) =>
+        this.request(on ? "start_camera" : "stop_camera", () =>
+          this.client.call(on ? "Start" : "Stop", {}, this.cancellable),
+        ),
+      selectEffect: (id) =>
+        this.request("change_effect", () =>
+          this.client.call(
+            "SetEffect",
+            { effect: { id, depth_map: null, parameters: null } },
+            this.cancellable,
+          ),
+        ),
+      download: (model) =>
+        this.request("download_model", () =>
+          this.client.call("DownloadModel", { id: model }, this.cancellable),
+        ),
+      chooseModel: () => this.open("models"),
+      warningAction: (action) => this.runWarningAction(action),
+    });
+    this.indicator.quickSettingsItems.push(this.toggle);
+    Main.panel.statusArea.quickSettings.addExternalIndicator(this.indicator);
+
+    this.link = new DaemonLink(
+      this.client,
+      new SystemdUnit(DAEMON_UNIT),
+      (event) => this.apply(event),
+      (err) => logError(err, "dp2: following the daemon failed"),
+      this.cancellable,
+    );
+    this.toggle.menu.connect("open-state-changed", (_menu, open) => {
+      this.link.followPreview(open);
+      if (open) {
+        this.ledger.acknowledge();
+        this.render();
+      }
+    });
+    this.link.start();
+  }
+
+  destroy(): void {
+    this.link.stop();
+    this.cancellable.cancel();
+    this.notifier.destroy();
+    this.toggle.destroy();
+    this.indicator.destroy();
+  }
+
+  private apply(event: DaemonEvent): void {
+    this.state = applyEvent(this.state, event);
+    if (event.kind === "models") {
+      for (const failure of this.ledger.update(event.models)) {
+        this.downloadFailed(failure);
+      }
+    }
+    if (event.kind === "stopped") {
+      this.ledger.clear();
+    }
+    this.render();
+  }
+
+  private render(): void {
+    this.toggle.render(
+      toggleView(this.state),
+      menuBody(this.state, this.ledger),
+      performanceWarning(this.state),
+    );
+    this.toggle.showFrame(
+      this.state.preview,
+      this.state.status?.state === "streaming"
+        ? _("Waiting for video")
+        : _("Camera is off"),
+    );
+    this.indicator.render(indicatorView(this.state, this.ledger));
+  }
+
+  private downloadFailed(failure: DownloadFailure): void {
+    if (Main.panel.statusArea.quickSettings.menu.isOpen) {
+      return;
+    }
+    const name =
+      this.state.models?.models.find((model) => model.id === failure.model)
+        ?.name ?? failure.model;
+    const anyDownloaded =
+      this.state.models?.models.some((model) => model.state === "local") ??
+      false;
+    this.notifier.notify(
+      _("Model Download Failed"),
+      _(
+        "{model} could not be downloaded. Trying again continues where it stopped.",
+      ).replace("{model}", _(name)),
+      () => {
+        if (anyDownloaded) {
+          this.open("models");
+          return;
+        }
+        Main.panel.statusArea.quickSettings.menu.open();
+        this.toggle.menu.open();
+      },
+    );
+  }
+
+  private runWarningAction(action: PerformanceAction): void {
+    switch (action.kind) {
+      case "use_small":
+        this.request("change_model", () =>
+          this.client.call("SetModel", { id: action.model }, this.cancellable),
+        );
+        return;
+      case "get_small":
+      case "turn_off_steady_depth":
+        this.open("models");
+    }
+  }
+
+  private open(page: SettingsPage): void {
+    try {
+      openSettings(page);
+    } catch (err) {
+      this.failed("open_settings", err);
+    }
+  }
+
+  private request(action: UserAction, run: () => Promise<unknown>): void {
+    run().catch((err: unknown) => {
+      if (!this.cancellable.is_cancelled()) {
+        this.failed(action, err);
+      }
+    });
+  }
+
+  private failed(action: UserAction, err: unknown): void {
+    logError(err, `dp2: ${action}`);
+    this.notifier.notify(
+      failureTitle(action),
+      err instanceof Error ? err.message : String(err),
+      null,
+    );
+    this.render();
+  }
+}

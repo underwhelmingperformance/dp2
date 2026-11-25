@@ -158,10 +158,13 @@ pub(crate) fn connect(app: &adw::Application, controller: &Rc<Controller>) {
             controller.send(Command::SetDownloadsAllowed(allowed));
         },
     );
+    // The Shell extension opens a page through this action. D-Bus activation
+    // starts the app without activating it, so the action presents the window.
     add(app, controller, "show-page", |controller, name: String| {
         if let Some(page) = Page::from_name(&name) {
             controller.window.show_page(page);
         }
+        controller.window.toplevel.present();
     });
     plain(app, controller, "choose-video", choose_video);
     plain(app, controller, "check-for-updates", |controller| {
