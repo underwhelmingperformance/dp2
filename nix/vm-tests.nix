@@ -281,6 +281,8 @@
             assert out.startswith("(true,"), f"GNOME Shell eval failed: {out}"
             return out
 
+        ${extensionErrorsPython}
+
         machine.wait_for_unit("display-manager.service")
         machine.wait_for_file("/run/user/1000/wayland-0")
         machine.wait_for_unit("default.target", "alice")
@@ -290,6 +292,7 @@
             "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval Main.layoutManager._startingUp' | grep -q 'true,..false'"
         )
         machine.send_key("esc")
+        since = machine.succeed("date +%s").strip()
 
         with subtest("enable dp2 GNOME Shell extension without errors"):
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
@@ -297,7 +300,9 @@
             machine.wait_until_succeeds(
                 "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; gnome-extensions info dp2@orangesquash.org.uk' | grep -q 'State: ACTIVE'"
             )
-            shell_eval("Boolean(Main.panel.statusArea['dp2-camera'])")
+            indicator = shell_eval("Boolean(Main.panel.statusArea['dp2-camera'])")
+            assert indicator == "(true, 'true')", indicator
+            assert_no_extension_errors(since)
 
         with subtest("extension connects via socket activation, imports looping video, and previews inline"):
             shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
@@ -327,9 +332,47 @@
             status = json.loads(as_alice("dp2 status"))
             assert status["active_effect"]["colormap"] == "viridis"
             assert status["source_name"] == "dp2-video-flower"
+
+        with subtest("the Virtual Camera switch stops and starts the camera"):
+            switch = "Main.panel.statusArea['dp2-camera'].menu._getMenuItems().find((i) => i.label && i.label.text === 'Virtual Camera')"
+            shell_eval("Main.panel.statusArea['dp2-camera'].menu.open(false); 'ok'")
+
+            shell_eval(f"{switch}.toggle(); 'ok'")
+            machine.wait_until_succeeds(
+                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; dp2 status' | jq -e '.state == \"stopped\"'"
+            )
+            assert '"node.name": "dp2-depth"' not in as_alice("pw-dump"), "dp2-depth is published while the camera is stopped"
+            off = shell_eval(f"{switch}.state")
+            assert off == "(true, 'false')", off
+
+            shell_eval(f"{switch}.toggle(); 'ok'")
+            machine.wait_until_succeeds(
+                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; dp2 status' | jq -e '.state == \"streaming\"'",
+                timeout=60,
+            )
+            machine.wait_until_succeeds(
+                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000; pw-dump' | grep -q '\"node.name\": \"dp2-depth\"'"
+            )
+
+        with subtest("GNOME Shell logged no errors from the extension"):
+            assert_no_extension_errors(since)
       '';
     };
     testHubMode = "/run/dp2-test-hub/mode";
+
+    extensionErrorsPython = ''
+      def assert_no_extension_errors(since):
+          # The journal keeps GLib's domain and level in separate fields, so a
+          # message text never starts with "Gjs-CRITICAL" or "Gjs-WARNING".
+          # Select warnings and worse by priority instead.
+          out = machine.succeed(f"journalctl --since @{since} -o json -p warning _COMM=gnome-shell")
+          errors = []
+          for line in out.splitlines():
+              message = json.loads(line).get("MESSAGE")
+              if isinstance(message, str) and ("dp2" in message or "already disposed" in message):
+                  errors.append(message)
+          assert errors == [], errors
+    '';
 
     vmGnomeModelsTest = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-models";
@@ -456,10 +499,14 @@
 
 
         def activate_model_item(prefix: str) -> None:
-            shell_eval(
-                f"{MODEL_ITEMS}.find((i) => i.label.text.startsWith({json.dumps(prefix)}))"
-                ".activate(null); 'ok'"
-            )
+            # `activate` runs the handler of an insensitive item too, so check
+            # first that a user could click it.
+            item = f"{MODEL_ITEMS}.find((i) => i.label.text.startsWith({json.dumps(prefix)}))"
+            assert shell_json(f"{item}.sensitive"), f"{prefix} is not sensitive"
+            shell_eval(f"{item}.activate(null); 'ok'")
+
+
+        ${extensionErrorsPython}
 
 
         def status() -> dict[str, Any]:
@@ -495,6 +542,7 @@
 
 
         machine.wait_for_unit("dp2-test-hub.service")
+        machine.wait_for_open_port(8088)
         machine.wait_for_unit("display-manager.service")
         machine.wait_for_file("/run/user/1000/wayland-0")
         machine.wait_for_unit("default.target", "alice")
@@ -505,6 +553,7 @@
             "-m org.gnome.Shell.Eval Main.layoutManager._startingUp' | grep -q 'true,..false'"
         )
         machine.send_key("esc")
+        since = machine.succeed("date +%s").strip()
 
         with subtest("enable the extension and record its notifications"):
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
@@ -547,6 +596,13 @@
             assert current["frames_processed"] == 0, current
             nodes = pipewire_nodes()
             assert "dp2-depth" not in nodes, nodes
+            effects = dict(
+                shell_json(
+                    f"{INDICATOR}.effectMenu.menu._getMenuItems()"
+                    ".filter((i) => i.label && i.label.text).map((i) => [i.label.text, i.sensitive])"
+                )
+            )
+            assert effects == {name: name == "Passthrough" for name in effects}, effects
 
         with subtest("selecting a model shows its download progress and activates it"):
             set_hub_mode("slow")
@@ -577,8 +633,10 @@
             activate_model_item("Small · Streaming (24M)")
             note = next_note(seen)
             assert "checksum mismatch for model 's-stream4'" in note, note
-            labels = model_labels()
-            assert labels[1] == "Small · Streaming (24M) · Download Failed", labels
+            wait_until(
+                "the menu to mark the failed download",
+                lambda: model_labels()[1] == "Small · Streaming (24M) · Download Failed",
+            )
             assert status()["active_model"] == "s"
 
         with subtest("an offline refresh keeps the cached model"):
@@ -588,6 +646,7 @@
             note = next_note(seen)
             assert "1 kept the cached copy" in note, note
             set_hub_mode("normal")
+            assert_no_extension_errors(since)
 
         with subtest("a stopped daemon does not accumulate preview connections"):
             shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
@@ -612,6 +671,7 @@
                 ),
             )
             assert "Cancel Base (97M)" in model_labels(), model_labels()
+            since = machine.succeed("date +%s").strip()
             activate_model_item("Cancel Base (97M)")
             shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
             wait_until(
@@ -624,7 +684,6 @@
 
         with subtest("disabling the extension mid-download leaves the job to the daemon"):
             set_hub_mode("slow")
-            since = machine.succeed("date +%s").strip()
             activate_model_item("Small · Streaming (24M)")
             wait_until(
                 "download progress in the menu",
@@ -638,31 +697,45 @@
                 lambda: status()["active_model"] == "s-stream4",
                 timeout=300,
             )
-            errors = machine.succeed(
-                f"journalctl --since @{since} -o cat _COMM=gnome-shell "
-                "| grep -E 'JS ERROR|JS WARNING|Gjs-CRITICAL|Gjs-WARNING|already disposed|dp2@orangesquash' "
-                "|| true"
-            ).strip()
-            assert errors == "", errors
+            assert_no_extension_errors(since)
 
-        with subtest("removing a downloaded model that is not in use"):
-            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
-            assert models["s"]["removable"] and not models["s-stream4"]["removable"], models
-            as_alice("dp2 remove-model s")
-            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
-            assert models["s"]["state"] == "remote", models
-            cached = as_alice("ls -A ~/.cache/dp2/models").split()
-            assert "depthpro2-s.onnx" not in cached, cached
-
-        with subtest("a download that fails while the indicator is gone is reported when it returns"):
-            # GNOME Shell disables an extension without an unlock-dialog
-            # session mode when the screen locks, and enables it again on
-            # unlock. Disabling and enabling it here takes the same path.
+        with subtest("the menu removes a downloaded model and a partial download"):
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
             wait_until(
                 "the extension to be active",
                 lambda: "State: ACTIVE" in as_alice("gnome-extensions info dp2@orangesquash.org.uk"),
             )
+            shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
+            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
+            removable = {id: m["removable"] for id, m in models.items()}
+            # s is downloaded and inactive. The cancelled download of b left a
+            # partial file.
+            assert removable == {id: id in ("s", "b") for id in removable}, models
+            wait_until(
+                "the remove items",
+                lambda: {"Remove Small (24M) Download", "Remove Base (97M) Download"}
+                <= set(model_labels()),
+            )
+            activate_model_item("Remove Small (24M) Download")
+            activate_model_item("Remove Base (97M) Download")
+            wait_until(
+                "the removed models to leave the cache",
+                lambda: not any(
+                    name == "depthpro2-s.onnx" or name.startswith(".tmp-b@")
+                    for name in as_alice("ls -A ~/.cache/dp2/models").split()
+                ),
+            )
+            models = {m["id"]: m for m in json.loads(as_alice("dp2 list-models"))}
+            assert (models["s"]["state"], models["b"]["removable"]) == ("remote", False), models
+            wait_until(
+                "the menu to drop the remove items",
+                lambda: not any(label.startswith("Remove ") for label in model_labels()),
+            )
+
+        with subtest("a download that fails while the indicator is gone is reported when it returns"):
+            # GNOME Shell disables an extension without an unlock-dialog
+            # session mode when the screen locks, and enables it again on
+            # unlock. Disabling and enabling it here takes the same path.
             set_hub_mode("slow")
             shell_eval(f"{INDICATOR}.menu.open(false); 'ok'")
             wait_until("the model menu", lambda: "Small (24M) · Download" in model_labels())
@@ -693,6 +766,9 @@
                 "the menu to mark the failed download",
                 lambda: "Small (24M) · Download Failed" in model_labels(),
             )
+
+        with subtest("GNOME Shell logged no errors from the extension"):
+            assert_no_extension_errors(since)
       '';
     };
 
