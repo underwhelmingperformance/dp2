@@ -60,5 +60,5 @@ pub use ports::{
     SettingsStore, SinkInfo, SourceFactory, SourceInfo, SourceKind, SourceName, SourceTarget,
     SystemClock, UserSettings, VideoDeviceDescriptor, VideoSink, VideoSource,
 };
-pub use preview::{PreviewFrame, downsample_preview};
+pub use preview::{PreviewFrame, PreviewWidth, downsample_preview};
 pub use source_stop::SourceStop;

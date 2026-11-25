@@ -358,8 +358,8 @@ mod tests {
     use super::*;
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
-        EffectRegistry, ModelId, Pipeline, PipelineBuilder, PixelFormat, SinkInfo, SourceTarget,
-        StepOutcome,
+        EffectRegistry, ModelId, Pipeline, PipelineBuilder, PixelFormat, PreviewWidth, SinkInfo,
+        SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -411,19 +411,19 @@ mod tests {
 
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
         let preview1 = controller
-            .preview_frame(2)?
+            .preview_frame(PreviewWidth::MIN)?
             .expect("preview should exist after first frame");
-        assert_eq!(preview1.dimensions, Dimensions::new(2, 1)?);
-        assert_eq!(preview1.rgba, vec![255, 255, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(preview1.dimensions, dims);
+        assert_eq!(preview1.rgba, [255, 255, 255, 255].repeat(8));
 
         controller.switch_source(&SourceTarget::named("cam1"))?;
         controller.select_model(&ModelId::new("b"))?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
         let preview2 = controller
-            .preview_frame(2)?
+            .preview_frame(PreviewWidth::MIN)?
             .expect("preview should update after second frame");
-        assert_eq!(preview2.rgba, vec![0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(preview2.rgba, [0, 0, 0, 255].repeat(8));
         assert_eq!(
             controller.status().source.map(|source| source.name),
             Some(SourceName::new("cam1"))
@@ -677,7 +677,10 @@ mod tests {
         pipeline.step()?;
 
         controller.stop();
-        let stopped = (controller.status().state, controller.preview_frame(2)?);
+        let stopped = (
+            controller.status().state,
+            controller.preview_frame(PreviewWidth::MIN)?,
+        );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let outcome = pipeline.step();
@@ -756,7 +759,7 @@ mod tests {
             (
                 outcome,
                 controller.status().frames_processed,
-                controller.preview_frame(2)?,
+                controller.preview_frame(PreviewWidth::MIN)?,
                 sink.is_open(),
             ),
             (StepOutcome::Dropped, 0, None, false)

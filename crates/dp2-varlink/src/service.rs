@@ -11,6 +11,7 @@ use std::{
 
 use dp2_core::{
     EffectConfig, JobHandle, JobId, ModelControlError, ModelId, ModelJob, PipelineController,
+    PreviewWidth,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tracing::{debug, info};
@@ -353,7 +354,7 @@ impl Dp2Interface {
     }
 
     async fn get_preview(&self, max_width: Option<u32>) -> Result<PreviewReply, Dp2ServiceError> {
-        let width = max_width.unwrap_or(240).clamp(16, 1280);
+        let width = max_width.map_or(PreviewWidth::DEFAULT, PreviewWidth::clamped);
         let frame = self
             .controller
             .preview_frame(width)
