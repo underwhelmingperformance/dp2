@@ -13,9 +13,11 @@ mod frame;
 mod pass;
 mod preprocess;
 mod resources;
+mod subject_depth;
 
 pub use context::GpuContext;
 pub use depth_map::DepthMapPass;
 pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
 pub use preprocess::Preprocessor;
+pub use subject_depth::SubjectDepthPass;
