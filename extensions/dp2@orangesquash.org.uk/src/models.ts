@@ -213,6 +213,11 @@ export class ModelMenuController implements ModelMenuActions {
         }),
       );
     } catch (err) {
+      // The indicator was destroyed, for example by a screen lock. The job
+      // keeps running, and the next indicator reports it from startedJobs.
+      if (this.host.cancellable.is_cancelled()) {
+        return;
+      }
       this.reports.streamFailed(followed);
       this.reportError(action, err);
     }

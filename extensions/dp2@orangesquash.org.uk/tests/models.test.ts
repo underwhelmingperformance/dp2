@@ -33,6 +33,8 @@ class Harness {
   readonly notes: string[];
   readonly startedJobs: Map<number, ModelJob>;
   readonly followed: number[];
+  /** Set to true to simulate the indicator being destroyed. */
+  cancelled: boolean;
   setModel: JobFollower;
   followExisting: JobFollower;
   watchModels: (
@@ -44,6 +46,7 @@ class Harness {
     this.notes = [];
     this.startedJobs = startedJobs;
     this.followed = [];
+    this.cancelled = false;
     this.setModel = () => Promise.reject(new Error("unexpected SetModel"));
     this.followExisting = () => Promise.reject(new Error("unexpected GetJob"));
     this.watchModels = () =>
@@ -63,7 +66,12 @@ class Harness {
         removeModel: () => Promise.resolve(),
         watchModels: (onUpdate) => this.watchModels(onUpdate),
       },
-      cancellable: { cancel: () => {}, is_cancelled: () => false },
+      cancellable: {
+        cancel: () => {
+          this.cancelled = true;
+        },
+        is_cancelled: () => this.cancelled,
+      },
       startedJobs: this.startedJobs,
       notify: (body) => this.notes.push(body),
       refresh: () => Promise.resolve(),
@@ -260,4 +268,21 @@ it("reports a refresh that finished while nothing followed it from its outcomes"
     ["1 kept the cached copy\ns: offline"],
     new Map(),
   ]);
+});
+
+it("keeps a started job for the next indicator when this one is destroyed", async () => {
+  const h = new Harness();
+  const running = job({ received_bytes: 1, total_bytes: 4 });
+  h.setModel = (onUpdate) => {
+    onUpdate(running);
+    h.cancelled = true;
+    return Promise.reject(new Error("Operation was cancelled"));
+  };
+  const controller = h.controller();
+  controller.update(catalog([model()]), [], null);
+
+  controller.select("s");
+  await flushMicrotasks();
+
+  expect([h.startedJobs, h.notes]).toStrictEqual([new Map([[4, running]]), []]);
 });
