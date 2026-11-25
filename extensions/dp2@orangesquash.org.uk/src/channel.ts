@@ -49,9 +49,12 @@ export class VarlinkChannel {
   /**
    * Sends one method call and passes each reply to `onReply`. Without `more`
    * the daemon sends a single reply. With `more` it keeps sending replies
-   * until one has `continues` unset or false. Only the first reply has a
-   * deadline, because the daemon sends later replies when a job changes,
-   * and a model load can take longer than any fixed deadline.
+   * until one has `continues` unset or false. Resolves with the last reply.
+   *
+   * Only the first reply has a deadline, because the daemon sends later
+   * replies when a job changes, and a model load can take longer than any
+   * fixed deadline. `replyTimeoutMs` of null removes the first deadline too,
+   * for a call that the daemon answers only after a long operation.
    */
   async exchange<T extends object>(
     method: string,
@@ -59,17 +62,21 @@ export class VarlinkChannel {
     more: boolean,
     onReply: (reply: T) => void,
     cancellable: Gio.Cancellable | null,
-  ): Promise<void> {
+    replyTimeoutMs: number | null = this.replyTimeoutMs,
+  ): Promise<T> {
     const connection = await this.connect(this.socketPath, cancellable);
 
     try {
       await connection.send(encodeCall(method, parameters, more));
-      let raw = await this.firstReply(method, connection);
+      let raw =
+        replyTimeoutMs === null
+          ? await connection.receive()
+          : await this.firstReply(method, connection, replyTimeoutMs);
       for (;;) {
         const reply = decodeReply<T>(method, raw);
         onReply(reply.parameters);
         if (!more || !reply.continues) {
-          return;
+          return reply.parameters;
         }
         raw = await connection.receive();
       }
@@ -78,26 +85,24 @@ export class VarlinkChannel {
     }
   }
 
-  /** Sends one method call and resolves with its single reply. */
-  async call<T extends object>(
+  /**
+   * Sends one method call and resolves with its single reply. See
+   * {@link VarlinkChannel.exchange} for `replyTimeoutMs`.
+   */
+  call<T extends object>(
     method: string,
     parameters: Record<string, unknown> = {},
     cancellable: Gio.Cancellable | null = null,
+    replyTimeoutMs: number | null = this.replyTimeoutMs,
   ): Promise<T> {
-    let reply: T | undefined;
-    await this.exchange<T>(
+    return this.exchange<T>(
       method,
       parameters,
       false,
-      (value) => {
-        reply = value;
-      },
+      () => {},
       cancellable,
+      replyTimeoutMs,
     );
-    if (reply === undefined) {
-      throw new Error(`No Varlink reply for ${method}`);
-    }
-    return reply;
   }
 
   /**
@@ -107,23 +112,20 @@ export class VarlinkChannel {
   private firstReply(
     method: string,
     connection: VarlinkConnection,
+    timeoutMs: number,
   ): Promise<string | Uint8Array> {
     return new Promise((resolve, reject) => {
       let timedOut = false;
-      const timer = GLib.timeout_add(
-        GLib.PRIORITY_DEFAULT,
-        this.replyTimeoutMs,
-        () => {
-          timedOut = true;
-          connection.close();
-          reject(
-            new Error(
-              `dp2 did not reply to ${method} within ${this.replyTimeoutMs / 1000} s`,
-            ),
-          );
-          return GLib.SOURCE_REMOVE;
-        },
-      );
+      const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+        timedOut = true;
+        connection.close();
+        reject(
+          new Error(
+            `dp2 did not reply to ${method} within ${timeoutMs / 1000} s`,
+          ),
+        );
+        return GLib.SOURCE_REMOVE;
+      });
       connection.receive().then(
         (raw) => {
           if (!timedOut) {

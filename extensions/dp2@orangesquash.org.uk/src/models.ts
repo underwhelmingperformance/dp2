@@ -9,13 +9,9 @@ import {
   type ModelMenuActions,
   type ModelMenuView,
 } from "./modelState.js";
-import {
-  describeFinishedJob,
-  jobFromOutcomes,
-  type ModelCatalogInfo,
-  type ModelInfo,
-  type ModelJob,
-} from "./types.js";
+import type { ModelCatalogInfo, ModelInfo, ModelJob } from "./types.js";
+import { describeError } from "./format.js";
+import { JobReporter } from "./jobReports.js";
 import type { Dp2ModelClient } from "./modelClient.js";
 
 /** Services that the model menu borrows from its indicator. */
@@ -53,21 +49,21 @@ export interface ModelMenuHost {
 export class ModelMenuController implements ModelMenuActions {
   private readonly view: ModelMenuView;
   private readonly host: ModelMenuHost;
-  private readonly following: Set<number>;
-  /** Jobs whose end this controller has reported. */
-  private readonly reported: Set<number>;
+  private readonly reports: JobReporter;
   private catalog: ModelCatalogInfo;
   private jobs: ModelJob[];
   private activeModel: string | null;
+  /** Whether the model stream has delivered an update and is still open. */
+  private streaming: boolean;
 
   constructor(view: ModelMenuView, host: ModelMenuHost) {
     this.view = view;
     this.host = host;
-    this.following = new Set();
-    this.reported = new Set();
+    this.reports = new JobReporter(host.startedJobs, host.notify);
     this.catalog = { models: [], downloads_enabled: false };
     this.jobs = [];
     this.activeModel = null;
+    this.streaming = false;
   }
 
   /** Replaces the known models and jobs and redraws the menu. */
@@ -79,7 +75,9 @@ export class ModelMenuController implements ModelMenuActions {
     this.catalog = catalog;
     this.jobs = jobs;
     this.activeModel = activeModel;
-    this.reconcileStartedJobs();
+    for (const id of this.reports.reconcile(jobs, catalog.models)) {
+      this.resume(id);
+    }
     this.render();
     this.host.jobsChanged(jobs);
   }
@@ -98,11 +96,32 @@ export class ModelMenuController implements ModelMenuActions {
    * open, so jobs started elsewhere, for example from the command line, also
    * show their progress.
    */
-  watch(cancellable: Gio.Cancellable): Promise<void> {
-    return this.host.client.watchModels(
-      (catalog, jobs) => this.update(catalog, jobs, this.activeModel),
-      cancellable,
-    );
+  async watch(cancellable: Gio.Cancellable): Promise<void> {
+    try {
+      await this.host.client.watchModels((catalog, jobs) => {
+        this.streaming = true;
+        this.update(catalog, jobs, this.activeModel);
+      }, cancellable);
+    } finally {
+      this.streaming = false;
+    }
+  }
+
+  /**
+   * Shows the models and jobs of a full snapshot. While the model stream
+   * delivers updates, the snapshot can be older than the latest update, so
+   * only its active model is used.
+   */
+  showSnapshot(
+    catalog: ModelCatalogInfo,
+    jobs: ModelJob[],
+    activeModel: string | null,
+  ): void {
+    if (this.streaming) {
+      this.setActiveModel(activeModel);
+      return;
+    }
+    this.update(catalog, jobs, activeModel);
   }
 
   /**
@@ -117,7 +136,7 @@ export class ModelMenuController implements ModelMenuActions {
     if (
       pending !== null &&
       pending !== undefined &&
-      this.following.has(pending)
+      this.reports.isFollowing(pending)
     ) {
       return;
     }
@@ -131,7 +150,8 @@ export class ModelMenuController implements ModelMenuActions {
   refresh(): void {
     if (
       this.jobs.some(
-        (job) => job.kind === "refresh_models" && this.following.has(job.id),
+        (job) =>
+          job.kind === "refresh_models" && this.reports.isFollowing(job.id),
       )
     ) {
       return;
@@ -161,49 +181,21 @@ export class ModelMenuController implements ModelMenuActions {
     this.view.render(modelMenuState(this.catalog, this.jobs, this.activeModel));
   }
 
-  /**
-   * Follows started jobs that are still unfinished but that no reply stream
-   * of this controller follows, and reports started jobs that finished while
-   * nothing followed them.
-   */
-  private reconcileStartedJobs(): void {
-    const unfinished = new Set(this.jobs.map((job) => job.id));
-    const { startedJobs } = this.host;
-    for (const [id, job] of startedJobs) {
-      if (this.following.has(id)) {
-        continue;
-      }
-      if (unfinished.has(id)) {
-        this.resume(id);
-        continue;
-      }
-      const ended = jobFromOutcomes(id, this.catalog.models);
-      if (ended) {
-        this.finished(ended);
-      } else if (job.kind === "refresh_models") {
-        // A refresh with no cached models leaves no outcome.
-        this.finished({ ...job, state: "finished", result: "done" });
-      } else {
-        startedJobs.delete(id);
-      }
-    }
-  }
-
   /** Whether this extension started jobs that it has not yet reported. */
   hasStartedJobs(): boolean {
-    return this.host.startedJobs.size > 0;
+    return this.reports.hasStarted();
   }
 
   private resume(id: number): void {
     const { client, cancellable } = this.host;
-    this.following.add(id);
+    this.reports.resume(id);
     client
       .followJob(id, (job) => this.applyJobUpdate(job), cancellable)
       .then(
-        (job) => this.finished(job),
+        (job) => this.reports.finished(job),
         // The job finished before the stream opened. The next update
         // reports it from the outcome that it left on the models.
-        () => this.following.delete(id),
+        () => this.reports.resumeFailed(id),
       )
       .finally(() => this.refreshHost());
   }
@@ -214,20 +206,14 @@ export class ModelMenuController implements ModelMenuActions {
   ): Promise<void> {
     let followed: number | null = null;
     try {
-      this.finished(
+      this.reports.finished(
         await start((job) => {
           followed = job.id;
           this.applyJobUpdate(job);
         }),
       );
     } catch (err) {
-      // The stream failed, for example because the daemon restarted, and
-      // a restarted daemon numbers its jobs from 1 again.
-      if (followed !== null) {
-        this.following.delete(followed);
-        this.host.startedJobs.delete(followed);
-      }
-      this.reported.clear();
+      this.reports.streamFailed(followed);
       this.reportError(action, err);
     }
     this.refreshHost();
@@ -235,9 +221,8 @@ export class ModelMenuController implements ModelMenuActions {
 
   private applyJobUpdate(job: ModelJob): void {
     const finished = job.state === "finished";
-    if (!finished && !this.reported.has(job.id)) {
-      this.host.startedJobs.set(job.id, job);
-      this.following.add(job.id);
+    if (!finished) {
+      this.reports.follow(job);
     }
     this.jobs = [
       ...this.jobs.filter((known) => known.id !== job.id),
@@ -252,30 +237,11 @@ export class ModelMenuController implements ModelMenuActions {
     this.render();
   }
 
-  /**
-   * Reports the end of `job` once. A second follower of the same job, for
-   * example after selecting a model that is already downloading, reports
-   * nothing.
-   */
-  private finished(job: ModelJob): void {
-    this.host.startedJobs.delete(job.id);
-    this.following.delete(job.id);
-    if (this.reported.has(job.id)) {
-      return;
-    }
-    this.reported.add(job.id);
-    const description = describeFinishedJob(job);
-    if (description) {
-      this.host.notify(description);
-    }
-  }
-
   private reportError(action: string, err: unknown): void {
     if (this.host.cancellable.is_cancelled()) {
       return;
     }
-    const message = err instanceof Error ? err.message : String(err);
-    this.host.notify(`Could not ${action}: ${message}`);
+    this.host.notify(`Could not ${action}: ${describeError(err)}`);
   }
 
   private refreshHost(): void {

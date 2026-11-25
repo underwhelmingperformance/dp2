@@ -5,6 +5,7 @@
 import { expect, it } from "vitest";
 
 import { ModelMenuController, type ModelMenuHost } from "../src/models.js";
+import { VarlinkReplyError } from "../src/protocol.js";
 import type { ModelMenuState } from "../src/modelState.js";
 import type { ModelCatalogInfo, ModelInfo, ModelJob } from "../src/types.js";
 import { flushMicrotasks } from "./fakes.js";
@@ -112,7 +113,9 @@ it("reports a request that the daemon rejects", async () => {
   const h = new Harness();
   h.setModel = () =>
     Promise.reject(
-      new Error("uk.org.orangesquash.dp2.ModelFailed: downloads are disabled"),
+      new VarlinkReplyError("uk.org.orangesquash.dp2.DownloadDisabled", {
+        id: "s",
+      }),
     );
   const controller = h.controller();
 
@@ -120,7 +123,7 @@ it("reports a request that the daemon rejects", async () => {
   await flushMicrotasks();
 
   expect(h.notes).toStrictEqual([
-    "Could not switch the model: uk.org.orangesquash.dp2.ModelFailed: downloads are disabled",
+    "Could not switch the model: Downloads are disabled, so this model cannot be downloaded.",
   ]);
 });
 

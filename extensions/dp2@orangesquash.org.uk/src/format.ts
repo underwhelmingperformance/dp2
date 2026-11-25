@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { VarlinkReplyError } from "./protocol.js";
 import type { SourceDeviceInfo, StatusSnapshot } from "./types.js";
 
 export function formatFps(fps: number | null | undefined): string | null {
@@ -65,4 +66,32 @@ export function formatPreviewCaption(
   return parts.length > 0
     ? parts.join(" · ")
     : "Ready: choose a camera or video";
+}
+
+/** Sentences for the daemon errors that a user can cause from the menu. */
+const ERROR_SENTENCES: Readonly<Record<string, string>> = {
+  ModelRequired: "This effect needs a depth model. Select a model first.",
+  DownloadDisabled:
+    "Downloads are disabled, so this model cannot be downloaded.",
+  RefreshDisabled: "Downloads are disabled, so models cannot be refreshed.",
+  ModelInUse:
+    "The model is active or has a job running, so it cannot be removed.",
+  NotRemovable: "This model is not a downloaded copy, so it cannot be removed.",
+};
+
+/**
+ * Returns a sentence describing `err` for a notification: a fixed sentence
+ * for an error that the user can cause, the daemon's own message for other
+ * daemon errors, and the message of any other error.
+ */
+export function describeError(err: unknown): string {
+  if (err instanceof VarlinkReplyError) {
+    const sentence = ERROR_SENTENCES[err.shortName];
+    if (sentence) {
+      return sentence;
+    }
+    const message = err.parameters["message"];
+    return typeof message === "string" ? message : err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
 }

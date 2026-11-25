@@ -80,7 +80,7 @@ it("rejects with the Varlink error of an error reply", async () => {
   ]);
 
   await expect(channel.call("GetJob", { id: 9 })).rejects.toThrow(
-    "uk.org.orangesquash.dp2.NoSuchJob: 9",
+    "uk.org.orangesquash.dp2.NoSuchJob: id=9",
   );
 });
 
