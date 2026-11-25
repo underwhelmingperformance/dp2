@@ -24,7 +24,7 @@ struct Args {
     #[arg(long = "file", value_parser = parse_hosted_file)]
     files: Vec<(String, String, PathBuf)>,
 
-    /// File containing the mode: normal, slow, corrupt or offline.
+    /// File containing the mode: normal, slow, corrupt, offline or interrupted.
     #[arg(long)]
     mode_file: Option<PathBuf>,
 

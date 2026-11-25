@@ -695,20 +695,35 @@ mod tests {
         controller.set_model_control(control);
         let mut replies = models_stream(controller.clone(), true);
 
-        let jobs_in = |reply: Option<Reply<ModelsStateReply>>| {
-            reply
-                .and_then(Reply::into_parameters)
-                .map(|state| state.jobs.len())
-        };
-        let initial = jobs_in(replies.next().await);
+        let state = |reply: Option<Reply<ModelsStateReply>>| reply.and_then(Reply::into_parameters);
+        let initial = state(replies.next().await);
         let queued = controller.refresh_models()?.job.id;
-        let after_queue = jobs_in(replies.next().await);
+        let after_queue = state(replies.next().await);
         controller.cancel_model_job(queued)?;
-        let after_cancel = jobs_in(replies.next().await);
+        let after_cancel = state(replies.next().await);
 
+        let idle = ModelsStateReply {
+            models: Vec::new(),
+            jobs: Vec::new(),
+            downloads_enabled: true,
+        };
+        let refreshing = ModelsStateReply {
+            jobs: vec![ModelJobInfo {
+                id: queued.into(),
+                kind: JobKindInfo::RefreshModels,
+                model: None,
+                state: JobStateInfo::Waiting,
+                result: None,
+                received_bytes: None,
+                total_bytes: None,
+                message: None,
+                refresh_results: Vec::new(),
+            }],
+            ..idle.clone()
+        };
         assert_eq!(
             (initial, after_queue, after_cancel),
-            (Some(0), Some(1), Some(0))
+            (Some(idle.clone()), Some(refreshing), Some(idle))
         );
         Ok(())
     }

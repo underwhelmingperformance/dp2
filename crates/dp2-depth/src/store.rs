@@ -1051,7 +1051,13 @@ impl<S: ModelSource> ModelCache<S> {
         let mut received = offset;
         progress(received, revision.size);
         while let Some(chunk) = body.next().await {
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    keep_partial(file, &partial_path).await;
+                    return Err(err.into());
+                }
+            };
             received += chunk.len() as u64;
             if received > revision.size {
                 remove_partial(&partial_path);
@@ -1068,6 +1074,7 @@ impl<S: ModelSource> ModelCache<S> {
             progress(received, revision.size);
         }
         if received != revision.size {
+            keep_partial(file, &partial_path).await;
             return Err(ModelStoreError::SizeMismatch {
                 id: spec.id.clone(),
                 expected: revision.size,
@@ -1109,6 +1116,16 @@ impl<S: ModelSource> ModelCache<S> {
             "{STAGING_PREFIX}{}@{}{STAGING_SUFFIX}",
             spec.id, revision.commit
         ))
+    }
+}
+
+/// Writes out the bytes that `file` has buffered so the next attempt can
+/// resume after them. Without the flush, tokio finishes the write in the
+/// background, and an attempt that starts straight away sees a shorter file
+/// that is still locked.
+async fn keep_partial(mut file: Box<dyn StagingFile>, partial: &Path) {
+    if let Err(err) = file.flush().await {
+        warn!(path = %partial.display(), error = %err, "could not write the end of a partial download");
     }
 }
 
