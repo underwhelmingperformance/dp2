@@ -25,6 +25,10 @@ learning, and IPC adapters through dependency-injection traits:
   estimation. It also contains the model cache, which downloads from Hugging
   Face with `reqwest` and verifies each file's SHA-256, and `ModelManager`,
   which runs model downloads and loads as background jobs.
+- `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
+  `ash`. The first pass converts NV12 frames to the depth model's input tensor
+  and produces the same tensor as the CPU path. Its tests run on lavapipe in the
+  `gpu-passes` check.
 - `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink
   (`Video/Source`, `node.virtual=true`, `node.driver=true`), PipeWire source
   discovery, and looping video file import via FFmpeg. Non-Linux hosts compile
