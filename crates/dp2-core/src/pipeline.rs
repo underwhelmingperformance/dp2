@@ -598,7 +598,8 @@ impl PipelineController {
     /// use std::{path::Path, sync::Arc};
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceKind,
+    ///     testing::FakeSourceFactory,
     /// };
     ///
     /// let controller = PipelineController::new(
@@ -611,7 +612,7 @@ impl PipelineController {
     /// )?;
     /// controller.set_source_factory(Arc::new(FakeSourceFactory::new()));
     /// let device = controller.import_video(Path::new("/tmp/sample.webm"), true)?;
-    /// assert!(device.is_imported_video);
+    /// assert!(matches!(device.kind, SourceKind::ImportedVideo { .. }));
     /// assert_eq!(
     ///     controller.status().source.map(|source| source.name),
     ///     Some(device.name)

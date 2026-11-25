@@ -17,8 +17,8 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceStop, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource,
+    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceStop,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
     DecodedVideo, PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig,
@@ -280,7 +280,7 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
 
     assert_eq!(
         (
-            (first.name, second.name.clone(), second.video_path.clone()),
+            (first.name, second.name.clone(), second.kind.clone()),
             both_visible,
             received.map(|frame| frame.dimensions()),
             one_left,
@@ -294,7 +294,9 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
             (
                 "dp2-video-clip".to_owned(),
                 "dp2-video-clip-2".to_owned(),
-                Some("/tmp/clip.webm".to_owned())
+                SourceKind::ImportedVideo {
+                    path: "/tmp/clip.webm".into()
+                }
             ),
             true,
             Some(dimensions),

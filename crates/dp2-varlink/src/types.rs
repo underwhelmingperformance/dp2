@@ -10,7 +10,7 @@ use dp2_core::{
     EffectConfig, EffectDescriptor, EffectError, EffectId, JobEnd, JobKind, JobResult, JobState,
     ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
     ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PassthroughEffect, PipelineStatus,
-    PreviewFrame, VideoDeviceDescriptor,
+    PreviewFrame, SourceKind, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -153,7 +153,7 @@ pub struct SourceDeviceInfo {
     pub description: String,
     /// Whether this device was created from an imported looping video file.
     pub is_imported_video: bool,
-    /// Backing video file path when `is_imported_video` is `true`.
+    /// The imported file, when `is_imported_video` is true.
     pub video_path: Option<String>,
 }
 
@@ -162,8 +162,11 @@ impl From<VideoDeviceDescriptor> for SourceDeviceInfo {
         Self {
             name: value.name,
             description: value.description,
-            is_imported_video: value.is_imported_video,
-            video_path: value.video_path,
+            is_imported_video: matches!(value.kind, SourceKind::ImportedVideo { .. }),
+            video_path: match value.kind {
+                SourceKind::Camera => None,
+                SourceKind::ImportedVideo { path } => Some(path.display().to_string()),
+            },
         }
     }
 }

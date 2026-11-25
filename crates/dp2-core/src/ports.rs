@@ -159,10 +159,21 @@ pub struct VideoDeviceDescriptor {
     pub name: String,
     /// Human-readable label shown in UI menus.
     pub description: String,
-    /// Whether this device was created by importing a looping video file.
-    pub is_imported_video: bool,
-    /// Backing video file path when `is_imported_video` is `true`.
-    pub video_path: Option<String>,
+    /// What kind of source the device is.
+    pub kind: SourceKind,
+}
+
+/// What kind of source a [`VideoDeviceDescriptor`] describes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A camera or another video source in the PipeWire graph.
+    Camera,
+    /// A video file that dp2 imported and publishes in a loop.
+    ImportedVideo {
+        /// The imported file.
+        path: std::path::PathBuf,
+    },
 }
 
 /// Identifying metadata for an output video sink.
