@@ -374,7 +374,8 @@ impl RunArgs {
         }
     }
 
-    /// Builds the primary [`DepthPro2Config`] when `--model` was supplied.
+    /// Builds the ONNX Runtime settings that every model loads with. The
+    /// catalogue replaces `model_path` with each model's file.
     ///
     /// # Examples
     ///
@@ -383,36 +384,30 @@ impl RunArgs {
     /// use dp2::{Cli, Command};
     /// use dp2_depth::FocalLengthPolicy;
     ///
-    /// let cli = Cli::try_parse_from([
-    ///     "dp2",
-    ///     "run",
-    ///     "--model",
-    ///     "m.onnx",
-    ///     "--focal-length-px",
-    ///     "525.0",
-    /// ])?;
+    /// let cli = Cli::try_parse_from(["dp2", "run", "--focal-length-px", "525.0"])?;
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// let cfg = args.depth_config().expect("model provided");
-    /// assert_eq!(cfg.focal_length, FocalLengthPolicy::FixedPx(525.0));
+    /// assert_eq!(
+    ///     args.depth_template().focal_length,
+    ///     FocalLengthPolicy::FixedPx(525.0)
+    /// );
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]
-    pub fn depth_config(&self) -> Option<DepthPro2Config> {
-        self.model.as_ref().map(|model_path| DepthPro2Config {
-            model_path: model_path.clone(),
+    pub fn depth_template(&self) -> DepthPro2Config {
+        DepthPro2Config {
+            model_path: PathBuf::new(),
             ort_dylib_path: self.ort_dylib.clone(),
             focal_length: self.focal_policy(),
             intra_threads: self.ort_threads,
             execution_provider: self.execution_provider,
-        })
+        }
     }
 
-    /// Builds the [`ModelCatalog`] combining `--model-dir`, `--model`, and
-    /// `--extra-model` entries, returning both the catalogue and the initial
-    /// model identifier: the `--model` entry, or else the first model whose
-    /// file is on disk.
+    /// Builds the [`ModelCatalog`] of the `--model-dir`, `--model` and
+    /// `--extra-model` files, and returns it with the id of the `--model`
+    /// entry.
     ///
     /// # Examples
     ///
@@ -434,47 +429,22 @@ impl RunArgs {
     /// };
     /// let (catalog, primary) = args.model_catalog();
     /// assert_eq!(primary, Some(ModelId::new("s-stream4")));
-    /// assert_eq!(catalog.models().len(), 2);
+    /// assert_eq!(catalog.entries().len(), 2);
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]
     pub fn model_catalog(&self) -> (ModelCatalog, Option<ModelId>) {
-        let focal = self.focal_policy();
-        let mut catalog = self
-            .model_dir
-            .as_deref()
-            .map_or_else(ModelCatalog::new, |dir| {
-                ModelCatalog::from_directory(
-                    dir,
-                    self.ort_dylib.as_deref(),
-                    &focal,
-                    self.ort_threads,
-                )
-            })
-            .with_execution_provider(self.execution_provider);
-
-        let mut primary_id = None;
-        if let Some(cfg) = self.depth_config() {
-            let entry = ModelCatalog::entry_from_config(None, cfg);
-            primary_id = Some(entry.descriptor.id.clone());
-            catalog.register(entry);
+        let mut catalog = ModelCatalog::new(self.depth_template());
+        if let Some(dir) = self.model_dir.as_deref() {
+            catalog = catalog.with_directory(dir);
         }
-
+        let primary_id = self
+            .model
+            .clone()
+            .map(|path| catalog.register_file(None, path));
         for (id, path) in &self.extra_models {
-            let cfg = DepthPro2Config {
-                model_path: path.clone(),
-                ..self.depth_template()
-            };
-            catalog.register(ModelCatalog::entry_from_config(
-                Some(ModelId::new(id.clone())),
-                cfg,
-            ));
+            catalog.register_file(Some(ModelId::new(id.clone())), path.clone());
         }
-
-        if primary_id.is_none() {
-            primary_id = catalog.first_local_id();
-        }
-
         (catalog, primary_id)
     }
 
@@ -518,10 +488,9 @@ impl RunArgs {
         )))
     }
 
-    /// Builds the catalogue from [`RunArgs::model_catalog`] and the models of
-    /// `cache`. Models already in the cache are always listed. Models that
-    /// would need a download are listed only when `--no-auto-download` is
-    /// absent.
+    /// Builds the catalogue from [`RunArgs::model_catalog`] and the built-in
+    /// models of `cache`, and returns it with the initial model's id: the
+    /// `--model` entry, or else the first model whose file is on disk.
     ///
     /// # Examples
     ///
@@ -536,7 +505,7 @@ impl RunArgs {
     /// };
     /// let cache = args.model_cache(Some(dir.path()))?;
     /// let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
-    /// assert_eq!((catalog.models().len(), primary), (4, None));
+    /// assert_eq!((catalog.entries().len(), primary), (4, None));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
@@ -544,24 +513,12 @@ impl RunArgs {
         &self,
         cache: Option<&ModelCache<S>>,
     ) -> (ModelCatalog, Option<ModelId>) {
-        let (mut catalog, mut primary_id) = self.model_catalog();
+        let (mut catalog, primary_id) = self.model_catalog();
         if let Some(cache) = cache {
-            catalog = catalog.with_cached_models(cache, &self.depth_template());
-            if primary_id.is_none() {
-                primary_id = catalog.first_local_id();
-            }
+            catalog = catalog.with_cached_models(cache);
         }
+        let primary_id = primary_id.or_else(|| catalog.first_local_id(cache));
         (catalog, primary_id)
-    }
-
-    fn depth_template(&self) -> DepthPro2Config {
-        DepthPro2Config {
-            model_path: PathBuf::new(),
-            ort_dylib_path: self.ort_dylib.clone(),
-            focal_length: self.focal_policy(),
-            intra_threads: self.ort_threads,
-            execution_provider: self.execution_provider,
-        }
     }
 
     /// Builds the initial [`EffectConfig`] selected by these CLI flags.
@@ -1008,7 +965,11 @@ mod tests {
         let cache = args.model_cache(None)?;
         let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
 
-        let ids: Vec<String> = catalog.models().into_iter().map(|m| m.id.into()).collect();
+        let ids: Vec<String> = catalog
+            .entries()
+            .into_iter()
+            .map(|entry| entry.metadata.id.to_string())
+            .collect();
         assert_eq!(
             (ids, primary),
             (

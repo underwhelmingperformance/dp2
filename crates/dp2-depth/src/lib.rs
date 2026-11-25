@@ -16,7 +16,7 @@ mod preprocess;
 mod remote;
 mod store;
 
-pub use catalog::{ModelCatalog, ModelEntry};
+pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, default_ort_dylib_name,
 };

@@ -19,8 +19,8 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::{
-    DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelSource, OnnxDepthPro2Estimator,
-    RefreshOutcome,
+    DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelOrigin, ModelSource,
+    OnnxDepthPro2Estimator, RefreshOutcome,
 };
 
 /// Dependency-injection port for turning a model file into a depth estimator.
@@ -77,13 +77,64 @@ impl CancelHandle {
     }
 }
 
+/// Which files of a model are on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheFiles {
+    /// Neither a complete copy nor a partial download.
+    None,
+    /// A partial download, which the next download resumes.
+    Partial,
+    /// A complete copy.
+    Complete,
+    /// A complete copy and a partial download of a newer version.
+    CompleteWithPartial,
+}
+
+impl CacheFiles {
+    const fn new(complete: bool, partial: bool) -> Self {
+        match (complete, partial) {
+            (false, false) => Self::None,
+            (false, true) => Self::Partial,
+            (true, false) => Self::Complete,
+            (true, true) => Self::CompleteWithPartial,
+        }
+    }
+
+    const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete | Self::CompleteWithPartial)
+    }
+
+    const fn has_partial(self) -> bool {
+        matches!(self, Self::Partial | Self::CompleteWithPartial)
+    }
+
+    /// Whether there is anything to remove.
+    const fn removable(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn state(self) -> ModelState {
+        if self.is_complete() {
+            ModelState::Local
+        } else {
+            ModelState::Remote
+        }
+    }
+
+    const fn with_complete(self, complete: bool) -> Self {
+        Self::new(complete, self.has_partial())
+    }
+
+    const fn with_partial(self, partial: bool) -> Self {
+        Self::new(self.is_complete(), partial)
+    }
+}
+
 /// What the manager knows about one model, kept in memory so listing models
 /// does not read the disk.
 #[derive(Debug, Clone)]
 struct ModelRecord {
-    state: ModelState,
-    /// Whether a partial download of the model is in the cache.
-    partial: bool,
+    files: CacheFiles,
     last_job: Option<ModelJobOutcome>,
 }
 
@@ -136,7 +187,7 @@ impl State {
     fn is_local(&self, id: &ModelId) -> bool {
         self.models
             .get(id)
-            .is_some_and(|record| record.state == ModelState::Local)
+            .is_some_and(|record| record.files.is_complete())
     }
 
     /// Whether the downloaded copy or partial download of `id` can be
@@ -145,7 +196,7 @@ impl State {
     fn can_remove(&self, id: &ModelId) -> bool {
         self.models
             .get(id)
-            .is_some_and(|record| record.state == ModelState::Local || record.partial)
+            .is_some_and(|record| record.files.removable())
             && self.installed.as_ref() != Some(id)
             && self.board.active_job_for(id).is_none()
             && self.board.active_of_kind(JobKind::RefreshModels).is_empty()
@@ -253,7 +304,9 @@ impl<S: ModelSource> ModelManager<S> {
     ///     DownloadPolicy, EffectConfig, EffectRegistry, ModelControl, PipelineController, SinkInfo,
     ///     testing::FakeSettingsStore,
     /// };
-    /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
+    /// use dp2_depth::{
+    ///     DepthPro2Config, HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader,
+    /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -264,7 +317,7 @@ impl<S: ModelSource> ModelManager<S> {
     ///     },
     /// )?;
     /// let (manager, _task) = ModelManager::<HfModelSource>::new(
-    ///     ModelCatalog::new(),
+    ///     ModelCatalog::new(DepthPro2Config::new("")),
     ///     None,
     ///     DownloadPolicy::Allowed,
     ///     Arc::new(FakeSettingsStore::new()),
@@ -297,13 +350,10 @@ impl<S: ModelSource> ModelManager<S> {
             .into_iter()
             .map(|entry| {
                 let record = ModelRecord {
-                    state: local_state(cache.as_ref(), entry),
-                    partial: cache.as_ref().is_some_and(|cache| {
-                        entry.downloadable && cache.has_partial(&entry.descriptor.id)
-                    }),
+                    files: model_files(cache.as_ref(), entry),
                     last_job: None,
                 };
-                (entry.descriptor.id.clone(), record)
+                (entry.metadata.id.clone(), record)
             })
             .collect();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -346,16 +396,15 @@ impl<S: ModelSource> ModelManager<S> {
     }
 }
 
-/// Reads from the disk whether `entry` is local.
-fn local_state<S>(cache: Option<&ModelCache<S>>, entry: &ModelEntry) -> ModelState {
-    let local = match cache {
-        Some(cache) if entry.downloadable => cache.cached_path(&entry.descriptor.id).is_some(),
-        _ => entry.config.model_path.is_file(),
-    };
-    if local {
-        ModelState::Local
-    } else {
-        ModelState::Remote
+/// Reads from the disk which files of `entry` exist.
+fn model_files<S>(cache: Option<&ModelCache<S>>, entry: &ModelEntry) -> CacheFiles {
+    match (&entry.origin, cache) {
+        (ModelOrigin::File(path), _) => CacheFiles::new(path.is_file(), false),
+        (ModelOrigin::Hub(spec), Some(cache)) => CacheFiles::new(
+            cache.cached_path(&spec.id).is_some(),
+            cache.has_partial(&spec.id),
+        ),
+        (ModelOrigin::Hub(_), None) => CacheFiles::None,
     }
 }
 
@@ -374,13 +423,13 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         if !state.is_local(id) {
             // Another process, such as `dp2 download-model`, may have
             // downloaded the model since the record was made.
-            let on_disk = local_state(self.inner.cache.as_ref(), entry);
+            let on_disk = model_files(self.inner.cache.as_ref(), entry);
             if let Some(record) = state.record_mut(id) {
-                record.state = on_disk;
+                record.files = on_disk;
             }
         }
-        let obtainable =
-            state.is_local(id) || (entry.downloadable && state.downloads.allows_downloads());
+        let downloadable = matches!(entry.origin, ModelOrigin::Hub(_));
+        let obtainable = state.is_local(id) || (downloadable && state.downloads.allows_downloads());
         if !obtainable {
             return Err(ModelControlError::DownloadDisabled(id.clone()));
         }
@@ -441,14 +490,19 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             .catalog
             .get(id)
             .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
-        let Some(cache) = self.inner.cache.as_ref().filter(|_| entry.downloadable) else {
+        let Some(cache) = self
+            .inner
+            .cache
+            .as_ref()
+            .filter(|_| matches!(entry.origin, ModelOrigin::Hub(_)))
+        else {
             return Err(ModelControlError::NotRemovable(id.clone()));
         };
         let mut state = self.inner.change();
         let held = state
             .models
             .get(id)
-            .is_some_and(|record| record.state == ModelState::Local || record.partial);
+            .is_some_and(|record| record.files.removable());
         if !held {
             return Err(ModelControlError::NotRemovable(id.clone()));
         }
@@ -462,8 +516,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
                 message: err.to_string(),
             })?;
         if let Some(record) = state.record_mut(id) {
-            record.state = ModelState::Remote;
-            record.partial = false;
+            record.files = CacheFiles::None;
             record.last_job = None;
         }
         Ok(())
@@ -529,7 +582,9 @@ impl<S: ModelSource> ModelManagerTask<S> {
     ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
     ///     testing::FakeSettingsStore,
     /// };
-    /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
+    /// use dp2_depth::{
+    ///     DepthPro2Config, HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader,
+    /// };
     ///
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -542,7 +597,7 @@ impl<S: ModelSource> ModelManagerTask<S> {
     ///     },
     /// )?;
     /// let (manager, task) = ModelManager::<HfModelSource>::new(
-    ///     ModelCatalog::new(),
+    ///     ModelCatalog::new(DepthPro2Config::new("")),
     ///     None,
     ///     DownloadPolicy::Locked,
     ///     Arc::new(FakeSettingsStore::new()),
@@ -585,14 +640,22 @@ impl<S> Inner<S> {
             .entries()
             .into_iter()
             .map(|entry| {
-                let id = &entry.descriptor.id;
+                let metadata = &entry.metadata;
+                let id = &metadata.id;
                 let record = state.models.get(id);
                 ModelDescriptor {
-                    state: record.map_or(ModelState::Remote, |record| record.state),
+                    id: id.clone(),
+                    name: metadata.name.clone(),
+                    description: metadata.description.clone(),
+                    size_label: metadata.size_label.clone(),
+                    tier: metadata.tier,
+                    streaming: metadata.streaming,
+                    state: record.map_or(ModelState::Remote, |record| record.files.state()),
                     job_id: state.board.active_job_for(id),
                     last_job: record.and_then(|record| record.last_job.clone()),
-                    removable: self.cache.is_some() && entry.downloadable && state.can_remove(id),
-                    ..entry.descriptor.clone()
+                    removable: self.cache.is_some()
+                        && matches!(entry.origin, ModelOrigin::Hub(_))
+                        && state.can_remove(id),
                 }
             })
             .collect();
@@ -627,7 +690,7 @@ impl<S> Inner<S> {
                 .as_ref()
                 .is_some_and(|cache| cache.has_partial(model));
             if let Some(record) = state.record_mut(model) {
-                record.partial = partial;
+                record.files = record.files.with_partial(partial);
             }
         }
         drop(state);
@@ -667,7 +730,7 @@ impl<S> Inner<S> {
         let mut state = self.change();
         state.board.set_progress(job, None);
         if let Some(record) = state.record_mut(model) {
-            record.state = ModelState::Local;
+            record.files = record.files.with_complete(true);
         }
     }
 
@@ -709,18 +772,25 @@ impl<S: ModelSource> Inner<S> {
         let entry = self.catalog.get(model).ok_or_else(|| JobEnd::Failed {
             message: format!("unknown Depth Pro 2 model '{model}'"),
         })?;
-        let mut config = entry.config.clone();
-        if let Some(cache) = self.cache.as_ref().filter(|_| entry.downloadable) {
-            let progress = |received, total| self.report_progress(job, received, total);
-            config.model_path = tokio::select! {
-                biased;
-                reason = cancel.requested() => return Err(JobEnd::Canceled { reason }),
-                path = cache.ensure_model(model, &progress) => {
-                    path.map_err(|err| JobEnd::Failed { message: err.to_string() })?
-                }
-            };
-            self.downloaded(job, model);
-        }
+        let path = match &entry.origin {
+            ModelOrigin::File(path) => path.clone(),
+            ModelOrigin::Hub(_) => {
+                let cache = self.cache.as_ref().ok_or_else(|| JobEnd::Failed {
+                    message: format!("no model cache is configured to download '{model}'"),
+                })?;
+                let progress = |received, total| self.report_progress(job, received, total);
+                let path = tokio::select! {
+                    biased;
+                    reason = cancel.requested() => return Err(JobEnd::Canceled { reason }),
+                    path = cache.ensure_model(model, &progress) => {
+                        path.map_err(|err| JobEnd::Failed { message: err.to_string() })?
+                    }
+                };
+                self.downloaded(job, model);
+                path
+            }
+        };
+        let config = self.catalog.config_for(path);
         if !config.model_path.is_file() {
             return Err(JobEnd::Failed {
                 message: format!(
@@ -750,8 +820,8 @@ impl<S: ModelSource> Inner<S> {
             return JobEnd::Done;
         };
         for entry in self.catalog.entries() {
-            let id = &entry.descriptor.id;
-            if !entry.downloadable || !lock(&self.state).is_local(id) {
+            let id = &entry.metadata.id;
+            if !matches!(entry.origin, ModelOrigin::Hub(_)) || !lock(&self.state).is_local(id) {
                 continue;
             }
             let progress = |received, total| self.report_progress(job, received, total);
@@ -788,13 +858,11 @@ impl<S: ModelSource> Inner<S> {
     /// if the new version could not be loaded, in which case the pipeline
     /// keeps the previous version.
     async fn reload(&self, entry: &ModelEntry, path: PathBuf) -> Option<String> {
-        let id = &entry.descriptor.id;
+        let id = &entry.metadata.id;
         if lock(&self.state).installed.as_ref() != Some(id) {
             return None;
         }
-        let mut config = entry.config.clone();
-        config.model_path = path;
-        match self.load(config).await {
+        match self.load(self.catalog.config_for(path)).await {
             Ok(estimator) => {
                 let state = lock(&self.state);
                 if state.installed.as_ref() == Some(id) {
@@ -818,7 +886,7 @@ impl<S: ModelSource> Inner<S> {
         );
         if let Some(record) = state.record_mut(&report.id) {
             if refreshed {
-                record.state = ModelState::Local;
+                record.files = record.files.with_complete(true);
             }
             record.last_job = Some(ModelJobOutcome {
                 job_id: job,

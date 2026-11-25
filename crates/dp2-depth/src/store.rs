@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dp2_core::{ModelDescriptor, ModelId, ModelState, ModelTier};
+use dp2_core::{ModelId, ModelTier};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
-use crate::{Download, ModelSource, RemoteError, RemoteFile, RemoteRevision};
+use crate::{Download, ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision};
 
 /// A partial download is kept so the next attempt can resume it. One that
 /// nothing has resumed for this long is removed.
@@ -57,31 +57,25 @@ pub struct KnownModelSpec {
 }
 
 impl KnownModelSpec {
-    /// Converts this specification into a [`ModelDescriptor`] in `state`.
+    /// Returns what the model is, for the catalogue.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::ModelState;
     /// use dp2_depth::builtin_model_specs;
     ///
     /// let spec = &builtin_model_specs()[0];
-    /// let desc = spec.descriptor(ModelState::Remote);
-    /// assert_eq!((desc.id, desc.state), (spec.id.clone(), ModelState::Remote));
+    /// assert_eq!(spec.metadata().id, spec.id);
     /// ```
     #[must_use]
-    pub fn descriptor(&self, state: ModelState) -> ModelDescriptor {
-        ModelDescriptor {
+    pub fn metadata(&self) -> ModelMetadata {
+        ModelMetadata {
             id: self.id.clone(),
             name: self.name.clone(),
             description: self.description.clone(),
             size_label: self.size_label.clone(),
             tier: self.tier,
             streaming: self.streaming,
-            state,
-            job_id: None,
-            last_job: None,
-            removable: false,
         }
     }
 }
