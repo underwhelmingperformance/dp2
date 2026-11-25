@@ -232,6 +232,10 @@ pub trait SourceFactory: Send + Sync {
     /// Returns [`SourceError`] if device discovery fails.
     fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError>;
 
+    /// Returns a subscription that wakes when a source appears or disappears,
+    /// so [`SourceFactory::list_sources`] may return a different list.
+    fn subscribe(&self) -> ChangeSubscription;
+
     /// Opens a [`VideoSource`] targeting `target` (or the default camera when
     /// `None`).
     ///
