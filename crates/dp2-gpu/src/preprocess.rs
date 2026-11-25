@@ -222,6 +222,28 @@ impl Preprocessor {
     }
 }
 
+impl Preprocessor {
+    /// The tensor from the last call to [`Preprocessor::run`], or zeros if
+    /// the pass has not run yet.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FrameLayout, GpuContext, Preprocessor};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(2, 2)?;
+    /// let pass = Preprocessor::new(&context, FrameLayout::Rgba8, size, size)?;
+    /// assert_eq!(pass.tensor().len(), 12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn tensor(&self) -> &[f32] {
+        self.tensor.floats()
+    }
+}
+
 /// The images for a frame of `input` laid out as `layout`.
 fn planes(
     context: &Arc<GpuContext>,

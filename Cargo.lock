@@ -585,6 +585,7 @@ dependencies = [
  "assert_matches",
  "bytes",
  "dp2-core",
+ "dp2-gpu",
  "dp2-test-hub",
  "futures-util",
  "half",

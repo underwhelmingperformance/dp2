@@ -12,14 +12,14 @@ use ndarray::{Array1, ArrayD, IxDyn};
 use ort::{
     environment::Environment,
     session::{Session, SessionInputValue, builder::GraphOptimizationLevel},
-    value::{DynValue, Tensor, TensorElementType, ValueType},
+    value::{DynValue, Tensor, TensorElementType, TensorRef, ValueType},
 };
 use tracing::{debug, info, info_span};
 
 use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
-    resize_depth_bilinear, scale_focal_length,
+    pixel_input::Preprocessing, resize_depth_bilinear, scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -291,6 +291,7 @@ pub struct OnnxDepthPro2Estimator {
     execution_provider: ExecutionProvider,
     focal: FocalSource,
     state: BTreeMap<String, DynValue>,
+    preprocessing: Preprocessing,
 }
 
 impl OnnxDepthPro2Estimator {
@@ -361,6 +362,7 @@ impl OnnxDepthPro2Estimator {
             execution_provider,
             focal,
             state,
+            preprocessing: Preprocessing::detect(),
         })
     }
 
@@ -463,12 +465,21 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
 
         let input_dims = frame.dimensions();
         let model_dims = self.spec.input_dimensions;
-        let pixel_array = frame_to_nchw_f32(frame, model_dims);
-        let pixel_tensor = Tensor::from_array(pixel_array).map_err(|source| OnnxError::Tensor {
-            tensor: "pixel_values".into(),
-            source,
-        })?;
+        // The focal length needs `&mut self`, so it comes before the input
+        // tensor, which borrows the GPU pass.
+        let input_f_px = if self.spec.focal == GraphFocal::Input {
+            Some(self.resolve_focal_length_for_input(frame)?)
+        } else {
+            None
+        };
 
+        let pixel_values = self.preprocessing.pixel_values(frame, model_dims);
+        let pixel_tensor = TensorRef::from_array_view(pixel_values.view()).map_err(|source| {
+            OnnxError::Tensor {
+                tensor: "pixel_values".into(),
+                source,
+            }
+        })?;
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
         inputs.push((
@@ -476,8 +487,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             SessionInputValue::from(pixel_tensor),
         ));
 
-        let input_f_px = if self.spec.focal == GraphFocal::Input {
-            let f_px_input = self.resolve_focal_length_for_input(frame)?;
+        if let Some(f_px_input) = input_f_px {
             let f_px_model = scale_focal_length(f_px_input, input_dims.width(), model_dims.width());
             let f_tensor =
                 Tensor::from_array(Array1::from_vec(vec![f_px_model])).map_err(|source| {
@@ -487,10 +497,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
                     }
                 })?;
             inputs.push(("f_px".to_string(), SessionInputValue::from(f_tensor)));
-            Some(f_px_input)
-        } else {
-            None
-        };
+        }
 
         for spec in &self.spec.state_specs {
             let state_val = self

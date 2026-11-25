@@ -272,7 +272,7 @@ impl Submission {
         // previous submission's fence has been waited for and reset, and
         // `&mut self` keeps other submissions of this command buffer out.
         unsafe {
-            device.queue_submit(self.context.queue(), &submit, self.fence.get())?;
+            self.context.submit(&submit, self.fence.get())?;
             device.wait_for_fences(&fences, true, u64::MAX)?;
             device.reset_fences(&fences)?;
         }
@@ -284,8 +284,7 @@ impl Drop for Submission {
     fn drop(&mut self) {
         // `run` can fail after submitting. Waiting here keeps the GPU from
         // using the objects that the pass destroys after this.
-        // SAFETY: the queue belongs to the context, which outlives the pass.
-        let _ = unsafe { self.context.device().queue_wait_idle(self.context.queue()) };
+        let _ = self.context.wait_idle();
     }
 }
 

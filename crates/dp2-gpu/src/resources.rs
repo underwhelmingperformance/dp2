@@ -131,6 +131,10 @@ impl HostBuffer {
     }
 }
 
+// SAFETY: a Vulkan mapping is not tied to the thread that created it, and
+// every access to the mapped memory goes through `&self` or `&mut self`.
+unsafe impl Send for HostBuffer {}
+
 impl Drop for HostBuffer {
     fn drop(&mut self) {
         let device = self.context.device();

@@ -21,6 +21,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 dp2-core.workspace = true
+dp2-gpu.workspace = true
 futures-util.workspace = true
 half.workspace = true
 headers.workspace = true
