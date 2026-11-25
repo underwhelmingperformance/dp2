@@ -24,9 +24,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::{build_capture_format_pod, map_pw_video_format},
+    pods::build_capture_format_pod,
 };
-use crate::{PipeWireError, PipeWireSourceConfig, decode_spa_frame};
+use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat, decode_spa_frame};
 
 /// A captured frame, or the error that ended the capture stream.
 pub(super) type FrameMessage = Result<VideoFrame, PipeWireError>;
@@ -298,9 +298,12 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let Ok(dimensions) = Dimensions::new(video_size.width, video_size.height) else {
         return;
     };
-    let Some(spa_format) = map_pw_video_format(format.format()) else {
-        warn!(format = ?format.format(), "unsupported PipeWire capture format");
-        return;
+    let spa_format = match SpaVideoFormat::try_from(format.format()) {
+        Ok(spa_format) => spa_format,
+        Err(err) => {
+            warn!(error = %err, "cannot decode the PipeWire capture format");
+            return;
+        }
     };
 
     data.sequence += 1;

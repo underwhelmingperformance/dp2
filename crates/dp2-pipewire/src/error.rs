@@ -30,6 +30,11 @@ pub enum PipeWireError {
     #[error("video buffer conversion error: {0}")]
     Buffer(String),
 
+    /// A video format cannot be converted to the format that is needed, for
+    /// example a YUV format to an interleaved RGB [`dp2_core::PixelFormat`].
+    #[error("unsupported video format: {0}")]
+    UnsupportedFormat(String),
+
     /// Background PipeWire worker thread stopped unexpectedly.
     #[error("PipeWire worker thread disconnected")]
     WorkerDisconnected,
@@ -43,6 +48,7 @@ impl From<PipeWireError> for SourceError {
     fn from(value: PipeWireError) -> Self {
         match value {
             PipeWireError::WorkerDisconnected => Self::Disconnected,
+            PipeWireError::UnsupportedFormat(format) => Self::UnsupportedFormat(format),
             other => Self::Backend(other.to_string()),
         }
     }
@@ -52,6 +58,7 @@ impl From<PipeWireError> for SinkError {
     fn from(value: PipeWireError) -> Self {
         match value {
             PipeWireError::WorkerDisconnected => Self::Disconnected,
+            PipeWireError::UnsupportedFormat(format) => Self::UnsupportedFormat(format),
             other => Self::Backend(other.to_string()),
         }
     }

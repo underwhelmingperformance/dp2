@@ -75,7 +75,7 @@ pub(super) fn build_capture_format_pod() -> Result<Vec<u8>, PipeWireError> {
 }
 
 pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u8>, PipeWireError> {
-    let preferred = pixel_format_to_pw(config.format);
+    let preferred = VideoFormat::from(SpaVideoFormat::from(config.format));
     let rect = Rectangle {
         width: config.dimensions.width(),
         height: config.dimensions.height(),
@@ -170,42 +170,8 @@ pub(super) fn build_buffers_pod(
     serialize_object(obj)
 }
 
-pub(super) fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
+fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
     let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
         .map_err(|e| PipeWireError::Pod(format!("{e:?}")))?;
     Ok(cursor.into_inner())
-}
-
-pub(super) const fn map_pw_video_format(format: VideoFormat) -> Option<SpaVideoFormat> {
-    match format {
-        VideoFormat::RGBA => Some(SpaVideoFormat::Rgba),
-        VideoFormat::RGBx => Some(SpaVideoFormat::Rgbx),
-        VideoFormat::BGRA => Some(SpaVideoFormat::Bgra),
-        VideoFormat::BGRx => Some(SpaVideoFormat::Bgrx),
-        VideoFormat::RGB => Some(SpaVideoFormat::Rgb),
-        VideoFormat::BGR => Some(SpaVideoFormat::Bgr),
-        VideoFormat::YUY2 => Some(SpaVideoFormat::Yuy2),
-        VideoFormat::I420 => Some(SpaVideoFormat::I420),
-        VideoFormat::NV12 => Some(SpaVideoFormat::Nv12),
-        _ => None,
-    }
-}
-
-pub(super) const fn map_pw_to_pixel_format(format: VideoFormat) -> Option<PixelFormat> {
-    match format {
-        VideoFormat::RGBA | VideoFormat::RGBx => Some(PixelFormat::Rgba8),
-        VideoFormat::BGRA | VideoFormat::BGRx => Some(PixelFormat::Bgra8),
-        VideoFormat::RGB => Some(PixelFormat::Rgb8),
-        VideoFormat::BGR => Some(PixelFormat::Bgr8),
-        _ => None,
-    }
-}
-
-pub(super) const fn pixel_format_to_pw(format: PixelFormat) -> VideoFormat {
-    match format {
-        PixelFormat::Rgba8 => VideoFormat::RGBA,
-        PixelFormat::Bgra8 => VideoFormat::BGRA,
-        PixelFormat::Rgb8 => VideoFormat::RGB,
-        PixelFormat::Bgr8 => VideoFormat::BGR,
-    }
 }
