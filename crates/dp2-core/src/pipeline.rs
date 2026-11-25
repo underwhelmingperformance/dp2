@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions, EffectConfig,
-    EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect, FrameError,
-    JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
-    OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions,
+    EffectConfig, EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect,
+    FrameError, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId,
+    ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo, SourceError,
+    SourceFactory, SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
+    VideoSink, VideoSource, downsample_preview,
     source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -73,8 +73,9 @@ pub struct PipelineStatus {
     pub sink: SinkInfo,
     /// The active frame effect configuration.
     pub active_effect: EffectConfig,
-    /// Currently loaded Depth Pro 2 model identifier, if known.
-    pub active_model: Option<ModelId>,
+    /// The installed Depth Pro 2 model and its execution provider, once a
+    /// model is installed.
+    pub active_model: Option<ActiveModel>,
     /// Total frames successfully processed and published.
     pub frames_processed: u64,
     /// Total frames read and not published, because no effect could produce
@@ -120,7 +121,7 @@ enum DepthSupply {
     Fixed,
     /// A [`ModelControl`] installs models. The value is the installed model,
     /// which is `None` until the first model is installed.
-    Models(Option<ModelId>),
+    Models(Option<ActiveModel>),
 }
 
 /// Whether the depth estimator's temporal state matches the frames that the
@@ -920,8 +921,8 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, JobEnd, JobPhase, ModelId, PipelineController, SinkInfo,
-    ///     testing::FakeModelControl,
+    ///     ActiveModel, EffectConfig, EffectRegistry, ExecutionProvider, JobEnd, JobPhase, ModelId,
+    ///     PipelineController, SinkInfo, testing::FakeModelControl,
     /// };
     ///
     /// let control = Arc::new(FakeModelControl::new());
@@ -940,7 +941,13 @@ impl PipelineController {
     ///
     /// let queued = controller.select_model(&ModelId::new("b"))?;
     /// assert_eq!(queued.job.phase, JobPhase::Finished(JobEnd::Done));
-    /// assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+    /// assert_eq!(
+    ///     controller.status().active_model,
+    ///     Some(ActiveModel {
+    ///         id: ModelId::new("b"),
+    ///         execution_provider: ExecutionProvider::Cpu,
+    ///     })
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
@@ -1797,11 +1804,15 @@ impl PipelineController {
 }
 
 impl EstimatorSink for PipelineController {
-    fn install_estimator(&self, id: ModelId, estimator: Box<dyn DepthEstimator>) {
-        info!(model = %id, "installed Depth Pro 2 model");
+    fn install_estimator(&self, model: ActiveModel, estimator: Box<dyn DepthEstimator>) {
+        info!(
+            model = %model.id,
+            execution_provider = %model.execution_provider,
+            "installed Depth Pro 2 model"
+        );
         self.change_output(|state| {
             state.pending_estimator = Some(estimator);
-            state.depth = DepthSupply::Models(Some(id));
+            state.depth = DepthSupply::Models(Some(model));
         });
     }
 }

@@ -5,6 +5,7 @@
 //! Domain types, dependency-injection traits, frame effects, and pipeline
 //! orchestration for `dp2`.
 
+mod accelerator;
 mod changes;
 mod depth;
 mod dynamic;
@@ -22,6 +23,7 @@ mod source_stop;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use accelerator::{ActiveModel, ComputeDevice, ExecutionProvider};
 pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};

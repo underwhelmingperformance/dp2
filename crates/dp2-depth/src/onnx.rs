@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
-use dp2_core::{DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, VideoFrame};
+use dp2_core::{
+    DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, VideoFrame,
+};
 use half::f16;
 use ndarray::{Array1, ArrayD, IxDyn};
 use ort::{
@@ -15,9 +17,9 @@ use ort::{
 use tracing::{debug, info, info_span};
 
 use crate::{
-    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProvider, ExecutionProviderPreference,
-    FocalLengthPolicy, OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov,
-    frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
+    OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
+    resize_depth_bilinear, scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.

@@ -12,7 +12,7 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChangeSubscription, DepthError, DepthMap, ErrorCause, JobEnd, JobHandle, JobId,
+    ActiveModel, ChangeSubscription, DepthError, DepthMap, ErrorCause, JobEnd, JobHandle, JobId,
     ModelControlError, ModelsSnapshot, SinkError, SourceError, SourceStop, VideoFrame,
 };
 
@@ -573,9 +573,9 @@ pub trait SettingsStore: Send + Sync {
 /// Receives a loaded depth estimator and makes it active before the next
 /// frame.
 pub trait EstimatorSink: Send + Sync {
-    /// Queues `estimator` for activation and records `id` as the active
+    /// Queues `estimator` for activation and records `model` as the active
     /// model.
-    fn install_estimator(&self, id: ModelId, estimator: Box<dyn DepthEstimator>);
+    fn install_estimator(&self, model: ActiveModel, estimator: Box<dyn DepthEstimator>);
 }
 
 /// Monotonic clock abstraction for deterministic latency measurement in unit

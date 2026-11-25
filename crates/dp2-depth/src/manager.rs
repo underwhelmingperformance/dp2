@@ -9,11 +9,11 @@ use std::{
 };
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy, ErrorCause,
-    EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobTarget,
-    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelJobOutcome,
-    ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot,
-    SettingsStore, UserSettings,
+    ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy,
+    ErrorCause, EstimatorSink, ExecutionProvider, JobBoard, JobEnd, JobHandle, JobId, JobKind,
+    JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId,
+    ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
+    ModelsSnapshot, SettingsStore, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -31,7 +31,16 @@ pub trait EstimatorLoader: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns [`DepthError`] if the model cannot be loaded.
-    fn load(&self, config: &DepthPro2Config) -> Result<Box<dyn DepthEstimator>, DepthError>;
+    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError>;
+}
+
+/// A loaded depth estimator and the execution provider that its session
+/// uses.
+pub struct LoadedEstimator {
+    /// The estimator.
+    pub estimator: Box<dyn DepthEstimator>,
+    /// The execution provider that runs the estimator's model.
+    pub execution_provider: ExecutionProvider,
 }
 
 /// [`EstimatorLoader`] that creates ONNX Runtime sessions.
@@ -39,8 +48,12 @@ pub trait EstimatorLoader: Send + Sync + 'static {
 pub struct OnnxEstimatorLoader;
 
 impl EstimatorLoader for OnnxEstimatorLoader {
-    fn load(&self, config: &DepthPro2Config) -> Result<Box<dyn DepthEstimator>, DepthError> {
-        Ok(Box::new(OnnxDepthPro2Estimator::from_config(config)?))
+    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
+        let estimator = OnnxDepthPro2Estimator::from_config(config)?;
+        Ok(LoadedEstimator {
+            execution_provider: estimator.active_execution_provider(),
+            estimator: Box::new(estimator),
+        })
     }
 }
 
@@ -796,7 +809,7 @@ impl<S> Inner<S> {
     /// Loads a model on a blocking thread. The load cannot be interrupted, so
     /// a job that is cancelled during the load ends after it, and the next
     /// job never loads a model at the same time.
-    async fn load(&self, config: DepthPro2Config) -> Result<Box<dyn DepthEstimator>, LoadError> {
+    async fn load(&self, config: DepthPro2Config) -> Result<LoadedEstimator, LoadError> {
         let loader = Arc::clone(&self.loader);
         Ok(tokio::task::spawn_blocking(move || loader.load(&config)).await??)
     }
@@ -904,7 +917,7 @@ impl<S: ModelSource> Inner<S> {
             });
         }
 
-        let estimator = self.load(config).await.map_err(|err| JobEnd::Failed {
+        let loaded = self.load(config).await.map_err(|err| JobEnd::Failed {
             message: err.to_string(),
         })?;
         // Install under the state lock, so a request that arrives at the same
@@ -916,7 +929,13 @@ impl<S: ModelSource> Inner<S> {
         if activation == Activation::IfIdle && !state.is_idle() {
             return Ok(());
         }
-        sink.install_estimator(model.clone(), estimator);
+        sink.install_estimator(
+            ActiveModel {
+                id: model.clone(),
+                execution_provider: loaded.execution_provider,
+            },
+            loaded.estimator,
+        );
         state.installed = Some(model.clone());
         Ok(())
     }
@@ -975,10 +994,16 @@ impl<S: ModelSource> Inner<S> {
             return None;
         }
         match self.load(self.catalog.config_for(path)).await {
-            Ok(estimator) => {
+            Ok(loaded) => {
                 let state = lock(&self.state);
                 if state.installed.as_ref() == Some(id) {
-                    sink.install_estimator(id.clone(), estimator);
+                    sink.install_estimator(
+                        ActiveModel {
+                            id: id.clone(),
+                            execution_provider: loaded.execution_provider,
+                        },
+                        loaded.estimator,
+                    );
                 }
                 None
             }

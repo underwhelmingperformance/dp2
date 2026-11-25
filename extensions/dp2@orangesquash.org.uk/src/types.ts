@@ -150,6 +150,16 @@ export type CameraState =
   | "streaming"
   | "exited";
 
+export type ExecutionProvider =
+  "cpu" | "cuda" | "migraphx" | "openvino" | "webgpu" | "coreml";
+
+export type ComputeDevice = "cpu" | "gpu" | "unknown";
+
+export interface AcceleratorInfo {
+  provider: ExecutionProvider;
+  device: ComputeDevice;
+}
+
 export interface StatusSnapshot {
   state: CameraState;
   /** The source that the daemon reads, once one has been selected and opened. */
@@ -159,6 +169,8 @@ export interface StatusSnapshot {
   sink_description: string;
   active_effect: EffectSettings;
   active_model?: string | null;
+  /** What runs the active model, once a model is installed. */
+  accelerator?: AcceleratorInfo | null;
   frames_processed: number;
   frames_dropped: number;
   current_fps?: number | null;

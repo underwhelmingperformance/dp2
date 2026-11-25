@@ -1136,7 +1136,10 @@ mod tests {
                 (JobStateInfo::Finished, None, None),
             ]
         );
-        assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
+        assert_eq!(
+            controller.status().active_model.map(|model| model.id),
+            Some(ModelId::new("b"))
+        );
         Ok(())
     }
 

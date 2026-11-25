@@ -16,11 +16,11 @@ pub use service::{
     INTERFACE_NAME, serve_from_systemd_or_socket, serve_on_listener, serve_on_socket,
 };
 pub use types::{
-    AckReply, CameraStateInfo, ColormapInfo, DepthMapSettings, DepthRangeInfo, DimensionsInfo,
-    DownloadPolicyInfo, EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply,
-    EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply,
-    ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo,
-    ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo,
-    PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
-    StatusSnapshot,
+    AcceleratorInfo, AckReply, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings,
+    DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, EffectGroupInfo, EffectInfo,
+    EffectParameterInfo, EffectReply, EffectSettings, EffectsReply, ExecutionProviderInfo,
+    JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
+    ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
+    ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewReply,
+    RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
 };
