@@ -82,8 +82,11 @@ unprocessed input. Requesting the effect or the source that is already selected
 leaves the pipeline unchanged.
 
 `WatchStatus`, called with `more`, sends the status and sends it again after
-every change. While frames are processed, the metrics (`frames_processed`,
-`current_fps` and the timings) are sent at most once a second.
+every change. A change to `state`, the effect, the model, the source or
+`frame_error` is sent at once. While frames are processed, the metrics
+(`frames_processed`, `frames_dropped`, `current_fps` and the timings) are sent
+at most once a second. The preview image is not part of the status: clients
+fetch it with `GetPreview`.
 
 ### Stopping and starting
 
@@ -123,14 +126,20 @@ then a `remote` model cannot be selected and `RefreshModels` fails.
 
 `WatchModels`, called with `more`, sends the models, the unfinished jobs and
 `downloads_enabled`, and sends them again after every change, including each
-percent of download progress. The GNOME extension follows it and `WatchStatus`
-while its menu is open, instead of polling.
+percent of download progress. While its menu is open, the GNOME extension
+follows `WatchModels` and `WatchStatus` for the menus and the caption, and calls
+`GetPreview` every 250 ms for the preview image.
 
 `RemoveModel` deletes a model's downloaded file, or its partial download, from
-the cache. `ListModels` reports which models it can remove now as `removable`: a
-model in the download cache that is not active, has no unfinished job, while no
-refresh is running. Models from `--model`, `--model-dir` or `--extra-model` are
-never removed. Removal works under `--no-auto-download` too.
+the cache. `ListModels` reports a model as `removable` when all of these hold:
+
+- the model has a file or a partial download in the download cache;
+- the model is not active;
+- the model has no unfinished job;
+- no refresh is running.
+
+Models from `--model`, `--model-dir` or `--extra-model` are never removable.
+Removal works under `--no-auto-download` too.
 
 An interrupted or cancelled download keeps its partial file,
 `.tmp-<model>@<commit>.part` in the cache directory, and the next download of
@@ -177,5 +186,6 @@ dp2 run \
   --model-dir "${HOME}/.local/share/dp2/models"
 ```
 
-Use `--idle` (or omit `--source`) to start without an active capture stream and
-wait for a client to select a camera or import a video over Varlink.
+Without `--source`, the daemon opens the default camera, and if there is none it
+waits for a client to select a camera or import a video over Varlink. Use
+`--idle` to start without opening any camera.

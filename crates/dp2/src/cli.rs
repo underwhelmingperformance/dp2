@@ -218,7 +218,7 @@ pub struct RunArgs {
     pub cache_dir: Option<PathBuf>,
 
     /// Disable downloading and refreshing Depth Pro 2 models. Models already
-    /// in the cache directory remain selectable.
+    /// in the cache directory remain selectable and can be removed.
     #[arg(long, default_value_t = false)]
     pub no_auto_download: bool,
 

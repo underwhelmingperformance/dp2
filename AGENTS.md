@@ -18,14 +18,19 @@ Use British English for project-owned prose.
 
 ## Architecture
 
-- `dp2-core` contains the domain model, dependency-injection traits
-  (`VideoSource`, `VideoSink`, `DepthEstimator`, `FrameEffect`,
-  `EffectRegistry`, `Clock`), built-in effects, and the pipeline engine. It has
-  no OS, PipeWire, ONNX, or IPC dependencies, and all unit tests run without
-  side effects.
+- `dp2-core` contains the domain model, the dependency-injection traits
+  (`VideoSource`, `VideoSink`, `OutputDevice`, `SourceFactory`,
+  `DepthEstimator`, `EstimatorSink`, `ModelControl`, `FrameEffect`,
+  `EffectFactory`, `Clock`), the `EffectRegistry` of built-in effects, the
+  `JobBoard` of model jobs, and the pipeline engine with its
+  `PipelineController`. It has no OS, PipeWire, ONNX, or IPC dependencies, and
+  all unit tests run without side effects.
 - `dp2-depth` implements `DepthEstimator` with Depth Pro 2 ONNX models via `ort`
   dynamic loading. Preprocessing and postprocessing are pure functions with unit
-  tests that require no model files.
+  tests that require no model files. The crate also contains the model
+  catalogue, the download cache (`ModelCache`, with resumable, checksummed
+  downloads from the Hugging Face Hub), and `ModelManager`, which implements
+  `ModelControl` by running model jobs one at a time.
 - `dp2-pipewire` implements `VideoSource` and `VideoSink` on Linux via
   `pipewire`. Non-Linux platforms compile the shared types and format helpers
   and return `PipeWireError::UnsupportedPlatform` at runtime.
@@ -33,6 +38,10 @@ Use British English for project-owned prose.
   `zlink` over a Unix domain socket, plus a typed client proxy.
 - `dp2` is the CLI binary that parses arguments with `clap`, configures
   `tracing` observability, and wires the adapters together.
+- `extensions/dp2@orangesquash.org.uk` is the GNOME Shell extension, written in
+  TypeScript. It talks Varlink to the daemon directly over the socket. Its unit
+  tests run with vitest against stubs for the `gi://` modules (`just ts-test`),
+  and `just ts-check` runs `tsc` and `oxlint`.
 - `dp2-test-hub` is a stand-in for the Hugging Face Hub that serves local model
   files over HTTP. `dp2-depth` uses it in tests, and the GNOME VM tests run its
   binary.
