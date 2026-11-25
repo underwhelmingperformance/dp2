@@ -342,8 +342,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CameraState, Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId,
-        Pipeline, PixelFormat, SinkInfo, SourceTarget, StepOutcome,
+        CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
+        EffectRegistry, ModelId, Pipeline, PixelFormat, SinkInfo, SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -369,8 +369,7 @@ mod tests {
             EffectRegistry::with_builtin_effects(),
             EffectConfig::DepthMap(DepthMapConfig {
                 colormap: Colormap::Grayscale,
-                min_depth_meters: Some(1.0),
-                max_depth_meters: Some(4.0),
+                range: Some(DepthRange::new(1.0, 4.0)?),
                 invert: false,
             }),
             SinkInfo {
@@ -496,8 +495,7 @@ mod tests {
     fn grey_depth_map() -> EffectConfig {
         EffectConfig::DepthMap(DepthMapConfig {
             colormap: Colormap::Grayscale,
-            min_depth_meters: Some(1.0),
-            max_depth_meters: Some(4.0),
+            range: Some(DepthRange::new(1.0, 4.0).expect("1 m to 4 m is a valid range")),
             invert: false,
         })
     }

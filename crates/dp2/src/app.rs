@@ -298,7 +298,7 @@ async fn run_control_command<W: Write>(
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
         Command::SetEffect { effect, .. } => write_json_line(
             writer,
-            &client.set_effect(&effect.into_effect_config()).await?,
+            &client.set_effect(&effect.into_effect_config()?).await?,
         ),
         Command::ListSources(_) => write_json_line(writer, &client.list_sources().await?),
         Command::SetSource { name, .. } => {
@@ -395,7 +395,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 
     let controller = PipelineController::new(
         EffectRegistry::with_builtin_effects(),
-        args.initial_effect(),
+        args.initial_effect()?,
         sink.info(),
     )?;
     controller.set_source_factory(source_manager.clone());

@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Choice, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, DownloadPolicy,
-    EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId, JobEnd, JobKind, JobResult,
-    JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
-    PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind, VideoDeviceDescriptor,
+    CameraState, Choice, Colormap, DepthMapConfig, DepthMapEffect, DepthRange, Dimensions,
+    DownloadPolicy, EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId, JobEnd,
+    JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind,
+    ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind,
+    VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -182,8 +183,8 @@ impl From<&EffectConfig> for EffectSettings {
             EffectConfig::DepthMap(cfg) => Self {
                 id: DepthMapEffect::ID.to_string(),
                 colormap: Some(cfg.colormap.into()),
-                min_depth_meters: cfg.min_depth_meters.map(f64::from),
-                max_depth_meters: cfg.max_depth_meters.map(f64::from),
+                min_depth_meters: cfg.range.map(|range| f64::from(range.min_meters())),
+                max_depth_meters: cfg.range.map(|range| f64::from(range.max_meters())),
                 invert: Some(cfg.invert),
                 parameters: None,
             },
@@ -216,18 +217,21 @@ impl TryFrom<EffectSettings> for EffectConfig {
                 let colormap = value.colormap.map_or_default(Colormap::from);
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "Varlink floats are f64 while DepthMapConfig bounds are f32 metres"
+                    reason = "Varlink floats are f64 while DepthRange bounds are f32 metres"
                 )]
-                let min_depth_meters = value.min_depth_meters.map(|v| v as f32);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Varlink floats are f64 while DepthMapConfig bounds are f32 metres"
-                )]
-                let max_depth_meters = value.max_depth_meters.map(|v| v as f32);
+                let range = match (value.min_depth_meters, value.max_depth_meters) {
+                    (None, None) => None,
+                    (Some(min), Some(max)) => Some(DepthRange::new(min as f32, max as f32)?),
+                    _ => {
+                        return Err(EffectError::InvalidParameter(
+                            "min_depth_meters and max_depth_meters must both be set or both omitted"
+                                .into(),
+                        ));
+                    }
+                };
                 Ok(Self::DepthMap(DepthMapConfig {
                     colormap,
-                    min_depth_meters,
-                    max_depth_meters,
+                    range,
                     invert: value.invert.unwrap_or(false),
                 }))
             }
@@ -992,8 +996,7 @@ mod tests {
             .map(|colormap| {
                 let cfg = EffectConfig::DepthMap(DepthMapConfig {
                     colormap,
-                    min_depth_meters: Some(0.5),
-                    max_depth_meters: Some(8.0),
+                    range: Some(DepthRange::new(0.5, 8.0)?),
                     invert: true,
                 });
                 let wire = EffectSettings::from(&cfg);
@@ -1009,8 +1012,7 @@ mod tests {
                     serde_json::Value::from(colormap.name()),
                     EffectConfig::DepthMap(DepthMapConfig {
                         colormap,
-                        min_depth_meters: Some(0.5),
-                        max_depth_meters: Some(8.0),
+                        range: DepthRange::new(0.5, 8.0).ok(),
                         invert: true,
                     }),
                 )
@@ -1018,6 +1020,42 @@ mod tests {
             .collect();
         assert_eq!(seen, expected);
         Ok(())
+    }
+
+    #[rstest]
+    #[case::only_min(Some(0.5), None)]
+    #[case::only_max(None, Some(8.0))]
+    fn effect_settings_reject_half_a_depth_range(
+        #[case] min_depth_meters: Option<f64>,
+        #[case] max_depth_meters: Option<f64>,
+    ) {
+        let wire = EffectSettings {
+            id: "depth-map".into(),
+            colormap: None,
+            min_depth_meters,
+            max_depth_meters,
+            invert: None,
+            parameters: None,
+        };
+
+        assert_matches!(
+            EffectConfig::try_from(wire),
+            Err(EffectError::InvalidParameter(message)) if message.contains("both")
+        );
+    }
+
+    #[test]
+    fn effect_settings_reject_an_inverted_depth_range() {
+        let wire = EffectSettings {
+            id: "depth-map".into(),
+            colormap: None,
+            min_depth_meters: Some(5.0),
+            max_depth_meters: Some(1.0),
+            invert: None,
+            parameters: None,
+        };
+
+        assert_matches!(EffectConfig::try_from(wire), Err(EffectError::Depth(_)));
     }
 
     #[test]

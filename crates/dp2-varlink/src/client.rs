@@ -810,8 +810,8 @@ mod tests {
 
     use assert_matches::assert_matches;
     use dp2_core::{
-        Colormap, DepthMapConfig, EffectConfig, EffectId, EffectRegistry, JobId, ModelId,
-        PipelineController, SinkInfo,
+        Colormap, DepthMapConfig, DepthRange, EffectConfig, EffectId, EffectRegistry, JobId,
+        ModelId, PipelineController, SinkInfo,
         testing::{FakeModelControl, FakeSourceFactory},
     };
     use pretty_assertions::assert_eq;
@@ -850,6 +850,7 @@ mod tests {
             let _ = shutdown_rx.await;
         });
 
+        let swapped_range = DepthRange::new(0.5, 6.0)?;
         let client_fut = async {
             let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
 
@@ -894,8 +895,7 @@ mod tests {
             let swapped = client
                 .set_effect(&EffectConfig::DepthMap(DepthMapConfig {
                     colormap: Colormap::Viridis,
-                    min_depth_meters: Some(0.5),
-                    max_depth_meters: Some(6.0),
+                    range: Some(swapped_range),
                     invert: true,
                 }))
                 .await?;
