@@ -2,12 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import {
-  describeFinishedJob,
-  jobFromOutcomes,
-  type ModelInfo,
-  type ModelJob,
-} from "./types.js";
+import { describeFinishedJob, jobFromOutcomes } from "./modelText.js";
+import type { ModelInfo, ModelJob } from "./types.js";
 
 /**
  * Reports the end of each model job that this extension started, once,
