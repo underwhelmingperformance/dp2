@@ -15,11 +15,9 @@ echo "Building GNOME desktop demo capture VM for ${SYSTEM}..."
 STORE_PATH="$(nix build --no-link --print-out-paths --print-build-logs ".#packages.${SYSTEM}.demo-capture")"
 
 rm -f "${OUT_DIR}"/*.png "${OUT_DIR}"/*.gif "${OUT_DIR}"/*.mp4 "${OUT_DIR}"/*.webm "${OUT_DIR}"/*.webp
-cp "${STORE_PATH}"/*.png "${OUT_DIR}/"
-for ext in webp mp4 webm gif; do
-  if compgen -G "${STORE_PATH}/*.${ext}" > /dev/null; then
-    cp "${STORE_PATH}"/*.${ext} "${OUT_DIR}/"
-  fi
+shopt -s nullglob
+for asset in "${STORE_PATH}"/*.{png,webp,mp4,webm,gif}; do
+  cp "${asset}" "${OUT_DIR}/"
 done
 chmod 0644 "${OUT_DIR}"/*
 
