@@ -7,16 +7,13 @@ use std::{
     os::unix::{fs::FileTypeExt, net::UnixListener as StdUnixListener},
     path::Path,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
 };
 
 use dp2_core::{
     EffectConfig, EffectError, JobHandle, JobId, JobState, ModelControlError, ModelId, ModelJob,
-    PipelineController, PipelineStatus, StateObserver,
+    PipelineController,
 };
 use futures_util::{Stream, StreamExt, future, stream};
-use tokio::sync::watch;
 use tracing::{debug, info};
 use zlink::{
     Reply, Server, Service, interface,
@@ -24,89 +21,15 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings,
-    EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo,
-    ModelJobInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
-    PreviewFrameInfo, PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot, VarlinkError,
+    AckReply, CameraStateInfo, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply,
+    EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply,
+    ModelInfo, ModelJobInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
+    ModelsStateReply, PreviewFrameInfo, PreviewReply, RefreshStatusInfo, SourceDeviceInfo,
+    SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
 pub const INTERFACE_NAME: &str = "uk.org.orangesquash.dp2";
-
-struct WatchObserver {
-    tx: watch::Sender<StatusSnapshot>,
-}
-
-impl StateObserver for WatchObserver {
-    fn on_status_changed(&self, status: &PipelineStatus) {
-        let _ = self.tx.send(StatusSnapshot::from(status));
-    }
-}
-
-struct StatusWatchStream {
-    rx: watch::Receiver<StatusSnapshot>,
-    pending_initial: Option<StatusSnapshot>,
-    more: bool,
-    waiter: Option<Pin<Box<dyn Future<Output = Option<StatusSnapshot>> + Send>>>,
-}
-
-impl StatusWatchStream {
-    fn new(rx: watch::Receiver<StatusSnapshot>, more: bool) -> Self {
-        let initial = rx.borrow().clone();
-        Self {
-            rx,
-            pending_initial: Some(initial),
-            more,
-            waiter: None,
-        }
-    }
-}
-
-impl Stream for StatusWatchStream {
-    type Item = Reply<StatusReply>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-
-        if let Some(snapshot) = this.pending_initial.take() {
-            return Poll::Ready(Some(
-                Reply::new(Some(StatusReply { status: snapshot })).set_continues(Some(this.more)),
-            ));
-        }
-
-        if !this.more {
-            return Poll::Ready(None);
-        }
-
-        if this.waiter.is_none() {
-            let mut rx = this.rx.clone();
-            this.waiter = Some(Box::pin(async move {
-                rx.changed().await.ok()?;
-                Some(rx.borrow_and_update().clone())
-            }));
-        }
-
-        let Some(waiter) = this.waiter.as_mut() else {
-            return Poll::Ready(None);
-        };
-
-        match waiter.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(snapshot)) => {
-                this.waiter = None;
-                let _ = this.rx.borrow_and_update();
-                Poll::Ready(Some(
-                    Reply::new(Some(StatusReply { status: snapshot })).set_continues(Some(true)),
-                ))
-            }
-            Poll::Ready(None) => {
-                this.waiter = None;
-                Poll::Ready(None)
-            }
-        }
-    }
-}
 
 type JobItem = Result<Reply<JobReply>, Dp2ServiceError>;
 
@@ -133,6 +56,34 @@ fn job_stream(
         Some((Ok(reply), updates))
     });
     Box::pin(first.chain(changes))
+}
+
+/// Builds the reply stream for `WatchStatus`. It sends the current status, and
+/// with `more` it sends it again after every change. While frames are
+/// processed, the metrics change at most once a second.
+fn status_stream(
+    controller: PipelineController,
+    more: bool,
+) -> Pin<Box<dyn Stream<Item = Reply<StatusReply>> + Send>> {
+    let changes = controller.subscribe_status();
+    let reply = move |controller: &PipelineController| {
+        Reply::new(Some(StatusReply {
+            status: StatusSnapshot::from(&controller.status()),
+        }))
+        .set_continues(Some(more))
+    };
+    let first = stream::once(future::ready(reply(&controller)));
+    if !more {
+        return Box::pin(first);
+    }
+    let later = stream::unfold(
+        (controller, changes),
+        move |(controller, mut changes)| async move {
+            changes.changed().await;
+            Some((reply(&controller), (controller, changes)))
+        },
+    );
+    Box::pin(first.chain(later))
 }
 
 /// Builds the reply stream for `WatchModels`. It sends the current models and
@@ -180,7 +131,6 @@ fn map_model_error(err: ModelControlError) -> Dp2ServiceError {
 
 struct Dp2Interface {
     controller: PipelineController,
-    status_rx: watch::Receiver<StatusSnapshot>,
 }
 
 #[expect(
@@ -202,6 +152,7 @@ struct Dp2Interface {
         ModelRefreshInfo,
         ModelStateInfo,
         ModelTierInfo,
+        CameraStateInfo,
         PreviewFrameInfo,
         RefreshStatusInfo,
         SourceDeviceInfo,
@@ -420,7 +371,7 @@ impl Dp2Interface {
 
     #[zlink(more)]
     async fn watch_status(&self, more: bool) -> impl Stream<Item = Reply<StatusReply>> + Unpin {
-        StatusWatchStream::new(self.status_rx.clone(), more)
+        status_stream(self.controller.clone(), more)
     }
 }
 
@@ -623,14 +574,7 @@ async fn run_server<F>(
 where
     F: Future<Output = ()>,
 {
-    let initial_status = StatusSnapshot::from(&controller.status());
-    let (tx, rx) = watch::channel(initial_status);
-    controller.set_observer(Arc::new(WatchObserver { tx }));
-
-    let service = Dp2Service(Dp2Interface {
-        controller,
-        status_rx: rx,
-    });
+    let service = Dp2Service(Dp2Interface { controller });
     let server = Server::new(listener, service);
 
     tokio::select! {
@@ -674,9 +618,51 @@ mod tests {
     use std::sync::Arc;
 
     use dp2_core::{EffectRegistry, SinkInfo, SourceInfo, testing::FakeModelControl};
+    use futures_util::FutureExt;
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[tokio::test]
+    async fn watch_status_sends_the_current_status_and_then_each_change_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SourceInfo {
+                name: "none".into(),
+                description: "Idle".into(),
+            },
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        // A change before the stream starts must not reach it twice.
+        controller.stop();
+        controller.start()?;
+        let mut replies = status_stream(controller.clone(), true);
+        let effect_of = |reply: Option<Reply<StatusReply>>| {
+            reply
+                .and_then(Reply::into_parameters)
+                .map(|reply| reply.status.active_effect.id)
+        };
+
+        let first = effect_of(replies.next().await);
+        let pending = replies.next().now_or_never().is_some();
+        controller.set_effect(EffectConfig::DepthMap(dp2_core::DepthMapConfig::default()))?;
+        let second = effect_of(replies.next().await);
+
+        assert_eq!(
+            (first, pending, second),
+            (
+                Some("passthrough".to_owned()),
+                false,
+                Some("depth-map".to_owned())
+            )
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn watch_models_sends_the_state_and_then_each_change()

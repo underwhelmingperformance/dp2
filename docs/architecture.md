@@ -55,32 +55,45 @@ varlinkctl introspect "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orange
 varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash.dp2.GetStatus '{}'
 ```
 
-### Effects and the virtual camera
+### Camera state and effects
 
-`SetEffect` changes the requested effect, which `GetStatus` reports as
-`active_effect`. The pipeline switches to it between two frames. An effect that
-needs depth fails with `ModelRequired` until a model is installed. At start-up
-the daemon installs its first model in the background, so the initial effect can
-wait for it. `output_effect` in `GetStatus` is the effect that produces the
-published frames. It is absent until some effect can produce output. If depth
-estimation or the effect fails for a frame, the pipeline drops that frame,
-reports the reason as `frame_error` until a frame is published again, and
-continues with the next frame.
+`GetStatus` and `WatchStatus` report what the camera is doing now. Like
+systemd's `ActiveState`, `state` includes the transitional states, and a change
+that is still pending is a model job:
+
+| `state`              | Meaning                                                                  |
+| -------------------- | ------------------------------------------------------------------------ |
+| `stopped`            | `Stop` released the input source and closed the virtual camera.          |
+| `waiting_for_source` | No source delivers frames: none is selected, it is opening, or it ended. |
+| `waiting_for_model`  | Frames arrive, but the active effect needs a model and none is loaded.   |
+| `streaming`          | Processed frames are being published.                                    |
+
+`SetEffect` changes `active_effect` between two frames. An effect that needs
+depth fails with `ModelRequired` until a model is installed, so the camera waits
+for a model only at start-up, while the daemon installs its first model in the
+background. If depth estimation or the effect fails for a frame, the pipeline
+drops that frame, reports the reason as `frame_error` until a frame is published
+again, and continues with the next frame. `frames_dropped` counts the frames
+that were read and not published.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
-frame. If the requested effect needs depth and no model has been loaded yet, the
-camera does not exist, so an application cannot receive the unprocessed input.
-Requesting the effect or the source that is already selected leaves the pipeline
-unchanged.
+frame, so while the camera waits for a model no application can receive the
+unprocessed input. Requesting the effect or the source that is already selected
+leaves the pipeline unchanged.
+
+`WatchStatus`, called with `more`, sends the status and sends it again after
+every change. While frames are processed, the metrics (`frames_processed`,
+`current_fps` and the timings) are sent at most once a second.
 
 ### Stopping and starting
 
 `Stop` releases the input source, closes the virtual camera and clears the
 preview, and the daemon keeps running with its effect, model and selected
-source. `GetStatus` reports `stopped`. `Start` opens the selected source again,
-and the virtual camera reappears with the next frame. A source chosen while the
-camera is stopped is opened by `Start`. Both methods change nothing when the
-camera is already in the requested state. `Shutdown` exits the daemon.
+source. `Start` opens the selected source again, and the virtual camera
+reappears with the next frame. If that source cannot be opened, `Start` fails
+and the camera stays stopped. A source chosen while the camera is stopped is
+opened by `Start`. Both methods change nothing when the camera is already in the
+requested state. `Shutdown` exits the daemon.
 
 ### Model jobs
 

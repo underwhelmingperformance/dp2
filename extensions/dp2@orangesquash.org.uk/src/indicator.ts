@@ -8,12 +8,11 @@ import GObject from "gi://GObject";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
-import { populateEffectOptions } from "./controls.js";
+import { EffectMenuController } from "./effectMenu.js";
 import {
   buildIndicatorMenu,
   buildPanelIconBox,
   chooseVideoWithZenity,
-  populateEffectMenu,
   populateSourceMenu,
 } from "./menus.js";
 import type { ModelMenuController } from "./models.js";
@@ -22,7 +21,6 @@ import { Poller } from "./poller.js";
 import type { PreviewMenuItem } from "./preview.js";
 import { formatPreviewCaption } from "./format.js";
 import {
-  effectWaitNote,
   type DaemonSnapshot,
   type EffectSettings,
   type SourceDeviceInfo,
@@ -37,7 +35,7 @@ const PREVIEW_INTERVAL_MS = 250;
 function menuKey(status: StatusSnapshot): string {
   return JSON.stringify([
     status.active_effect,
-    status.output_effect ?? null,
+    status.state,
     status.active_model ?? null,
     status.source_name,
   ]);
@@ -56,6 +54,7 @@ export const Dp2Indicator = GObject.registerClass(
     private cameraSwitch!: PopupMenu.PopupSwitchMenuItem;
     private watcher!: DaemonWatcher;
     private lastMenuKey!: string;
+    private effects!: EffectMenuController;
 
     lastPreviewSeq!: number;
     effectMenu!: PopupMenu.PopupSubMenuMenuItem;
@@ -137,6 +136,16 @@ export const Dp2Indicator = GObject.registerClass(
         sourceMenu: this.sourceMenu,
         cameraSwitch: this.cameraSwitch,
       } = items);
+      this.effects = new EffectMenuController(
+        this.effectMenu,
+        this.optionsSection,
+        {
+          select: (id) =>
+            void this.selectEffect(id).catch(this.logFailure("setEffect")),
+          apply: (next) =>
+            void this.applyEffect(next).catch(this.logFailure("option")),
+        },
+      );
       this.models = createModelMenuController(
         this.modelMenu,
         () => this.extensionPath,
@@ -144,6 +153,7 @@ export const Dp2Indicator = GObject.registerClass(
           client: this.client.models,
           cancellable: this.cancellable,
           refresh: () => this.refresh(),
+          jobsChanged: (jobs) => this.effects.jobsChanged(jobs),
         },
       );
     }
@@ -158,8 +168,9 @@ export const Dp2Indicator = GObject.registerClass(
 
     /** Shows whether the camera is stopped in the switch and the preview. */
     private showCameraState(status: StatusSnapshot): void {
-      this.cameraSwitch.setToggleState(!status.stopped);
-      if (status.stopped) {
+      const stopped = status.state === "stopped";
+      this.cameraSwitch.setToggleState(!stopped);
+      if (stopped) {
         this.lastPreviewSeq = -1;
         this.previewItem.showPlaceholder("Camera stopped");
       }
@@ -198,21 +209,7 @@ export const Dp2Indicator = GObject.registerClass(
       this.showCameraState(status);
       this.previewItem.setCaption(formatPreviewCaption(status, sources));
 
-      populateEffectMenu(
-        this.effectMenu,
-        effects,
-        {
-          active: status.active_effect,
-          waitNote: effectWaitNote(status, jobs),
-          modelLoaded: Boolean(status.active_model),
-        },
-        (id) => void this.selectEffect(id).catch(this.logFailure("setEffect")),
-      );
-      populateEffectOptions(
-        this.optionsSection,
-        status.active_effect,
-        (next) => void this.applyEffect(next).catch(this.logFailure("option")),
-      );
+      this.effects.show(status, effects, jobs);
       this.models.update(catalog, jobs, status.active_model ?? null);
       populateSourceMenu(
         this.sourceMenu,

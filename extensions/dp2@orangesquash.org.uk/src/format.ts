@@ -33,6 +33,9 @@ export function formatPreviewCaption(
   status: StatusSnapshot,
   sources: readonly SourceDeviceInfo[],
 ): string {
+  if (status.state === "stopped") {
+    return "Camera stopped";
+  }
   if (status.frame_error) {
     return `Frames dropped: ${status.frame_error}`;
   }

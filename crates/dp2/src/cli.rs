@@ -159,9 +159,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub source: Option<String>,
 
-    /// Stay alive waiting for Varlink source selection even when no initial
-    /// source is connected.
-    #[arg(long, default_value_t = false)]
+    /// Open no source at start-up, and wait for one to be selected over
+    /// Varlink.
+    #[arg(long, default_value_t = false, conflicts_with = "source")]
     pub idle: bool,
 
     /// PipeWire `node.name` for the virtual camera output device.

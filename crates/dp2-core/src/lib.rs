@@ -16,6 +16,7 @@ mod jobs;
 mod pipeline;
 mod ports;
 mod preview;
+mod source_state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -45,7 +46,9 @@ pub use jobs::{
     JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, JobSubscription,
     ModelJob, ModelsSnapshot,
 };
-pub use pipeline::{Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome};
+pub use pipeline::{
+    CameraState, Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome,
+};
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice, SinkInfo,

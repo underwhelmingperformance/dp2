@@ -209,7 +209,7 @@ export interface IndicatorMenuItems {
   optionsSection: PopupMenu.PopupMenuSection;
   modelMenu: PopupMenu.PopupSubMenuMenuItem;
   sourceMenu: PopupMenu.PopupSubMenuMenuItem;
-  /** The camera switch, whose state follows the daemon's `stopped` flag. */
+  /** The camera switch, which is off while the camera state is `stopped`. */
   cameraSwitch: PopupMenu.PopupSwitchMenuItem;
 }
 

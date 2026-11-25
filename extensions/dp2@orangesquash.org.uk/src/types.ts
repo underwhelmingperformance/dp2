@@ -90,17 +90,20 @@ export interface PreviewFrameInfo {
   rgba_base64: string;
 }
 
+export type CameraState =
+  "stopped" | "waiting_for_source" | "waiting_for_model" | "streaming";
+
 export interface StatusSnapshot {
   running: boolean;
-  stopped: boolean;
+  state: CameraState;
   source_name: string;
   source_description: string;
   sink_name: string;
   sink_description: string;
   active_effect: EffectSettings;
-  output_effect?: EffectSettings | null;
   active_model?: string | null;
   frames_processed: number;
+  frames_dropped: number;
   current_fps?: number | null;
   last_inference_ms?: number | null;
   last_effect_ms?: number | null;
@@ -123,18 +126,15 @@ export interface DaemonSnapshot {
 }
 
 /**
- * Returns a note for the Effect submenu's label while the requested effect
- * cannot produce frames: "Waiting for Model" while a model is being loaded,
- * "Needs a Model" when none is, and null once the effect produces frames.
+ * Returns a note for the Effect submenu's label while the camera waits for a
+ * depth model: "Waiting for Model" while a model is being loaded, "Needs a
+ * Model" when none is, and null otherwise.
  */
 export function effectWaitNote(
   status: StatusSnapshot,
   jobs: readonly ModelJob[],
 ): string | null {
-  const producing =
-    JSON.stringify(status.output_effect ?? null) ===
-    JSON.stringify(status.active_effect);
-  if (producing) {
+  if (status.state !== "waiting_for_model") {
     return null;
   }
   return jobs.some((job) => job.kind === "select_model")

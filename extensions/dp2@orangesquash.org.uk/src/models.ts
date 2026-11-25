@@ -39,6 +39,8 @@ export interface ModelMenuHost {
   notify(body: string): void;
   /** Re-reads the daemon state once a model job has finished. */
   refresh(): Promise<void>;
+  /** Called with the unfinished jobs whenever they may have changed. */
+  jobsChanged(jobs: readonly ModelJob[]): void;
 }
 
 /**
@@ -75,6 +77,7 @@ export class ModelMenuController implements ModelMenuActions {
     this.activeModel = activeModel;
     this.reconcileStartedJobs();
     this.render();
+    this.host.jobsChanged(jobs);
   }
 
   setActiveModel(activeModel: string | null): void {

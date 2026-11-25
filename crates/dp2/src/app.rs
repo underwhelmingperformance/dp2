@@ -326,12 +326,11 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let cache = args.model_cache(default_cache.as_deref())?;
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
+    // The status shows a source once `switch_source` has opened it, so an
+    // idle daemon reports no source even when `--source` names one.
     let initial_source_info = SourceInfo {
-        name: args.source.clone().unwrap_or_else(|| "none".into()),
-        description: args.source.as_ref().map_or_else(
-            || "No video source selected".into(),
-            |name| format!("PipeWire source {name}"),
-        ),
+        name: "none".into(),
+        description: "No video source selected".into(),
     };
 
     let controller = PipelineController::new(

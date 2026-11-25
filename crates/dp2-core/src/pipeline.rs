@@ -5,7 +5,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc, Condvar, Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -20,31 +20,51 @@ use crate::{
     JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
     OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
     VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    source_state::{SourceSlot, SourceStep},
 };
+
+/// How often the status is published while only metrics change, so following
+/// the status stream costs little while frames are processed.
+const METRICS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the camera is doing. The pending change, such as a model being
+/// loaded, is a model job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraState {
+    /// The camera was stopped: the input source is released and the virtual
+    /// camera is closed.
+    Stopped,
+    /// No source delivers frames: none is selected yet, the selected one is
+    /// being opened, or it ended.
+    WaitingForSource,
+    /// Frames arrive, but the active effect needs a depth model and none is
+    /// loaded yet, so nothing is published.
+    WaitingForModel,
+    /// Processed frames are being published.
+    Streaming,
+}
 
 /// Snapshot of the pipeline's runtime configuration and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStatus {
     /// Whether the processing loop is currently active.
     pub running: bool,
-    /// Whether the camera is stopped. While it is stopped, the pipeline
-    /// releases the input source and closes the virtual camera.
-    pub stopped: bool,
+    /// What the camera is doing.
+    pub state: CameraState,
     /// Input video source metadata.
     pub source: SourceInfo,
     /// Output video sink metadata.
     pub sink: SinkInfo,
-    /// The requested frame effect configuration.
+    /// The active frame effect configuration.
     pub active_effect: EffectConfig,
-    /// The effect that produces the published frames. It differs from
-    /// `active_effect` while the requested effect waits for a depth model, and
-    /// it is `None` until an effect can produce output, so no frames are
-    /// published.
-    pub output_effect: Option<EffectConfig>,
     /// Currently loaded Depth Pro 2 model identifier, if known.
     pub active_model: Option<ModelId>,
     /// Total frames successfully processed and published.
     pub frames_processed: u64,
+    /// Total frames read and not published, because no effect could produce
+    /// output, processing failed, or the camera stopped meanwhile.
+    pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
@@ -101,36 +121,25 @@ impl OutputState {
     }
 
     /// Cuts over to the requested effect once it can run. Until then the
-    /// previous output effect continues if it can still run, and otherwise
-    /// the pipeline produces no output.
+    /// pipeline produces no output. `set_effect` refuses a depth effect while
+    /// no model is installed, so the requested effect differs from the output
+    /// only at start-up, before the first model is installed.
     fn reconcile(&mut self) {
-        if self.can_run(&self.requested) {
-            self.output = Some(self.requested.clone());
-            return;
-        }
-        if self
-            .output
-            .as_ref()
-            .is_some_and(|output| !self.can_run(output))
-        {
-            self.output = None;
-        }
+        self.output = self
+            .can_run(&self.requested)
+            .then(|| self.requested.clone());
     }
 
-    /// Copies the effects and the installed model into `status` and returns
+    /// Copies the effect and the installed model into `status` and returns
     /// whether anything changed.
     fn publish(&self, status: &mut PipelineStatus) -> bool {
         let active_effect = self.requested.config.clone();
-        let output_effect = self.output.as_ref().map(|output| output.config.clone());
         let active_model = match &self.depth {
             DepthSupply::Models(model) => model.clone(),
             DepthSupply::Fixed => None,
         };
-        let changed = status.active_effect != active_effect
-            || status.output_effect != output_effect
-            || status.active_model != active_model;
+        let changed = status.active_effect != active_effect || status.active_model != active_model;
         status.active_effect = active_effect;
-        status.output_effect = output_effect;
         status.active_model = active_model;
         changed
     }
@@ -143,19 +152,14 @@ struct ControllerInner {
     observer: RwLock<Option<Arc<dyn StateObserver>>>,
     source_factory: RwLock<Option<Arc<dyn SourceFactory>>>,
     output_device: RwLock<Option<Arc<dyn OutputDevice>>>,
-    /// The source to read, as last chosen with `switch_source`.
-    selected_source: Mutex<Option<String>>,
-    stopped: AtomicBool,
     model_control: RwLock<Option<Arc<dyn ModelControl>>>,
-    pending_source: Mutex<Option<Box<dyn VideoSource>>>,
-    source_live: AtomicBool,
+    source: SourceSlot,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
-    source_condvar: Condvar,
-    source_generation: AtomicU64,
     frame_epoch: AtomicU64,
-    stay_alive_when_idle: AtomicBool,
     reset_depth: AtomicBool,
-    shutdown: AtomicBool,
+    status_changes: ChangeNotifier,
+    /// When the metrics were last published.
+    metrics_published: Mutex<Option<Duration>>,
 }
 
 /// Thread-safe handle shared between the video pipeline loop and external
@@ -205,13 +209,13 @@ impl PipelineController {
         };
         let status = PipelineStatus {
             running: false,
-            stopped: false,
+            state: CameraState::WaitingForSource,
             source,
             sink,
-            active_effect: initial_effect.clone(),
-            output_effect: Some(initial_effect),
+            active_effect: initial_effect,
             active_model: None,
             frames_processed: 0,
+            frames_dropped: 0,
             current_fps: None,
             last_inference_ms: None,
             last_effect_ms: None,
@@ -233,18 +237,13 @@ impl PipelineController {
                 observer: RwLock::new(None),
                 source_factory: RwLock::new(None),
                 output_device: RwLock::new(None),
-                selected_source: Mutex::new(None),
-                stopped: AtomicBool::new(false),
                 model_control: RwLock::new(None),
-                pending_source: Mutex::new(None),
-                source_live: AtomicBool::new(false),
+                source: SourceSlot::default(),
                 latest_output: RwLock::new(None),
-                source_condvar: Condvar::new(),
-                source_generation: AtomicU64::new(0),
                 frame_epoch: AtomicU64::new(0),
-                stay_alive_when_idle: AtomicBool::new(false),
                 reset_depth: AtomicBool::new(false),
-                shutdown: AtomicBool::new(false),
+                status_changes: ChangeNotifier::new(),
+                metrics_published: Mutex::new(None),
             }),
         })
     }
@@ -360,9 +359,7 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn set_stay_alive_when_idle(&self, stay_alive: bool) {
-        self.inner
-            .stay_alive_when_idle
-            .store(stay_alive, Ordering::Release);
+        self.inner.source.set_stay_alive(stay_alive);
     }
 
     /// Returns whether the pipeline waits for a new source after end-of-stream.
@@ -389,11 +386,11 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn stays_alive_when_idle(&self) -> bool {
-        self.inner.stay_alive_when_idle.load(Ordering::Acquire)
+        self.inner.source.stays_alive()
     }
 
-    /// Returns the monotonic source generation counter incremented on each
-    /// [`PipelineController::switch_source`] call.
+    /// Returns the monotonic source generation counter. It changes each time
+    /// a newly opened source is queued and each time the camera stops.
     ///
     /// # Examples
     ///
@@ -417,7 +414,7 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn source_generation(&self) -> u64 {
-        self.inner.source_generation.load(Ordering::Acquire)
+        self.inner.source.generation()
     }
 
     /// Lists available PipeWire video devices and imported looping videos.
@@ -503,23 +500,31 @@ impl PipelineController {
     pub fn switch_source(&self, target: Option<&str>) -> Result<SourceInfo, SourceError> {
         let factory = self.source_factory()?;
 
-        if let Some(name) = target {
-            let current = self.status().source;
-            let selected =
-                self.has_pending_source() || self.inner.source_live.load(Ordering::Acquire);
-            if selected && current.name == name {
-                debug!(source = %name, "video source is already selected");
-                return Ok(current);
-            }
+        if let Some(name) = target
+            && self.inner.source.is_reading(name)
+        {
+            debug!(source = %name, "video source is already selected");
+            return Ok(self.status().source);
         }
 
         if self.is_stopped() {
             let info = describe_source(factory.as_ref(), target)?;
-            self.select_source(&info);
+            self.inner.source.select(info.name.clone());
+            self.show_source(&info);
             info!(source = %info.name, "recorded the video source to open when the camera starts");
             return Ok(info);
         }
-        self.open_source(factory.as_ref(), target)
+
+        let (source, generation) = self.open_source(factory.as_ref(), target)?;
+        let info = source.info();
+        drop(
+            self.inner
+                .source
+                .queue(source, generation, info.name.clone()),
+        );
+        self.show_source(&info);
+        info!(source = %info.name, "queued runtime video source switch");
+        Ok(info)
     }
 
     fn source_factory(&self) -> Result<Arc<dyn SourceFactory>, SourceError> {
@@ -533,49 +538,29 @@ impl PipelineController {
             })
     }
 
-    /// Opens `target` and queues it for the pipeline loop.
+    /// Opens `target` and returns it with the generation that it gets when it
+    /// is queued. The current source keeps running until then, so a source
+    /// that fails to open leaves it in place.
     fn open_source(
         &self,
         factory: &dyn SourceFactory,
         target: Option<&str>,
-    ) -> Result<SourceInfo, SourceError> {
-        let next_gen = self.inner.source_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    ) -> Result<(Box<dyn VideoSource>, u64), SourceError> {
+        let generation = self.inner.source.next_generation();
         let stop_ctrl = self.clone();
         let should_stop = Box::new(move || {
-            stop_ctrl.is_shutdown_requested() || stop_ctrl.source_generation() != next_gen
+            stop_ctrl.is_shutdown_requested() || stop_ctrl.source_generation() != generation
         });
-
-        let source = factory.open_source(target, should_stop)?;
-        let info = source.info();
-
-        {
-            let mut pending = self
-                .inner
-                .pending_source
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *pending = Some(source);
-            self.inner.source_condvar.notify_all();
-        }
-
-        self.select_source(&info);
-        info!(source = %info.name, "queued runtime video source switch");
-        Ok(info)
+        Ok((factory.open_source(target, should_stop)?, generation))
     }
 
-    /// Records `info` as the source to read and publishes it in the status.
-    fn select_source(&self, info: &SourceInfo) {
-        *lock(&self.inner.selected_source) = Some(info.name.clone());
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Publishes `info` as the source in the status.
+    fn show_source(&self, info: &SourceInfo) {
+        self.update_status(|status| {
+            let changed = status.source != *info;
             status.source = info.clone();
-            status.clone()
-        };
-        self.notify(&snapshot);
+            changed
+        });
     }
 
     /// Imports a video file as a looping PipeWire source device and optionally
@@ -1290,16 +1275,15 @@ impl PipelineController {
     ///     },
     /// )?;
     /// controller.stop();
-    /// assert!(controller.status().stopped);
+    /// assert_eq!(controller.status().state, dp2_core::CameraState::Stopped);
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn stop(&self) {
-        if !self.set_stopped(true) {
+        let (stopped, queued) = self.inner.source.stop();
+        drop(queued);
+        if !stopped {
             return;
         }
-        // Make a source that is waiting for a frame return at once.
-        self.inner.source_generation.fetch_add(1, Ordering::AcqRel);
-        drop(self.take_pending_source());
         if let Some(device) = self.output_device() {
             device.set_enabled(false);
         }
@@ -1308,6 +1292,11 @@ impl PipelineController {
             .latest_output
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.update_status(|status| {
+            status.current_fps = None;
+            true
+        });
+        self.publish_state();
         info!("stopped the camera");
     }
 
@@ -1317,14 +1306,15 @@ impl PipelineController {
     ///
     /// # Errors
     ///
-    /// Returns [`SourceError`] if the selected source cannot be opened. The
-    /// camera is started regardless, and a source can be chosen with
-    /// [`PipelineController::switch_source`].
+    /// Returns [`SourceError`] if the selected source cannot be opened, and
+    /// the camera then stays stopped.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{
+    ///     CameraState, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    /// };
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -1340,22 +1330,33 @@ impl PipelineController {
     /// )?;
     /// controller.stop();
     /// controller.start()?;
-    /// assert!(!controller.status().stopped);
+    /// assert_eq!(controller.status().state, CameraState::WaitingForSource);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(&self) -> Result<(), SourceError> {
-        if !self.set_stopped(false) {
+        if !self.is_stopped() {
+            return Ok(());
+        }
+        let opened = match self.inner.source.selected() {
+            Some(name) => {
+                let factory = self.source_factory()?;
+                let (source, generation) = self.open_source(factory.as_ref(), Some(&name))?;
+                Some((source, generation, name))
+            }
+            None => None,
+        };
+        let info = opened.as_ref().map(|(source, _, _)| source.info());
+        if !self.inner.source.start(opened) {
             return Ok(());
         }
         if let Some(device) = self.output_device() {
             device.set_enabled(true);
         }
+        if let Some(info) = info {
+            self.show_source(&info);
+        }
+        self.publish_state();
         info!("started the camera");
-        let Some(selected) = lock(&self.inner.selected_source).clone() else {
-            return Ok(());
-        };
-        let factory = self.source_factory()?;
-        self.open_source(factory.as_ref(), Some(&selected))?;
         Ok(())
     }
 
@@ -1383,31 +1384,7 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.inner.stopped.load(Ordering::Acquire)
-    }
-
-    /// Sets the stopped flag, wakes a pipeline waiting for it, and returns
-    /// whether the flag changed.
-    fn set_stopped(&self, stopped: bool) -> bool {
-        {
-            let _guard = lock(&self.inner.pending_source);
-            if self.inner.stopped.swap(stopped, Ordering::AcqRel) == stopped {
-                return false;
-            }
-            self.inner.source_condvar.notify_all();
-        }
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            status.stopped = stopped;
-            status.current_fps = None;
-            status.clone()
-        };
-        self.notify(&snapshot);
-        true
+        self.inner.source.is_stopped()
     }
 
     fn output_device(&self) -> Option<Arc<dyn OutputDevice>> {
@@ -1416,20 +1393,6 @@ impl PipelineController {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Waits while the camera is stopped. Returns `false` if shutdown was
-    /// requested meanwhile.
-    pub(crate) fn wait_while_stopped(&self) -> bool {
-        let mut guard = lock(&self.inner.pending_source);
-        while self.is_stopped() && !self.is_shutdown_requested() {
-            guard = self
-                .inner
-                .source_condvar
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        !self.is_shutdown_requested()
     }
 
     /// Requests that the pipeline stop cleanly after the current frame.
@@ -1456,8 +1419,7 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn request_shutdown(&self) {
-        self.inner.shutdown.store(true, Ordering::Release);
-        self.inner.source_condvar.notify_all();
+        self.inner.source.request_shutdown();
     }
 
     /// Returns `true` once [`PipelineController::request_shutdown`] has been
@@ -1485,49 +1447,39 @@ impl PipelineController {
     /// ```
     #[must_use]
     pub fn is_shutdown_requested(&self) -> bool {
-        self.inner.shutdown.load(Ordering::Acquire)
+        self.inner.source.is_shutdown()
     }
 
-    pub(crate) fn has_pending_source(&self) -> bool {
-        self.inner
-            .pending_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+    /// Decides what [`crate::DynamicVideoSource`] does next with its source.
+    pub(crate) fn next_source_step(&self, has_current: bool) -> SourceStep {
+        self.inner.source.next_step(has_current)
     }
 
-    pub(crate) fn take_pending_source(&self) -> Option<Box<dyn VideoSource>> {
-        self.inner
-            .pending_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
-    pub(crate) fn wait_for_source_or_shutdown(&self) -> bool {
-        let mut guard = self
-            .inner
-            .pending_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.is_none() && !self.is_shutdown_requested() {
-            guard = self
-                .inner
-                .source_condvar
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Records that a frame arrived from the source.
+    pub(crate) fn source_delivered(&self) {
+        if self.inner.source.set_live() {
+            self.publish_state();
         }
-        guard.is_some() && !self.is_shutdown_requested()
+    }
+
+    /// Records that the source was dropped because the camera stopped.
+    pub(crate) fn source_released(&self) {
+        self.inner.source.released();
+        self.interrupt_frame_stream();
+        self.publish_state();
+    }
+
+    /// Records that the source of `generation` ended and returns whether the
+    /// pipeline waits for another source.
+    pub(crate) fn source_ended(&self, generation: u64) -> bool {
+        let wait = self.inner.source.ended(generation);
+        self.interrupt_frame_stream();
+        self.publish_state();
+        wait
     }
 
     pub(crate) fn take_pending_estimator(&self) -> Option<Box<dyn DepthEstimator>> {
         lock(&self.inner.output).pending_estimator.take()
-    }
-
-    /// Records whether [`crate::DynamicVideoSource`] is reading from the
-    /// source in [`PipelineStatus::source`].
-    pub(crate) fn set_source_live(&self, live: bool) {
-        self.inner.source_live.store(live, Ordering::Release);
     }
 
     fn output_effect(&self) -> Option<Arc<dyn FrameEffect>> {
@@ -1554,6 +1506,40 @@ impl PipelineController {
         if let Some(snapshot) = snapshot {
             self.notify(&snapshot);
         }
+        self.publish_state();
+    }
+
+    /// Computes the camera state from the source and the output and
+    /// publishes it if it changed.
+    fn publish_state(&self) {
+        let phase = self.inner.source.phase();
+        let producing = lock(&self.inner.output).output.is_some();
+        let state = if phase.stopped {
+            CameraState::Stopped
+        } else if !phase.live {
+            CameraState::WaitingForSource
+        } else if producing {
+            CameraState::Streaming
+        } else {
+            CameraState::WaitingForModel
+        };
+        self.update_status(|status| std::mem::replace(&mut status.state, state) != state);
+    }
+
+    /// Applies `change` to the status and notifies the observers if it
+    /// returns `true`.
+    fn update_status(&self, change: impl FnOnce(&mut PipelineStatus) -> bool) {
+        let snapshot = {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            change(&mut status).then(|| status.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.notify(&snapshot);
+        }
     }
 
     fn take_depth_reset(&self) -> bool {
@@ -1561,19 +1547,13 @@ impl PipelineController {
     }
 
     fn set_running(&self, running: bool) {
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.update_status(|status| {
             status.running = running;
             if !running {
                 status.current_fps = None;
             }
-            status.clone()
-        };
-        self.notify(&snapshot);
+            true
+        });
     }
 
     /// Records that the stream of frames reaching the pipeline has been
@@ -1581,19 +1561,7 @@ impl PipelineController {
     /// frame starts a new frame-rate measurement.
     pub(crate) fn interrupt_frame_stream(&self) {
         self.inner.frame_epoch.fetch_add(1, Ordering::AcqRel);
-        let snapshot = {
-            let mut status = self
-                .inner
-                .status
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if status.current_fps.is_none() {
-                return;
-            }
-            status.current_fps = None;
-            status.clone()
-        };
-        self.notify(&snapshot);
+        self.update_status(|status| status.current_fps.take().is_some());
     }
 
     fn frame_epoch(&self) -> u64 {
@@ -1603,6 +1571,7 @@ impl PipelineController {
     fn record_frame(
         &self,
         output: VideoFrame,
+        now: Duration,
         fps: Option<f64>,
         inference_ms: Option<f64>,
         effect_ms: f64,
@@ -1624,7 +1593,7 @@ impl PipelineController {
             *latest = Some(Arc::new(output));
         }
 
-        let (snapshot, dimensions_changed) = {
+        let (snapshot, changed) = {
             let mut status = self
                 .inner
                 .status
@@ -1646,29 +1615,80 @@ impl PipelineController {
             status.frame_dimensions = Some(dimensions);
             (status.clone(), changed)
         };
-
-        if dimensions_changed {
-            self.notify(&snapshot);
-        }
+        self.publish_metrics(now, &snapshot, changed);
     }
 
-    /// Records why a frame was dropped and returns whether the reason differs
-    /// from the previous frame's.
-    fn record_frame_error(&self, error: String) -> bool {
+    /// Counts a frame that was read and not published.
+    fn record_dropped(&self, now: Duration) {
         let snapshot = {
             let mut status = self
                 .inner
                 .status
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if status.frame_error.as_ref() == Some(&error) {
-                return false;
-            }
-            status.frame_error = Some(error);
+            status.frames_dropped += 1;
             status.clone()
         };
-        self.notify(&snapshot);
-        true
+        self.publish_metrics(now, &snapshot, false);
+    }
+
+    /// Notifies the observers of `snapshot` at once if `urgent`, and otherwise
+    /// at most once per [`METRICS_INTERVAL`].
+    fn publish_metrics(&self, now: Duration, snapshot: &PipelineStatus, urgent: bool) {
+        let due = {
+            let mut published = lock(&self.inner.metrics_published);
+            let due = urgent
+                || published
+                    .is_none_or(|previous| now.saturating_sub(previous) >= METRICS_INTERVAL);
+            if due {
+                *published = Some(now);
+            }
+            due
+        };
+        if due {
+            self.notify(snapshot);
+        }
+    }
+
+    /// Records why a frame was dropped and returns whether the reason differs
+    /// from the previous frame's.
+    fn record_frame_error(&self, error: String) -> bool {
+        let mut changed = false;
+        self.update_status(|status| {
+            changed = status.frame_error.as_ref() != Some(&error);
+            status.frame_error = Some(error);
+            changed
+        });
+        changed
+    }
+
+    /// Returns a subscription that wakes whenever the status may have
+    /// changed. While frames are processed, the metrics change at most once a
+    /// second.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let _changes = controller.subscribe_status();
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn subscribe_status(&self) -> ChangeSubscription {
+        self.inner.status_changes.subscribe()
     }
 
     fn notify(&self, snapshot: &PipelineStatus) {
@@ -1681,6 +1701,7 @@ impl PipelineController {
         if let Some(observer) = observer {
             observer.on_status_changed(snapshot);
         }
+        self.inner.status_changes.notify();
     }
 }
 
@@ -1897,6 +1918,7 @@ where
         let Some(frame) = self.source.next_frame()? else {
             return Ok(StepOutcome::EndOfStream);
         };
+        self.controller.source_delivered();
         let epoch = self.controller.frame_epoch();
 
         let _span = info_span!(
@@ -1909,6 +1931,7 @@ where
 
         let Some(effect) = self.controller.output_effect() else {
             debug!("no effect can produce output yet; dropping the frame");
+            self.controller.record_dropped(self.clock.now());
             return Ok(StepOutcome::Dropped);
         };
         let needs_reset = self.controller.take_depth_reset();
@@ -1961,11 +1984,12 @@ where
 
         if self.controller.is_stopped() {
             debug!("the camera stopped while the frame was processed; dropping it");
+            self.controller.record_dropped(now);
             return Ok(StepOutcome::Dropped);
         }
         self.sink.publish_frame(&output)?;
         self.controller
-            .record_frame(output, fps, inference_ms, effect_ms, focal_length_px);
+            .record_frame(output, now, fps, inference_ms, effect_ms, focal_length_px);
 
         Ok(StepOutcome::Processed)
     }
@@ -1979,6 +2003,7 @@ where
         if self.controller.record_frame_error(message.clone()) {
             warn!(error = %message, "dropping frames that could not be processed");
         }
+        self.controller.record_dropped(self.clock.now());
         StepOutcome::Dropped
     }
 
@@ -2089,6 +2114,16 @@ mod tests {
         )?)
     }
 
+    /// A greyscale depth map over 1 m to 4 m.
+    fn grey_depth_map(invert: bool) -> EffectConfig {
+        EffectConfig::DepthMap(DepthMapConfig {
+            colormap: Colormap::Grayscale,
+            min_depth_meters: Some(1.0),
+            max_depth_meters: Some(4.0),
+            invert,
+        })
+    }
+
     #[test]
     fn pipeline_runs_depth_and_swaps_effects_at_runtime() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2104,12 +2139,7 @@ mod tests {
 
         let controller = PipelineController::new(
             EffectRegistry::with_builtin_effects(),
-            EffectConfig::DepthMap(DepthMapConfig {
-                colormap: Colormap::Grayscale,
-                min_depth_meters: Some(1.0),
-                max_depth_meters: Some(4.0),
-                invert: false,
-            }),
+            grey_depth_map(false),
             source.info(),
             sink.info(),
         )?;
@@ -2122,12 +2152,7 @@ mod tests {
         controller.set_effect(EffectConfig::Passthrough)?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
-        controller.set_effect(EffectConfig::DepthMap(DepthMapConfig {
-            colormap: Colormap::Grayscale,
-            min_depth_meters: Some(1.0),
-            max_depth_meters: Some(4.0),
-            invert: true,
-        }))?;
+        controller.set_effect(grey_depth_map(true))?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
         assert_eq!(pipeline.step()?, StepOutcome::EndOfStream);
 
@@ -2158,7 +2183,7 @@ mod tests {
             controller.status(),
             PipelineStatus {
                 running: false,
-                stopped: false,
+                state: CameraState::Streaming,
                 source: SourceInfo {
                     name: "cam0".into(),
                     description: "Test Camera".into(),
@@ -2167,20 +2192,10 @@ mod tests {
                     name: "dp2-out".into(),
                     description: "Depth Camera".into(),
                 },
-                active_effect: EffectConfig::DepthMap(DepthMapConfig {
-                    colormap: Colormap::Grayscale,
-                    min_depth_meters: Some(1.0),
-                    max_depth_meters: Some(4.0),
-                    invert: true,
-                }),
-                output_effect: Some(EffectConfig::DepthMap(DepthMapConfig {
-                    colormap: Colormap::Grayscale,
-                    min_depth_meters: Some(1.0),
-                    max_depth_meters: Some(4.0),
-                    invert: true,
-                })),
+                active_effect: grey_depth_map(true),
                 active_model: None,
                 frames_processed: 3,
+                frames_dropped: 0,
                 current_fps: Some(82.5),
                 last_inference_ms: Some(5.0),
                 last_effect_ms: Some(5.0),
@@ -2189,7 +2204,26 @@ mod tests {
                 frame_error: None,
             }
         );
-        assert_eq!(observer.snapshots().len(), 3);
+        let published: Vec<(CameraState, String, u64)> = observer
+            .snapshots()
+            .into_iter()
+            .map(|s| {
+                (
+                    s.state,
+                    s.active_effect.id().to_string(),
+                    s.frames_processed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            published,
+            vec![
+                (CameraState::Streaming, "depth-map".to_owned(), 0),
+                (CameraState::Streaming, "depth-map".to_owned(), 1),
+                (CameraState::Streaming, "passthrough".to_owned(), 1),
+                (CameraState::Streaming, "depth-map".to_owned(), 2),
+            ]
+        );
         Ok(())
     }
 
@@ -2271,6 +2305,45 @@ mod tests {
                 1,
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_are_published_at_most_once_a_second() -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (1..=4)
+            .map(|seq| test_frame(seq, [1, 2, 3]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            source.info(),
+            sink.info(),
+        )?;
+        let observer = Arc::new(SpyObserver::new());
+        controller.set_observer(observer.clone());
+        let clock = FakeClock::with_step(Duration::from_millis(10));
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            clock.clone(),
+            controller,
+        );
+
+        pipeline.step()?;
+        pipeline.step()?;
+        clock.advance(Duration::from_secs(1));
+        pipeline.step()?;
+        pipeline.step()?;
+
+        let published: Vec<u64> = observer
+            .snapshots()
+            .into_iter()
+            .map(|status| status.frames_processed)
+            .collect();
+        assert_eq!(published, vec![0, 1, 3]);
         Ok(())
     }
 
