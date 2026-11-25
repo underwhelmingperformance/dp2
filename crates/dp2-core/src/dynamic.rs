@@ -8,13 +8,15 @@ use tracing::{debug, info};
 
 use crate::{
     DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
-    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource,
+    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource, source_state::SourceStep,
 };
 
 /// [`VideoSource`] decorator that supports runtime source switching and idle
 /// waiting (for socket-activated start-up before a camera is selected).
 pub struct DynamicVideoSource {
     current: Option<Box<dyn VideoSource>>,
+    /// The source generation of `current`.
+    generation: u64,
     controller: PipelineController,
 }
 
@@ -51,6 +53,7 @@ impl DynamicVideoSource {
     pub fn new(initial: Option<Box<dyn VideoSource>>, controller: PipelineController) -> Self {
         Self {
             current: initial,
+            generation: controller.source_generation(),
             controller,
         }
     }
@@ -65,55 +68,35 @@ impl VideoSource for DynamicVideoSource {
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
         loop {
-            if self.controller.is_shutdown_requested() {
-                return Ok(None);
-            }
-
-            if self.controller.is_stopped() {
-                if self.current.take().is_some() {
+            match self.controller.next_source_step(self.current.is_some()) {
+                SourceStep::Shutdown => return Ok(None),
+                SourceStep::Release => {
                     info!("released the video source while the camera is stopped");
-                    self.controller.set_source_live(false);
+                    self.current = None;
+                    self.controller.source_released();
+                    continue;
+                }
+                SourceStep::Switch(replacement, generation) => {
+                    info!(source = %replacement.info().name, "activated switched video source");
+                    self.current = Some(replacement);
+                    self.generation = generation;
+                    self.controller.request_depth_reset();
                     self.controller.interrupt_frame_stream();
                 }
-                if !self.controller.wait_while_stopped() {
-                    return Ok(None);
-                }
+                SourceStep::Read => {}
+            }
+
+            let Some(source) = self.current.as_mut() else {
                 continue;
+            };
+            if let Some(frame) = source.next_frame()? {
+                return Ok(Some(frame));
             }
-
-            if let Some(replacement) = self.controller.take_pending_source() {
-                info!(source = %replacement.info().name, "activated switched video source");
-                self.current = Some(replacement);
-                self.controller.request_depth_reset();
-                self.controller.interrupt_frame_stream();
-            }
-
-            if let Some(ref mut source) = self.current {
-                if let Some(frame) = source.next_frame()? {
-                    self.controller.set_source_live(true);
-                    return Ok(Some(frame));
-                }
-                self.controller.set_source_live(false);
-                if self.controller.is_stopped() {
-                    continue;
-                }
-                if self.controller.is_shutdown_requested() {
-                    return Ok(None);
-                }
-                if self.controller.has_pending_source() {
-                    debug!("old video source ended while replacement is queued");
-                    self.current = None;
-                    continue;
-                }
-                if !self.controller.stays_alive_when_idle() {
-                    return Ok(None);
-                }
-                debug!("video source reached end-of-stream; waiting for new source");
-                self.current = None;
-                self.controller.interrupt_frame_stream();
-            } else if !self.controller.wait_for_source_or_shutdown() {
+            self.current = None;
+            if !self.controller.source_ended(self.generation) {
                 return Ok(None);
             }
+            debug!("video source reached end-of-stream; waiting for another source");
         }
     }
 }
@@ -355,8 +338,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId, Pipeline,
-        PixelFormat, SinkInfo, StepOutcome,
+        CameraState, Colormap, DepthMapConfig, Dimensions, EffectConfig, EffectRegistry, ModelId,
+        Pipeline, PixelFormat, SinkInfo, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, SpyObserver,
             SpyVideoSink,
@@ -538,16 +521,16 @@ mod tests {
             controller.clone(),
         );
 
-        let before = (pipeline.step()?, controller.status().output_effect);
+        let before = (pipeline.step()?, controller.status().state);
         controller.select_model(&ModelId::new("s"))?;
-        let after = (pipeline.step()?, controller.status().output_effect);
+        let after = (pipeline.step()?, controller.status().state);
 
         let (_source, sink, _estimator) = pipeline.into_parts();
         assert_eq!(
             (before, after, sink.frames()),
             (
-                (StepOutcome::Dropped, None),
-                (StepOutcome::Processed, Some(grey_depth_map())),
+                (StepOutcome::Dropped, CameraState::WaitingForModel),
+                (StepOutcome::Processed, CameraState::Streaming),
                 &[VideoFrame::packed(
                     dims,
                     PixelFormat::Rgb8,
@@ -577,15 +560,13 @@ mod tests {
         assert_eq!(
             (
                 unchanged.active_effect,
-                unchanged.output_effect,
                 accepted?,
-                controller.status().output_effect,
+                controller.status().active_effect,
             ),
             (
                 EffectConfig::Passthrough,
-                Some(EffectConfig::Passthrough),
                 grey_depth_map(),
-                Some(grey_depth_map()),
+                grey_depth_map()
             )
         );
         Ok(())
@@ -688,7 +669,7 @@ mod tests {
         pipeline.step()?;
 
         controller.stop();
-        let stopped = (controller.status().stopped, controller.preview_frame(2)?);
+        let stopped = (controller.status().state, controller.preview_frame(2)?);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let outcome = pipeline.step();
@@ -709,16 +690,16 @@ mod tests {
                 outcome?,
                 opens.load(Ordering::Acquire),
                 sink.is_open(),
-                controller.status().stopped,
+                controller.status().state,
             ),
             (
-                (true, None),
+                (CameraState::Stopped, None),
                 false,
                 0,
                 StepOutcome::Processed,
                 2,
                 true,
-                false
+                CameraState::Streaming
             )
         );
         Ok(())
@@ -772,6 +753,25 @@ mod tests {
             ),
             (StepOutcome::Dropped, 0, None, false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_opened_keeps_the_camera_stopped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            factory,
+            ..
+        } = stoppable_pipeline(1)?;
+        let video = controller.import_video(std::path::Path::new("/tmp/clip.webm"), true)?;
+        controller.stop();
+        crate::SourceFactory::remove_video(factory.as_ref(), &video.name)?;
+
+        let started = controller.start();
+
+        assert_matches!(started, Err(crate::SourceError::Backend(_)));
+        assert_eq!(controller.status().state, CameraState::Stopped);
         Ok(())
     }
 

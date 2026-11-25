@@ -185,7 +185,7 @@
         with subtest("stopping the camera removes the virtual camera until it starts again"):
             as_alice("dp2 stop")
             status = json.loads(as_alice("dp2 status"))
-            assert status["stopped"], status
+            assert status["state"] == "stopped", status
             nodes = pipewire_nodes()
             assert "dp2-depth" not in nodes, nodes
             stopped_frames = status["frames_processed"]
@@ -198,7 +198,7 @@
                 if status["frames_processed"] > stopped_frames:
                     break
                 machine.sleep(1)
-            assert not status["stopped"], status
+            assert status["state"] == "streaming", status
             assert status["frames_processed"] > stopped_frames, status
             assert status["source_name"] == "dp2-video-flower", status
             assert "dp2-depth" in pipewire_nodes()
@@ -538,13 +538,12 @@
         with subtest("the virtual camera stays off until a model is loaded"):
             shell_eval(f"{INDICATOR}.importVideoPath('${testVideo}'); 'ok'")
             wait_until(
-                "the pipeline to read the imported video",
-                lambda: status()["source_name"] == "dp2-video-flower" and status()["running"],
+                "frames from the imported video to be dropped",
+                lambda: status()["frames_dropped"] > 0,
             )
-            machine.sleep(5)
             current = status()
             assert current["active_model"] is None, current
-            assert current["output_effect"] is None, current
+            assert current["state"] == "waiting_for_model", current
             assert current["frames_processed"] == 0, current
             nodes = pipewire_nodes()
             assert "dp2-depth" not in nodes, nodes

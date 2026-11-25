@@ -140,7 +140,8 @@ function finished(overrides: Partial<ModelJob>): ModelJob {
 function status(overrides: Partial<StatusSnapshot>): StatusSnapshot {
   return {
     running: true,
-    stopped: false,
+    state: "streaming",
+    frames_dropped: 0,
     source_name: "none",
     source_description: "No video source selected",
     sink_name: "dp2-depth",
@@ -264,16 +265,16 @@ describe("formatPreviewCaption", () => {
 describe("effectWaitNote", () => {
   const depthMap = { id: "depth-map", colormap: "turbo" };
   it.each([
-    ["an effect producing frames", { output_effect: depthMap }, [], null],
+    ["a streaming camera", { state: "streaming" as const }, [], null],
     [
-      "an effect waiting for a model being loaded",
-      { output_effect: null },
+      "a camera waiting for a model being loaded",
+      { state: "waiting_for_model" as const },
       [job({ state: "waiting" })],
       "Waiting for Model",
     ],
     [
-      "an effect with no model being loaded",
-      { output_effect: null },
+      "a camera waiting with no model being loaded",
+      { state: "waiting_for_model" as const },
       [],
       "Needs a Model",
     ],

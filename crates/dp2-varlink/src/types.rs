@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig, EffectDescriptor,
-    EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor, ModelJob,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
+    CameraState, Colormap, DepthMapConfig, DepthMapEffect, Dimensions, EffectConfig,
+    EffectDescriptor, EffectError, EffectId, JobKind, JobResult, JobState, ModelDescriptor,
+    ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
     PassthroughEffect, PipelineStatus, PreviewFrame, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -222,6 +222,33 @@ pub struct ModelInfo {
     pub removable: bool,
 }
 
+/// Varlink wire representation of a [`CameraState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "CameraState", rename_all = "snake_case")]
+pub enum CameraStateInfo {
+    /// The camera was stopped: the input source is released and the virtual
+    /// camera is closed.
+    Stopped,
+    /// No source delivers frames.
+    WaitingForSource,
+    /// Frames arrive, and the active effect waits for a depth model.
+    WaitingForModel,
+    /// Processed frames are being published.
+    Streaming,
+}
+
+impl From<CameraState> for CameraStateInfo {
+    fn from(value: CameraState) -> Self {
+        match value {
+            CameraState::Stopped => Self::Stopped,
+            CameraState::WaitingForSource => Self::WaitingForSource,
+            CameraState::WaitingForModel => Self::WaitingForModel,
+            CameraState::Streaming => Self::Streaming,
+        }
+    }
+}
+
 /// Varlink wire representation of a [`ModelState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "snake_case")]
@@ -288,9 +315,8 @@ impl From<PreviewFrame> for PreviewFrameInfo {
 pub struct StatusSnapshot {
     /// Whether the processing loop is running.
     pub running: bool,
-    /// Whether the camera is stopped: the input source is released and the
-    /// virtual camera is closed until `Start`.
-    pub stopped: bool,
+    /// What the camera is doing.
+    pub state: CameraStateInfo,
     /// Input PipeWire node name.
     pub source_name: String,
     /// Input PipeWire node description.
@@ -299,16 +325,14 @@ pub struct StatusSnapshot {
     pub sink_name: String,
     /// Output virtual camera node description.
     pub sink_description: String,
-    /// Requested effect settings.
+    /// Active effect settings.
     pub active_effect: EffectSettings,
-    /// Settings of the effect that produces the published frames. This
-    /// differs from `active_effect` while the requested effect waits for a
-    /// depth model, and is absent until an effect can produce output.
-    pub output_effect: Option<EffectSettings>,
     /// Active Depth Pro 2 model identifier, if known.
     pub active_model: Option<String>,
     /// Total processed frames.
     pub frames_processed: u64,
+    /// Total frames read and not published.
+    pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
@@ -328,15 +352,15 @@ impl From<&PipelineStatus> for StatusSnapshot {
     fn from(value: &PipelineStatus) -> Self {
         Self {
             running: value.running,
-            stopped: value.stopped,
+            state: value.state.into(),
             source_name: value.source.name.clone(),
             source_description: value.source.description.clone(),
             sink_name: value.sink.name.clone(),
             sink_description: value.sink.description.clone(),
             active_effect: EffectSettings::from(&value.active_effect),
-            output_effect: value.output_effect.as_ref().map(EffectSettings::from),
             active_model: value.active_model.as_ref().map(ToString::to_string),
             frames_processed: value.frames_processed,
+            frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
             last_inference_ms: value.last_inference_ms,
             last_effect_ms: value.last_effect_ms,
