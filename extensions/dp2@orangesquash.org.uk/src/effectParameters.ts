@@ -2,11 +2,22 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { EffectParameter, EffectSettings } from "./types.js";
+import type {
+  DepthMapSettings,
+  EffectParameter,
+  EffectSettings,
+} from "./types.js";
+
+/** The depth map's settings when a request leaves them out. */
+const DEFAULT_DEPTH_MAP: DepthMapSettings = {
+  colormap: "turbo",
+  range: null,
+  invert: false,
+};
 
 /**
- * The depth map takes its colour map and inversion as fields of its own
- * settings. Every other parameter goes in `parameters`.
+ * The depth map takes its colour map and inversion in `depth_map`. Every
+ * other parameter goes in `parameters`.
  */
 function depthMapField(
   settings: EffectSettings,
@@ -30,10 +41,8 @@ export function parameterValue(
   if (field === null) {
     return settings.parameters?.[parameter.key] ?? parameter.default;
   }
-  const value = settings[field];
-  return value === null || value === undefined
-    ? parameter.default
-    : String(value);
+  const depthMap = settings.depth_map;
+  return depthMap ? String(depthMap[field]) : parameter.default;
 }
 
 /** Returns a copy of `settings` with `parameter` set to `value`. */
@@ -43,14 +52,18 @@ export function withParameter(
   value: string,
 ): EffectSettings {
   const field = depthMapField(settings, parameter);
-  if (field === "colormap") {
-    return { ...settings, colormap: value };
+  if (field === null) {
+    return {
+      ...settings,
+      parameters: { ...settings.parameters, [parameter.key]: value },
+    };
   }
-  if (field === "invert") {
-    return { ...settings, invert: value === "true" };
-  }
+  const depthMap = settings.depth_map ?? DEFAULT_DEPTH_MAP;
   return {
     ...settings,
-    parameters: { ...settings.parameters, [parameter.key]: value },
+    depth_map:
+      field === "invert"
+        ? { ...depthMap, invert: value === "true" }
+        : { ...depthMap, colormap: value },
   };
 }
