@@ -126,9 +126,19 @@ then a `remote` model cannot be selected and `RefreshModels` fails.
 percent of download progress. The GNOME extension follows it and `WatchStatus`
 while its menu is open, instead of polling.
 
-`RemoveModel` deletes a downloaded model from the cache. A model can be removed
-when it is not active and has no unfinished job, which `ListModels` reports as
-`removable`.
+`RemoveModel` deletes a model's downloaded file, or its partial download, from
+the cache. `ListModels` reports which models it can remove now as `removable`: a
+model in the download cache that is not active, has no unfinished job, while no
+refresh is running. Models from `--model`, `--model-dir` or `--extra-model` are
+never removed. Removal works under `--no-auto-download` too.
+
+An interrupted or cancelled download keeps its partial file,
+`.tmp-<model>@<commit>.part` in the cache directory, and the next download of
+the same revision continues it. A partial file is removed when its bytes are
+wrong, when a newer revision is downloaded, when the model is removed, or when
+nothing has resumed it for seven days. A lock on the partial file stops two
+processes, such as the daemon and `dp2 download-model`, from writing it at the
+same time.
 
 `ListJobs` lists unfinished jobs, `GetJob` returns one (and follows it when
 called with `more` and `notify_job_changes`), and `CancelJob` cancels one. In

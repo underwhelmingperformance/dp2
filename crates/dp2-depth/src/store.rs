@@ -193,9 +193,9 @@ pub enum ModelStoreError {
         /// Bytes available on the filesystem.
         available: u64,
     },
-    /// Another operation is using the cache.
-    #[error("the model cache is busy, so model '{id}' cannot be removed now")]
-    Busy {
+    /// Another process is downloading the model.
+    #[error("another process is downloading model '{id}'")]
+    Locked {
         /// Identifier of the model.
         id: ModelId,
     },
@@ -289,12 +289,14 @@ pub type ProgressFn<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
 /// implementation that fails mid-write with `ENOSPC` or reports little free
 /// space.
 pub trait StagingStorage: Send + Sync {
-    /// Opens a writable staging file at `path`. With `append`, writes go after
-    /// the existing contents. Otherwise the file is created or truncated.
+    /// Opens a writable staging file at `path` and locks it for this process
+    /// until it is closed. With `append`, writes go after the existing
+    /// contents. Otherwise the file is created or truncated.
     ///
     /// # Errors
     ///
-    /// Returns [`io::Error`] if the staging file cannot be opened.
+    /// Returns [`io::Error`] if the staging file cannot be opened, with
+    /// [`io::ErrorKind::WouldBlock`] if another process has it locked.
     fn open_staging(&self, path: &Path, append: bool) -> io::Result<Box<dyn StagingFile>>;
 
     /// Returns the bytes that an unprivileged process can still write to the
@@ -339,6 +341,7 @@ impl StagingStorage for OsStagingStorage {
             .append(append)
             .truncate(!append)
             .open(path)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
         Ok(Box::new(tokio::fs::File::from_std(file)))
     }
 
@@ -348,9 +351,9 @@ impl StagingStorage for OsStagingStorage {
     }
 }
 
-/// Removes a staging file when dropped unless [`StagingGuard::keep`] was
-/// called. Dropping the download future, for example when its job is
-/// cancelled, therefore also removes the partial file.
+/// Removes the manifest's temporary file when dropped unless
+/// [`StagingGuard::keep`] was called, so a failed manifest write leaves no
+/// file behind.
 struct StagingGuard {
     path: Option<PathBuf>,
 }
@@ -441,12 +444,13 @@ struct CachedModelMetadata {
 
 /// Atomic local cache and safe refresher for Depth Pro 2 ONNX models.
 ///
-/// Downloads are staged into temporary `.part` files inside the same cache
-/// directory so the final `rename` stays atomic. Before a download is
-/// installed, its size and SHA-256 are compared with the values reported by
-/// the remote source. If a refresh fails because of `ENOSPC`, network loss or a
-/// mismatch, the temporary file is removed and any previously downloaded
-/// version remains intact.
+/// Downloads are staged into `.part` files inside the same cache directory so
+/// the final `rename` stays atomic. Before a download is installed, its size
+/// and SHA-256 are compared with the values reported by the remote source. A
+/// download that fails because of `ENOSPC` or network loss keeps its partial
+/// file, and the next attempt for the same revision resumes it. A download
+/// whose bytes do not match is removed. In both cases any previously
+/// downloaded version remains intact.
 ///
 /// `manifest.json` records the SHA-256 and size of each installed file. A
 /// refresh compares the recorded SHA-256 with the remote one and downloads
@@ -456,7 +460,9 @@ pub struct ModelCache<S> {
     specs: BTreeMap<ModelId, KnownModelSpec>,
     source: S,
     storage: Arc<dyn StagingStorage>,
+    /// Serialises the downloads and refreshes of this process.
     lock: tokio::sync::Mutex<()>,
+    manifest_lock: std::sync::Mutex<()>,
 }
 
 impl<S> ModelCache<S> {
@@ -493,6 +499,7 @@ impl<S> ModelCache<S> {
             source,
             storage,
             lock: tokio::sync::Mutex::new(()),
+            manifest_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -615,9 +622,7 @@ impl<S> ModelCache<S> {
     /// # Errors
     ///
     /// Returns [`ModelStoreError::UnknownModel`] for a model that the cache
-    /// does not know, [`ModelStoreError::Busy`] while a download or refresh
-    /// holds the cache, or [`ModelStoreError::Io`] if a file cannot be
-    /// removed.
+    /// does not know, or [`ModelStoreError::Io`] if a file cannot be removed.
     ///
     /// # Examples
     ///
@@ -644,21 +649,66 @@ impl<S> ModelCache<S> {
             .specs
             .get(id)
             .ok_or_else(|| ModelStoreError::UnknownModel(id.clone()))?;
-        let Ok(_guard) = self.lock.try_lock() else {
-            return Err(ModelStoreError::Busy { id: id.clone() });
-        };
         let target = self.cache_dir.join(&spec.filename);
         match fs::remove_file(&target) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(classify_io_error(&target, err)),
         }
-        let mut manifest = self.load_manifest();
-        if manifest.models.remove(id.as_str()).is_some() {
-            self.save_manifest(&manifest)?;
-        }
+        self.update_manifest(|manifest| manifest.models.remove(id.as_str()).is_some())?;
         self.remove_partials(spec, None);
         info!(model = %id, path = %target.display(), "removed Depth Pro 2 model from cache");
+        Ok(())
+    }
+
+    /// Returns whether a partial download of `id` is in the cache.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::{HfModelSource, ModelCache, OsStagingStorage, builtin_model_specs};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// std::fs::write(dir.path().join(".tmp-s@abc.part"), b"part")?;
+    /// let cache = ModelCache::new(
+    ///     dir.path(),
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
+    /// );
+    /// assert!(cache.has_partial(&ModelId::new("s")));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn has_partial(&self, id: &ModelId) -> bool {
+        let prefix = format!("{STAGING_PREFIX}{id}@");
+        fs::read_dir(&self.cache_dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(&prefix) && name.ends_with(STAGING_SUFFIX)
+            })
+        })
+    }
+
+    /// Reads the manifest, applies `change`, and writes the manifest back if
+    /// `change` returns `true`. The manifest lock makes the read and the write
+    /// one step, so a download and a removal cannot lose each other's entry.
+    fn update_manifest(
+        &self,
+        change: impl FnOnce(&mut CacheManifest) -> bool,
+    ) -> Result<(), ModelStoreError> {
+        let _guard = self
+            .manifest_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut manifest = self.load_manifest();
+        if change(&mut manifest) {
+            self.save_manifest(&manifest)?;
+        }
         Ok(())
     }
 
@@ -687,8 +737,6 @@ impl<S> ModelCache<S> {
         Ok(())
     }
 
-    /// Removes staging files left behind by processes that stopped
-    /// mid-download.
     /// Removes the partial downloads of `spec` except `keep`. A partial
     /// download of an earlier revision can no longer be resumed.
     fn remove_partials(&self, spec: &KnownModelSpec, keep: Option<&Path>) {
@@ -708,6 +756,8 @@ impl<S> ModelCache<S> {
         }
     }
 
+    /// Removes staging files that nothing has resumed or written for
+    /// [`STALE_STAGING_AGE`].
     fn remove_stale_staging_files(&self) {
         let Ok(entries) = fs::read_dir(&self.cache_dir) else {
             return;
@@ -860,17 +910,18 @@ impl<S: ModelSource> ModelCache<S> {
         self.remove_stale_staging_files();
 
         let revision = self.source.resolve(&spec.remote).await?;
-        let mut manifest = self.load_manifest();
 
         if existing {
+            let manifest = self.load_manifest();
             let local = self
                 .local_metadata(spec, target_path, &manifest, &revision)
                 .await?;
             let up_to_date = local.sha256 == revision.sha256;
-            if manifest.models.get(spec.id.as_str()) != Some(&local) {
+            self.update_manifest(|manifest| {
+                let changed = manifest.models.get(spec.id.as_str()) != Some(&local);
                 manifest.models.insert(spec.id.to_string(), local);
-                self.save_manifest(&manifest)?;
-            }
+                changed
+            })?;
             if up_to_date {
                 return Ok(RefreshOutcome::UpToDate {
                     path: target_path.to_path_buf(),
@@ -880,17 +931,17 @@ impl<S: ModelSource> ModelCache<S> {
 
         self.download(spec, &revision, target_path, progress)
             .await?;
-        manifest.models.insert(
-            spec.id.to_string(),
-            CachedModelMetadata {
-                filename: spec.filename.clone(),
-                sha256: revision.sha256.clone(),
-                size_bytes: revision.size,
-                commit: Some(revision.commit.clone()),
-                updated_unix_secs: unix_now_secs(),
-            },
-        );
-        if let Err(err) = self.save_manifest(&manifest) {
+        let entry = CachedModelMetadata {
+            filename: spec.filename.clone(),
+            sha256: revision.sha256.clone(),
+            size_bytes: revision.size,
+            commit: Some(revision.commit.clone()),
+            updated_unix_secs: unix_now_secs(),
+        };
+        if let Err(err) = self.update_manifest(|manifest| {
+            manifest.models.insert(spec.id.to_string(), entry);
+            true
+        }) {
             warn!(model = %spec.id, error = %err, "failed to persist model cache manifest");
         }
         info!(
@@ -950,8 +1001,22 @@ impl<S: ModelSource> ModelCache<S> {
         let partial_path = self.partial_path(spec, revision);
         self.remove_partials(spec, Some(&partial_path));
         let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
-        if resumed > revision.size {
+        // Opening the partial file locks it, so another process cannot write
+        // to it while this download runs.
+        let mut file = self.open_partial(spec, &partial_path, true)?;
+        if resumed == revision.size {
+            // Every byte is here already, and a server answers a range that
+            // starts at the end with 416, so check the file without a request.
+            let sha256 = hex(&hash_prefix(&partial_path, resumed).await?.finalize());
+            if sha256 == revision.sha256 {
+                progress(resumed, revision.size);
+                return install(file, &partial_path, target_path).await;
+            }
+        }
+        if resumed >= revision.size {
+            drop(file);
             remove_partial(&partial_path);
+            file = self.open_partial(spec, &partial_path, false)?;
             resumed = 0;
         }
 
@@ -975,12 +1040,13 @@ impl<S: ModelSource> ModelCache<S> {
             info!(model = %spec.id, offset, "resuming the model download");
             hash_prefix(&partial_path, offset).await?
         } else {
+            if resumed > 0 {
+                // The server sent the whole file, so start the file again.
+                drop(file);
+                file = self.open_partial(spec, &partial_path, false)?;
+            }
             Sha256::new()
         };
-        let mut file = self
-            .storage
-            .open_staging(&partial_path, offset > 0)
-            .map_err(|err| classify_io_error(&partial_path, err))?;
 
         let mut received = offset;
         progress(received, revision.size);
@@ -1018,14 +1084,24 @@ impl<S: ModelSource> ModelCache<S> {
                 actual: sha256,
             });
         }
+        install(file, &partial_path, target_path).await
+    }
 
-        file.finish()
-            .await
-            .map_err(|err| classify_io_error(&partial_path, err))?;
-        drop(file);
-        tokio::fs::rename(&partial_path, target_path)
-            .await
-            .map_err(|err| classify_io_error(target_path, err))
+    /// Opens the partial download at `path` for writing and locks it.
+    fn open_partial(
+        &self,
+        spec: &KnownModelSpec,
+        path: &Path,
+        append: bool,
+    ) -> Result<Box<dyn StagingFile>, ModelStoreError> {
+        self.storage
+            .open_staging(path, append)
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::WouldBlock => ModelStoreError::Locked {
+                    id: spec.id.clone(),
+                },
+                _ => classify_io_error(path, err),
+            })
     }
 
     fn partial_path(&self, spec: &KnownModelSpec, revision: &RemoteRevision) -> PathBuf {
@@ -1034,6 +1110,23 @@ impl<S: ModelSource> ModelCache<S> {
             spec.id, revision.commit
         ))
     }
+}
+
+/// Syncs a complete partial download and renames it to `target`. The file
+/// stays open, and so locked, until it has been renamed.
+async fn install(
+    mut file: Box<dyn StagingFile>,
+    partial: &Path,
+    target: &Path,
+) -> Result<(), ModelStoreError> {
+    file.finish()
+        .await
+        .map_err(|err| classify_io_error(partial, err))?;
+    tokio::fs::rename(partial, target)
+        .await
+        .map_err(|err| classify_io_error(target, err))?;
+    drop(file);
+    Ok(())
 }
 
 /// Removes a partial download whose contents cannot be used.
