@@ -6,12 +6,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   describeFinishedJob,
-  effectWaitNote,
   modelDisplayLabel,
   modelIconName,
   modelStatusSuffix,
-  type ModelJob,
-} from "../src/types.js";
+} from "../src/modelText.js";
+import { effectWaitNote, type ModelJob } from "../src/types.js";
 import { failedSelection, job, model, status } from "./fixtures.js";
 
 describe("modelDisplayLabel and modelIconName", () => {

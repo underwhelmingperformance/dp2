@@ -6,9 +6,8 @@ import {
   modelDisplayLabel,
   modelIconName,
   modelStatusSuffix,
-  type ModelCatalogInfo,
-  type ModelJob,
-} from "./types.js";
+} from "./modelText.js";
+import type { ModelCatalogInfo, ModelJob } from "./types.js";
 
 /** One model in the Model submenu. */
 export interface ModelRow {
