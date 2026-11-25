@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, str::FromStr};
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
-use crate::{DepthMap, DepthRange, EffectError, VideoFrame};
+use crate::{DepthMap, DepthRange, EffectError, EffectGroup, ParameterSpec, VideoFrame};
 
 /// Stable string identifier for a frame effect (for example `"depth-map"`).
 #[derive(
@@ -135,6 +135,21 @@ impl FromStr for Colormap {
     }
 }
 
+/// The colour palette parameter of the effects that draw the depth map.
+pub(crate) fn colormap_spec() -> ParameterSpec {
+    ParameterSpec::choice(
+        "colormap",
+        "Color Map",
+        "turbo",
+        &[
+            ("turbo", "Turbo"),
+            ("viridis", "Viridis"),
+            ("magma", "Magma"),
+            ("grayscale", "Grayscale"),
+        ],
+    )
+}
+
 /// Configuration for [`DepthMapEffect`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthMapConfig {
@@ -258,6 +273,11 @@ pub struct EffectDescriptor {
     /// Whether the pipeline must run depth estimation before applying this
     /// effect.
     pub requires_depth: bool,
+    /// The group in which a user interface lists the effect, or `None` for
+    /// an effect listed on its own.
+    pub group: Option<EffectGroup>,
+    /// The parameters that the effect accepts.
+    pub parameters: Vec<ParameterSpec>,
 }
 
 /// A frame transformation that can be swapped at runtime inside the pipeline.
@@ -502,6 +522,11 @@ impl DepthMapEffect {
             description: "Renders the Depth Pro 2 metric depth map with a configurable colormap"
                 .into(),
             requires_depth: true,
+            group: Some(EffectGroup::DepthView),
+            parameters: vec![
+                colormap_spec(),
+                ParameterSpec::toggle("invert", "Inverted Depth", false),
+            ],
         }
     }
 }
@@ -584,9 +609,11 @@ impl PassthroughEffect {
     pub fn static_descriptor() -> EffectDescriptor {
         EffectDescriptor {
             id: EffectId::new(Self::ID),
-            name: "Passthrough".into(),
+            name: "No Effect".into(),
             description: "Forwards the input video stream without running depth estimation".into(),
             requires_depth: false,
+            group: None,
+            parameters: Vec::new(),
         }
     }
 }
@@ -782,6 +809,8 @@ mod tests {
                     name: "Invert".into(),
                     description: "Inverts RGB channels".into(),
                     requires_depth: false,
+                    group: None,
+                    parameters: Vec::new(),
                 }
             }
 

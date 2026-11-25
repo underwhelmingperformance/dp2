@@ -613,7 +613,7 @@
                     ".filter((i) => i.label && i.label.text).map((i) => [i.label.text, i.sensitive])"
                 )
             )
-            assert effects == {name: name == "Passthrough" for name in effects}, effects
+            assert effects == {name: name == "No Effect" for name in effects}, effects
 
         with subtest("selecting a model shows its download progress and activates it"):
             set_hub_mode("slow")

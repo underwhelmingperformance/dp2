@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeMap, str::FromStr};
 
-use crate::{DepthMap, Dimensions, EffectConfig, EffectError, VideoFrame};
+use crate::{
+    DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError, ParameterSpec, VideoFrame,
+};
 
 /// Extracts validated RGB8 bytes and matching depth map for an effect.
 pub(crate) fn require_depth<'a>(
@@ -36,13 +38,39 @@ pub(crate) fn output_frame(input: &VideoFrame, rgb: &[u8]) -> Result<VideoFrame,
     .map_err(EffectError::from)
 }
 
-/// Extracts custom string parameters from an [`EffectConfig`] matching
-/// `expected_id`, rejecting any key that is not in `known_keys`.
+/// The blur radius parameter of the blur effects.
+pub(crate) fn blur_strength_spec() -> ParameterSpec {
+    ParameterSpec::choice(
+        "blur_radius",
+        "Blur Strength",
+        "10",
+        &[("5", "Soft"), ("10", "Medium"), ("16", "Strong")],
+    )
+}
+
+/// The distance beyond which an effect treats pixels as background.
+pub(crate) fn depth_cutoff_spec() -> ParameterSpec {
+    ParameterSpec::choice(
+        "threshold_meters",
+        "Depth Cutoff",
+        "auto",
+        &[
+            ("auto", "Automatic"),
+            ("1.5", "1.5 m"),
+            ("2.5", "2.5 m"),
+            ("4.0", "4 m"),
+        ],
+    )
+}
+
+/// Extracts custom string parameters from an [`EffectConfig`] for the effect
+/// that `descriptor` describes, rejecting any key that the descriptor does not
+/// list.
 pub(crate) fn custom_params<'a>(
     config: &'a EffectConfig,
-    expected_id: &str,
-    known_keys: &[&str],
+    descriptor: &EffectDescriptor,
 ) -> Result<&'a BTreeMap<String, String>, EffectError> {
+    let expected_id = descriptor.id.as_str();
     let EffectConfig::Custom { id, parameters } = config else {
         return Err(EffectError::InvalidParameter(format!(
             "expected configuration for effect '{expected_id}'"
@@ -54,6 +82,11 @@ pub(crate) fn custom_params<'a>(
         )));
     }
 
+    let known_keys: Vec<&str> = descriptor
+        .parameters
+        .iter()
+        .map(|parameter| parameter.key.as_str())
+        .collect();
     if let Some(unknown) = parameters
         .keys()
         .find(|key| !known_keys.contains(&key.as_str()))

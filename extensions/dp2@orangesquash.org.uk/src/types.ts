@@ -7,11 +7,30 @@ export interface DimensionsInfo {
   height: number;
 }
 
+export type EffectGroup = "background" | "scene" | "depth_view";
+
+export interface ParameterChoice {
+  value: string;
+  label: string;
+}
+
+/** One parameter that an effect accepts, as `ListEffects` describes it. */
+export interface EffectParameter {
+  key: string;
+  label: string;
+  default: string;
+  kind: "choice" | "toggle";
+  /** The values to offer for a choice. The list is empty for a toggle. */
+  choices: ParameterChoice[];
+}
+
 export interface EffectInfo {
   id: string;
   name: string;
   description: string;
   requires_depth: boolean;
+  group?: EffectGroup | null;
+  parameters: EffectParameter[];
 }
 
 export interface EffectSettings {
@@ -134,11 +153,6 @@ export interface StatusSnapshot {
   frame_dimensions?: DimensionsInfo | null;
   frame_error?: string | null;
   source_error?: string | null;
-}
-
-export interface ChoiceOption {
-  id: string;
-  label: string;
 }
 
 /**
