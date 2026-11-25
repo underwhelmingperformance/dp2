@@ -8,7 +8,9 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, select};
-use dp2_core::{Dimensions, SourceError, SourceInfo, SourceStop, VideoFrame, VideoSource};
+use dp2_core::{
+    Dimensions, FrameRate, SourceError, SourceInfo, SourceStop, VideoFrame, VideoSource,
+};
 use pipewire as pw;
 use pw::{
     properties::PropertiesBox,
@@ -34,7 +36,41 @@ use super::{
 use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat, decode_spa_frame};
 
 /// A captured frame, or the error that ended the capture stream.
-pub(super) type FrameMessage = Result<VideoFrame, PipeWireError>;
+type FrameMessage = Result<VideoFrame, PipeWireError>;
+
+/// The PipeWire thread's end of a capture's channels.
+pub(super) struct CaptureSender {
+    queue: FrameQueue,
+    rates: Latest<Option<FrameRate>>,
+}
+
+/// The handle's end of a capture's channels.
+pub(super) struct CaptureReceiver {
+    frames: Receiver<FrameMessage>,
+    rates: Receiver<Option<FrameRate>>,
+}
+
+/// Creates the channels of a capture whose frame queue keeps `capacity`
+/// frames.
+pub(super) fn channels(capacity: usize) -> (CaptureSender, CaptureReceiver) {
+    let (frames, frames_rx) = bounded(capacity.max(1));
+    let (rates, rates_rx) = bounded(1);
+    let sender = CaptureSender {
+        queue: FrameQueue {
+            frames,
+            oldest: frames_rx.clone(),
+        },
+        rates: Latest {
+            sender: rates,
+            oldest: rates_rx.clone(),
+        },
+    };
+    let receiver = CaptureReceiver {
+        frames: frames_rx,
+        rates: rates_rx,
+    };
+    (sender, receiver)
+}
 
 /// PipeWire video capture adapter implementing [`VideoSource`].
 ///
@@ -44,6 +80,10 @@ pub struct PipeWireVideoSource {
     info: SourceInfo,
     id: StreamId,
     frames: Receiver<FrameMessage>,
+    /// Receives the frame rate when PipeWire negotiates a format. Each format
+    /// arrives before the frames that use it.
+    rates: Receiver<Option<FrameRate>>,
+    frame_rate: Option<FrameRate>,
     stop: SourceStop,
     /// Receives a message when `stop` is requested, which wakes a wait for
     /// frames.
@@ -55,17 +95,27 @@ impl PipeWireVideoSource {
     pub(super) fn new(
         info: SourceInfo,
         id: StreamId,
-        frames: Receiver<FrameMessage>,
+        channels: CaptureReceiver,
         connection: PipeWireConnection,
     ) -> Self {
         Self {
             info,
             id,
-            frames,
+            frames: channels.frames,
+            rates: channels.rates,
+            frame_rate: None,
             stop: SourceStop::new(),
             stop_requested: never(),
             connection,
         }
+    }
+
+    /// Records the newest negotiated frame rate and returns `frame`.
+    fn received(&mut self, frame: VideoFrame) -> VideoFrame {
+        while let Ok(rate) = self.rates.try_recv() {
+            self.frame_rate = rate;
+        }
+        frame
     }
 
     /// Makes [`VideoSource::next_frame`] return `Ok(None)` once `stop` is
@@ -122,7 +172,7 @@ impl PipeWireVideoSource {
         timeout: std::time::Duration,
     ) -> Result<Option<VideoFrame>, SourceError> {
         match self.frames.recv_timeout(timeout) {
-            Ok(Ok(frame)) => Ok(Some(frame)),
+            Ok(Ok(frame)) => Ok(Some(self.received(frame))),
             Ok(Err(err)) => Err(err.into()),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Ok(None),
         }
@@ -140,18 +190,35 @@ impl VideoSource for PipeWireVideoSource {
         }
         select! {
             recv(self.frames) -> message => match message {
-                Ok(Ok(frame)) => Ok(Some(frame)),
+                Ok(Ok(frame)) => Ok(Some(self.received(frame))),
                 Ok(Err(err)) => Err(err.into()),
                 Err(_) => Ok(None),
             },
             recv(self.stop_requested) -> _ => Ok(None),
         }
     }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        self.frame_rate
+    }
 }
 
 impl Drop for PipeWireVideoSource {
     fn drop(&mut self) {
         self.connection.close(self.id);
+    }
+}
+
+/// A channel that keeps only the newest value.
+struct Latest<T> {
+    sender: Sender<T>,
+    oldest: Receiver<T>,
+}
+
+impl<T> Latest<T> {
+    fn replace(&self, value: T) {
+        let _ = self.oldest.try_recv();
+        let _ = self.sender.try_send(value);
     }
 }
 
@@ -191,6 +258,7 @@ struct CaptureData {
     format: Option<VideoInfoRaw>,
     sequence: u64,
     queue: SharedQueue,
+    rates: Latest<Option<FrameRate>>,
 }
 
 /// A capture stream on the PipeWire thread.
@@ -224,14 +292,12 @@ impl Capture {
     }
 }
 
-/// Creates a capture stream for `config` that delivers frames to `frames`.
-/// `oldest` is a receiver of the same channel, used to drop the oldest frame
-/// when the channel is full.
+/// Creates a capture stream for `config` that delivers frames and frame rates
+/// to `channels`.
 pub(super) fn open(
     core: &pw::core::CoreRc,
     config: &PipeWireSourceConfig,
-    frames: Sender<FrameMessage>,
-    oldest: Receiver<FrameMessage>,
+    channels: CaptureSender,
 ) -> Result<Capture, PipeWireError> {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
@@ -244,11 +310,12 @@ pub(super) fn open(
     let stream =
         StreamRc::new(core.clone(), &config.stream_name, props).map_err(PipeWireError::Stream)?;
 
-    let queue = Rc::new(RefCell::new(Some(FrameQueue { frames, oldest })));
+    let queue = Rc::new(RefCell::new(Some(channels.queue)));
     let data = CaptureData {
         format: None,
         sequence: 0,
         queue: Rc::clone(&queue),
+        rates: channels.rates,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -319,12 +386,16 @@ fn handle_param_changed(data: &mut CaptureData, id: u32, param: Option<&Pod>) {
         return;
     }
     let size = format.size();
+    let framerate = format.framerate();
+    let rate = FrameRate::new(framerate.num, framerate.denom);
     info!(
         width = size.width,
         height = size.height,
         format = ?format.format(),
+        framerate = rate.map(FrameRate::per_second),
         "negotiated PipeWire capture video format"
     );
+    data.rates.replace(rate);
     data.format = Some(format);
 }
 

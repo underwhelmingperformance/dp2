@@ -3,14 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
-use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+use dp2_core::{Dimensions, FrameRate, PixelFormat, VideoFrame};
 
 use crate::PipeWireError;
+
+/// The rate at which imported videos are decoded and played.
+const DEFAULT_IMPORT_FRAMERATE: FrameRate =
+    FrameRate::whole(NonZeroU32::new(15).expect("15 is not zero"));
 
 /// Why a video file could not be decoded.
 #[derive(Debug, thiserror::Error)]
@@ -39,8 +43,8 @@ pub enum VideoDecodeError {
 pub struct DecodedVideo {
     /// Decoded frame dimensions.
     pub dimensions: Dimensions,
-    /// Target playback interval between consecutive frames.
-    pub frame_interval: Duration,
+    /// Playback rate of the decoded frames.
+    pub frame_rate: FrameRate,
     /// Decoded frames in display order.
     pub frames: Vec<VideoFrame>,
 }
@@ -64,30 +68,33 @@ pub trait VideoFileDecoder: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct FfmpegVideoDecoder {
     ffmpeg_bin: String,
-    framerate_fps: u32,
+    frame_rate: FrameRate,
 }
 
 impl Default for FfmpegVideoDecoder {
     fn default() -> Self {
-        Self::new("ffmpeg", 15)
+        Self::new("ffmpeg", DEFAULT_IMPORT_FRAMERATE)
     }
 }
 
 impl FfmpegVideoDecoder {
-    /// Creates an `FFmpeg` decoder invoking `ffmpeg_bin` at `framerate_fps`.
+    /// Creates an `FFmpeg` decoder invoking `ffmpeg_bin`, which decodes
+    /// videos at `frame_rate`.
     ///
     /// # Examples
     ///
     /// ```
+    /// use dp2_core::FrameRate;
     /// use dp2_pipewire::FfmpegVideoDecoder;
     ///
-    /// let _decoder = FfmpegVideoDecoder::new("ffmpeg", 15);
+    /// let rate = FrameRate::new(15, 1).expect("15 fps is a valid rate");
+    /// let _decoder = FfmpegVideoDecoder::new("ffmpeg", rate);
     /// ```
     #[must_use]
-    pub fn new(ffmpeg_bin: impl Into<String>, framerate_fps: u32) -> Self {
+    pub fn new(ffmpeg_bin: impl Into<String>, frame_rate: FrameRate) -> Self {
         Self {
             ffmpeg_bin: ffmpeg_bin.into(),
-            framerate_fps: framerate_fps.max(1),
+            frame_rate,
         }
     }
 }
@@ -104,8 +111,9 @@ impl VideoFileDecoder for FfmpegVideoDecoder {
         };
 
         let vf = format!(
-            "fps={},scale={}:{}",
-            self.framerate_fps,
+            "fps={}/{},scale={}:{}",
+            self.frame_rate.numerator(),
+            self.frame_rate.denominator(),
             target_dims.width(),
             target_dims.height()
         );
@@ -141,7 +149,8 @@ impl VideoFileDecoder for FfmpegVideoDecoder {
             return Err(VideoDecodeError::NoFrames(path.to_path_buf()).into());
         }
 
-        let interval_ns = 1_000_000_000u64 / u64::from(self.framerate_fps);
+        let interval_ns =
+            u64::try_from(self.frame_rate.frame_interval().as_nanos()).unwrap_or(u64::MAX);
         let mut frames = Vec::new();
         for (idx, chunk) in output.stdout.chunks_exact(frame_bytes).enumerate() {
             let seq = u64::try_from(idx + 1).unwrap_or(u64::MAX);
@@ -156,7 +165,7 @@ impl VideoFileDecoder for FfmpegVideoDecoder {
 
         Ok(DecodedVideo {
             dimensions: target_dims,
-            frame_interval: Duration::from_nanos(interval_ns),
+            frame_rate: self.frame_rate,
             frames,
         })
     }

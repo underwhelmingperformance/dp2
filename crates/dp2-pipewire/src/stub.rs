@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo, SourceName,
-    SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, FrameRate, SinkError, SinkInfo, SourceError, SourceInfo,
+    SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
@@ -109,16 +109,16 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
-    /// use std::{path::Path, time::Duration};
+    /// use std::path::Path;
     ///
-    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+    /// use dp2_core::{Dimensions, FrameRate, PixelFormat, VideoFrame};
     /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
     ///
     /// let dimensions = Dimensions::new(2, 2)?;
     /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
     /// let video = DecodedVideo {
     ///     dimensions,
-    ///     frame_interval: Duration::from_millis(40),
+    ///     frame_rate: FrameRate::new(25, 1).expect("25 fps is a valid rate"),
     ///     frames: vec![frame],
     /// };
     /// let connection = PipeWireConnection::connect(None)?;
@@ -248,6 +248,10 @@ impl VideoSource for PipeWireVideoSource {
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
         Err(PipeWireError::UnsupportedPlatform.into())
+    }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        None
     }
 }
 

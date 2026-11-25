@@ -18,8 +18,8 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, PixelFormat, SourceError, SourceKind, SourceName, SourceStop,
-    SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeSubscription, Dimensions, FrameRate, PixelFormat, SourceError, SourceKind, SourceName,
+    SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
     DecodedVideo, PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig,
@@ -235,6 +235,7 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
             break None;
         }
     };
+    let rate = capture.frame_rate();
     drop(camera);
     let (ended_tx, ended_rx) = mpsc::channel();
     let reader = thread::spawn(move || {
@@ -252,8 +253,14 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
     }
 
     assert_eq!(
-        received.map(|frame| (frame.dimensions(), frame.format())),
-        Some((dimensions, PixelFormat::Rgba8))
+        (
+            received.map(|frame| (frame.dimensions(), frame.format())),
+            rate
+        ),
+        (
+            Some((dimensions, PixelFormat::Rgba8)),
+            FrameRate::new(30, 1)
+        )
     );
     // If a process cycle runs while PipeWire removes the camera's buffers,
     // the stream fails with PipeWire's own error before the camera's node is
@@ -309,7 +316,7 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
     let video = || -> Result<DecodedVideo, Box<dyn std::error::Error>> {
         Ok(DecodedVideo {
             dimensions,
-            frame_interval: Duration::from_millis(10),
+            frame_rate: FrameRate::new(100, 1).expect("100 fps is a valid rate"),
             frames: vec![frame(dimensions)?],
         })
     };

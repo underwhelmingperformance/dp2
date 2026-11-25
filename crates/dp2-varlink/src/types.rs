@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
     CameraState, Choice, Colormap, ComputeDevice, DepthError, DepthMapConfig, DepthMapEffect,
     DepthRange, Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor, EffectError,
-    EffectGroup, EffectId, ExecutionProvider, JobEnd, JobKind, JobResult, JobState,
+    EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd, JobKind, JobResult, JobState,
     ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
     ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
     PassthroughEffect, PipelineStatus, PreviewFrame, SourceKind, VideoDeviceDescriptor,
@@ -619,6 +619,9 @@ pub struct StatusSnapshot {
     pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
+    /// The source's nominal frame rate in frames per second, while frames
+    /// arrive and once the source knows it.
+    pub input_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
     /// Most recent effect duration in milliseconds.
@@ -658,6 +661,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             frames_processed: value.frames_processed,
             frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
+            input_fps: value.input_frame_rate.map(FrameRate::per_second),
             last_inference_ms: value.last_inference_ms,
             last_effect_ms: value.last_effect_ms,
             last_focal_length_px: value.last_focal_length_px.map(f64::from),
@@ -1261,7 +1265,8 @@ mod tests {
     }
 
     #[test]
-    fn the_status_reports_what_runs_the_active_model() -> Result<(), Box<dyn std::error::Error>> {
+    fn the_status_reports_the_active_model_and_the_input_rate()
+    -> Result<(), Box<dyn std::error::Error>> {
         let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
@@ -1276,19 +1281,25 @@ mod tests {
                 id: dp2_core::ModelId::new("b"),
                 execution_provider: ExecutionProvider::Migraphx,
             }),
+            input_frame_rate: FrameRate::new(25, 1),
             ..controller.status()
         };
 
         let snapshot = StatusSnapshot::from(&status);
 
         assert_eq!(
-            (snapshot.active_model, snapshot.accelerator),
+            (
+                snapshot.active_model,
+                snapshot.accelerator,
+                snapshot.input_fps
+            ),
             (
                 Some("b".to_owned()),
                 Some(AcceleratorInfo {
                     provider: ExecutionProviderInfo::Migraphx,
                     device: ComputeDeviceInfo::Gpu,
-                })
+                }),
+                Some(25.0)
             )
         );
         Ok(())

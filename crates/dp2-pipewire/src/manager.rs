@@ -56,12 +56,16 @@ impl PipeWireSourceManager {
     /// ```no_run
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::Dimensions;
+    /// use dp2_core::{Dimensions, FrameRate};
     /// use dp2_pipewire::{FfmpegVideoDecoder, PipeWireConnection, PipeWireSourceManager};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?)
-    ///     .with_decoder(Arc::new(FfmpegVideoDecoder::new("ffmpeg", 15)));
+    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?).with_decoder(
+    ///     Arc::new(FfmpegVideoDecoder::new(
+    ///         "ffmpeg",
+    ///         FrameRate::new(15, 1).expect("15 fps is a valid rate"),
+    ///     )),
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
@@ -128,7 +132,8 @@ impl SourceFactory for PipeWireSourceManager {
             .and_then(|name| name.to_str())
             .unwrap_or(&base_name)
             .to_owned();
-        let config = PipeWireSinkConfig::new(&base_name, description, decoded.dimensions);
+        let mut config = PipeWireSinkConfig::new(&base_name, description, decoded.dimensions);
+        config.framerate = decoded.frame_rate;
         Ok(self.connection.publish_video(config, path, decoded)?)
     }
 

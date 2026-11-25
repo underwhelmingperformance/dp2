@@ -81,8 +81,8 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
         height: config.dimensions.height(),
     };
     let rate = Fraction {
-        num: config.framerate_num,
-        denom: config.framerate_denom.max(1),
+        num: config.framerate.numerator(),
+        denom: config.framerate.denominator(),
     };
 
     let obj = spa::pod::object!(

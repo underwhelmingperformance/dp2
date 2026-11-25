@@ -2,7 +2,14 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{Dimensions, PixelFormat, SourceTarget};
+use std::num::NonZeroU32;
+
+use dp2_core::{Dimensions, FrameRate, PixelFormat, SourceTarget};
+
+/// The frame rate that a virtual camera advertises unless its configuration
+/// sets another.
+const DEFAULT_SINK_FRAMERATE: FrameRate =
+    FrameRate::whole(NonZeroU32::new(30).expect("30 is not zero"));
 
 /// Configuration for capturing video frames from an existing PipeWire node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +59,8 @@ pub struct PipeWireSinkConfig {
     pub dimensions: Dimensions,
     /// Pixel format advertised by the virtual camera stream.
     pub format: PixelFormat,
-    /// Nominal framerate numerator.
-    pub framerate_num: u32,
-    /// Nominal framerate denominator.
-    pub framerate_denom: u32,
+    /// Nominal frame rate advertised by the virtual camera stream.
+    pub framerate: FrameRate,
 }
 
 impl PipeWireSinkConfig {
@@ -88,8 +93,7 @@ impl PipeWireSinkConfig {
             node_description: node_description.into(),
             dimensions,
             format: PixelFormat::Rgba8,
-            framerate_num: 30,
-            framerate_denom: 1,
+            framerate: DEFAULT_SINK_FRAMERATE,
         }
     }
 }

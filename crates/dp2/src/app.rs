@@ -595,6 +595,10 @@ mod tests {
         fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
             Ok(self.rx.recv().ok())
         }
+
+        fn frame_rate(&self) -> Option<dp2_core::FrameRate> {
+            None
+        }
     }
 
     fn refresh_job(statuses: &[RefreshStatusInfo]) -> ModelJobInfo {

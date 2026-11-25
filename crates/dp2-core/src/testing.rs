@@ -16,12 +16,12 @@ use std::{
 
 use crate::{
     ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
-    DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, JobBoard, JobEnd, JobHandle,
-    JobId, JobKind, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor,
-    ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier,
-    ModelsSnapshot, PipelineStatus, SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, SourceKind, SourceName, SourceStop, SourceTarget, StateObserver, UserSettings,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, FrameRate, JobBoard, JobEnd,
+    JobHandle, JobId, JobKind, JobProgress, JobTarget, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState,
+    ModelTier, ModelsSnapshot, PipelineStatus, SettingsStore, SinkError, SinkInfo, SourceError,
+    SourceFactory, SourceInfo, SourceKind, SourceName, SourceStop, SourceTarget, StateObserver,
+    UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -116,6 +116,7 @@ impl SettingsStore for FakeSettingsStore {
 pub struct FakeVideoSource {
     info: SourceInfo,
     items: VecDeque<Result<VideoFrame, SourceError>>,
+    frame_rate: Option<FrameRate>,
 }
 
 impl FakeVideoSource {
@@ -138,6 +139,7 @@ impl FakeVideoSource {
                 description: description.into(),
             },
             items: VecDeque::new(),
+            frame_rate: None,
         }
     }
 
@@ -167,7 +169,25 @@ impl FakeVideoSource {
                 description: description.into(),
             },
             items: frames.into_iter().map(Ok).collect(),
+            frame_rate: None,
         }
+    }
+
+    /// Makes the source report `rate` as its frame rate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{FrameRate, VideoSource, testing::FakeVideoSource};
+    ///
+    /// let rate = FrameRate::new(30, 1);
+    /// let source = FakeVideoSource::empty("cam0", "Camera").with_frame_rate(rate);
+    /// assert_eq!(source.frame_rate(), rate);
+    /// ```
+    #[must_use]
+    pub const fn with_frame_rate(mut self, rate: Option<FrameRate>) -> Self {
+        self.frame_rate = rate;
+        self
     }
 
     /// Appends an error to the source queue.
@@ -197,6 +217,10 @@ impl VideoSource for FakeVideoSource {
             Some(Err(err)) => Err(err),
             None => Ok(None),
         }
+    }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        self.frame_rate
     }
 }
 
@@ -645,6 +669,10 @@ impl VideoSource for CountedSource {
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
         self.inner.next_frame()
+    }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        self.inner.frame_rate()
     }
 }
 

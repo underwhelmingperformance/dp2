@@ -2,9 +2,133 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::{num::NonZeroU32, time::Duration};
+
 use serde::{Deserialize, Serialize};
 
 use crate::FrameError;
+
+/// The nominal rate of a video stream, in frames per second, as a fraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameRate {
+    numerator: NonZeroU32,
+    denominator: NonZeroU32,
+}
+
+impl FrameRate {
+    /// Creates the rate `numerator / denominator`, or returns `None` if
+    /// either is zero. PipeWire writes a variable rate as `0/1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FrameRate;
+    ///
+    /// assert_eq!(
+    ///     FrameRate::new(30_000, 1001).map(FrameRate::per_second),
+    ///     Some(30_000.0 / 1001.0)
+    /// );
+    /// assert_eq!(FrameRate::new(0, 1), None);
+    /// ```
+    #[must_use]
+    pub const fn new(numerator: u32, denominator: u32) -> Option<Self> {
+        match (NonZeroU32::new(numerator), NonZeroU32::new(denominator)) {
+            (Some(numerator), Some(denominator)) => Some(Self {
+                numerator,
+                denominator,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Creates a rate of `fps` frames per second.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    ///
+    /// use dp2_core::FrameRate;
+    ///
+    /// let fps = NonZeroU32::new(15).expect("15 is not zero");
+    /// assert_eq!(Some(FrameRate::whole(fps)), FrameRate::new(15, 1));
+    /// ```
+    #[must_use]
+    pub const fn whole(fps: NonZeroU32) -> Self {
+        Self {
+            numerator: fps,
+            denominator: NonZeroU32::MIN,
+        }
+    }
+
+    /// Returns the numerator of the fraction.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FrameRate;
+    ///
+    /// assert_eq!(
+    ///     FrameRate::new(30_000, 1001).map(FrameRate::numerator),
+    ///     Some(30_000)
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn numerator(self) -> u32 {
+        self.numerator.get()
+    }
+
+    /// Returns the denominator of the fraction.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FrameRate;
+    ///
+    /// assert_eq!(
+    ///     FrameRate::new(30_000, 1001).map(FrameRate::denominator),
+    ///     Some(1001)
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn denominator(self) -> u32 {
+        self.denominator.get()
+    }
+
+    /// Returns the time between consecutive frames.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_core::FrameRate;
+    ///
+    /// assert_eq!(
+    ///     FrameRate::new(25, 1).map(FrameRate::frame_interval),
+    ///     Some(Duration::from_millis(40))
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn frame_interval(self) -> Duration {
+        let nanos = 1_000_000_000 * self.denominator.get() as u64 / self.numerator.get() as u64;
+        Duration::from_nanos(nanos)
+    }
+
+    /// Returns the rate in frames per second.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FrameRate;
+    ///
+    /// assert_eq!(FrameRate::new(30, 1).map(FrameRate::per_second), Some(30.0));
+    /// ```
+    #[must_use]
+    pub fn per_second(self) -> f64 {
+        f64::from(self.numerator.get()) / f64::from(self.denominator.get())
+    }
+}
 
 /// Non-zero video frame dimensions in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

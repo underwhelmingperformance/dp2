@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     PipeWireVideoSink, PipeWireVideoSource,
-    capture::{self, Capture, FrameMessage},
+    capture::{self, Capture, CaptureSender},
     output::{self, Output},
     sources::SourceList,
 };
@@ -37,8 +37,7 @@ pub(super) struct StreamId(u64);
 enum Command {
     OpenCapture {
         config: PipeWireSourceConfig,
-        frames: Sender<FrameMessage>,
-        oldest: crossbeam_channel::Receiver<FrameMessage>,
+        channels: CaptureSender,
         reply: Sender<Result<StreamId, PipeWireError>>,
     },
     OpenOutput {
@@ -180,15 +179,13 @@ impl PipeWireConnection {
                 description: format!("PipeWire source {name}"),
             },
         };
-        let (frames, frames_rx) = bounded(config.queue_capacity.max(1));
-        let oldest = frames_rx.clone();
+        let (channels, receiver) = capture::channels(config.queue_capacity);
         let id = self.request(|reply| Command::OpenCapture {
             config,
-            frames,
-            oldest,
+            channels,
             reply,
         })??;
-        Ok(PipeWireVideoSource::new(info, id, frames_rx, self.clone()))
+        Ok(PipeWireVideoSource::new(info, id, receiver, self.clone()))
     }
 
     /// Opens a virtual camera stream for `config`. The connection leaves the
@@ -259,16 +256,16 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
-    /// use std::{path::Path, time::Duration};
+    /// use std::path::Path;
     ///
-    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+    /// use dp2_core::{Dimensions, FrameRate, PixelFormat, VideoFrame};
     /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
     ///
     /// let dimensions = Dimensions::new(2, 2)?;
     /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
     /// let video = DecodedVideo {
     ///     dimensions,
-    ///     frame_interval: Duration::from_millis(40),
+    ///     frame_rate: FrameRate::new(25, 1).expect("25 fps is a valid rate"),
     ///     frames: vec![frame],
     /// };
     /// let connection = PipeWireConnection::connect(None)?;
@@ -465,7 +462,10 @@ impl Streams {
             Video {
                 output,
                 frames: video.frames.into_iter().map(Rc::new).collect(),
-                interval: video.frame_interval.max(Duration::from_millis(1)),
+                interval: video
+                    .frame_rate
+                    .frame_interval()
+                    .max(Duration::from_millis(1)),
                 next_frame: 0,
                 due: Instant::now(),
             },
@@ -527,11 +527,10 @@ impl Streams {
         match command {
             Command::OpenCapture {
                 config,
-                frames,
-                oldest,
+                channels,
                 reply,
             } => {
-                let opened = capture::open(&self.core, &config, frames, oldest).map(|capture| {
+                let opened = capture::open(&self.core, &config, channels).map(|capture| {
                     let id = self.next_id();
                     self.captures.insert(id, capture);
                     id
