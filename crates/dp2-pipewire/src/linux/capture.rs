@@ -238,7 +238,7 @@ pub(super) fn open(
     props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
     props.insert(*pw::keys::MEDIA_ROLE, "Camera");
     if let Some(target) = config.target.name() {
-        props.insert(*pw::keys::TARGET_OBJECT, target);
+        props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
     }
 
     let stream = StreamRc::new(core.clone(), &config.stream_name, props)
@@ -263,7 +263,10 @@ pub(super) fn open(
         .ok_or_else(|| PipeWireError::Pod("failed to construct capture format pod".into()))?;
     let mut params = [pod];
 
-    let numeric_target = config.target.name().and_then(|t| t.parse::<u32>().ok());
+    let numeric_target = config
+        .target
+        .name()
+        .and_then(|t| t.as_str().parse::<u32>().ok());
     stream
         .connect(
             Direction::Input,

@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo, SourceStop,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, SinkError, SinkInfo, SourceError, SourceInfo, SourceName,
+    SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
@@ -144,13 +144,14 @@ impl PipeWireConnection {
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::SourceName;
     /// use dp2_pipewire::PipeWireConnection;
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// connection.remove_video("dp2-video-clip")?;
+    /// connection.remove_video(&SourceName::new("dp2-video-clip"))?;
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
-    pub fn remove_video(&self, _name: &str) -> Result<(), PipeWireError> {
+    pub fn remove_video(&self, _name: &SourceName) -> Result<(), PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }
 

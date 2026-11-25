@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     DepthError, DepthEstimator, DepthMap, OutputDevice, PipelineController, SinkError, SinkInfo,
-    SourceError, SourceInfo, VideoFrame, VideoSink, VideoSource,
+    SourceError, SourceInfo, SourceName, VideoFrame, VideoSink, VideoSource,
     source_state::{SourceGeneration, SourceStep},
 };
 
@@ -62,7 +62,7 @@ impl VideoSource for DynamicVideoSource {
             .map(|src| src.info())
             .or_else(|| self.controller.status().source)
             .unwrap_or_else(|| SourceInfo {
-                name: String::new(),
+                name: SourceName::new(String::new()),
                 description: "No video source".into(),
             })
     }
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(preview2.rgba, vec![0, 0, 0, 255, 0, 0, 0, 255]);
         assert_eq!(
             controller.status().source.map(|source| source.name),
-            Some("cam1".to_owned())
+            Some(SourceName::new("cam1"))
         );
         assert_eq!(controller.status().active_model, Some(ModelId::new("b")));
         Ok(())
@@ -787,7 +787,12 @@ mod tests {
                 (controller.source_generation(), factory.open_sources()),
                 controller.status().source.map(|source| source.name),
             ),
-            ("cam1".to_owned(), (1, 0), (2, 1), Some("cam1".to_owned()))
+            (
+                SourceName::new("cam1"),
+                (1, 0),
+                (2, 1),
+                Some(SourceName::new("cam1"))
+            )
         );
         Ok(())
     }
@@ -813,10 +818,10 @@ mod tests {
                 controller.status().source.map(|source| source.name),
             ),
             (
-                "cam1".to_owned(),
+                SourceName::new("cam1"),
                 CameraState::Stopped,
                 0,
-                Some("cam1".to_owned())
+                Some(SourceName::new("cam1"))
             )
         );
         Ok(())
@@ -849,7 +854,11 @@ mod tests {
                 factory.open_sources(),
                 controller.status().source.map(|source| source.name)
             ),
-            (Some("cam1".to_owned()), 1, Some("cam1".to_owned()))
+            (
+                Some(SourceName::new("cam1")),
+                1,
+                Some(SourceName::new("cam1"))
+            )
         );
         Ok(())
     }

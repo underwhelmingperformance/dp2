@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use crate::{SourceStop, VideoSource};
+use crate::{SourceName, SourceStop, VideoSource};
 
 /// Identifies one opening of a source. Every open reserves a new generation,
 /// and an opened source keeps running while its generation is the slot's
@@ -62,7 +62,7 @@ impl Default for Activity {
 #[derive(Default)]
 struct SourceState {
     /// The source chosen last, which `start` opens again.
-    selected: Option<String>,
+    selected: Option<SourceName>,
     activity: Activity,
     /// The newest generation that `next_generation` has handed out.
     reserved: SourceGeneration,
@@ -196,22 +196,22 @@ impl SourceSlot {
         self.lock().stay_alive
     }
 
-    pub(crate) fn selected(&self) -> Option<String> {
+    pub(crate) fn selected(&self) -> Option<SourceName> {
         self.lock().selected.clone()
     }
 
     /// Whether the camera is on and `name` is the source being read or about
     /// to be read.
-    pub(crate) fn is_reading(&self, name: &str) -> bool {
+    pub(crate) fn is_reading(&self, name: &SourceName) -> bool {
         let state = self.lock();
         let Activity::Running { feed, queued } = &state.activity else {
             return false;
         };
-        state.selected.as_deref() == Some(name) && (queued.is_some() || *feed == Feed::Live)
+        state.selected.as_ref() == Some(name) && (queued.is_some() || *feed == Feed::Live)
     }
 
     /// Records `name` as the source to open when the camera starts.
-    pub(crate) fn select(&self, name: String) {
+    pub(crate) fn select(&self, name: SourceName) {
         self.lock().selected = Some(name);
     }
 
@@ -237,7 +237,7 @@ impl SourceSlot {
         &self,
         source: Box<dyn VideoSource>,
         generation: SourceGeneration,
-        name: String,
+        name: SourceName,
     ) -> Queued {
         let mut state = self.lock();
         let Activity::Running { queued, .. } = &mut state.activity else {
@@ -468,7 +468,7 @@ mod tests {
         };
         assert_eq!(
             (handed_back, slot.selected()),
-            (Some(expect_stopped), Some(selected.to_owned()))
+            (Some(expect_stopped), Some(SourceName::new(selected)))
         );
     }
 

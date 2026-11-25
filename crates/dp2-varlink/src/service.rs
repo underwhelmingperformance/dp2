@@ -260,7 +260,7 @@ impl Dp2Interface {
             }
         })?;
         Ok(SourceReply {
-            name: info.name,
+            name: info.name.into(),
             description: info.description,
         })
     }
@@ -277,14 +277,14 @@ impl Dp2Interface {
                 message: e.to_string(),
             })?;
         Ok(SourceReply {
-            name: device.name,
+            name: device.name.into(),
             description: device.description,
         })
     }
 
     async fn remove_video(&mut self, name: String) -> Result<AckReply, Dp2ServiceError> {
         self.controller
-            .remove_video(&name)
+            .remove_video(&name.into())
             .map_err(|e| Dp2ServiceError::SourceFailed {
                 message: e.to_string(),
             })?;

@@ -19,7 +19,8 @@ use crate::{
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect, FrameError,
     JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
     OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
-    SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    downsample_preview,
     source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -491,7 +492,7 @@ impl PipelineController {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceTarget,
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceName, SourceTarget,
     ///     testing::FakeSourceFactory,
     /// };
     ///
@@ -507,7 +508,7 @@ impl PipelineController {
     /// )?;
     /// controller.set_source_factory(factory);
     /// let info = controller.switch_source(&SourceTarget::named("cam1"))?;
-    /// assert_eq!(info.name, "cam1");
+    /// assert_eq!(info.name, SourceName::new("cam1"));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn switch_source(&self, target: &SourceTarget) -> Result<SourceInfo, SourceError> {
@@ -669,7 +670,7 @@ impl PipelineController {
     /// controller.remove_video(&device.name)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn remove_video(&self, name: &str) -> Result<(), SourceError> {
+    pub fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {
         let factory = self
             .inner
             .source_factory

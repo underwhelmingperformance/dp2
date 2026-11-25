@@ -20,8 +20,8 @@ use crate::{
     JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
     SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind,
-    SourceStop, SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame,
-    VideoSink, VideoSource,
+    SourceName, SourceStop, SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor,
+    VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -113,7 +113,7 @@ impl FakeVideoSource {
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
     #[must_use]
-    pub fn empty(name: impl Into<String>, description: impl Into<String>) -> Self {
+    pub fn empty(name: impl Into<SourceName>, description: impl Into<String>) -> Self {
         Self {
             info: SourceInfo {
                 name: name.into(),
@@ -139,7 +139,7 @@ impl FakeVideoSource {
     /// ```
     #[must_use]
     pub fn from_frames(
-        name: impl Into<String>,
+        name: impl Into<SourceName>,
         description: impl Into<String>,
         frames: Vec<VideoFrame>,
     ) -> Self {
@@ -608,7 +608,7 @@ struct RegisteredSource {
 /// switching and video import without PipeWire.
 #[derive(Default)]
 pub struct FakeSourceFactory {
-    sources: Mutex<BTreeMap<String, RegisteredSource>>,
+    sources: Mutex<BTreeMap<SourceName, RegisteredSource>>,
     changes: ChangeNotifier,
     open: Arc<AtomicUsize>,
     on_next_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -667,7 +667,7 @@ impl FakeSourceFactory {
     /// ```
     pub fn register_frames(
         &self,
-        name: impl Into<String>,
+        name: impl Into<SourceName>,
         description: impl Into<String>,
         frames: Vec<VideoFrame>,
     ) {
@@ -696,7 +696,7 @@ impl FakeSourceFactory {
     /// assert_eq!(factory.list_sources()?.len(), 1);
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
-    pub fn register_empty(&self, name: impl Into<String>, description: impl Into<String>) {
+    pub fn register_empty(&self, name: impl Into<SourceName>, description: impl Into<String>) {
         self.register_frames(name, description, Vec::new());
     }
 
@@ -807,7 +807,7 @@ impl SourceFactory for FakeSourceFactory {
 
     fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        let name = format!("dp2-video-{stem}");
+        let name = SourceName::new(format!("dp2-video-{stem}"));
         let descriptor = VideoDeviceDescriptor {
             name: name.clone(),
             description: format!("Video: {stem}"),
@@ -829,7 +829,7 @@ impl SourceFactory for FakeSourceFactory {
         Ok(descriptor)
     }
 
-    fn remove_video(&self, name: &str) -> Result<(), SourceError> {
+    fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {
         let mut guard = self
             .sources
             .lock()
