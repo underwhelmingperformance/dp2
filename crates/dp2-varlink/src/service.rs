@@ -21,7 +21,7 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraStateInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError,
+    AckReply, CameraStateInfo, ColormapInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError,
     EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
     JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
     ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
@@ -195,6 +195,7 @@ struct Dp2Interface {
 #[interface(
     interface = "uk.org.orangesquash.dp2",
     types = [
+        ColormapInfo,
         DimensionsInfo,
         DownloadPolicyInfo,
         EffectGroupInfo,

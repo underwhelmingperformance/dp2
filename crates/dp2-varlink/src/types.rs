@@ -164,9 +164,8 @@ pub struct EffectSettings {
     /// Registered effect identifier (`"depth-map"`, `"passthrough"`, or a
     /// custom identifier).
     pub id: String,
-    /// Optional colour palette name (`"turbo"`, `"viridis"`, `"magma"`, or
-    /// `"grayscale"`).
-    pub colormap: Option<String>,
+    /// Optional colour palette.
+    pub colormap: Option<ColormapInfo>,
     /// Optional fixed near bound in metres.
     pub min_depth_meters: Option<f64>,
     /// Optional fixed far bound in metres.
@@ -182,7 +181,7 @@ impl From<&EffectConfig> for EffectSettings {
         match value {
             EffectConfig::DepthMap(cfg) => Self {
                 id: DepthMapEffect::ID.to_string(),
-                colormap: Some(colormap_to_str(cfg.colormap).to_string()),
+                colormap: Some(cfg.colormap.into()),
                 min_depth_meters: cfg.min_depth_meters.map(f64::from),
                 max_depth_meters: cfg.max_depth_meters.map(f64::from),
                 invert: Some(cfg.invert),
@@ -214,10 +213,7 @@ impl TryFrom<EffectSettings> for EffectConfig {
     fn try_from(value: EffectSettings) -> Result<Self, Self::Error> {
         match value.id.as_str() {
             DepthMapEffect::ID => {
-                let colormap = match value.colormap.as_deref() {
-                    None => Colormap::default(),
-                    Some(name) => name.parse::<Colormap>()?,
-                };
+                let colormap = value.colormap.map_or_default(Colormap::from);
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "Varlink floats are f64 while DepthMapConfig bounds are f32 metres"
@@ -803,12 +799,41 @@ pub struct AckReply {
     pub ok: bool,
 }
 
-const fn colormap_to_str(colormap: Colormap) -> &'static str {
-    match colormap {
-        Colormap::Turbo => "turbo",
-        Colormap::Viridis => "viridis",
-        Colormap::Magma => "magma",
-        Colormap::Grayscale => "grayscale",
+/// Varlink wire representation of a [`Colormap`]. Its names are
+/// [`Colormap::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "Colormap", rename_all = "snake_case")]
+pub enum ColormapInfo {
+    /// The Turbo palette.
+    Turbo,
+    /// The Viridis palette.
+    Viridis,
+    /// The Magma palette.
+    Magma,
+    /// Linear greyscale.
+    Grayscale,
+}
+
+impl From<Colormap> for ColormapInfo {
+    fn from(value: Colormap) -> Self {
+        match value {
+            Colormap::Turbo => Self::Turbo,
+            Colormap::Viridis => Self::Viridis,
+            Colormap::Magma => Self::Magma,
+            Colormap::Grayscale => Self::Grayscale,
+        }
+    }
+}
+
+impl From<ColormapInfo> for Colormap {
+    fn from(value: ColormapInfo) -> Self {
+        match value {
+            ColormapInfo::Turbo => Self::Turbo,
+            ColormapInfo::Viridis => Self::Viridis,
+            ColormapInfo::Magma => Self::Magma,
+            ColormapInfo::Grayscale => Self::Grayscale,
+        }
     }
 }
 
@@ -959,41 +984,47 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::turbo(Colormap::Turbo, "turbo")]
-    #[case::viridis(Colormap::Viridis, "viridis")]
-    #[case::magma(Colormap::Magma, "magma")]
-    #[case::grayscale(Colormap::Grayscale, "grayscale")]
-    fn effect_settings_round_trips_depth_map(
-        #[case] colormap: Colormap,
-        #[case] expected_name: &str,
-    ) -> Result<(), EffectError> {
-        let cfg = EffectConfig::DepthMap(DepthMapConfig {
-            colormap,
-            min_depth_meters: Some(0.5),
-            max_depth_meters: Some(8.0),
-            invert: true,
-        });
-        let wire = EffectSettings::from(&cfg);
-        assert_eq!(wire.colormap.as_deref(), Some(expected_name));
-        let back = EffectConfig::try_from(wire)?;
-        assert_eq!(back, cfg);
+    #[test]
+    fn effect_settings_round_trip_every_colormap_by_its_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seen = Colormap::ALL
+            .into_iter()
+            .map(|colormap| {
+                let cfg = EffectConfig::DepthMap(DepthMapConfig {
+                    colormap,
+                    min_depth_meters: Some(0.5),
+                    max_depth_meters: Some(8.0),
+                    invert: true,
+                });
+                let wire = EffectSettings::from(&cfg);
+                let name = serde_json::to_value(&wire)?["colormap"].clone();
+                Ok((name, EffectConfig::try_from(wire)?))
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+        let expected: Vec<(serde_json::Value, EffectConfig)> = Colormap::ALL
+            .into_iter()
+            .map(|colormap| {
+                (
+                    serde_json::Value::from(colormap.name()),
+                    EffectConfig::DepthMap(DepthMapConfig {
+                        colormap,
+                        min_depth_meters: Some(0.5),
+                        max_depth_meters: Some(8.0),
+                        invert: true,
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(seen, expected);
         Ok(())
     }
 
     #[test]
-    fn effect_settings_rejects_unknown_colormap() {
-        let wire = EffectSettings {
-            id: "depth-map".into(),
-            colormap: Some("neon".into()),
-            min_depth_meters: None,
-            max_depth_meters: None,
-            invert: None,
-            parameters: None,
-        };
-        assert_matches!(
-            EffectConfig::try_from(wire),
-            Err(EffectError::InvalidParameter(_))
-        );
+    fn effect_settings_reject_an_unknown_colormap() {
+        let parsed =
+            serde_json::from_str::<EffectSettings>(r#"{"id": "depth-map", "colormap": "neon"}"#);
+
+        assert_matches!(parsed, Err(err) if err.to_string().contains("neon"));
     }
 }

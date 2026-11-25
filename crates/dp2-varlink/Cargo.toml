@@ -34,4 +34,5 @@ assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }
 pretty_assertions.workspace = true
 rstest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

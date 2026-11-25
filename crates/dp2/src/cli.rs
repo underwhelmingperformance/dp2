@@ -277,8 +277,8 @@ pub struct RunArgs {
     pub effect: EffectPresetArg,
 
     /// Initial colour palette when `--effect depth-map` is selected.
-    #[arg(long, value_enum, default_value_t = ColormapArg::Turbo)]
-    pub colormap: ColormapArg,
+    #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
+    pub colormap: Colormap,
 
     /// Optional fixed near depth bound in metres.
     #[arg(long)]
@@ -587,7 +587,7 @@ impl RunArgs {
     pub const fn initial_effect(&self) -> EffectConfig {
         match self.effect {
             EffectPresetArg::DepthMap => EffectConfig::DepthMap(DepthMapConfig {
-                colormap: self.colormap.into_colormap(),
+                colormap: self.colormap,
                 min_depth_meters: self.min_depth,
                 max_depth_meters: self.max_depth,
                 invert: self.invert_depth,
@@ -632,41 +632,6 @@ pub enum EffectPresetArg {
     Passthrough,
 }
 
-/// CLI colour palette selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ColormapArg {
-    /// Turbo rainbow palette.
-    Turbo,
-    /// Viridis palette.
-    Viridis,
-    /// Magma palette.
-    Magma,
-    /// Linear greyscale.
-    Grayscale,
-}
-
-impl ColormapArg {
-    /// Converts this CLI value into a [`Colormap`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2::ColormapArg;
-    /// use dp2_core::Colormap;
-    ///
-    /// assert_eq!(ColormapArg::Viridis.into_colormap(), Colormap::Viridis);
-    /// ```
-    #[must_use]
-    pub const fn into_colormap(self) -> Colormap {
-        match self {
-            Self::Turbo => Colormap::Turbo,
-            Self::Viridis => Colormap::Viridis,
-            Self::Magma => Colormap::Magma,
-            Self::Grayscale => Colormap::Grayscale,
-        }
-    }
-}
-
 /// CLI pixel format selector for the virtual camera sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PixelFormatArg {
@@ -709,11 +674,11 @@ impl SetEffectCommand {
     /// # Examples
     ///
     /// ```
-    /// use dp2::{ColormapArg, DepthMapEffectArgs, SetEffectCommand};
+    /// use dp2::{DepthMapEffectArgs, SetEffectCommand};
     /// use dp2_core::{Colormap, DepthMapConfig, EffectConfig};
     ///
     /// let cmd = SetEffectCommand::DepthMap(DepthMapEffectArgs {
-    ///     colormap: ColormapArg::Magma,
+    ///     colormap: Colormap::Magma,
     ///     min_depth: Some(0.5),
     ///     max_depth: Some(5.0),
     ///     invert: false,
@@ -732,7 +697,7 @@ impl SetEffectCommand {
     pub fn into_effect_config(self) -> EffectConfig {
         match self {
             Self::DepthMap(args) => EffectConfig::DepthMap(DepthMapConfig {
-                colormap: args.colormap.into_colormap(),
+                colormap: args.colormap,
                 min_depth_meters: args.min_depth,
                 max_depth_meters: args.max_depth,
                 invert: args.invert,
@@ -750,8 +715,8 @@ impl SetEffectCommand {
 #[derive(Debug, Clone, PartialEq, Args)]
 pub struct DepthMapEffectArgs {
     /// Colour palette to apply.
-    #[arg(long, value_enum, default_value_t = ColormapArg::Turbo)]
-    pub colormap: ColormapArg,
+    #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
+    pub colormap: Colormap,
     /// Optional fixed near depth bound in metres.
     #[arg(long)]
     pub min_depth: Option<f32>,
@@ -855,6 +820,38 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[rstest]
+    #[case::name("viridis", Colormap::Viridis)]
+    #[case::british_alias("greyscale", Colormap::Grayscale)]
+    fn parses_set_effect_colormaps(
+        #[case] value: &str,
+        #[case] colormap: Colormap,
+    ) -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["dp2", "set-effect", "depth-map", "--colormap", value])?;
+
+        assert_matches!(
+            cli.command,
+            Command::SetEffect { effect: SetEffectCommand::DepthMap(args), .. }
+                if args.colormap == colormap
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offers_the_colormap_names() {
+        let offered: Vec<String> = Colormap::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        let names: Vec<String> = Colormap::ALL
+            .iter()
+            .map(|colormap| colormap.name().to_owned())
+            .collect();
+
+        assert_eq!(offered, names);
     }
 
     #[test]

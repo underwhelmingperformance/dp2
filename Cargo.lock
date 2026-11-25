@@ -480,6 +480,7 @@ name = "dp2-core"
 version = "0.1.0"
 dependencies = [
  "assert_matches",
+ "clap",
  "derive_more",
  "dp2-core",
  "futures-executor",
@@ -568,6 +569,7 @@ dependencies = [
  "pretty_assertions",
  "rstest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
