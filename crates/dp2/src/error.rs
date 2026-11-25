@@ -56,6 +56,13 @@ pub enum AppError {
         reason: String,
     },
 
+    /// A refresh job finished, but some models could not be refreshed.
+    #[error("could not refresh every model: {details}")]
+    RefreshIncomplete {
+        /// Each model that failed, with the reason.
+        details: String,
+    },
+
     /// Varlink socket path was not provided and `XDG_RUNTIME_DIR` is unset.
     #[error("no Varlink socket path configured; pass --socket or set XDG_RUNTIME_DIR")]
     MissingSocketPath,

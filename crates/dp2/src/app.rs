@@ -25,9 +25,11 @@ use dp2_depth::{
     Url, builtin_model_specs, default_model_cache_dir,
 };
 use dp2_pipewire::{PipeWireSourceManager, PipeWireVideoSink};
-use dp2_varlink::{Dp2VarlinkClient, JobResultInfo, ModelJobInfo, serve_from_systemd_or_socket};
+use dp2_varlink::{
+    Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
+};
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::{AppError, Cli, Command, RunArgs, default_varlink_socket, init_tracing};
 
@@ -157,30 +159,63 @@ async fn run_download_model<W: Write>(
     write_json_line(writer, &payload)
 }
 
-/// Logs a followed model job, at info level when its state changes and at
-/// debug level for download progress.
+/// Logs a followed model job at info level when its state changes and when
+/// its download passes another percent.
 fn job_logger() -> impl FnMut(&ModelJobInfo) {
     let mut last_state = None;
+    let mut last_percent = None;
     move |job| {
-        if last_state == Some(job.state) {
-            debug!(
-                job = job.id,
-                received = job.received_bytes,
-                total = job.total_bytes,
-                "model job progress"
-            );
-            return;
+        if last_state != Some(job.state) {
+            last_state = Some(job.state);
+            info!(job = job.id, state = ?job.state, model = job.model, "model job update");
         }
-        last_state = Some(job.state);
-        info!(job = job.id, state = ?job.state, model = job.model, "model job update");
+        if let (Some(received), Some(total)) = (job.received_bytes, job.total_bytes)
+            && total > 0
+        {
+            let percent = received.saturating_mul(100) / total;
+            if last_percent != Some(percent) {
+                last_percent = Some(percent);
+                info!(
+                    job = job.id,
+                    model = job.model,
+                    percent,
+                    received,
+                    total,
+                    "downloading"
+                );
+            }
+        }
     }
 }
 
-/// Writes a finished job and turns a failed or cancelled job into an error.
+/// Writes a finished job and turns a failed or cancelled job, or a refresh
+/// that could not refresh every model, into an error.
 fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppError> {
     write_json_line(writer, job)?;
     if job.result == Some(JobResultInfo::Done) {
-        return Ok(());
+        let failed: Vec<String> = job
+            .refresh_results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result.status,
+                    RefreshStatusInfo::Failed | RefreshStatusInfo::FallbackCached
+                )
+            })
+            .map(|result| {
+                format!(
+                    "{} ({})",
+                    result.id,
+                    result.message.as_deref().unwrap_or("no reason given")
+                )
+            })
+            .collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        return Err(AppError::RefreshIncomplete {
+            details: failed.join(", "),
+        });
     }
     Err(AppError::JobFailed {
         id: job.id,
@@ -220,6 +255,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::RemoveVideo { socket, .. }
         | Command::SetModel { socket, .. }
         | Command::CancelJob { socket, .. }
+        | Command::WatchJob { socket, .. }
         | Command::RemoveModel { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
@@ -267,6 +303,10 @@ async fn run_control_command<W: Write>(
             finish_job(writer, &job)
         }
         Command::ListJobs(_) => write_json_line(writer, &client.list_jobs().await?),
+        Command::WatchJob { id, .. } => {
+            let job = client.follow_job(id, job_logger()).await?;
+            finish_job(writer, &job)
+        }
         Command::RemoveModel { id, .. } => {
             client.remove_model(&id).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
@@ -545,6 +585,40 @@ mod tests {
         fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
             Ok(self.rx.recv().ok())
         }
+    }
+
+    fn refresh_job(statuses: &[RefreshStatusInfo]) -> ModelJobInfo {
+        ModelJobInfo {
+            id: 3,
+            kind: dp2_varlink::JobKindInfo::RefreshModels,
+            model: None,
+            state: dp2_varlink::JobStateInfo::Finished,
+            result: Some(JobResultInfo::Done),
+            received_bytes: None,
+            total_bytes: None,
+            message: None,
+            refresh_results: statuses
+                .iter()
+                .map(|status| dp2_varlink::ModelRefreshInfo {
+                    id: "s".into(),
+                    status: *status,
+                    message: Some("offline".into()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_refresh_that_could_not_refresh_a_model_is_an_error() {
+        let mut out = Vec::new();
+        let all_fine = finish_job(&mut out, &refresh_job(&[RefreshStatusInfo::UpToDate]));
+        let kept_cached = finish_job(&mut out, &refresh_job(&[RefreshStatusInfo::FallbackCached]));
+
+        assert!(all_fine.is_ok());
+        assert_eq!(
+            kept_cached.map_err(|err| err.to_string()),
+            Err("could not refresh every model: s (offline)".to_owned())
+        );
     }
 
     #[tokio::test]
