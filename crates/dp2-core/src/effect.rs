@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ impl EffectId {
 /// Colour palette used by [`DepthMapEffect`] to map normalised inverse depth
 /// into RGB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum Colormap {
     /// Perceptually vivid rainbow-like palette matching Depth Pro 2's
@@ -67,10 +68,53 @@ pub enum Colormap {
     /// Perceptually uniform black-purple-orange-white palette.
     Magma,
     /// Linear 8-bit greyscale (black far, white near).
+    #[cfg_attr(feature = "clap", value(alias = "greyscale"))]
     Grayscale,
 }
 
 impl Colormap {
+    /// Every colour palette, in the order that a user interface lists them.
+    pub const ALL: [Self; 4] = [Self::Turbo, Self::Viridis, Self::Magma, Self::Grayscale];
+
+    /// The palette's name in effect parameters, on the command line and on
+    /// the wire.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::Colormap;
+    ///
+    /// assert_eq!(Colormap::Grayscale.name(), "grayscale");
+    /// ```
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Turbo => "turbo",
+            Self::Viridis => "viridis",
+            Self::Magma => "magma",
+            Self::Grayscale => "grayscale",
+        }
+    }
+
+    /// The label that a user interface shows for the palette.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::Colormap;
+    ///
+    /// assert_eq!(Colormap::Grayscale.label(), "Grayscale");
+    /// ```
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Turbo => "Turbo",
+            Self::Viridis => "Viridis",
+            Self::Magma => "Magma",
+            Self::Grayscale => "Grayscale",
+        }
+    }
+
     /// Samples the colour palette at a normalised position `t` in `[0.0, 1.0]`.
     ///
     /// Values outside `[0.0, 1.0]` are clamped.
@@ -123,30 +167,40 @@ impl FromStr for Colormap {
     type Err = EffectError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.to_ascii_lowercase().as_str() {
-            "turbo" => Ok(Self::Turbo),
-            "viridis" => Ok(Self::Viridis),
-            "magma" => Ok(Self::Magma),
-            "grayscale" | "greyscale" => Ok(Self::Grayscale),
-            _ => Err(EffectError::InvalidParameter(format!(
-                "unknown colormap '{raw}' (expected turbo, viridis, magma, or grayscale)"
-            ))),
+        let lower = raw.to_ascii_lowercase();
+        if lower == "greyscale" {
+            return Ok(Self::Grayscale);
         }
+        Self::ALL
+            .into_iter()
+            .find(|colormap| colormap.name() == lower)
+            .ok_or_else(|| {
+                let names: Vec<&str> = Self::ALL.iter().map(|colormap| colormap.name()).collect();
+                EffectError::InvalidParameter(format!(
+                    "unknown colormap '{raw}' (expected one of: {})",
+                    names.join(", ")
+                ))
+            })
+    }
+}
+
+impl fmt::Display for Colormap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
 /// The colour palette parameter of the effects that draw the depth map.
 pub(crate) fn colormap_spec() -> ParameterSpec {
+    let choices: Vec<(&str, &str)> = Colormap::ALL
+        .iter()
+        .map(|colormap| (colormap.name(), colormap.label()))
+        .collect();
     ParameterSpec::choice(
         "colormap",
         "Color Map",
-        "turbo",
-        &[
-            ("turbo", "Turbo"),
-            ("viridis", "Viridis"),
-            ("magma", "Magma"),
-            ("grayscale", "Grayscale"),
-        ],
+        Colormap::default().name(),
+        &choices,
     )
 }
 
@@ -725,6 +779,34 @@ mod tests {
 
     use super::*;
     use crate::{Dimensions, PixelFormat};
+
+    #[test]
+    fn colormap_names_agree_with_parsing_display_and_serde()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seen = Colormap::ALL
+            .iter()
+            .map(|colormap| {
+                Ok((
+                    colormap.name().parse::<Colormap>()?,
+                    colormap.to_string(),
+                    serde_json::to_string(colormap)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+        let expected: Vec<(Colormap, String, String)> = Colormap::ALL
+            .iter()
+            .map(|colormap| {
+                (
+                    *colormap,
+                    colormap.name().to_owned(),
+                    format!("\"{}\"", colormap.name()),
+                )
+            })
+            .collect();
+        assert_eq!(seen, expected);
+        Ok(())
+    }
 
     #[test]
     fn depth_map_effect_renders_grayscale_inverse_depth() -> Result<(), Box<dyn std::error::Error>>
