@@ -44,9 +44,16 @@ Use British English for project-owned prose.
   only. Every user request is an application action, which `GApplication`
   exports on D-Bus. `just po-update` regenerates the translation template.
 - `extensions/dp2@orangesquash.org.uk` is the GNOME Shell extension, written in
-  TypeScript. It talks Varlink to the daemon directly over the socket. Its unit
-  tests run with vitest against stubs for the `gi://` modules (`just ts-test`),
-  and `just ts-check` runs `tsc` and `oxlint`.
+  TypeScript: a Quick Settings toggle with a top-bar indicator. It talks Varlink
+  to the daemon directly over the socket. Pure modules (`state.ts`, `views.ts`,
+  `jobLedger.ts`) decide what it shows and return typed descriptions, and
+  `text.ts` translates them. Its unit tests run with vitest against stubs for
+  the `gi://` modules and the Shell's `extension.js` (`just ts-test`), and
+  `just ts-check` runs `tsc` and `oxlint`.
+- `dp2-wire-ts` generates the extension's wire types and decoders
+  (`src/generated/wire.ts`, not committed) from the service's interface
+  description. `just ts-generate` writes them, and `ts-check` and `ts-test` run
+  it first. Brands for identifier fields come from a table in the generator.
 - `dp2-test-hub` is a stand-in for the Hugging Face Hub that serves local model
   files over HTTP. `dp2-depth` uses it in tests, and the GNOME VM tests run its
   binary.

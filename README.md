@@ -14,16 +14,18 @@ camera.
 result as a standard virtual camera that works in Firefox, Chrome, OBS, Zoom,
 Discord, and any other PipeWire-compatible application.
 
-Control everything from the GNOME top bar: preview your virtual camera live,
-switch effects and options on the fly, pick a camera or video clip, and change
-model sizes without restarting your call.
+Turn the camera on and choose an effect from GNOME's Quick Settings, with a live
+preview of what apps receive. The Depth Camera Settings application picks the
+camera or video clip, the effect's options and the depth model, without
+restarting your call.
 
 [depth-pro-2]: https://github.com/apple-aiml-research/ml-depth-pro-2
 
 ## Live demo
 
 Watch `dp2` running in a GNOME 50 desktop session, switching through the
-built-in effects with the live virtual camera window alongside the top-bar menu:
+built-in effects with the live virtual camera window alongside the Quick
+Settings menu:
 
 ![GNOME Shell live demo switching through depth effects][demo-screencast]
 
@@ -31,18 +33,25 @@ built-in effects with the live virtual camera window alongside the top-bar menu:
 
 ## Controlling dp2 from GNOME
 
-Click the camera icon in the GNOME top bar to open a live preview of your
-virtual camera and switch effects, models, or input sources at any time. The
-background service starts automatically when you turn the camera on, import a
-video, or choose an effect from the menu. The **Virtual Camera** switch in the
-menu turns the virtual camera off and on again.
+The **Depth Camera** toggle in Quick Settings turns the virtual camera on and
+off, and its subtitle names the effect. Its menu shows a live preview of the
+virtual camera and lists the effects. While depth runs on the CPU, or cannot
+keep up with the camera, a warning under the preview suggests what would help. A
+camera icon appears in the top bar while apps can receive the camera.
 
-|              Grouped effect menu               |              Depth Pro 2 model sizes              |
-| :--------------------------------------------: | :-----------------------------------------------: |
-| ![Effect menu in GNOME Shell][shot-effect-nav] | ![Model picker in GNOME Shell][shot-model-picker] |
+**Depth Camera Settings**, at the end of the menu, opens the settings
+application. Its Effects page has the output preview and the effect's options,
+its Input page has the camera's own preview, the cameras and video files, and
+its Models page downloads, uses and removes depth models. The background service
+starts automatically when you turn the camera on or open the settings.
 
-[shot-effect-nav]: docs/demos/gnome-effects-menu.png
-[shot-model-picker]: docs/demos/gnome-models-menu.png
+|                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
+| :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |
+| ![Depth Camera menu in Quick Settings][shot-quick-settings] | ![Effects page of Depth Camera Settings][shot-settings-effects] | ![Models page of Depth Camera Settings][shot-settings-models] |
+
+[shot-quick-settings]: docs/demos/gnome-effects-menu.png
+[shot-settings-effects]: docs/demos/gnome-settings-effects.png
+[shot-settings-models]: docs/demos/gnome-models-menu.png
 
 ## Effects
 
@@ -176,35 +185,36 @@ camera service and the GNOME Shell extension together:
 ```
 
 A Home Manager module (`inputs.dp2.homeManagerModules.default`) is also
-provided. Once enabled, turn on the **Depth Pro 2 Camera** extension in GNOME
-Extensions, open the top-bar menu, and choose your webcam or any video file.
+provided. Both install the settings application unless `installSettings` is
+`false`. Once enabled, turn on the **Depth Camera** extension in GNOME
+Extensions and open Quick Settings.
 
-The Model menu marks models that are not downloaded yet. Selecting one downloads
-it from Hugging Face into `~/.cache/dp2/models`, shows the progress in the menu,
-and checks the file against its published SHA-256 before using it. The previous
-model keeps running until the new one has loaded, and the menu offers to cancel
-a download in progress. `dp2` checks for enough free disk space before it starts
-a download. **Refresh Models** downloads a cached model again only when Hugging
-Face publishes a different version.
+Until a depth model is downloaded, the menu offers to set up depth effects: it
+downloads the Small model from Hugging Face into `~/.cache/dp2/models` and
+checks the file against its published SHA-256 before using it. The top-bar
+indicator shows the download's progress. The settings' Models page offers the
+Small and Base models, **Steady Depth**, which smooths depth over several frames
+at some cost in speed and memory, and **Allow Model Downloads**. The previous
+model keeps running until a new one has loaded, and a download in progress can
+be cancelled. `dp2` checks for enough free disk space before it starts a
+download. **Check Now** downloads a cached model again only when Hugging Face
+publishes a different version.
 
-If the first download of a model fails, for example because you are offline or
-low on disk space, the menu marks the model **Download Failed**. If a refresh
-fails, `dp2` keeps using the cached version and the menu marks the model
-**Update Failed**. An interrupted or cancelled download keeps its partial file
-in the cache, and the next download of the same version continues where it
-stopped. `dp2` deletes a partial file that has not been resumed for seven days.
-The menu's **Remove** items delete a downloaded model, or a partial download,
-that is not in use.
+If a download fails, for example because you are offline or low on disk space,
+the indicator shows a badge until you open the menu, and a notification appears
+if the menu was closed. If a refresh fails, `dp2` keeps using the cached
+version. An interrupted or cancelled download keeps its partial file in the
+cache, and the next download of the same version continues where it stopped.
+`dp2` deletes a partial file that has not been resumed for seven days.
 
 Effects that need depth can be chosen once a model has loaded. Until then, the
 start-up effect publishes no frames and the virtual camera does not appear. With
-`--no-auto-download`, the menu lists the models that are not downloaded but
-disables them, and downloaded models can still be removed.
+`--no-auto-download`, downloads stay off and the settings cannot turn them on.
 
-The **Virtual Camera** switch releases your webcam and removes the virtual
-camera. `dp2` keeps running with its effect and model loaded, so switching the
-camera back on is quick. To stop `dp2` completely, run `dp2 shutdown`. The next
-request from the menu or the command line starts it again.
+Turning the toggle off releases your webcam and removes the virtual camera.
+`dp2` keeps running with its effect and model loaded, so turning it back on is
+quick. To stop `dp2` completely, run `dp2 shutdown`. The next request from Quick
+Settings, the settings application or the command line starts it again.
 
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example

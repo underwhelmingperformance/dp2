@@ -34,13 +34,24 @@ learning, and IPC adapters through dependency-injection traits:
   using `zlink` with systemd `LISTEN_FDS` socket activation, plus a typed client
   proxy.
 - `crates/dp2`: command-line daemon and Varlink control client.
+- `crates/dp2-settings`: the Depth Camera settings application, built with
+  gtk4-rs and libadwaita. Its state and the rules for what its pages show are
+  plain Rust with unit tests on every platform. The GTK interface builds on
+  Linux, follows the daemon's streams on a thread of its own, and makes every
+  request through an application action, which `GApplication` exports on D-Bus.
+- `crates/dp2-wire-ts`: generates the GNOME Shell extension's wire types and
+  decoders from the service's interface description, so the extension decodes
+  each reply as the daemon describes it. `just ts-generate` writes the module,
+  which is not committed.
 - `crates/dp2-test-hub`: a stand-in for the Hugging Face Hub that serves local
   model files with the same redirect and version headers, at a limited rate,
   optionally corrupted or offline. It lets tests download models without the
   network.
-- `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 47–50 top-bar
-  extension compiled to ESM JavaScript, communicating directly with the Varlink
-  Unix socket and rendering an inline `St.ImageContent` preview.
+- `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 48–51 extension,
+  compiled to ESM JavaScript, that adds a Depth Camera toggle to Quick Settings
+  and an indicator to the top bar. It talks Varlink to the daemon over its Unix
+  socket. Pure modules decide what the toggle, the indicator and the menu show,
+  and vitest covers them.
 
 [depth-pro-2]: https://github.com/apple-aiml-research/ml-depth-pro-2
 
@@ -173,9 +184,11 @@ through systemd's D-Bus interface. While the unit is active, the extension
 follows `WatchStatus`, `WatchSources` and `WatchModels`, and lists the effects
 once. While the unit is inactive, the extension opens no connection, because
 connecting to the socket would start the daemon. A user action, such as turning
-the camera on or importing a video, starts the daemon through socket activation.
-While its menu is open and the daemon runs, the extension calls `GetPreview`
-every 250 ms for the preview image.
+the camera on, starts the daemon through socket activation. While its menu is
+open and the daemon runs, the extension follows `WatchPreview` for the output.
+It follows model downloads through `WatchModels`, and when a download fails it
+reads the reason from the model's last job. A failure is notified only while the
+Quick Settings menu is closed; otherwise the menu shows it.
 
 `RemoveModel` deletes a model's downloaded file, or its partial download, from
 the cache. `ListModels` reports a model as `removable` when all of these hold:
