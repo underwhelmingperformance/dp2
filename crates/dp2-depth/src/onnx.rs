@@ -15,8 +15,9 @@ use ort::{
 use tracing::{debug, info, info_span};
 
 use crate::{
-    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, default_ort_dylib_name,
-    focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
+    DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxError, OnnxModel,
+    default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear,
+    scale_focal_length,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -112,7 +113,7 @@ pub enum GraphSpecError {
 
 impl From<GraphSpecError> for DepthError {
     fn from(err: GraphSpecError) -> Self {
-        Self::Inference(err.to_string())
+        Self::Inference(ErrorCause::new(err))
     }
 }
 
@@ -388,13 +389,15 @@ impl OnnxDepthPro2Estimator {
                     return Ok(cached);
                 }
 
-                let focal = self.focal_session.as_mut().ok_or_else(|| {
-                    DepthError::Inference("focal length session not initialised".into())
-                })?;
+                let focal = self
+                    .focal_session
+                    .as_mut()
+                    .ok_or(OnnxError::FocalModelNotLoaded)?;
 
                 let tensor = frame_to_nchw_f32(frame, focal.input_dimensions);
-                let pixel_val = Tensor::from_array(tensor).map_err(|e| {
-                    DepthError::Inference(format!("failed to create focal input tensor: {e}"))
+                let pixel_val = Tensor::from_array(tensor).map_err(|source| OnnxError::Tensor {
+                    tensor: "pixel_values".into(),
+                    source,
                 })?;
 
                 let outputs = focal
@@ -403,17 +406,15 @@ impl OnnxDepthPro2Estimator {
                         "pixel_values".to_string(),
                         SessionInputValue::from(pixel_val),
                     )])
-                    .map_err(|e| {
-                        DepthError::Inference(format!("focal length inference failed: {e}"))
-                    })?;
+                    .map_err(|source| OnnxError::Run(OnnxModel::FocalLength, source))?;
 
                 let out_val = outputs.get(focal.output_name.as_str()).ok_or_else(|| {
-                    DepthError::Inference(format!(
-                        "focal model missing output '{}'",
-                        focal.output_name
-                    ))
+                    OnnxError::MissingOutput {
+                        model: OnnxModel::FocalLength,
+                        output: focal.output_name.clone(),
+                    }
                 })?;
-                let model_f_px = extract_scalar_f32(out_val)?;
+                let model_f_px = extract_scalar_f32(out_val, OnnxModel::FocalLength)?;
                 let input_f_px =
                     scale_focal_length(model_f_px, focal.input_dimensions.width(), input_width);
                 self.cached_focal_px = Some(input_f_px);
@@ -441,8 +442,10 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
         let input_dims = frame.dimensions();
         let model_dims = self.spec.input_dimensions;
         let pixel_array = frame_to_nchw_f32(frame, model_dims);
-        let pixel_tensor = Tensor::from_array(pixel_array)
-            .map_err(|e| DepthError::Inference(format!("failed to build pixel_values: {e}")))?;
+        let pixel_tensor = Tensor::from_array(pixel_array).map_err(|source| OnnxError::Tensor {
+            tensor: "pixel_values".into(),
+            source,
+        })?;
 
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
@@ -454,8 +457,13 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
         let input_f_px = if self.spec.has_f_px_input {
             let f_px_input = self.resolve_focal_length_for_input(frame)?;
             let f_px_model = scale_focal_length(f_px_input, input_dims.width(), model_dims.width());
-            let f_tensor = Tensor::from_array(Array1::from_vec(vec![f_px_model]))
-                .map_err(|e| DepthError::Inference(format!("failed to build f_px tensor: {e}")))?;
+            let f_tensor =
+                Tensor::from_array(Array1::from_vec(vec![f_px_model])).map_err(|source| {
+                    OnnxError::Tensor {
+                        tensor: "f_px".into(),
+                        source,
+                    }
+                })?;
             inputs.push(("f_px".to_string(), SessionInputValue::from(f_tensor)));
             Some(f_px_input)
         } else {
@@ -463,34 +471,37 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
         };
 
         for spec in &self.spec.state_specs {
-            let state_val = self.state.get(&spec.past_name).ok_or_else(|| {
-                DepthError::Inference(format!("missing streaming state '{}'", spec.past_name))
-            })?;
+            let state_val = self
+                .state
+                .get(&spec.past_name)
+                .ok_or_else(|| OnnxError::MissingState(spec.past_name.clone()))?;
             inputs.push((spec.past_name.clone(), SessionInputValue::from(state_val)));
         }
 
         let mut outputs = self
             .session
             .run(inputs)
-            .map_err(|e| DepthError::Inference(format!("ONNX Runtime execution failed: {e}")))?;
+            .map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
 
         let depth_val = outputs
             .get(self.spec.depth_output_name.as_str())
-            .ok_or_else(|| {
-                DepthError::Inference(format!(
-                    "model output '{}' not returned",
-                    self.spec.depth_output_name
-                ))
+            .ok_or_else(|| OnnxError::MissingOutput {
+                model: OnnxModel::Depth,
+                output: self.spec.depth_output_name.clone(),
             })?;
         let raw_depth = extract_depth_vec(depth_val)?;
 
         let resolved_focal_px = if let Some(f_px) = input_f_px {
             f_px
         } else if let Some(ref focal_name) = self.spec.focal_output_name {
-            let focal_val = outputs.get(focal_name.as_str()).ok_or_else(|| {
-                DepthError::Inference(format!("model output '{focal_name}' not returned"))
-            })?;
-            let model_f_px = extract_scalar_f32(focal_val)?;
+            let focal_val =
+                outputs
+                    .get(focal_name.as_str())
+                    .ok_or_else(|| OnnxError::MissingOutput {
+                        model: OnnxModel::Depth,
+                        output: focal_name.clone(),
+                    })?;
+            let model_f_px = extract_scalar_f32(focal_val, OnnxModel::Depth)?;
             scale_focal_length(model_f_px, model_dims.width(), input_dims.width())
         } else {
             focal_length_from_fov(input_dims.width(), 60.0)?
@@ -498,12 +509,13 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
 
         let mut next_state = BTreeMap::new();
         for spec in &self.spec.state_specs {
-            let updated = outputs.remove(&spec.present_name).ok_or_else(|| {
-                DepthError::Inference(format!(
-                    "streaming output '{}' missing from inference result",
-                    spec.present_name
-                ))
-            })?;
+            let updated =
+                outputs
+                    .remove(&spec.present_name)
+                    .ok_or_else(|| OnnxError::MissingOutput {
+                        model: OnnxModel::Depth,
+                        output: spec.present_name.clone(),
+                    })?;
             next_state.insert(spec.past_name.clone(), updated);
         }
         if !self.spec.state_specs.is_empty() {
@@ -540,15 +552,13 @@ fn shared_ort_environment(dylib_path: &Path) -> Result<Environment, DepthError> 
     }
 
     let env = ort::init_from(dylib_path)
-        .map_err(|e| {
-            DepthError::Inference(format!(
-                "failed to load ONNX Runtime library '{}': {e}",
-                dylib_path.display()
-            ))
+        .map_err(|source| OnnxError::RuntimeLibrary {
+            path: dylib_path.to_path_buf(),
+            source,
         })?
         .with_name("dp2")
         .build()
-        .map_err(|e| DepthError::Inference(format!("failed to build ORT environment: {e}")))?;
+        .map_err(OnnxError::Environment)?;
 
     *guard = Some(env.clone());
     Ok(env)
@@ -630,54 +640,67 @@ fn configure_execution_providers(
     let active = match preference {
         ExecutionProviderPreference::Auto => {
             let gpu = try_register_auto_gpu(&mut builder);
-            builder = builder.with_execution_providers([cpu]).map_err(|e| {
-                DepthError::Inference(format!("failed to configure CPU fallback: {e}"))
-            })?;
+            builder =
+                builder
+                    .with_execution_providers([cpu])
+                    .map_err(|err| OnnxError::Provider {
+                        provider: "CPU",
+                        source: err.into(),
+                    })?;
             gpu
         }
         ExecutionProviderPreference::Cpu => {
-            builder = builder.with_execution_providers([cpu]).map_err(|e| {
-                DepthError::Inference(format!("failed to configure CPU provider: {e}"))
-            })?;
+            builder =
+                builder
+                    .with_execution_providers([cpu])
+                    .map_err(|err| OnnxError::Provider {
+                        provider: "CPU",
+                        source: err.into(),
+                    })?;
             "CPU"
         }
         ExecutionProviderPreference::Cuda => {
             builder = builder
                 .with_execution_providers([ep::CUDA::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable CUDA provider: {e}"))
+                .map_err(|err| OnnxError::Provider {
+                    provider: "CUDA",
+                    source: err.into(),
                 })?;
             "CUDA"
         }
         ExecutionProviderPreference::Migraphx => {
             builder = builder
                 .with_execution_providers([ep::MIGraphX::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable MIGraphX provider: {e}"))
+                .map_err(|err| OnnxError::Provider {
+                    provider: "MIGraphX",
+                    source: err.into(),
                 })?;
             "MIGraphX"
         }
         ExecutionProviderPreference::OpenVino => {
             builder = builder
                 .with_execution_providers([ep::OpenVINO::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable OpenVINO provider: {e}"))
+                .map_err(|err| OnnxError::Provider {
+                    provider: "OpenVINO",
+                    source: err.into(),
                 })?;
             "OpenVINO"
         }
         ExecutionProviderPreference::WebGpu => {
             builder = builder
                 .with_execution_providers([ep::WebGPU::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable WebGPU provider: {e}"))
+                .map_err(|err| OnnxError::Provider {
+                    provider: "WebGPU",
+                    source: err.into(),
                 })?;
             "WebGPU"
         }
         ExecutionProviderPreference::CoreMl => {
             builder = builder
                 .with_execution_providers([ep::CoreML::default().build().error_on_failure(), cpu])
-                .map_err(|e| {
-                    DepthError::Inference(format!("failed to enable CoreML provider: {e}"))
+                .map_err(|err| OnnxError::Provider {
+                    provider: "CoreML",
+                    source: err.into(),
                 })?;
             "CoreML"
         }
@@ -693,16 +716,22 @@ fn build_session(
     preference: ExecutionProviderPreference,
 ) -> Result<(Session, &'static str), DepthError> {
     let builder = Session::builder(env)
-        .map_err(|e| DepthError::Inference(format!("failed to create session builder: {e}")))?
+        .map_err(OnnxError::SessionBuilder)?
         .with_optimization_level(GraphOptimizationLevel::All)
-        .map_err(|e| DepthError::Inference(format!("failed to set optimisation level: {e}")))?;
+        .map_err(|err| OnnxError::SessionOption {
+            option: "optimisation level",
+            source: err.into(),
+        })?;
 
     let (mut builder, active_provider) = configure_execution_providers(builder, preference)?;
 
     if let Some(threads) = intra_threads {
         builder = builder
             .with_intra_threads(threads)
-            .map_err(|e| DepthError::Inference(format!("failed to set intra threads: {e}")))?;
+            .map_err(|err| OnnxError::SessionOption {
+                option: "intra-op thread count",
+                source: err.into(),
+            })?;
     }
 
     let session = builder
@@ -770,22 +799,30 @@ fn zero_state_map(specs: &[StateTensorSpec]) -> Result<BTreeMap<String, DynValue
     for spec in specs {
         let value: DynValue = match spec.dtype {
             StateDtype::F32 => Tensor::from_array(ArrayD::<f32>::zeros(IxDyn(&spec.shape)))
-                .map_err(|e| DepthError::Inference(format!("failed to allocate f32 state: {e}")))?
+                .map_err(|source| OnnxError::Tensor {
+                    tensor: spec.past_name.clone(),
+                    source,
+                })?
                 .into_dyn(),
             StateDtype::F16 => {
                 Tensor::from_array(ArrayD::<f16>::from_elem(IxDyn(&spec.shape), f16::ZERO))
-                    .map_err(|e| {
-                        DepthError::Inference(format!("failed to allocate f16 state: {e}"))
+                    .map_err(|source| OnnxError::Tensor {
+                        tensor: spec.past_name.clone(),
+                        source,
                     })?
                     .into_dyn()
             }
             StateDtype::I64 => Tensor::from_array(ArrayD::<i64>::zeros(IxDyn(&spec.shape)))
-                .map_err(|e| DepthError::Inference(format!("failed to allocate i64 state: {e}")))?
+                .map_err(|source| OnnxError::Tensor {
+                    tensor: spec.past_name.clone(),
+                    source,
+                })?
                 .into_dyn(),
             StateDtype::Bool => {
                 Tensor::from_array(ArrayD::<bool>::from_elem(IxDyn(&spec.shape), false))
-                    .map_err(|e| {
-                        DepthError::Inference(format!("failed to allocate bool state: {e}"))
+                    .map_err(|source| OnnxError::Tensor {
+                        tensor: spec.past_name.clone(),
+                        source,
                     })?
                     .into_dyn()
             }
@@ -802,12 +839,13 @@ fn extract_depth_vec(value: &DynValue) -> Result<Vec<f32>, DepthError> {
     if let Ok(arr) = value.try_extract_array::<f16>() {
         return Ok(arr.iter().map(|v| v.to_f32()).collect());
     }
-    Err(DepthError::Inference(
-        "depth output tensor is neither float32 nor float16".into(),
-    ))
+    Err(OnnxError::UnexpectedOutputType {
+        model: OnnxModel::Depth,
+    }
+    .into())
 }
 
-fn extract_scalar_f32(value: &DynValue) -> Result<f32, DepthError> {
+fn extract_scalar_f32(value: &DynValue, model: OnnxModel) -> Result<f32, DepthError> {
     if let Ok(arr) = value.try_extract_array::<f32>()
         && let Some(&first) = arr.iter().next()
     {
@@ -818,9 +856,7 @@ fn extract_scalar_f32(value: &DynValue) -> Result<f32, DepthError> {
     {
         return Ok(first.to_f32());
     }
-    Err(DepthError::Inference(
-        "focal output tensor did not contain a float32/float16 scalar".into(),
-    ))
+    Err(OnnxError::UnexpectedOutputType { model }.into())
 }
 
 #[cfg(test)]

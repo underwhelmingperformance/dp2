@@ -2268,7 +2268,9 @@ mod tests {
         fn estimate(&mut self, frame: &VideoFrame) -> Result<crate::DepthMap, crate::DepthError> {
             if self.failures > 0 {
                 self.failures -= 1;
-                return Err(crate::DepthError::Inference("GPU reset".into()));
+                return Err(crate::DepthError::Inference(crate::ErrorCause::new(
+                    std::io::Error::other("GPU reset"),
+                )));
             }
             self.inner.estimate(frame)
         }

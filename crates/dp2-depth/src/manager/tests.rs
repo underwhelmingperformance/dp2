@@ -35,7 +35,9 @@ struct FakeLoader {
 impl EstimatorLoader for FakeLoader {
     fn load(&self, config: &DepthPro2Config) -> Result<Box<dyn DepthEstimator>, DepthError> {
         if self.fail {
-            return Err(DepthError::Inference("corrupt ONNX graph".into()));
+            return Err(DepthError::Inference(dp2_core::ErrorCause::new(
+                std::io::Error::other("corrupt ONNX graph"),
+            )));
         }
         self.loaded
             .lock()

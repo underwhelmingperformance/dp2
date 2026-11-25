@@ -12,6 +12,7 @@ mod config;
 mod fakes;
 mod manager;
 mod onnx;
+mod onnx_error;
 mod preprocess;
 mod remote;
 mod store;
@@ -23,6 +24,7 @@ pub use config::{
 };
 pub use manager::{EstimatorLoader, ModelManager, ModelManagerTask, OnnxEstimatorLoader};
 pub use onnx::{GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, StateDtype, StateTensorSpec};
+pub use onnx_error::{OnnxError, OnnxModel};
 pub use preprocess::{
     focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
 };

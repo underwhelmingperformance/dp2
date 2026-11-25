@@ -136,7 +136,7 @@ pub enum DepthError {
 
     /// Inference backend failed to estimate depth for a frame.
     #[error("depth estimation failed: {0}")]
-    Inference(String),
+    Inference(#[source] ErrorCause),
 
     /// No depth model has been loaded yet.
     #[error("no Depth Pro 2 model is loaded")]
