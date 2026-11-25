@@ -183,14 +183,7 @@ fn manager_with(
     );
     let catalog = ModelCatalog::new(DepthPro2Config::new("unused.onnx")).with_cached_models(&cache);
     let sink = Arc::new(SpySink::default());
-    let (manager, task) = ModelManager::new(
-        catalog,
-        Some(cache),
-        downloads,
-        settings,
-        loader,
-        sink.clone(),
-    );
+    let (manager, task) = ModelManager::new(catalog, Some(cache), downloads, settings, loader);
     (manager, task, sink)
 }
 
@@ -232,7 +225,7 @@ async fn selecting_a_remote_model_downloads_loads_and_installs_it()
         (ModelState::Remote, Some(job.id), JobPhase::Waiting)
     );
 
-    let ((), states) = tokio::join!(h.task.run_pending(), collect(updates));
+    let ((), states) = tokio::join!(h.task.run_pending(h.sink.as_ref()), collect(updates));
 
     assert_eq!(states.last(), Some(&finished(&job, JobEnd::Done)));
     // The subscription coalesces updates, so intermediate values depend on
@@ -308,7 +301,7 @@ async fn a_newer_selection_cancels_a_waiting_one() -> Result<(), Box<dyn std::er
 
     let mut first = h.manager.select_model(&ModelId::new("s"))?;
     let mut second = h.manager.select_model(&ModelId::new("b"))?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         (first.updates.next().await, second.updates.next().await),
@@ -338,7 +331,7 @@ async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
         body,
     });
     let h = harness(dir.path(), &source, &["s"], true);
-    let runner = tokio::spawn(h.task.run());
+    let runner = tokio::spawn(h.task.run(h.sink.clone()));
 
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
     wait_for(&mut updates, |j| {
@@ -370,7 +363,7 @@ async fn failed_download_finishes_the_job_with_the_reason() -> Result<(), Box<dy
     let mut h = harness(dir.path(), &source, &["s"], true);
 
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     let message = format!(
         "checksum mismatch for model 's': expected {}, got {}",
@@ -397,7 +390,7 @@ async fn failed_load_finishes_the_job_with_the_reason() -> Result<(), Box<dyn st
     let mut h = harness_with_loader(dir.path(), &source, &["s"], true, loader);
 
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         updates.next().await,
@@ -416,10 +409,10 @@ async fn refresh_reports_each_cached_model() -> Result<(), Box<dyn std::error::E
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
     h.manager.select_model(&ModelId::new("s"))?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     let JobHandle { job, mut updates } = h.manager.refresh_models()?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         updates.next().await,
@@ -476,11 +469,11 @@ async fn selecting_the_active_model_changes_nothing() -> Result<(), Box<dyn std:
     let mut h = harness(dir.path(), &source, &["s"], true);
     let id = ModelId::new("s");
     h.manager.select_model(&id)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
     let requests = source.requests();
 
     let JobHandle { job, mut updates } = h.manager.select_model(&id)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         (
@@ -511,7 +504,7 @@ async fn selecting_the_model_being_switched_to_returns_its_job()
 
     let first = h.manager.select_model(&id)?;
     let second = h.manager.select_model(&id)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         (
@@ -541,11 +534,11 @@ async fn selecting_the_active_model_cancels_a_switch_to_another_model()
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
     let s = ModelId::new("s");
     h.manager.select_model(&s)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     let mut switch = h.manager.select_model(&ModelId::new("b"))?;
     let back = h.manager.select_model(&s)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     assert_eq!(
         (
@@ -580,15 +573,15 @@ async fn each_model_keeps_the_outcome_of_its_most_recent_job()
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
     let (s, b) = (ModelId::new("s"), ModelId::new("b"));
     let failed_job = h.manager.select_model(&s)?.job.id;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
     let after_failure = h.manager.snapshot();
 
     source.set(Remote::serving(b"expected", "c1"));
     let cancelled = h.manager.select_model(&b)?.job.id;
     h.manager.select_model(&s)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
     let refreshed = h.manager.refresh_models()?.job.id;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     let outcomes = |snapshot: dp2_core::ModelsSnapshot| -> Vec<Option<ModelJobOutcome>> {
         snapshot.models.into_iter().map(|m| m.last_job).collect()
@@ -637,11 +630,11 @@ async fn refreshing_the_active_model_loads_and_installs_the_new_version()
     let mut h = harness(dir.path(), &source, &["s"], true);
     let id = ModelId::new("s");
     h.manager.select_model(&id)?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     source.set(Remote::serving(b"model v2", "c2"));
     let JobHandle { mut updates, .. } = h.manager.refresh_models()?;
-    h.task.run_pending().await;
+    h.task.run_pending(h.sink.as_ref()).await;
 
     let path = dir.path().join("depthpro2-s.onnx");
     assert_eq!(
@@ -687,7 +680,7 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader,
     );
-    let runner = tokio::spawn(task.run());
+    let runner = tokio::spawn(task.run(sink.clone()));
 
     let JobHandle { job, mut updates } = manager.select_model(&ModelId::new("s"))?;
     tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5))).await??;
@@ -721,7 +714,7 @@ async fn a_cancelled_refresh_keeps_the_results_of_the_models_it_refreshed()
     let mut h = harness(dir.path(), &source, &["s", "b"], true);
     for id in ["s", "b"] {
         h.manager.select_model(&ModelId::new(id))?;
-        h.task.run_pending().await;
+        h.task.run_pending(h.sink.as_ref()).await;
     }
     // The catalogue lists b before s, so b is refreshed first.
     let newer = b"newer s model".to_vec();
@@ -736,7 +729,7 @@ async fn a_cancelled_refresh_keeps_the_results_of_the_models_it_refreshed()
             body: newer,
         },
     );
-    let runner = tokio::spawn(h.task.run());
+    let runner = tokio::spawn(h.task.run(h.sink.clone()));
 
     let JobHandle { job, mut updates } = h.manager.refresh_models()?;
     wait_for(&mut updates, |j| j.phase.progress().is_some()).await;
@@ -779,13 +772,18 @@ async fn requesting_a_refresh_while_one_is_queued_returns_the_queued_refresh()
 async fn the_task_ends_when_every_handle_is_dropped() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
-    let Harness { manager, task, .. } = harness(dir.path(), &source, &["s"], true);
+    let Harness {
+        manager,
+        task,
+        sink,
+        ..
+    } = harness(dir.path(), &source, &["s"], true);
     let clone = manager.clone();
 
     drop(manager);
     drop(clone);
 
-    tokio::time::timeout(Duration::from_secs(5), task.run()).await?;
+    tokio::time::timeout(Duration::from_secs(5), task.run(sink)).await?;
     Ok(())
 }
 
@@ -797,7 +795,7 @@ async fn removes_a_downloaded_model_that_is_not_in_use() -> Result<(), Box<dyn s
     let (s, b) = (ModelId::new("s"), ModelId::new("b"));
     for id in [&s, &b] {
         h.manager.select_model(id)?;
-        h.task.run_pending().await;
+        h.task.run_pending(h.sink.as_ref()).await;
     }
     let removable = |h: &Harness| -> Vec<(String, ModelState, bool)> {
         h.manager
@@ -878,9 +876,9 @@ async fn a_model_can_be_removed_while_another_downloads_and_a_partial_download_t
     let mut h = harness(dir.path(), &source, &["s", "b", "x"], true);
     for id in ["s", "b"] {
         h.manager.select_model(&ModelId::new(id))?;
-        h.task.run_pending().await;
+        h.task.run_pending(h.sink.as_ref()).await;
     }
-    let runner = tokio::spawn(h.task.run());
+    let runner = tokio::spawn(h.task.run(h.sink.clone()));
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("x"))?;
     wait_for(&mut updates, |j| j.phase.progress().is_some()).await;
 

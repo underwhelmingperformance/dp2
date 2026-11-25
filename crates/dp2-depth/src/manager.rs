@@ -226,7 +226,6 @@ struct Inner<S> {
     cache: Option<ModelCache<S>>,
     settings: Arc<dyn SettingsStore>,
     loader: Arc<dyn EstimatorLoader>,
-    sink: Arc<dyn EstimatorSink>,
     state: Mutex<State>,
     changes: ChangeNotifier,
 }
@@ -300,36 +299,23 @@ impl<S: ModelSource> ModelManager<S> {
     /// ```
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::{
-    ///     DownloadPolicy, EffectConfig, EffectRegistry, ModelControl, PipelineController, SinkInfo,
-    ///     testing::FakeSettingsStore,
-    /// };
+    /// use dp2_core::{DownloadPolicy, ModelControl, testing::FakeSettingsStore};
     /// use dp2_depth::{
     ///     DepthPro2Config, HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader,
     /// };
     ///
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::Passthrough,
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
     /// let (manager, _task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(DepthPro2Config::new("")),
     ///     None,
     ///     DownloadPolicy::Allowed,
     ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
-    ///     Arc::new(controller),
     /// );
     /// let snapshot = manager.snapshot();
     /// assert_eq!(
     ///     (snapshot.models.len(), snapshot.downloads),
     ///     (0, DownloadPolicy::Locked)
     /// );
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn new(
@@ -338,7 +324,6 @@ impl<S: ModelSource> ModelManager<S> {
         downloads: DownloadPolicy,
         settings: Arc<dyn SettingsStore>,
         loader: Arc<dyn EstimatorLoader>,
-        sink: Arc<dyn EstimatorSink>,
     ) -> (Self, ModelManagerTask<S>) {
         let downloads = if cache.is_some() {
             downloads
@@ -362,7 +347,6 @@ impl<S: ModelSource> ModelManager<S> {
             cache,
             settings,
             loader,
-            sink,
             state: Mutex::new(State {
                 board: JobBoard::new(),
                 installed: None,
@@ -588,39 +572,39 @@ impl<S: ModelSource> ModelManagerTask<S> {
     ///
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let controller = PipelineController::new(
-    ///     EffectRegistry::with_builtin_effects(),
-    ///     EffectConfig::Passthrough,
-    ///     SinkInfo {
-    ///         name: "out".into(),
-    ///         description: "Out".into(),
-    ///     },
-    /// )?;
     /// let (manager, task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(DepthPro2Config::new("")),
     ///     None,
     ///     DownloadPolicy::Locked,
     ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
-    ///     Arc::new(controller.clone()),
     /// );
-    /// let runner = tokio::spawn(task.run());
-    /// controller.set_model_control(Arc::new(manager));
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .models(Arc::new(manager))
+    /// .build()?;
+    /// let runner = tokio::spawn(task.run(Arc::new(controller)));
     /// runner.abort();
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn run(mut self) {
+    pub async fn run(mut self, sink: Arc<dyn EstimatorSink>) {
         while let Some(job) = self.commands.recv().await {
-            self.inner.run(job).await;
+            self.inner.run(job, sink.as_ref()).await;
         }
     }
 
     /// Runs every job queued so far and returns once the queue is empty.
     #[cfg(test)]
-    async fn run_pending(&mut self) {
+    async fn run_pending(&mut self, sink: &dyn EstimatorSink) {
         while let Ok(job) = self.commands.try_recv() {
-            self.inner.run(job).await;
+            self.inner.run(job, sink).await;
         }
     }
 }
@@ -747,16 +731,16 @@ impl<S> Inner<S> {
 }
 
 impl<S: ModelSource> Inner<S> {
-    async fn run(&self, id: JobId) {
+    async fn run(&self, id: JobId, sink: &dyn EstimatorSink) {
         let Some((target, cancel)) = self.start(id) else {
             return;
         };
         let end = match &target {
-            JobTarget::SelectModel(model) => match self.select(id, model, &cancel).await {
+            JobTarget::SelectModel(model) => match self.select(id, model, &cancel, sink).await {
                 Ok(()) => JobEnd::Done,
                 Err(end) => end,
             },
-            JobTarget::RefreshModels => self.refresh(id, &cancel).await,
+            JobTarget::RefreshModels => self.refresh(id, &cancel, sink).await,
         };
         self.finish(id, end);
     }
@@ -768,6 +752,7 @@ impl<S: ModelSource> Inner<S> {
         job: JobId,
         model: &ModelId,
         cancel: &CancelHandle,
+        sink: &dyn EstimatorSink,
     ) -> Result<(), JobEnd> {
         let entry = self.catalog.get(model).ok_or_else(|| JobEnd::Failed {
             message: format!("unknown Depth Pro 2 model '{model}'"),
@@ -810,12 +795,12 @@ impl<S: ModelSource> Inner<S> {
         if let Some(reason) = cancel.reason() {
             return Err(JobEnd::Canceled { reason });
         }
-        self.sink.install_estimator(model.clone(), estimator);
+        sink.install_estimator(model.clone(), estimator);
         state.installed = Some(model.clone());
         Ok(())
     }
 
-    async fn refresh(&self, job: JobId, cancel: &CancelHandle) -> JobEnd {
+    async fn refresh(&self, job: JobId, cancel: &CancelHandle, sink: &dyn EstimatorSink) -> JobEnd {
         let Some(cache) = &self.cache else {
             return JobEnd::Done;
         };
@@ -832,9 +817,10 @@ impl<S: ModelSource> Inner<S> {
             };
             self.change().board.set_progress(job, None);
             let (status, message) = match refreshed {
-                Ok(RefreshOutcome::Updated { path, .. }) => {
-                    (ModelRefreshStatus::Updated, self.reload(entry, path).await)
-                }
+                Ok(RefreshOutcome::Updated { path, .. }) => (
+                    ModelRefreshStatus::Updated,
+                    self.reload(entry, path, sink).await,
+                ),
                 Ok(RefreshOutcome::UpToDate { .. }) => (ModelRefreshStatus::UpToDate, None),
                 Ok(RefreshOutcome::FallbackToCached { warning, .. }) => {
                     (ModelRefreshStatus::FallbackCached, Some(warning))
@@ -857,7 +843,12 @@ impl<S: ModelSource> Inner<S> {
     /// is installed, so the pipeline uses the new version. Returns a message
     /// if the new version could not be loaded, in which case the pipeline
     /// keeps the previous version.
-    async fn reload(&self, entry: &ModelEntry, path: PathBuf) -> Option<String> {
+    async fn reload(
+        &self,
+        entry: &ModelEntry,
+        path: PathBuf,
+        sink: &dyn EstimatorSink,
+    ) -> Option<String> {
         let id = &entry.metadata.id;
         if lock(&self.state).installed.as_ref() != Some(id) {
             return None;
@@ -866,7 +857,7 @@ impl<S: ModelSource> Inner<S> {
             Ok(estimator) => {
                 let state = lock(&self.state);
                 if state.installed.as_ref() == Some(id) {
-                    self.sink.install_estimator(id.clone(), estimator);
+                    sink.install_estimator(id.clone(), estimator);
                 }
                 None
             }

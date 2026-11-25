@@ -676,17 +676,18 @@ mod tests {
     #[tokio::test]
     async fn watch_sources_sends_the_sources_and_then_each_change()
     -> Result<(), Box<dyn std::error::Error>> {
-        let controller = PipelineController::new(
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
             },
-        )?;
-        let factory = Arc::new(FakeSourceFactory::new());
-        factory.register_empty("cam0", "Front Camera");
-        controller.set_source_factory(factory.clone());
+        )
+        .sources(factory.clone())
+        .build()?;
         let mut replies = sources_stream(controller.clone(), true);
 
         let names = |reply: Option<Result<Reply<SourcesReply>, Dp2ServiceError>>| {
@@ -718,17 +719,18 @@ mod tests {
     #[tokio::test]
     async fn watch_models_sends_the_state_and_then_each_change()
     -> Result<(), Box<dyn std::error::Error>> {
-        let controller = PipelineController::new(
+        let control = Arc::new(FakeModelControl::new());
+        control.set_manual(true);
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2-depth".into(),
                 description: "Depth".into(),
             },
-        )?;
-        let control = Arc::new(FakeModelControl::new());
-        control.set_manual(true);
-        controller.set_model_control(control);
+        )
+        .models(control)
+        .build()?;
         let mut replies = models_stream(controller.clone(), true);
 
         let state = |reply: Option<Reply<ModelsStateReply>>| reply.and_then(Reply::into_parameters);

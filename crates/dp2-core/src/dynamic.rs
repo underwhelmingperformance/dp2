@@ -343,7 +343,8 @@ mod tests {
     use super::*;
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
-        EffectRegistry, ModelId, Pipeline, PixelFormat, SinkInfo, SourceTarget, StepOutcome,
+        EffectRegistry, ModelId, Pipeline, PipelineBuilder, PixelFormat, SinkInfo, SourceTarget,
+        StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -365,7 +366,7 @@ mod tests {
         model_control.register_constant("s", "Depth Pro 2 S", "24M", 1.0);
         model_control.register_constant("b", "Depth Pro 2 B", "97M", 4.0);
 
-        let controller = PipelineController::new(
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::DepthMap(DepthMapConfig {
                 colormap: Colormap::Grayscale,
@@ -376,10 +377,11 @@ mod tests {
                 name: "dp2".into(),
                 description: "Depth".into(),
             },
-        )?;
-        controller.set_source_factory(source_factory);
+        )
+        .sources(source_factory)
+        .models(model_control.clone())
+        .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
-        controller.set_model_control(model_control);
 
         controller.switch_source(&SourceTarget::named("cam0"))?;
         controller.select_model(&ModelId::new("s"))?;
@@ -415,9 +417,9 @@ mod tests {
         Ok(())
     }
 
-    fn passthrough_controller(
+    fn passthrough_builder(
         frames_per_source: usize,
-    ) -> Result<PipelineController, Box<dyn std::error::Error>> {
+    ) -> Result<PipelineBuilder, Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 1)?;
         let frames = |seq_base: u64| -> Result<Vec<VideoFrame>, crate::FrameError> {
             (0..frames_per_source as u64)
@@ -428,22 +430,21 @@ mod tests {
         source_factory.register_frames("cam0", "Camera 0", frames(0)?);
         source_factory.register_frames("cam1", "Camera 1", frames(100)?);
 
-        let controller = PipelineController::new(
+        Ok(PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             EffectConfig::Passthrough,
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
             },
-        )?;
-        controller.set_source_factory(source_factory);
-        Ok(controller)
+        )
+        .sources(source_factory))
     }
 
     #[test]
     fn switching_source_restarts_frame_rate_measurement() -> Result<(), Box<dyn std::error::Error>>
     {
-        let controller = passthrough_controller(2)?;
+        let controller = passthrough_builder(2)?.build()?;
         let clock = FakeClock::with_step(Duration::from_millis(5));
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
@@ -475,19 +476,20 @@ mod tests {
     ) -> Result<PipelineController, Box<dyn std::error::Error>> {
         let source_factory = Arc::new(FakeSourceFactory::new());
         source_factory.register_frames("cam0", "Camera 0", frames);
-        let controller = PipelineController::new(
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("s", "Depth Pro 2 S", "24M", 1.0);
+        let controller = PipelineController::builder(
             EffectRegistry::with_builtin_effects(),
             effect,
             SinkInfo {
                 name: "dp2".into(),
                 description: "Depth".into(),
             },
-        )?;
-        controller.set_source_factory(source_factory);
-        let model_control = Arc::new(FakeModelControl::new());
-        model_control.register_constant("s", "Depth Pro 2 S", "24M", 1.0);
+        )
+        .sources(source_factory)
+        .models(model_control.clone())
+        .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
-        controller.set_model_control(model_control);
         controller.switch_source(&SourceTarget::named("cam0"))?;
         Ok(controller)
     }
@@ -567,7 +569,7 @@ mod tests {
 
     #[test]
     fn selecting_the_source_being_read_keeps_it_open() -> Result<(), Box<dyn std::error::Error>> {
-        let controller = passthrough_controller(2)?;
+        let controller = passthrough_builder(2)?.build()?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             SpyVideoSink::new("dp2", "Depth"),
@@ -612,15 +614,6 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()?;
             factory.register_frames(name, name, frames);
         }
-        let controller = PipelineController::new(
-            EffectRegistry::with_builtin_effects(),
-            EffectConfig::Passthrough,
-            SinkInfo {
-                name: "dp2".into(),
-                description: "Depth".into(),
-            },
-        )?;
-        controller.set_source_factory(factory.clone());
         let opens = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&opens);
         let open: Box<dyn FnMut() -> Result<SpyVideoSink, crate::SinkError> + Send> =
@@ -628,8 +621,19 @@ mod tests {
                 counter.fetch_add(1, Ordering::AcqRel);
                 Ok(SpyVideoSink::new("dp2", "Depth"))
             });
-        let sink = DeferredVideoSink::new(controller.status().sink, open);
-        controller.set_output_device(sink.device());
+        let info = SinkInfo {
+            name: "dp2".into(),
+            description: "Depth".into(),
+        };
+        let sink = DeferredVideoSink::new(info.clone(), open);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            info,
+        )
+        .sources(factory.clone())
+        .output_device(sink.device())
+        .build()?;
         Ok(Stoppable {
             controller,
             factory,
@@ -864,10 +868,11 @@ mod tests {
     #[test]
     fn a_failed_source_ends_with_its_reason_and_the_pipeline_waits_for_another()
     -> Result<(), Box<dyn std::error::Error>> {
-        let controller = passthrough_controller(1)?;
-        controller.set_stay_alive_when_idle(true);
         let observer = Arc::new(SpyObserver::new());
-        controller.set_observer(observer.clone());
+        let controller = passthrough_builder(1)?
+            .stay_alive_when_idle(true)
+            .observer(observer.clone())
+            .build()?;
         let frame =
             VideoFrame::packed(Dimensions::new(2, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 6])?;
         let mut failing = FakeVideoSource::from_frames("cam9", "Unplugged", vec![frame]);
@@ -912,10 +917,11 @@ mod tests {
 
     #[test]
     fn idle_source_clears_frame_rate() -> Result<(), Box<dyn std::error::Error>> {
-        let controller = passthrough_controller(1)?;
-        controller.set_stay_alive_when_idle(true);
         let observer = Arc::new(SpyObserver::new());
-        controller.set_observer(observer.clone());
+        let controller = passthrough_builder(1)?
+            .stay_alive_when_idle(true)
+            .observer(observer.clone())
+            .build()?;
         controller.switch_source(&SourceTarget::named("cam0"))?;
 
         let mut pipeline = Pipeline::new(

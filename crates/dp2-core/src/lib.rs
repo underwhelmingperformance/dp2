@@ -51,7 +51,8 @@ pub use jobs::{
 };
 pub use parameters::{Choice, EffectGroup, ParameterKind, ParameterSpec};
 pub use pipeline::{
-    CameraState, Pipeline, PipelineController, PipelineStatus, StateObserver, StepOutcome,
+    CameraState, Pipeline, PipelineBuilder, PipelineController, PipelineStatus, StateObserver,
+    StepOutcome,
 };
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
