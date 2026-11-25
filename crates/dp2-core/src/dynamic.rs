@@ -186,21 +186,41 @@ pub struct DeferredVideoSink<K, F> {
     slot: Arc<Mutex<OutputSlot<K>>>,
 }
 
-/// The underlying sink, if it is open, and whether it may be opened.
-struct OutputSlot<K> {
-    sink: Option<K>,
-    enabled: bool,
+/// The underlying sink of a [`DeferredVideoSink`].
+enum OutputSlot<K> {
+    /// The device is closed and stays closed.
+    Disabled,
+    /// The device is closed and opens for the next frame.
+    Closed,
+    /// The device is open.
+    Open(K),
+}
+
+impl<K> OutputSlot<K> {
+    fn enable(&mut self) {
+        if matches!(self, Self::Disabled) {
+            *self = Self::Closed;
+        }
+    }
+
+    fn disable(&mut self) {
+        if matches!(std::mem::replace(self, Self::Disabled), Self::Open(_)) {
+            info!("closed the output device");
+        }
+    }
 }
 
 impl<K: VideoSink> OutputDevice for Mutex<OutputSlot<K>> {
-    fn set_enabled(&self, enabled: bool) {
-        let mut slot = self
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.enabled = enabled;
-        if !enabled && slot.sink.take().is_some() {
-            info!("closed the output device");
-        }
+    fn enable(&self) {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enable();
+    }
+
+    fn disable(&self) {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disable();
     }
 }
 
@@ -237,10 +257,7 @@ where
         Self {
             info,
             open,
-            slot: Arc::new(Mutex::new(OutputSlot {
-                sink: None,
-                enabled: true,
-            })),
+            slot: Arc::new(Mutex::new(OutputSlot::Closed)),
         }
     }
 
@@ -260,7 +277,7 @@ where
     /// ```
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.lock().sink.is_some()
+        matches!(*self.lock(), OutputSlot::Open(_))
     }
 
     /// Returns a handle that closes and reopens the underlying device from
@@ -283,7 +300,7 @@ where
     /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 1, vec![0; 3])?;
     /// sink.publish_frame(&frame)?;
     ///
-    /// sink.device().set_enabled(false);
+    /// sink.device().disable();
     /// sink.publish_frame(&frame)?;
     /// assert!(!sink.is_open());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -314,16 +331,14 @@ where
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !slot.enabled {
-            return Ok(());
-        }
-        let sink = if let Some(sink) = slot.sink.take() {
-            sink
-        } else {
+        if matches!(*slot, OutputSlot::Closed) {
             info!(sink = %self.info.name, "opening the output device for the first frame");
-            (self.open)()?
-        };
-        slot.sink.insert(sink).publish_frame(frame)
+            *slot = OutputSlot::Open((self.open)()?);
+        }
+        match &mut *slot {
+            OutputSlot::Open(sink) => sink.publish_frame(frame),
+            OutputSlot::Disabled | OutputSlot::Closed => Ok(()),
+        }
     }
 }
 

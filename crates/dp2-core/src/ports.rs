@@ -343,10 +343,11 @@ pub trait VideoSink: Send {
 /// Opens and closes the device behind a [`VideoSink`] at another thread's
 /// request.
 pub trait OutputDevice: Send + Sync {
-    /// Closes the device and keeps it closed while `enabled` is `false`. When
-    /// `enabled` is `true`, the sink creates the device again for the next
-    /// frame.
-    fn set_enabled(&self, enabled: bool);
+    /// Lets the sink create the device again for the next frame.
+    fn enable(&self);
+
+    /// Closes the device and keeps it closed until [`OutputDevice::enable`].
+    fn disable(&self);
 }
 
 /// Estimates metric depth from decoded video frames.

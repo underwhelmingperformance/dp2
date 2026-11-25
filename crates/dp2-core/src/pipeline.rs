@@ -1330,7 +1330,7 @@ impl PipelineController {
             return;
         }
         if let Some(device) = self.output_device() {
-            device.set_enabled(false);
+            device.disable();
         }
         *self
             .inner
@@ -1388,7 +1388,7 @@ impl PipelineController {
             return Ok(());
         }
         if let Some(device) = self.output_device() {
-            device.set_enabled(true);
+            device.enable();
         }
         if let Some(info) = info {
             self.show_source(&info);
