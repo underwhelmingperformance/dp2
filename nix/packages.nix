@@ -128,13 +128,34 @@ _: {
         };
       });
 
+    dp2WireTs = craneLib.buildPackage (commonArgs
+      // {
+        inherit cargoArtifacts;
+        pname = "dp2-wire-ts";
+        cargoExtraArgs = "--locked --package dp2-wire-ts";
+        doCheck = false;
+        meta = {
+          description = "Generates the dp2 GNOME Shell extension's wire schemas";
+          license = pkgs.lib.licenses.gpl3Plus;
+          platforms = pkgs.lib.platforms.unix;
+          mainProgram = "dp2-wire-ts";
+        };
+      });
+
+    extensionSrc = pkgs.runCommandLocal "dp2-gnome-shell-extension-src" {} ''
+      cp -r ${builtins.path {
+        name = "dp2-gnome-shell-extension-raw-src";
+        path = ../extensions + "/dp2@orangesquash.org.uk";
+        filter = path: _type: baseNameOf path != "node_modules";
+      }} "$out"
+      chmod -R u+w "$out"
+      ${lib.getExe dp2WireTs} "$out/src/generated/wire.ts"
+    '';
+
     gnomeShellExtension = pkgs.stdenvNoCC.mkDerivation {
       pname = "gnome-shell-extension-dp2";
       version = "0.1.0";
-      src = builtins.path {
-        name = "dp2-gnome-shell-extension-src";
-        path = ../extensions + "/dp2@orangesquash.org.uk";
-      };
+      src = extensionSrc;
 
       nativeBuildInputs = [pkgs.typescript];
 
@@ -164,12 +185,15 @@ _: {
       };
     };
   in {
+    dp2.extensionSrc = extensionSrc;
+
     packages = {
       default = dp2Wrapped;
       dp2 = dp2Wrapped;
       dp2-unwrapped = dp2Unwrapped;
       dp2-test-hub = dp2TestHub;
       dp2-settings = dp2Settings;
+      dp2-wire-ts = dp2WireTs;
       gnome-shell-extension = gnomeShellExtension;
     };
 

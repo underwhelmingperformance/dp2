@@ -36,5 +36,3 @@ pretty_assertions.workspace = true
 rstest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
-zlink = { workspace = true, features = ["idl-parse"] }

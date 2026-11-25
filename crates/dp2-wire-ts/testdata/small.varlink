@@ -1,0 +1,8 @@
+interface org.example
+type Frame (pixels: []Pixel, tags: [string]string, size: (width: int, height: int))
+# A pixel.
+type Pixel (palette: ?Palette)
+type Palette (warm, cool)
+method CancelJob(id: int, reason: ?string) -> (frame: ?Frame)
+error Missing (id: string)
+error Locked ()

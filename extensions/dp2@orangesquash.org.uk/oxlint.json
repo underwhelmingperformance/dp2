@@ -6,6 +6,12 @@
     "pedantic": "warn"
   },
   "rules": {
-    "no-underscore-dangle": ["error", { "allow": ["_init"] }]
-  }
+    "no-underscore-dangle": [
+      "error",
+      {
+        "allow": ["_init"]
+      }
+    ]
+  },
+  "ignorePatterns": ["src/generated/**"]
 }

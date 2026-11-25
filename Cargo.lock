@@ -639,6 +639,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dp2-wire-ts"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "dp2-varlink",
+ "pretty_assertions",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+ "zlink",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

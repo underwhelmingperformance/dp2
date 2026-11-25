@@ -35,6 +35,9 @@
 
       projectRootFile = "flake.nix";
 
+      # The fixture is the wire schema generator's exact expected output.
+      settings.global.excludes = ["crates/dp2-wire-ts/testdata/*"];
+
       settings.formatter = {
         zizmor.options = ["--persona" "pedantic"];
 

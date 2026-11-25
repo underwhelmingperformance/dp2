@@ -13,7 +13,8 @@ mod types;
 pub use client::Dp2VarlinkClient;
 pub use error::{Dp2ServiceError, VarlinkError};
 pub use service::{
-    INTERFACE_NAME, serve_from_systemd_or_socket, serve_on_listener, serve_on_socket,
+    INTERFACE_NAME, interface_description, serve_from_systemd_or_socket, serve_on_listener,
+    serve_on_socket,
 };
 pub use types::{
     AcceleratorInfo, AckReply, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings,
