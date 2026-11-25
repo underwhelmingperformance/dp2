@@ -9,7 +9,7 @@
 mod context;
 mod depth_map;
 mod error;
-mod nv12;
+mod frame;
 mod pass;
 mod preprocess;
 mod resources;
@@ -17,5 +17,5 @@ mod resources;
 pub use context::GpuContext;
 pub use depth_map::DepthMapPass;
 pub use error::{GpuError, MemoryPurpose};
-pub use nv12::Nv12Frame;
+pub use frame::{Frame, FrameLayout};
 pub use preprocess::Preprocessor;

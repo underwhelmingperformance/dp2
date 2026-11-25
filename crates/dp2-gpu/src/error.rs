@@ -7,6 +7,8 @@ use std::fmt;
 use ash::vk;
 use dp2_core::Dimensions;
 
+use crate::FrameLayout;
+
 /// What a buffer or image is for, in errors about device memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPurpose {
@@ -67,6 +69,14 @@ pub enum GpuError {
         expected: Dimensions,
         /// The frame's dimensions.
         actual: Dimensions,
+    },
+    /// A frame's layout differs from the one that a pass was built for.
+    #[error("the frame is laid out as {actual:?} but the pass expects {expected:?}")]
+    WrongLayout {
+        /// The layout that the pass was built for.
+        expected: FrameLayout,
+        /// The frame's layout.
+        actual: FrameLayout,
     },
     /// A depth map has a different number of values than a pass was built
     /// for.

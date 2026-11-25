@@ -18,7 +18,7 @@ use dp2_core::{
     DepthMap, DepthMapConfig, DepthMapEffect, Dimensions, FrameEffect, PixelFormat, VideoFrame,
 };
 use dp2_depth::frame_to_nchw_f32;
-use dp2_gpu::{DepthMapPass, GpuContext, Nv12Frame, Preprocessor};
+use dp2_gpu::{DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor};
 use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 
 const WARM_UP: u32 = 10;
@@ -52,8 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::hint::black_box(frame_to_nchw_f32(&frame, target));
             Ok(())
         })?;
-        let mut pass = Preprocessor::new(&context, input, target)?;
-        let frame = Nv12Frame::new(input, &bytes)?;
+        let mut pass = Preprocessor::new(&context, FrameLayout::Nv12, input, target)?;
+        let frame = Frame::new(FrameLayout::Nv12, input, &bytes)?;
         let gpu = mean(|| {
             std::hint::black_box(pass.run(&frame)?);
             Ok(())

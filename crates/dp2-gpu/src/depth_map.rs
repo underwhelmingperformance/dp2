@@ -7,6 +7,8 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
+use std::sync::Arc;
+
 use ash::vk;
 use dp2_core::{DepthMapConfig, Dimensions};
 
@@ -32,21 +34,21 @@ const INFINITY_BITS: u32 = 0x7f80_0000;
 ///
 /// The pass is built for one depth map size. The colours stay in
 /// host-visible memory.
-pub struct DepthMapPass<'context> {
+pub struct DepthMapPass {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
-    submission: Submission<'context>,
-    _bounds_pipeline: Pipeline<'context>,
-    _colour_pipeline: Pipeline<'context>,
-    _descriptors: DescriptorSet<'context>,
-    depth: HostBuffer<'context>,
-    _bounds: HostBuffer<'context>,
-    settings: HostBuffer<'context>,
-    colours: HostBuffer<'context>,
+    submission: Submission,
+    _bounds_pipeline: Pipeline,
+    _colour_pipeline: Pipeline,
+    _descriptors: DescriptorSet,
+    depth: HostBuffer,
+    _bounds: HostBuffer,
+    settings: HostBuffer,
+    colours: HostBuffer,
     len: usize,
 }
 
-impl<'context> DepthMapPass<'context> {
+impl DepthMapPass {
     /// Builds the pass for depth maps of `dimensions`.
     ///
     /// # Errors
@@ -64,7 +66,7 @@ impl<'context> DepthMapPass<'context> {
     /// let _pass = DepthMapPass::new(&context, Dimensions::new(640, 480)?)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn new(context: &'context GpuContext, dimensions: Dimensions) -> Result<Self, GpuError> {
+    pub fn new(context: &Arc<GpuContext>, dimensions: Dimensions) -> Result<Self, GpuError> {
         let len = dimensions.pixel_count();
         let depth = HostBuffer::new(
             context,
@@ -172,9 +174,9 @@ impl<'context> DepthMapPass<'context> {
 struct Recording<'pass> {
     bounds: vk::Buffer,
     colours: vk::Buffer,
-    bounds_pipeline: &'pass Pipeline<'pass>,
-    colour_pipeline: &'pass Pipeline<'pass>,
-    descriptors: &'pass DescriptorSet<'pass>,
+    bounds_pipeline: &'pass Pipeline,
+    colour_pipeline: &'pass Pipeline,
+    descriptors: &'pass DescriptorSet,
     groups: [u32; 3],
 }
 
