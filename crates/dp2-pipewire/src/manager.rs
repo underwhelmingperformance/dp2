@@ -12,9 +12,8 @@ use dp2_core::{Dimensions, SourceError, SourceFactory, VideoDeviceDescriptor, Vi
 use tracing::info;
 
 use crate::{
-    FfmpegVideoDecoder, LoopingVideoPublisher, PipeWireError, PipeWireSinkConfig,
-    PipeWireSourceConfig, PipeWireVideoSink, PipeWireVideoSource, VideoFileDecoder,
-    list_pipewire_video_sources, slugify_video_node_name,
+    FfmpegVideoDecoder, LoopingVideoPublisher, PipeWireConnection, PipeWireError,
+    PipeWireSinkConfig, PipeWireSourceConfig, VideoFileDecoder, slugify_video_node_name,
 };
 
 struct ImportedEntry {
@@ -26,11 +25,11 @@ struct ImportedEntry {
     publisher: LoopingVideoPublisher,
 }
 
-/// Manages PipeWire camera discovery, runtime [`PipeWireVideoSource`] opening,
-/// and imported looping video files published as PipeWire `Video/Source` nodes.
+/// Manages PipeWire camera discovery, runtime [`crate::PipeWireVideoSource`]
+/// opening, and imported looping video files published as PipeWire
+/// `Video/Source` nodes, all on one [`PipeWireConnection`].
 pub struct PipeWireSourceManager {
-    remote_name: Option<String>,
-    exclude_sink_name: String,
+    connection: PipeWireConnection,
     import_dimensions: Dimensions,
     max_import_frames: usize,
     decoder: Arc<dyn VideoFileDecoder>,
@@ -38,27 +37,24 @@ pub struct PipeWireSourceManager {
 }
 
 impl PipeWireSourceManager {
-    /// Creates a source manager connected to `remote_name` (or the default
-    /// PipeWire daemon) that hides `exclude_sink_name` from discovered sources.
+    /// Creates a source manager that opens cameras and publishes imported
+    /// videos on `connection`. Imported videos are scaled to
+    /// `import_dimensions`.
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_pipewire::PipeWireSourceManager;
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
     ///
-    /// let _manager = PipeWireSourceManager::new(None, "dp2-depth", Dimensions::new(640, 480)?);
-    /// # Ok::<(), dp2_core::FrameError>(())
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn new(
-        remote_name: Option<String>,
-        exclude_sink_name: impl Into<String>,
-        import_dimensions: Dimensions,
-    ) -> Self {
+    pub fn new(connection: PipeWireConnection, import_dimensions: Dimensions) -> Self {
         Self {
-            remote_name,
-            exclude_sink_name: exclude_sink_name.into(),
+            connection,
             import_dimensions,
             max_import_frames: 150,
             decoder: Arc::new(FfmpegVideoDecoder::default()),
@@ -70,15 +66,16 @@ impl PipeWireSourceManager {
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```no_run
     /// use std::sync::Arc;
     ///
     /// use dp2_core::Dimensions;
-    /// use dp2_pipewire::{FfmpegVideoDecoder, PipeWireSourceManager};
+    /// use dp2_pipewire::{FfmpegVideoDecoder, PipeWireConnection, PipeWireSourceManager};
     ///
-    /// let _manager = PipeWireSourceManager::new(None, "dp2-depth", Dimensions::new(640, 480)?)
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?)
     ///     .with_decoder(Arc::new(FfmpegVideoDecoder::new("ffmpeg", 15)));
-    /// # Ok::<(), dp2_core::FrameError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_decoder(mut self, decoder: Arc<dyn VideoFileDecoder>) -> Self {
@@ -90,13 +87,14 @@ impl PipeWireSourceManager {
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_pipewire::PipeWireSourceManager;
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
     ///
-    /// let _manager = PipeWireSourceManager::new(None, "dp2-depth", Dimensions::new(640, 480)?)
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?)
     ///     .with_max_import_frames(60);
-    /// # Ok::<(), dp2_core::FrameError>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn with_max_import_frames(mut self, max_frames: usize) -> Self {
@@ -122,9 +120,7 @@ impl SourceFactory for PipeWireSourceManager {
     fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
         let mut by_name: BTreeMap<String, VideoDeviceDescriptor> = BTreeMap::new();
 
-        for device in
-            list_pipewire_video_sources(self.remote_name.as_deref(), &self.exclude_sink_name)?
-        {
+        for device in self.connection.cameras() {
             by_name.insert(device.name.clone(), device);
         }
 
@@ -144,9 +140,11 @@ impl SourceFactory for PipeWireSourceManager {
         target: Option<&str>,
         should_stop: Box<dyn Fn() -> bool + Send>,
     ) -> Result<Box<dyn VideoSource>, SourceError> {
-        let mut cfg = PipeWireSourceConfig::new(target.map(ToOwned::to_owned));
-        cfg.remote_name.clone_from(&self.remote_name);
-        let source = PipeWireVideoSource::connect(cfg)?.with_shutdown_check(should_stop);
+        let cfg = PipeWireSourceConfig::new(target.map(ToOwned::to_owned));
+        let source = self
+            .connection
+            .open_capture(cfg)?
+            .with_shutdown_check(should_stop);
         Ok(Box::new(source))
     }
 
@@ -168,9 +166,8 @@ impl SourceFactory for PipeWireSourceManager {
             .unwrap_or(&node_name);
         let description = file_label.to_string();
 
-        let mut sink_cfg = PipeWireSinkConfig::new(&node_name, &description, decoded.dimensions);
-        sink_cfg.remote_name.clone_from(&self.remote_name);
-        let sink = PipeWireVideoSink::connect(sink_cfg)?;
+        let sink_cfg = PipeWireSinkConfig::new(&node_name, &description, decoded.dimensions);
+        let sink = self.connection.open_output(sink_cfg)?;
         let publisher = LoopingVideoPublisher::start(decoded, Box::new(sink))?;
 
         let descriptor = VideoDeviceDescriptor {

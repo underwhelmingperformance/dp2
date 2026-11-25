@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Tests of [`PipeWireConnection`] against an isolated PipeWire daemon and
+//! WirePlumber, which must be installed. Run them with
+//! `cargo test -p dp2-pipewire --test connection -- --ignored`.
+#![cfg(target_os = "linux")]
+
+use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use assert_matches::assert_matches;
+use dp2_core::{
+    ChangeSubscription, Dimensions, PixelFormat, SourceError, VideoDeviceDescriptor, VideoFrame,
+    VideoSink, VideoSource,
+};
+use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig};
+use pretty_assertions::assert_eq;
+
+const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
+
+/// Kills the child process when dropped.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A PipeWire daemon and WirePlumber that keep their socket, configuration and
+/// state in one temporary directory, so they share nothing with the user's
+/// session.
+struct IsolatedPipeWire {
+    _wireplumber: ChildGuard,
+    _pipewire: ChildGuard,
+    remote: String,
+}
+
+fn isolated(command: &str, dir: &Path) -> Command {
+    let mut command = Command::new(command);
+    command
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("PIPEWIRE_RUNTIME_DIR", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn start_pipewire(runtime_dir: &Path) -> Result<IsolatedPipeWire, Box<dyn std::error::Error>> {
+    let pipewire = ChildGuard(
+        isolated("pipewire", runtime_dir)
+            .env("PIPEWIRE_CORE", REMOTE_NAME)
+            .spawn()?,
+    );
+    let socket = runtime_dir.join(REMOTE_NAME);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the PipeWire socket did not appear"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let wireplumber = ChildGuard(
+        isolated("wireplumber", runtime_dir)
+            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
+            .spawn()?,
+    );
+    Ok(IsolatedPipeWire {
+        _wireplumber: wireplumber,
+        _pipewire: pipewire,
+        remote: socket.to_string_lossy().into_owned(),
+    })
+}
+
+/// Waits for changes until `condition` returns true, for at most five seconds,
+/// and returns the last result of `condition`.
+fn wait_until(changes: &ChangeSubscription, condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut changes = changes.clone();
+    loop {
+        if condition() {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let (changed_tx, changed_rx) = mpsc::channel();
+        let mut waiter = changes.clone();
+        thread::spawn(move || {
+            futures_executor::block_on(waiter.changed());
+            let _ = changed_tx.send(waiter);
+        });
+        match changed_rx.recv_timeout(remaining) {
+            Ok(seen) => changes = seen,
+            Err(_) => return condition(),
+        }
+    }
+}
+
+fn camera_names(connection: &PipeWireConnection) -> Vec<String> {
+    connection
+        .cameras()
+        .into_iter()
+        .map(|camera: VideoDeviceDescriptor| camera.name)
+        .collect()
+}
+
+fn frame(dimensions: Dimensions) -> Result<VideoFrame, Box<dyn std::error::Error>> {
+    let bytes = dimensions.pixel_count() * PixelFormat::Rgba8.bytes_per_pixel();
+    Ok(VideoFrame::packed(
+        dimensions,
+        PixelFormat::Rgba8,
+        0,
+        1,
+        vec![0x80; bytes],
+    )?)
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn cameras_follow_the_graph_and_leave_out_the_connections_own_nodes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path())?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let watcher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let publisher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let changes = watcher.subscribe();
+
+    let camera = publisher.open_output(PipeWireSinkConfig::new(
+        "test-camera",
+        "Test Camera",
+        dimensions,
+    ))?;
+    let appeared = wait_until(&changes, || camera_names(&watcher) == ["test-camera"]);
+    let own_view = camera_names(&publisher);
+    drop(camera);
+    let disappeared = wait_until(&changes, || camera_names(&watcher).is_empty());
+
+    assert_eq!(
+        (appeared, own_view, disappeared),
+        (true, Vec::<String>::new(), true)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn a_capture_receives_frames_and_fails_when_its_camera_goes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path())?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let consumer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let producer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let changes = consumer.subscribe();
+
+    let mut camera = producer.open_output(PipeWireSinkConfig::new(
+        "test-camera",
+        "Test Camera",
+        dimensions,
+    ))?;
+    assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
+    let mut capture =
+        consumer.open_capture(PipeWireSourceConfig::new(Some("test-camera".into())))?;
+
+    let published = frame(dimensions)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let received = loop {
+        camera.publish_frame(&published)?;
+        if let Some(frame) = capture.recv_frame_timeout(Duration::from_millis(100))? {
+            break Some(frame);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+    };
+    drop(camera);
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let ended = loop {
+            match capture.next_frame() {
+                Ok(Some(_)) => {}
+                other => break other.map(|_| ()),
+            }
+        };
+        let _ = ended_tx.send(ended);
+    });
+    let ended = ended_rx.recv_timeout(Duration::from_secs(10));
+    if ended.is_ok() {
+        reader.join().map_err(|_| "the reader thread panicked")?;
+    }
+
+    assert_eq!(
+        received.map(|frame| (frame.dimensions(), frame.format())),
+        Some((dimensions, PixelFormat::Rgba8))
+    );
+    // PipeWire reports the loss of the camera as a stream error, whose
+    // wording comes from PipeWire.
+    assert_matches!(ended, Ok(Err(SourceError::Backend(_))));
+    Ok(())
+}

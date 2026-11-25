@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use dp2_core::{Dimensions, SourceError, SourceInfo, VideoFrame, VideoSource};
+use pipewire as pw;
+use pw::{
+    properties::PropertiesBox,
+    spa,
+    stream::{StreamListener, StreamRc, StreamState},
+};
+use spa::{
+    param::{
+        ParamType,
+        format::{MediaSubtype, MediaType},
+        format_utils::parse_format,
+        video::VideoInfoRaw,
+    },
+    pod::Pod,
+    utils::Direction,
+};
+use tracing::{debug, info, warn};
+
+use super::{
+    connection::{PipeWireConnection, StreamId},
+    pods::{build_capture_format_pod, map_pw_video_format},
+};
+use crate::{PipeWireError, PipeWireSourceConfig, decode_spa_frame};
+
+/// A captured frame, or the error that ended the capture stream.
+pub(super) type FrameMessage = Result<VideoFrame, PipeWireError>;
+
+/// PipeWire video capture adapter implementing [`VideoSource`].
+///
+/// Create one with [`PipeWireConnection::open_capture`]. Dropping it closes the
+/// capture stream.
+pub struct PipeWireVideoSource {
+    info: SourceInfo,
+    id: StreamId,
+    frames: Receiver<FrameMessage>,
+    shutdown_check: Option<Box<dyn Fn() -> bool + Send>>,
+    connection: PipeWireConnection,
+}
+
+impl PipeWireVideoSource {
+    pub(super) fn new(
+        info: SourceInfo,
+        id: StreamId,
+        frames: Receiver<FrameMessage>,
+        connection: PipeWireConnection,
+    ) -> Self {
+        Self {
+            info,
+            id,
+            frames,
+            shutdown_check: None,
+            connection,
+        }
+    }
+
+    /// Attaches a shutdown predicate polled while waiting for incoming frames
+    /// so [`VideoSource::next_frame`] returns `Ok(None)` promptly on
+    /// shutdown.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _source = connection
+    ///     .open_capture(PipeWireSourceConfig::new(None))?
+    ///     .with_shutdown_check(|| false);
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    #[must_use]
+    pub fn with_shutdown_check(mut self, check: impl Fn() -> bool + Send + 'static) -> Self {
+        self.shutdown_check = Some(Box::new(check));
+        self
+    }
+
+    /// Attempts to receive the next frame within `timeout`, returning
+    /// `Ok(None)` if no frame arrives before the deadline or the stream has
+    /// ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if frame decoding failed or the stream failed.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(None))?;
+    /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn recv_frame_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<VideoFrame>, SourceError> {
+        match self.frames.recv_timeout(timeout) {
+            Ok(Ok(frame)) => Ok(Some(frame)),
+            Ok(Err(err)) => Err(err.into()),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+}
+
+impl VideoSource for PipeWireVideoSource {
+    fn info(&self) -> SourceInfo {
+        self.info.clone()
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
+        loop {
+            if self.shutdown_check.as_ref().is_some_and(|check| check()) {
+                return Ok(None);
+            }
+            match self
+                .frames
+                .recv_timeout(std::time::Duration::from_millis(50))
+            {
+                Ok(Ok(frame)) => return Ok(Some(frame)),
+                Ok(Err(err)) => return Err(err.into()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+}
+
+impl Drop for PipeWireVideoSource {
+    fn drop(&mut self) {
+        self.connection.close(self.id);
+    }
+}
+
+/// The queue of captured frames. It keeps only the newest frames: when it is
+/// full, the oldest frame is dropped to make room.
+struct FrameQueue {
+    frames: Sender<FrameMessage>,
+    oldest: Receiver<FrameMessage>,
+}
+
+impl FrameQueue {
+    fn push(&self, message: FrameMessage) {
+        if let Err(TrySendError::Full(message)) = self.frames.try_send(message) {
+            let _ = self.oldest.try_recv();
+            let _ = self.frames.try_send(message);
+        }
+    }
+}
+
+struct CaptureData {
+    format: Option<VideoInfoRaw>,
+    sequence: u64,
+    /// `None` once the stream has ended, which disconnects the handle's
+    /// receiver.
+    queue: Option<FrameQueue>,
+}
+
+/// A capture stream on the PipeWire thread.
+pub(super) struct Capture {
+    _listener: StreamListener<CaptureData>,
+    _stream: StreamRc,
+}
+
+/// Creates a capture stream for `config` that delivers frames to `frames`.
+/// `oldest` is a receiver of the same channel, used to drop the oldest frame
+/// when the channel is full.
+pub(super) fn open(
+    core: &pw::core::CoreRc,
+    config: &PipeWireSourceConfig,
+    frames: Sender<FrameMessage>,
+    oldest: Receiver<FrameMessage>,
+) -> Result<Capture, PipeWireError> {
+    let mut props = PropertiesBox::new();
+    props.insert(*pw::keys::MEDIA_TYPE, "Video");
+    props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
+    props.insert(*pw::keys::MEDIA_ROLE, "Camera");
+    if let Some(ref target) = config.target {
+        props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+    }
+
+    let stream = StreamRc::new(core.clone(), &config.stream_name, props)
+        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+
+    let data = CaptureData {
+        format: None,
+        sequence: 0,
+        queue: Some(FrameQueue { frames, oldest }),
+    };
+    let listener = stream
+        .add_local_listener_with_user_data(data)
+        .state_changed(|_, data, old, new| handle_state_changed(data, &old, new))
+        .param_changed(|_, data, id, param| handle_param_changed(data, id, param))
+        .process(handle_process)
+        .register()
+        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+
+    let pod_bytes = build_capture_format_pod()?;
+    let pod = Pod::from_bytes(&pod_bytes)
+        .ok_or_else(|| PipeWireError::Pod("failed to construct capture format pod".into()))?;
+    let mut params = [pod];
+
+    let numeric_target = config.target.as_deref().and_then(|t| t.parse::<u32>().ok());
+    stream
+        .connect(
+            Direction::Input,
+            numeric_target,
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| PipeWireError::Stream(e.to_string()))?;
+
+    Ok(Capture {
+        _listener: listener,
+        _stream: stream,
+    })
+}
+
+/// Ends the frame queue when the stream fails or disconnects, so the handle
+/// sees the end of the stream.
+fn handle_state_changed(data: &mut CaptureData, old: &StreamState, new: StreamState) {
+    debug!(?old, ?new, "PipeWire capture stream state changed");
+    match new {
+        StreamState::Error(message) => {
+            warn!(error = %message, "PipeWire capture stream failed");
+            if let Some(queue) = data.queue.take() {
+                queue.push(Err(PipeWireError::Stream(message)));
+            }
+        }
+        StreamState::Unconnected => {
+            if data.queue.take().is_some() {
+                info!("PipeWire capture stream disconnected");
+            }
+        }
+        StreamState::Connecting | StreamState::Paused | StreamState::Streaming => {}
+    }
+}
+
+fn handle_param_changed(data: &mut CaptureData, id: u32, param: Option<&Pod>) {
+    let Some(param) = param else {
+        return;
+    };
+    if id != ParamType::Format.as_raw() {
+        return;
+    }
+    let Ok((media_type, media_subtype)) = parse_format(param) else {
+        return;
+    };
+    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+        return;
+    }
+    let mut format = VideoInfoRaw::default();
+    if format.parse(param).is_err() {
+        return;
+    }
+    let size = format.size();
+    info!(
+        width = size.width,
+        height = size.height,
+        format = ?format.format(),
+        "negotiated PipeWire capture video format"
+    );
+    data.format = Some(format);
+}
+
+fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let (Some(format), Some(queue)) = (&data.format, &data.queue) else {
+        return;
+    };
+    let datas = buffer.datas_mut();
+    let Some(plane) = datas.first_mut() else {
+        return;
+    };
+    let chunk = plane.chunk();
+    let offset = usize::try_from(chunk.offset()).unwrap_or(0);
+    let size = usize::try_from(chunk.size()).unwrap_or(0);
+    let stride = usize::try_from(chunk.stride()).unwrap_or(0);
+    let Some(slice) = plane.data() else {
+        return;
+    };
+    let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
+        return;
+    };
+
+    let video_size = format.size();
+    let Ok(dimensions) = Dimensions::new(video_size.width, video_size.height) else {
+        return;
+    };
+    let Some(spa_format) = map_pw_video_format(format.format()) else {
+        warn!(format = ?format.format(), "unsupported PipeWire capture format");
+        return;
+    };
+
+    data.sequence += 1;
+    queue.push(decode_spa_frame(
+        valid,
+        stride,
+        dimensions,
+        spa_format,
+        0,
+        data.sequence,
+    ));
+}

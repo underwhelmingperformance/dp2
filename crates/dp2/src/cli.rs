@@ -311,9 +311,7 @@ impl RunArgs {
     /// ```
     #[must_use]
     pub fn source_config(&self) -> PipeWireSourceConfig {
-        let mut cfg = PipeWireSourceConfig::new(self.source.clone());
-        cfg.remote_name.clone_from(&self.pipewire_remote);
-        cfg
+        PipeWireSourceConfig::new(self.source.clone())
     }
 
     /// Builds the validated [`PipeWireSinkConfig`] corresponding to these CLI
@@ -348,7 +346,6 @@ impl RunArgs {
         );
         cfg.format = self.format.into();
         cfg.framerate_num = self.framerate.max(1);
-        cfg.remote_name.clone_from(&self.pipewire_remote);
         Ok(cfg)
     }
 

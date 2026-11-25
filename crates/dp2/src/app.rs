@@ -24,7 +24,7 @@ use dp2_depth::{
     HfModelSource, ModelCache, ModelManager, OnnxEstimatorLoader, OsStagingStorage, RefreshOutcome,
     Url, builtin_model_specs, default_model_cache_dir,
 };
-use dp2_pipewire::{PipeWireSourceManager, PipeWireVideoSink};
+use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
 };
@@ -381,15 +381,13 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         name: sink_cfg.node_name.clone(),
         description: sink_cfg.node_description.clone(),
     };
+    let connection = PipeWireConnection::connect(args.pipewire_remote.as_deref())?;
+    let sink_connection = connection.clone();
     let sink = DeferredVideoSink::new(sink_info, move || {
-        Ok(PipeWireVideoSink::connect(sink_cfg.clone())?)
+        Ok(sink_connection.open_output(sink_cfg.clone())?)
     });
 
-    let source_manager = Arc::new(PipeWireSourceManager::new(
-        args.pipewire_remote.clone(),
-        args.sink_name.clone(),
-        sink_dims,
-    ));
+    let source_manager = Arc::new(PipeWireSourceManager::new(connection, sink_dims));
 
     let default_cache = resolve_user_cache_dir(None);
     let cache = args.model_cache(default_cache.as_deref())?;
