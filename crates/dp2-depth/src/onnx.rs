@@ -61,14 +61,69 @@ pub struct GraphSpec {
     pub focal_output_name: Option<String>,
 }
 
+/// Why an ONNX graph's inputs and outputs do not describe a Depth Pro 2
+/// model that dp2 can run.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GraphSpecError {
+    /// The graph has no `pixel_values` input.
+    #[error("the ONNX graph has no 'pixel_values' input")]
+    MissingPixelValues,
+
+    /// The `pixel_values` input is not a 4D tensor `[T, 3, H, W]`.
+    #[error("expected a 4D pixel_values input [T, 3, H, W], got shape {0:?}")]
+    PixelValuesRank(Vec<i64>),
+
+    /// The `pixel_values` input has a width or height that is not a positive
+    /// fixed size.
+    #[error("pixel_values must have a positive fixed size, got {width}x{height}")]
+    InvalidInputSize {
+        /// The width dimension.
+        width: i64,
+        /// The height dimension.
+        height: i64,
+    },
+
+    /// A streaming state input has no output that returns its next state.
+    #[error("streaming input '{input}' has no matching output '{output}'")]
+    MissingPresentOutput {
+        /// The state input.
+        input: String,
+        /// The output that the graph should declare.
+        output: String,
+    },
+
+    /// A streaming state input has a dynamic or negative dimension.
+    #[error("streaming state input '{input}' has dynamic or negative dimension {dimension}")]
+    DynamicStateDimension {
+        /// The state input.
+        input: String,
+        /// The dimension.
+        dimension: i64,
+    },
+
+    /// A streaming state input has an element type that dp2 does not support.
+    #[error("streaming state input '{0}' has an unsupported element type")]
+    UnsupportedStateType(String),
+
+    /// The graph declares no outputs.
+    #[error("the ONNX graph declares no outputs")]
+    NoOutputs,
+}
+
+impl From<GraphSpecError> for DepthError {
+    fn from(err: GraphSpecError) -> Self {
+        Self::Inference(err.to_string())
+    }
+}
+
 impl GraphSpec {
     /// Inspects raw input and output descriptions to derive a [`GraphSpec`].
     ///
     /// # Errors
     ///
-    /// Returns [`DepthError::Inference`] if `pixel_values` is missing, has
-    /// invalid spatial dimensions, or if a streaming state tensor has a
-    /// dynamic or unsupported shape/type.
+    /// Returns [`GraphSpecError`] if `pixel_values` is missing or has an
+    /// invalid shape, if a streaming state tensor has no matching output or a
+    /// dynamic or unsupported shape or type, or if the graph has no outputs.
     ///
     /// # Examples
     ///
@@ -94,34 +149,24 @@ impl GraphSpec {
     pub fn from_signatures(
         inputs: &[(String, Vec<i64>, Option<StateDtype>)],
         outputs: &[String],
-    ) -> Result<Self, DepthError> {
+    ) -> Result<Self, GraphSpecError> {
         let (_, pixel_shape, _) = inputs
             .iter()
             .find(|(name, _, _)| name == "pixel_values")
-            .ok_or_else(|| {
-                DepthError::Inference("ONNX graph is missing required 'pixel_values' input".into())
+            .ok_or(GraphSpecError::MissingPixelValues)?;
+
+        let [_, _, height, width] = pixel_shape[..] else {
+            return Err(GraphSpecError::PixelValuesRank(pixel_shape.clone()));
+        };
+        let dimension = |value: i64| u32::try_from(value).ok().filter(|value| *value > 0);
+        let (Some(width), Some(height)) = (dimension(width), dimension(height)) else {
+            return Err(GraphSpecError::InvalidInputSize { width, height });
+        };
+        let input_dimensions =
+            Dimensions::new(width, height).map_err(|_| GraphSpecError::InvalidInputSize {
+                width: width.into(),
+                height: height.into(),
             })?;
-
-        if pixel_shape.len() != 4 {
-            return Err(DepthError::Inference(format!(
-                "expected 4D pixel_values input [T, 3, H, W], got shape {pixel_shape:?}"
-            )));
-        }
-
-        let height = u32::try_from(pixel_shape[2]).map_err(|_| {
-            DepthError::Inference(format!(
-                "pixel_values height must be positive, got {}",
-                pixel_shape[2]
-            ))
-        })?;
-        let width = u32::try_from(pixel_shape[3]).map_err(|_| {
-            DepthError::Inference(format!(
-                "pixel_values width must be positive, got {}",
-                pixel_shape[3]
-            ))
-        })?;
-        let input_dimensions = Dimensions::new(width, height)
-            .map_err(|e| DepthError::Inference(format!("invalid model input dimensions: {e}")))?;
 
         let has_f_px_input = inputs.iter().any(|(name, _, _)| name == "f_px");
 
@@ -132,25 +177,21 @@ impl GraphSpec {
             };
             let present_name = format!("present_{suffix}");
             if !outputs.iter().any(|o| o == &present_name) {
-                return Err(DepthError::Inference(format!(
-                    "streaming input '{name}' has no matching output '{present_name}'"
-                )));
+                return Err(GraphSpecError::MissingPresentOutput {
+                    input: name.clone(),
+                    output: present_name,
+                });
             }
             let concrete_shape = shape
                 .iter()
                 .map(|&d| {
-                    usize::try_from(d).map_err(|_| {
-                        DepthError::Inference(format!(
-                            "streaming state input '{name}' has dynamic/negative dimension {d}"
-                        ))
+                    usize::try_from(d).map_err(|_| GraphSpecError::DynamicStateDimension {
+                        input: name.clone(),
+                        dimension: d,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let dtype = dtype.ok_or_else(|| {
-                DepthError::Inference(format!(
-                    "streaming state input '{name}' has unsupported element type"
-                ))
-            })?;
+            let dtype = dtype.ok_or_else(|| GraphSpecError::UnsupportedStateType(name.clone()))?;
             state_specs.push(StateTensorSpec {
                 past_name: name.clone(),
                 present_name,
@@ -164,7 +205,7 @@ impl GraphSpec {
             .find(|name| name.as_str() == "depth_meters" || name.as_str() == "depth")
             .or_else(|| outputs.first())
             .cloned()
-            .ok_or_else(|| DepthError::Inference("ONNX graph declares no outputs".into()))?;
+            .ok_or(GraphSpecError::NoOutputs)?;
 
         let focal_output_name = outputs
             .iter()
@@ -709,7 +750,7 @@ fn parse_session_spec(session: &Session) -> Result<GraphSpec, DepthError> {
         .map(|o| o.name().to_string())
         .collect();
 
-    GraphSpec::from_signatures(&inputs, &outputs)
+    Ok(GraphSpec::from_signatures(&inputs, &outputs)?)
 }
 
 fn load_focal_session(
@@ -799,7 +840,6 @@ fn extract_scalar_f32(value: &DynValue) -> Result<f32, DepthError> {
 
 #[cfg(test)]
 mod tests {
-    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -926,21 +966,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn graph_spec_rejects_missing_present_output() {
-        let inputs = vec![
-            (
-                "pixel_values".to_string(),
-                vec![1, 3, 480, 640],
-                Some(StateDtype::F32),
-            ),
-            ("past_k_0".to_string(), vec![4], Some(StateDtype::F32)),
-        ];
-        let outputs = vec!["depth_meters".to_string()];
+    #[rstest]
+    #[case::no_pixel_values(
+        vec![("f_px", vec![1])],
+        vec!["depth_meters"],
+        GraphSpecError::MissingPixelValues
+    )]
+    #[case::wrong_rank(
+        vec![("pixel_values", vec![3, 480, 640])],
+        vec!["depth_meters"],
+        GraphSpecError::PixelValuesRank(vec![3, 480, 640])
+    )]
+    #[case::dynamic_size(
+        vec![("pixel_values", vec![1, 3, -1, 640])],
+        vec!["depth_meters"],
+        GraphSpecError::InvalidInputSize { width: 640, height: -1 }
+    )]
+    #[case::missing_present_output(
+        vec![("pixel_values", vec![1, 3, 480, 640]), ("past_k_0", vec![4])],
+        vec!["depth_meters"],
+        GraphSpecError::MissingPresentOutput {
+            input: "past_k_0".into(),
+            output: "present_k_0".into(),
+        }
+    )]
+    #[case::no_outputs(vec![("pixel_values", vec![1, 3, 480, 640])], vec![], GraphSpecError::NoOutputs)]
+    fn graph_spec_rejects_graphs_that_dp2_cannot_run(
+        #[case] inputs: Vec<(&str, Vec<i64>)>,
+        #[case] outputs: Vec<&str>,
+        #[case] expected: GraphSpecError,
+    ) {
+        let inputs: Vec<(String, Vec<i64>, Option<StateDtype>)> = inputs
+            .into_iter()
+            .map(|(name, shape)| (name.to_owned(), shape, Some(StateDtype::F32)))
+            .collect();
+        let outputs: Vec<String> = outputs.into_iter().map(ToOwned::to_owned).collect();
 
-        assert_matches!(
-            GraphSpec::from_signatures(&inputs, &outputs),
-            Err(DepthError::Inference(_))
-        );
+        assert_eq!(GraphSpec::from_signatures(&inputs, &outputs), Err(expected));
     }
 }
