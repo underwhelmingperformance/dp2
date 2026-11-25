@@ -2,7 +2,109 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::{fmt, num::NonZeroU32, str::FromStr};
+
 use crate::{Dimensions, FrameError, VideoFrame};
+
+/// The largest width of a preview image, in pixels, from
+/// [`PreviewWidth::MIN`] to [`PreviewWidth::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PreviewWidth(NonZeroU32);
+
+impl PreviewWidth {
+    /// The narrowest preview.
+    pub const MIN: Self = Self(NonZeroU32::new(16).expect("16 is not zero"));
+    /// The widest preview.
+    pub const MAX: Self = Self(NonZeroU32::new(1280).expect("1280 is not zero"));
+    /// The width of a preview when the caller does not choose one.
+    pub const DEFAULT: Self = Self(NonZeroU32::new(240).expect("240 is not zero"));
+
+    /// Returns `width` limited to the range from [`PreviewWidth::MIN`] to
+    /// [`PreviewWidth::MAX`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::PreviewWidth;
+    ///
+    /// assert_eq!(PreviewWidth::clamped(0), PreviewWidth::MIN);
+    /// assert_eq!(PreviewWidth::clamped(320).get(), 320);
+    /// assert_eq!(PreviewWidth::clamped(99_999), PreviewWidth::MAX);
+    /// ```
+    #[must_use]
+    pub const fn clamped(width: u32) -> Self {
+        if width < Self::MIN.get() {
+            return Self::MIN;
+        }
+        if width > Self::MAX.get() {
+            return Self::MAX;
+        }
+        match NonZeroU32::new(width) {
+            Some(width) => Self(width),
+            None => Self::MIN,
+        }
+    }
+
+    /// Returns the width in pixels.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::PreviewWidth;
+    ///
+    /// assert_eq!(PreviewWidth::DEFAULT.get(), 240);
+    /// ```
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl Default for PreviewWidth {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl fmt::Display for PreviewWidth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Parses a width in pixels, rejecting one outside the range from
+/// [`PreviewWidth::MIN`] to [`PreviewWidth::MAX`].
+///
+/// # Errors
+///
+/// Returns a message if `raw` is not a whole number in that range.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_core::PreviewWidth;
+///
+/// assert_eq!("320".parse::<PreviewWidth>()?.get(), 320);
+/// assert!("8".parse::<PreviewWidth>().is_err());
+/// # Ok::<(), String>(())
+/// ```
+impl FromStr for PreviewWidth {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse::<u32>()
+            .ok()
+            .filter(|width| (Self::MIN.get()..=Self::MAX.get()).contains(width))
+            .map(Self::clamped)
+            .ok_or_else(|| {
+                format!(
+                    "'{raw}' is not a width from {} to {} pixels",
+                    Self::MIN,
+                    Self::MAX
+                )
+            })
+    }
+}
 
 /// Downsampled RGBA8 preview image suitable for inline UI display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,34 +122,31 @@ pub struct PreviewFrame {
 ///
 /// # Errors
 ///
-/// Returns [`FrameError::ZeroDimension`] if `max_width` is zero.
+/// Returns a [`FrameError`] if the downsampled dimensions are invalid.
 ///
 /// # Examples
 ///
 /// ```
-/// use dp2_core::{Dimensions, PixelFormat, VideoFrame, downsample_preview};
+/// use dp2_core::{Dimensions, PixelFormat, PreviewWidth, VideoFrame, downsample_preview};
 ///
 /// let frame = VideoFrame::packed(
-///     Dimensions::new(4, 2)?,
+///     Dimensions::new(32, 2)?,
 ///     PixelFormat::Rgb8,
 ///     0,
 ///     7,
-///     vec![200; 24],
+///     vec![200; 32 * 2 * 3],
 /// )?;
-/// let preview = downsample_preview(&frame, 2)?;
-/// assert_eq!(preview.dimensions, Dimensions::new(2, 1)?);
-/// assert_eq!(preview.rgba, vec![200, 200, 200, 255, 200, 200, 200, 255]);
+/// let preview = downsample_preview(&frame, PreviewWidth::MIN)?;
+/// assert_eq!(preview.dimensions, Dimensions::new(16, 1)?);
+/// assert_eq!(preview.rgba, [200, 200, 200, 255].repeat(16));
 /// assert_eq!(preview.sequence, 7);
 /// # Ok::<(), dp2_core::FrameError>(())
 /// ```
-pub fn downsample_preview(frame: &VideoFrame, max_width: u32) -> Result<PreviewFrame, FrameError> {
-    if max_width == 0 {
-        return Err(FrameError::ZeroDimension {
-            width: 0,
-            height: frame.dimensions().height(),
-        });
-    }
-
+pub fn downsample_preview(
+    frame: &VideoFrame,
+    max_width: PreviewWidth,
+) -> Result<PreviewFrame, FrameError> {
+    let max_width = max_width.get();
     let src_w = frame.dimensions().width();
     let src_h = frame.dimensions().height();
     let (dst_w, dst_h) = if src_w <= max_width {
@@ -84,7 +183,6 @@ pub fn downsample_preview(frame: &VideoFrame, max_width: u32) -> Result<PreviewF
 
 #[cfg(test)]
 mod tests {
-    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -99,21 +197,10 @@ mod tests {
             3,
             vec![42; 640 * 480 * 4],
         )?;
-        let preview = downsample_preview(&frame, 240)?;
+        let preview = downsample_preview(&frame, PreviewWidth::DEFAULT)?;
         assert_eq!(preview.dimensions, Dimensions::new(240, 180)?);
         assert_eq!(preview.rgba.len(), 240 * 180 * 4);
         assert_eq!(preview.sequence, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn downsample_preview_rejects_zero_width() -> Result<(), FrameError> {
-        let frame =
-            VideoFrame::packed(Dimensions::new(2, 2)?, PixelFormat::Rgb8, 0, 1, vec![0; 12])?;
-        assert_matches!(
-            downsample_preview(&frame, 0),
-            Err(FrameError::ZeroDimension { .. })
-        );
         Ok(())
     }
 }

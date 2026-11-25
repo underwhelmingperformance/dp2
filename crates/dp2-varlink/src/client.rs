@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use dp2_core::EffectConfig;
+use dp2_core::{EffectConfig, PreviewWidth};
 use futures_util::StreamExt;
 use zlink::{
     proxy,
@@ -663,19 +663,23 @@ impl Dp2VarlinkClient {
     /// # Examples
     ///
     /// ```no_run
+    /// use dp2_core::PreviewWidth;
     /// use dp2_varlink::Dp2VarlinkClient;
     ///
     /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
     /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
-    /// let _preview = client.get_preview(Some(240)).await?;
+    /// let _preview = client.get_preview(Some(PreviewWidth::DEFAULT)).await?;
     /// # Ok(())
     /// # }
     /// ```
     pub async fn get_preview(
         &mut self,
-        max_width: Option<u32>,
+        max_width: Option<PreviewWidth>,
     ) -> Result<Option<PreviewFrameInfo>, VarlinkError> {
-        let reply = self.connection.get_preview(max_width).await??;
+        let reply = self
+            .connection
+            .get_preview(max_width.map(PreviewWidth::get))
+            .await??;
         Ok(reply.frame)
     }
 
@@ -883,7 +887,7 @@ mod tests {
                     if id == "missing"
             );
 
-            assert_eq!(client.get_preview(Some(240)).await?, None);
+            assert_eq!(client.get_preview(Some(PreviewWidth::DEFAULT)).await?, None);
 
             let swapped = client
                 .set_effect(&EffectConfig::DepthMap(DepthMapConfig {

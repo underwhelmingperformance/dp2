@@ -11,7 +11,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, ModelId,
-    PixelFormat,
+    PixelFormat, PreviewWidth,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, HUGGING_FACE_ENDPOINT,
@@ -149,8 +149,8 @@ pub enum Command {
         #[command(flatten)]
         socket: SocketArgs,
         /// Maximum preview width in pixels.
-        #[arg(long, default_value_t = 240)]
-        max_width: u32,
+        #[arg(long, default_value_t = PreviewWidth::DEFAULT)]
+        max_width: PreviewWidth,
     },
     /// Reset Depth Pro 2 temporal streaming state over Varlink.
     ResetDepth(SocketArgs),

@@ -18,9 +18,9 @@ use crate::{
     ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect, FrameError,
     JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
-    OutputDevice, PipelineError, PreviewFrame, SinkInfo, SourceError, SourceFactory, SourceInfo,
-    SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
-    downsample_preview,
+    OutputDevice, PipelineError, PreviewFrame, PreviewWidth, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
     source_state::{Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -1129,7 +1129,7 @@ impl PipelineController {
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, PreviewWidth, SinkInfo};
     ///
     /// let controller = PipelineController::new(
     ///     EffectRegistry::with_builtin_effects(),
@@ -1139,10 +1139,13 @@ impl PipelineController {
     ///         description: "Out".into(),
     ///     },
     /// )?;
-    /// assert_eq!(controller.preview_frame(240)?, None);
+    /// assert_eq!(controller.preview_frame(PreviewWidth::DEFAULT)?, None);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn preview_frame(&self, max_width: u32) -> Result<Option<PreviewFrame>, FrameError> {
+    pub fn preview_frame(
+        &self,
+        max_width: PreviewWidth,
+    ) -> Result<Option<PreviewFrame>, FrameError> {
         let latest = self
             .inner
             .latest_output
