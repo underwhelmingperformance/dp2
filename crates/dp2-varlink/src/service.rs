@@ -21,13 +21,14 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraStateInfo, ColormapInfo, DepthMapSettings, DepthRangeInfo, DimensionsInfo,
-    DownloadPolicyInfo, Dp2ServiceError, EffectGroupInfo, EffectInfo, EffectParameterInfo,
-    EffectReply, EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
-    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
-    ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
-    PreviewFrameInfo, PreviewReply, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot, VarlinkError,
+    AckReply, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings, DepthRangeInfo,
+    DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError, EffectGroupInfo, EffectInfo,
+    EffectParameterInfo, EffectReply, EffectSettings, EffectsReply, ExecutionProviderInfo,
+    JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo, ModelJobInfo,
+    ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
+    ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewReply,
+    RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -188,6 +189,8 @@ struct Dp2Interface {
         ModelStateInfo,
         ModelTierInfo,
         CameraStateInfo,
+        ComputeDeviceInfo,
+        ExecutionProviderInfo,
         ParameterChoiceInfo,
         ParameterKindInfo,
         PreviewFrameInfo,
