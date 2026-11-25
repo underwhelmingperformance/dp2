@@ -99,6 +99,37 @@ pub struct ModelJob {
     pub refresh_results: Vec<ModelRefreshReport>,
 }
 
+/// Whether the daemon may download models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadPolicy {
+    /// Models are downloaded when they are needed.
+    #[default]
+    Allowed,
+    /// The user turned downloads off, and can turn them on again.
+    Off,
+    /// Downloads are off and cannot be turned on, because the daemon was
+    /// started with `--no-auto-download` or has no model cache.
+    Locked,
+}
+
+impl DownloadPolicy {
+    /// Whether models may be downloaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::DownloadPolicy;
+    ///
+    /// assert!(DownloadPolicy::Allowed.allows_downloads());
+    /// assert!(!DownloadPolicy::Locked.allows_downloads());
+    /// ```
+    #[must_use]
+    pub const fn allows_downloads(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
 /// The selectable models of a daemon and its unfinished model jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsSnapshot {
@@ -106,10 +137,10 @@ pub struct ModelsSnapshot {
     pub models: Vec<ModelDescriptor>,
     /// Unfinished jobs in creation order.
     pub jobs: Vec<ModelJob>,
-    /// Whether the daemon can download models. When it cannot, a
+    /// Whether the daemon may download models. While it may not, a
     /// [`crate::ModelState::Remote`] model cannot be selected and the cache
     /// cannot be refreshed.
-    pub downloads_enabled: bool,
+    pub downloads: DownloadPolicy,
 }
 
 /// The latest state of one job, shared between the board and subscribers.

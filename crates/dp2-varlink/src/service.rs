@@ -21,11 +21,12 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraStateInfo, DimensionsInfo, Dp2ServiceError, EffectInfo, EffectReply,
-    EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply,
-    ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo,
-    ModelsReply, ModelsStateReply, PreviewFrameInfo, PreviewReply, RefreshStatusInfo,
-    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    AckReply, CameraStateInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError, EffectInfo,
+    EffectReply, EffectSettings, EffectsReply, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
+    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
+    ModelTierInfo, ModelsReply, ModelsStateReply, PreviewFrameInfo, PreviewReply,
+    RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    VarlinkError,
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -127,6 +128,10 @@ fn map_model_error(err: ModelControlError) -> Dp2ServiceError {
             Dp2ServiceError::DownloadDisabled { id: id.into() }
         }
         ModelControlError::RefreshDisabled => Dp2ServiceError::RefreshDisabled,
+        ModelControlError::DownloadsLocked => Dp2ServiceError::DownloadsLocked,
+        ModelControlError::SettingsNotSaved(message) => {
+            Dp2ServiceError::SettingsNotSaved { message }
+        }
         ModelControlError::NotRemovable(id) => Dp2ServiceError::NotRemovable { id: id.into() },
         ModelControlError::ModelInUse(id) => Dp2ServiceError::ModelInUse { id: id.into() },
         ModelControlError::RemoveFailed { id, message } => Dp2ServiceError::RemoveFailed {
@@ -152,6 +157,7 @@ struct Dp2Interface {
     interface = "uk.org.orangesquash.dp2",
     types = [
         DimensionsInfo,
+        DownloadPolicyInfo,
         EffectInfo,
         EffectSettings,
         JobKindInfo,
@@ -268,7 +274,7 @@ impl Dp2Interface {
         }
         Ok(ModelsReply {
             models: models.into_iter().map(ModelInfo::from).collect(),
-            downloads_enabled: snapshot.downloads_enabled,
+            downloads: snapshot.downloads.into(),
         })
     }
 
@@ -319,6 +325,13 @@ impl Dp2Interface {
             .map(ModelJobInfo::from)
             .collect();
         JobsReply { jobs }
+    }
+
+    async fn set_downloads_allowed(&mut self, allowed: bool) -> Result<AckReply, Dp2ServiceError> {
+        self.controller
+            .set_downloads_allowed(allowed)
+            .map_err(map_model_error)?;
+        Ok(AckReply { ok: true })
     }
 
     async fn remove_model(&mut self, id: String) -> Result<AckReply, Dp2ServiceError> {
@@ -705,7 +718,7 @@ mod tests {
         let idle = ModelsStateReply {
             models: Vec::new(),
             jobs: Vec::new(),
-            downloads_enabled: true,
+            downloads: DownloadPolicyInfo::Allowed,
         };
         let refreshing = ModelsStateReply {
             jobs: vec![ModelJobInfo {

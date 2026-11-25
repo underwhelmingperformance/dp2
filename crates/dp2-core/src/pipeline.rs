@@ -875,6 +875,44 @@ impl PipelineController {
         self.model_control()?.remove_model(id)
     }
 
+    /// Allows or forbids model downloads and saves the choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError`] if no [`ModelControl`] is attached,
+    /// downloads are locked off, or the choice cannot be saved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeModelControl,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SourceInfo {
+    ///         name: "in".into(),
+    ///         description: "In".into(),
+    ///     },
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.set_model_control(Arc::new(FakeModelControl::new()));
+    /// controller.set_downloads_allowed(false)?;
+    /// assert_eq!(controller.models_snapshot().downloads, DownloadPolicy::Off);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_downloads_allowed(&self, allowed: bool) -> Result<(), ModelControlError> {
+        self.model_control()?.set_downloads_allowed(allowed)
+    }
+
     /// Returns the current state of the unfinished model job `id` with a
     /// subscription to its later states.
     ///

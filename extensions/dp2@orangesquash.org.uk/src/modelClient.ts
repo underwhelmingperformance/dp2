@@ -5,7 +5,15 @@
 import type Gio from "gi://Gio";
 
 import type { VarlinkChannel } from "./channel.js";
-import type { ModelCatalogInfo, ModelJob } from "./types.js";
+import type { ModelCatalogInfo, ModelJob, ModelsReply } from "./types.js";
+
+/** Reads the model catalogue from a `ListModels` or `WatchModels` reply. */
+export function catalogFrom(reply: Partial<ModelsReply>): ModelCatalogInfo {
+  return {
+    models: reply.models ?? [],
+    downloads_enabled: reply.downloads === "allowed",
+  };
+}
 
 /**
  * The calls of the dp2 Varlink interface about models and model jobs.
@@ -43,15 +51,12 @@ export class Dp2ModelClient {
   async listModels(
     cancellable: Gio.Cancellable | null = null,
   ): Promise<ModelCatalogInfo> {
-    const reply = await this.channel.call<Partial<ModelCatalogInfo>>(
+    const reply = await this.channel.call<Partial<ModelsReply>>(
       "ListModels",
       {},
       cancellable,
     );
-    return {
-      models: reply.models ?? [],
-      downloads_enabled: reply.downloads_enabled ?? false,
-    };
+    return catalogFrom(reply);
   }
 
   /**
@@ -117,20 +122,11 @@ export class Dp2ModelClient {
     onUpdate: (catalog: ModelCatalogInfo, jobs: ModelJob[]) => void,
     cancellable: Gio.Cancellable | null = null,
   ): Promise<void> {
-    await this.channel.exchange<
-      Partial<ModelCatalogInfo> & { jobs?: ModelJob[] }
-    >(
+    await this.channel.exchange<Partial<ModelsReply>>(
       "WatchModels",
       {},
       true,
-      (reply) =>
-        onUpdate(
-          {
-            models: reply.models ?? [],
-            downloads_enabled: reply.downloads_enabled ?? false,
-          },
-          reply.jobs ?? [],
-        ),
+      (reply) => onUpdate(catalogFrom(reply), reply.jobs ?? []),
       cancellable,
     );
   }

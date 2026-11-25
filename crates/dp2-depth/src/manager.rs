@@ -9,10 +9,10 @@ use std::{
 };
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, EstimatorSink, JobBoard,
-    JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelRefreshReport, ModelRefreshStatus,
-    ModelState, ModelsSnapshot,
+    ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink,
+    JobBoard, JobHandle, JobId, JobKind, JobProgress, JobResult, JobState, ModelControl,
+    ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelsSnapshot, SettingsStore, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -163,6 +163,7 @@ struct State {
     cancels: HashMap<JobId, Arc<CancelHandle>>,
     selection: Selection,
     models: HashMap<ModelId, ModelRecord>,
+    downloads: DownloadPolicy,
 }
 
 impl State {
@@ -241,7 +242,7 @@ impl State {
 struct Inner<S> {
     catalog: ModelCatalog,
     cache: Option<ModelCache<S>>,
-    downloads: bool,
+    settings: Arc<dyn SettingsStore>,
     loader: Arc<dyn EstimatorLoader>,
     sink: Arc<dyn EstimatorSink>,
     state: Mutex<State>,
@@ -305,10 +306,12 @@ impl<S: ModelSource> ModelManager<S> {
     /// Creates a manager for `catalog`, returning the handle and the task that
     /// runs its jobs.
     ///
-    /// Without `downloads`, the manager selects only models with a file on
-    /// disk and rejects refresh requests, and it can still remove models from
-    /// `cache`. Without a `cache`, it can neither download nor remove models.
-    /// Loaded estimators go to `sink`.
+    /// Unless `downloads` allows downloads, the manager selects only models
+    /// with a file on disk and rejects refresh requests, and it can still
+    /// remove models from `cache`. Without a `cache`, downloads are
+    /// [`DownloadPolicy::Locked`] and the manager cannot remove models.
+    /// Changes to the policy are saved to `settings`. Loaded estimators go to
+    /// `sink`.
     ///
     /// # Examples
     ///
@@ -316,7 +319,8 @@ impl<S: ModelSource> ModelManager<S> {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{
-    ///     EffectConfig, EffectRegistry, ModelControl, PipelineController, SinkInfo, SourceInfo,
+    ///     DownloadPolicy, EffectConfig, EffectRegistry, ModelControl, PipelineController, SinkInfo,
+    ///     SourceInfo, testing::FakeSettingsStore,
     /// };
     /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
     ///
@@ -335,21 +339,32 @@ impl<S: ModelSource> ModelManager<S> {
     /// let (manager, _task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(),
     ///     None,
-    ///     false,
+    ///     DownloadPolicy::Allowed,
+    ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
     ///     Arc::new(controller),
     /// );
-    /// assert!(manager.snapshot().models.is_empty());
+    /// let snapshot = manager.snapshot();
+    /// assert_eq!(
+    ///     (snapshot.models.len(), snapshot.downloads),
+    ///     (0, DownloadPolicy::Locked)
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
     pub fn new(
         catalog: ModelCatalog,
         cache: Option<ModelCache<S>>,
-        downloads: bool,
+        downloads: DownloadPolicy,
+        settings: Arc<dyn SettingsStore>,
         loader: Arc<dyn EstimatorLoader>,
         sink: Arc<dyn EstimatorSink>,
     ) -> (Self, ModelManagerTask<S>) {
+        let downloads = if cache.is_some() {
+            downloads
+        } else {
+            DownloadPolicy::Locked
+        };
         let models = catalog
             .entries()
             .into_iter()
@@ -368,7 +383,7 @@ impl<S: ModelSource> ModelManager<S> {
         let inner = Arc::new(Inner {
             catalog,
             cache,
-            downloads,
+            settings,
             loader,
             sink,
             state: Mutex::new(State {
@@ -376,6 +391,7 @@ impl<S: ModelSource> ModelManager<S> {
                 cancels: HashMap::new(),
                 selection: Selection::default(),
                 models,
+                downloads,
             }),
             changes: ChangeNotifier::new(),
         });
@@ -449,7 +465,9 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
                 record.state = on_disk;
             }
         }
-        if !state.is_local(id) && !self.inner.can_download(entry) {
+        let obtainable =
+            state.is_local(id) || (entry.downloadable && state.downloads.allows_downloads());
+        if !obtainable {
             return Err(ModelControlError::DownloadDisabled(id.clone()));
         }
 
@@ -496,10 +514,10 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
     }
 
     fn refresh_models(&self) -> Result<JobHandle, ModelControlError> {
-        if self.inner.cache.is_none() || !self.inner.downloads {
+        let mut state = self.inner.change();
+        if !state.downloads.allows_downloads() {
             return Err(ModelControlError::RefreshDisabled);
         }
-        let mut state = self.inner.change();
         let existing = state
             .board
             .active_of_kind(JobKind::RefreshModels)
@@ -557,6 +575,44 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             Err(ModelControlError::NoSuchJob(id))
         }
     }
+
+    fn set_downloads_allowed(&self, allowed: bool) -> Result<(), ModelControlError> {
+        let mut state = self.inner.change();
+        let next = match (state.downloads, allowed) {
+            (DownloadPolicy::Locked, true) => return Err(ModelControlError::DownloadsLocked),
+            (DownloadPolicy::Locked, false) => return Ok(()),
+            (_, true) => DownloadPolicy::Allowed,
+            (_, false) => DownloadPolicy::Off,
+        };
+        if next == state.downloads {
+            return Ok(());
+        }
+        self.inner
+            .settings
+            .save(&UserSettings {
+                downloads_allowed: allowed,
+            })
+            .map_err(ModelControlError::SettingsNotSaved)?;
+        state.downloads = next;
+        if next == DownloadPolicy::Off {
+            let downloading: Vec<JobId> = state
+                .board
+                .jobs()
+                .into_iter()
+                .filter(|job| match (&job.kind, &job.model) {
+                    (JobKind::RefreshModels, _) => true,
+                    (JobKind::SelectModel, Some(model)) => !state.is_local(model),
+                    (JobKind::SelectModel, None) => false,
+                })
+                .map(|job| job.id)
+                .collect();
+            for id in downloading {
+                state.cancel(id, "model downloads were turned off");
+            }
+        }
+        info!(policy = ?next, "changed the model download policy");
+        Ok(())
+    }
 }
 
 impl<S: ModelSource> ModelManagerTask<S> {
@@ -569,7 +625,10 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// ```no_run
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo};
+    /// use dp2_core::{
+    ///     DownloadPolicy, EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceInfo,
+    ///     testing::FakeSettingsStore,
+    /// };
     /// use dp2_depth::{HfModelSource, ModelCatalog, ModelManager, OnnxEstimatorLoader};
     ///
     /// # #[tokio::main]
@@ -589,7 +648,8 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// let (manager, task) = ModelManager::<HfModelSource>::new(
     ///     ModelCatalog::new(),
     ///     None,
-    ///     false,
+    ///     DownloadPolicy::Locked,
+    ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
     ///     Arc::new(controller.clone()),
     /// );
@@ -622,10 +682,6 @@ impl<S> Inner<S> {
         }
     }
 
-    fn can_download(&self, entry: &ModelEntry) -> bool {
-        entry.downloadable && self.cache.is_some() && self.downloads
-    }
-
     fn snapshot(&self) -> ModelsSnapshot {
         let state = lock(&self.state);
         let models = self
@@ -647,7 +703,7 @@ impl<S> Inner<S> {
         ModelsSnapshot {
             models,
             jobs: state.board.jobs(),
-            downloads_enabled: self.cache.is_some() && self.downloads,
+            downloads: state.downloads,
         }
     }
 

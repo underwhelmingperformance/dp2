@@ -8,10 +8,11 @@ mod app;
 mod cli;
 mod error;
 mod observability;
+mod settings;
 
 pub use app::{entry, run_command, run_pipeline_with_varlink};
 pub use cli::{
-    Cli, ColormapArg, Command, CustomEffectArgs, DepthMapEffectArgs, EffectPresetArg,
+    Cli, ColormapArg, Command, CustomEffectArgs, DepthMapEffectArgs, DownloadsArg, EffectPresetArg,
     PixelFormatArg, RunArgs, SetEffectCommand, SocketArgs, default_varlink_socket,
 };
 pub use error::AppError;

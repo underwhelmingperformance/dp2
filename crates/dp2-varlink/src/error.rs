@@ -55,6 +55,16 @@ pub enum Dp2ServiceError {
     /// The daemon cannot download models, so it cannot refresh them.
     RefreshDisabled,
 
+    /// Downloads cannot be turned on, because the daemon was started with
+    /// `--no-auto-download` or has no model cache.
+    DownloadsLocked,
+
+    /// The changed setting could not be saved, so it was not changed.
+    SettingsNotSaved {
+        /// Why the setting could not be saved.
+        message: String,
+    },
+
     /// The model is not a downloaded copy in the model cache.
     NotRemovable {
         /// The model.
@@ -110,6 +120,13 @@ impl std::fmt::Display for Dp2ServiceError {
                     f,
                     "model downloads are disabled, so models cannot be refreshed"
                 )
+            }
+            Self::DownloadsLocked => write!(
+                f,
+                "model downloads are turned off for this daemon and cannot be turned on"
+            ),
+            Self::SettingsNotSaved { message } => {
+                write!(f, "could not save the setting: {message}")
             }
             Self::NotRemovable { id } => write!(f, "model {id} is not in the model cache"),
             Self::ModelInUse { id } => write!(f, "model {id} is active or has an unfinished job"),

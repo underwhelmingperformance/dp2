@@ -343,6 +343,43 @@ pub trait ModelControl: Send + Sync {
     /// Returns [`ModelControlError::NoSuchJob`] if no unfinished job has
     /// `id`.
     fn cancel_job(&self, id: JobId) -> Result<(), ModelControlError>;
+
+    /// Allows or forbids model downloads and saves the choice. Forbidding
+    /// them cancels the unfinished jobs that download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelControlError::DownloadsLocked`] when downloads are
+    /// [`crate::DownloadPolicy::Locked`] and `allowed` is true, and
+    /// [`ModelControlError::SettingsNotSaved`] when the choice cannot be
+    /// saved. In both cases the policy is unchanged.
+    fn set_downloads_allowed(&self, allowed: bool) -> Result<(), ModelControlError>;
+}
+
+/// The user's settings that the daemon keeps across restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserSettings {
+    /// Whether model downloads are allowed.
+    pub downloads_allowed: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            downloads_allowed: true,
+        }
+    }
+}
+
+/// Saves [`UserSettings`] so they survive a restart of the daemon.
+pub trait SettingsStore: Send + Sync {
+    /// Saves `settings`, replacing any saved before.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description of the failure if the settings cannot be saved.
+    fn save(&self, settings: &UserSettings) -> Result<(), String>;
 }
 
 /// Receives a loaded depth estimator and makes it active before the next

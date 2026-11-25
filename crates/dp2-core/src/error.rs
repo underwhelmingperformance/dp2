@@ -110,6 +110,15 @@ pub enum ModelControlError {
     #[error("model '{0}' is active or has an unfinished job, so it cannot be removed")]
     ModelInUse(ModelId),
 
+    /// Downloads cannot be turned on, because the daemon was started with
+    /// `--no-auto-download` or has no model cache.
+    #[error("model downloads are turned off for this daemon and cannot be turned on")]
+    DownloadsLocked,
+
+    /// The changed setting could not be saved, so it was not changed.
+    #[error("could not save the setting: {0}")]
+    SettingsNotSaved(String),
+
     /// Removing the model's files failed.
     #[error("could not remove model '{id}': {message}")]
     RemoveFailed {
