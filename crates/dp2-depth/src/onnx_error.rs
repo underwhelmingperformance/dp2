@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{fmt, path::PathBuf};
+
+use dp2_core::{DepthError, ErrorCause};
+
+/// The ONNX model that a failure concerns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnnxModel {
+    /// The Depth Pro 2 model that estimates depth.
+    Depth,
+    /// The model that estimates the camera's focal length.
+    FocalLength,
+}
+
+impl fmt::Display for OnnxModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Depth => "depth model",
+            Self::FocalLength => "focal length model",
+        })
+    }
+}
+
+/// Why ONNX Runtime could not set up or run a model.
+#[derive(Debug, thiserror::Error)]
+pub enum OnnxError {
+    /// The ONNX Runtime shared library could not be loaded.
+    #[error("could not load the ONNX Runtime library '{}'", path.display())]
+    RuntimeLibrary {
+        /// The library.
+        path: PathBuf,
+        /// Why it could not be loaded.
+        #[source]
+        source: ort::LoadDynamicError,
+    },
+
+    /// Creating the ONNX Runtime environment failed.
+    #[error("could not create the ONNX Runtime environment")]
+    Environment(#[source] ort::Error),
+
+    /// A session builder could not be created.
+    #[error("could not create an ONNX Runtime session builder")]
+    SessionBuilder(#[source] ort::Error),
+
+    /// A session option could not be set.
+    #[error("could not set the session's {option}")]
+    SessionOption {
+        /// The option.
+        option: &'static str,
+        /// Why it could not be set.
+        #[source]
+        source: ort::Error,
+    },
+
+    /// An execution provider could not be registered.
+    #[error("could not enable the {provider} execution provider")]
+    Provider {
+        /// The provider's name.
+        provider: &'static str,
+        /// Why it could not be registered.
+        #[source]
+        source: ort::Error,
+    },
+
+    /// An input or state tensor could not be created.
+    #[error("could not create the {tensor} tensor")]
+    Tensor {
+        /// The tensor's name.
+        tensor: String,
+        /// Why it could not be created.
+        #[source]
+        source: ort::Error,
+    },
+
+    /// Running a model failed.
+    #[error("ONNX Runtime could not run the {0}")]
+    Run(OnnxModel, #[source] ort::Error),
+
+    /// A model did not return one of its outputs.
+    #[error("the {model} did not return its '{output}' output")]
+    MissingOutput {
+        /// The model.
+        model: OnnxModel,
+        /// The output's name.
+        output: String,
+    },
+
+    /// A model output has an element type other than float32 or float16.
+    #[error("the {model}'s output is not float32 or float16")]
+    UnexpectedOutputType {
+        /// The model.
+        model: OnnxModel,
+    },
+
+    /// A streaming model's state tensor is missing.
+    #[error("there is no streaming state '{0}'")]
+    MissingState(String),
+
+    /// The focal length policy needs a focal length model, and none is
+    /// loaded.
+    #[error("no focal length model is loaded")]
+    FocalModelNotLoaded,
+}
+
+impl From<OnnxError> for DepthError {
+    fn from(err: OnnxError) -> Self {
+        Self::Inference(ErrorCause::new(err))
+    }
+}

@@ -372,16 +372,14 @@ impl FakeDepthEstimator {
     ///
     /// ```
     /// use dp2_core::{
-    ///     DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame,
+    ///     DepthError, DepthEstimator, Dimensions, ErrorCause, PixelFormat, VideoFrame,
     ///     testing::FakeDepthEstimator,
     /// };
     ///
-    /// let mut est = FakeDepthEstimator::failing(DepthError::Inference("boom".into()));
+    /// let boom = DepthError::Inference(ErrorCause::new(std::io::Error::other("boom")));
+    /// let mut est = FakeDepthEstimator::failing(boom.clone());
     /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 0, vec![0; 3])?;
-    /// assert_eq!(
-    ///     est.estimate(&frame),
-    ///     Err(DepthError::Inference("boom".into()))
-    /// );
+    /// assert_eq!(est.estimate(&frame), Err(boom));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
