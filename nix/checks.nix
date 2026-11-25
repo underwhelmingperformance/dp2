@@ -14,79 +14,110 @@
       npmRoot = ../extensions + "/dp2@orangesquash.org.uk";
       inherit (pkgs) nodejs;
     };
+    # The settings application's widget tests need a display, so plain
+    # `cargo test` skips them.
+    settingsWidgets = craneLib.cargoTest (args
+      // {
+        pname = "dp2-settings-widgets";
+        cargoExtraArgs = "--locked --package dp2-settings";
+        cargoTestExtraArgs = "-- --ignored";
+        nativeCheckInputs = [pkgs.xvfb];
+        env = {
+          GDK_BACKEND = "x11";
+          GSK_RENDERER = "cairo";
+        };
+        # Xvfb writes its display number to the FIFO once it accepts
+        # connections, so reading the FIFO waits for the server.
+        preCheck = ''
+          mkfifo "$TMPDIR/display"
+          Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$TMPDIR/display" &
+          xvfb=$!
+          read -r display <"$TMPDIR/display"
+          export DISPLAY=":$display"
+          export XDG_RUNTIME_DIR="$TMPDIR/runtime"
+          mkdir -m 0700 "$XDG_RUNTIME_DIR"
+        '';
+        postCheck = ''
+          kill "$xvfb"
+        '';
+      });
   in {
-    checks = {
-      build = config.packages.default;
+    checks =
+      {
+        build = config.packages.default;
 
-      clippy = craneLib.cargoClippy (args
-        // {
-          cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-        });
+        clippy = craneLib.cargoClippy (args
+          // {
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          });
 
-      doc = craneLib.cargoDoc (args
-        // {
-          cargoDocExtraArgs = "--no-deps";
-          env.RUSTDOCFLAGS = "--deny warnings";
-        });
+        doc = craneLib.cargoDoc (args
+          // {
+            cargoDocExtraArgs = "--no-deps";
+            env.RUSTDOCFLAGS = "--deny warnings";
+          });
 
-      tests = craneLib.cargoTest (args
-        // {
-          # The model cache builds an HTTPS client, which needs the system's
-          # CA certificates.
-          nativeCheckInputs = [pkgs.cacert];
-        });
+        tests = craneLib.cargoTest (args
+          // {
+            # The model cache builds an HTTPS client, which needs the system's
+            # CA certificates.
+            nativeCheckInputs = [pkgs.cacert];
+          });
 
-      deny = craneLib.cargoDeny (commonArgs
-        // {
-          cargoExtraArgs = "";
-          cargoDenyChecks = "bans licenses sources";
-        });
+        deny = craneLib.cargoDeny (commonArgs
+          // {
+            cargoExtraArgs = "";
+            cargoDenyChecks = "bans licenses sources";
+          });
 
-      audit = craneLib.cargoAudit (commonArgs
-        // {
-          inherit (craneLib.crateNameFromCargoToml {inherit (commonArgs) src;}) pname version;
-          inherit (inputs) advisory-db;
-        });
+        audit = craneLib.cargoAudit (commonArgs
+          // {
+            inherit (craneLib.crateNameFromCargoToml {inherit (commonArgs) src;}) pname version;
+            inherit (inputs) advisory-db;
+          });
 
-      gnome-extension-typecheck =
-        pkgs.runCommandLocal "dp2-gnome-extension-tsc" {
-          nativeBuildInputs = [pkgs.typescript];
-        } ''
-          tsc --project ${extensionSrc}/tsconfig.json --noEmit
-          touch "$out"
-        '';
+        gnome-extension-typecheck =
+          pkgs.runCommandLocal "dp2-gnome-extension-tsc" {
+            nativeBuildInputs = [pkgs.typescript];
+          } ''
+            tsc --project ${extensionSrc}/tsconfig.json --noEmit
+            touch "$out"
+          '';
 
-      gnome-extension-lint =
-        pkgs.runCommandLocal "dp2-gnome-extension-oxlint" {
-          nativeBuildInputs = [pkgs.oxlint];
-        } ''
-          oxlint --config ${extensionSrc}/oxlint.json --deny-warnings \
-            ${extensionSrc}/src ${extensionSrc}/tests
-          touch "$out"
-        '';
+        gnome-extension-lint =
+          pkgs.runCommandLocal "dp2-gnome-extension-oxlint" {
+            nativeBuildInputs = [pkgs.oxlint];
+          } ''
+            oxlint --config ${extensionSrc}/oxlint.json --deny-warnings \
+              ${extensionSrc}/src ${extensionSrc}/tests
+            touch "$out"
+          '';
 
-      gnome-extension-test-typecheck =
-        pkgs.runCommandLocal "dp2-gnome-extension-test-tsc" {
-          nativeBuildInputs = [pkgs.typescript];
-        } ''
-          cp -r ${extensionSrc} src
-          chmod -R u+w src
-          ln -s ${extensionNodeModules}/node_modules src/node_modules
-          tsc --project src/tsconfig.test.json
-          touch "$out"
-        '';
+        gnome-extension-test-typecheck =
+          pkgs.runCommandLocal "dp2-gnome-extension-test-tsc" {
+            nativeBuildInputs = [pkgs.typescript];
+          } ''
+            cp -r ${extensionSrc} src
+            chmod -R u+w src
+            ln -s ${extensionNodeModules}/node_modules src/node_modules
+            tsc --project src/tsconfig.test.json
+            touch "$out"
+          '';
 
-      gnome-extension-test =
-        pkgs.runCommandLocal "dp2-gnome-extension-vitest" {
-          nativeBuildInputs = [pkgs.nodejs];
-        } ''
-          cp -r ${extensionSrc} src
-          chmod -R u+w src
-          ln -s ${extensionNodeModules}/node_modules src/node_modules
-          cd src
-          HOME="$TMPDIR" node node_modules/vitest/vitest.mjs run
-          touch "$out"
-        '';
-    };
+        gnome-extension-test =
+          pkgs.runCommandLocal "dp2-gnome-extension-vitest" {
+            nativeBuildInputs = [pkgs.nodejs];
+          } ''
+            cp -r ${extensionSrc} src
+            chmod -R u+w src
+            ln -s ${extensionNodeModules}/node_modules src/node_modules
+            cd src
+            HOME="$TMPDIR" node node_modules/vitest/vitest.mjs run
+            touch "$out"
+          '';
+      }
+      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        settings-widgets = settingsWidgets;
+      };
   };
 }
