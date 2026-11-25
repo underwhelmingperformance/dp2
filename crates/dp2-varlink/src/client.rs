@@ -13,14 +13,22 @@ use zlink::{
 
 use crate::{
     AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
-    JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, PreviewFrameInfo, PreviewReply,
-    PreviewStageInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
-    VarlinkError,
+    JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, ModelsStateReply, PreviewFrameInfo,
+    PreviewReply, PreviewStageInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
+    StatusSnapshot, VarlinkError,
 };
 
 #[proxy("uk.org.orangesquash.dp2")]
 trait Dp2Proxy {
     async fn get_status(&mut self) -> zlink::Result<Result<StatusReply, ()>>;
+    #[zlink(more)]
+    async fn watch_status(
+        &mut self,
+    ) -> zlink::Result<impl futures_util::Stream<Item = zlink::Result<Result<StatusReply, ()>>>>;
+    #[zlink(more)]
+    async fn watch_models(
+        &mut self,
+    ) -> zlink::Result<impl futures_util::Stream<Item = zlink::Result<Result<ModelsStateReply, ()>>>>;
     async fn list_effects(&mut self) -> zlink::Result<Result<EffectsReply, ()>>;
     async fn get_effect(&mut self) -> zlink::Result<Result<EffectReply, ()>>;
     async fn set_effect(
@@ -185,6 +193,77 @@ impl Dp2VarlinkClient {
             .await?
             .map_err(|()| VarlinkError::EmptyErrorReply)?;
         Ok(reply.status)
+    }
+
+    /// Returns a stream of the daemon's status: the current status, and then
+    /// the status after every change. While frames are processed, the metrics
+    /// change at most once a second.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the call fails. Each item of the stream is
+    /// an error if IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let mut statuses = std::pin::pin!(client.watch_status().await?);
+    /// while let Some(status) = statuses.next().await {
+    ///     println!("{:?}", status?.state);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn watch_status(
+        &mut self,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<StatusSnapshot, VarlinkError>> + '_,
+        VarlinkError,
+    > {
+        let replies = self.connection.watch_status().await?;
+        Ok(replies.map(|reply| -> Result<_, VarlinkError> {
+            Ok(reply?.map_err(|()| VarlinkError::EmptyErrorReply)?.status)
+        }))
+    }
+
+    /// Returns a stream of the models, the unfinished jobs and the download
+    /// policy: the current state, and then the state after every change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if the call fails. Each item of the stream is
+    /// an error if IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let mut states = std::pin::pin!(client.watch_models().await?);
+    /// while let Some(state) = states.next().await {
+    ///     println!("{} jobs", state?.jobs.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn watch_models(
+        &mut self,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<ModelsStateReply, VarlinkError>> + '_,
+        VarlinkError,
+    > {
+        let replies = self.connection.watch_models().await?;
+        Ok(replies.map(|reply| -> Result<_, VarlinkError> {
+            reply?.map_err(|()| VarlinkError::EmptyErrorReply)
+        }))
     }
 
     /// Lists all frame effects registered in the running daemon.
@@ -1128,6 +1207,72 @@ mod tests {
                 after.map(|frame| frame.map(|frame| (frame.width, frame.height, frame.sequence)))
             ),
             (Some(None), Some(Some((2, 1, 7))))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_and_model_streams_send_the_state_and_then_each_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let model_control = Arc::new(FakeModelControl::new());
+        model_control.register_constant("b", "Depth Pro 2 B", "97M", 2.0);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .models(model_control.clone())
+        .build()?;
+        model_control.set_sink(Arc::new(controller.clone()));
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller.clone(), async move {
+            let _ = shutdown_rx.await;
+        });
+        let client_fut = async {
+            let mut status_client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut model_client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let mut statuses = std::pin::pin!(status_client.watch_status().await?);
+            let mut states = std::pin::pin!(model_client.watch_models().await?);
+            let first = (
+                statuses
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|status| status.active_model),
+                states
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|state| state.jobs.len()),
+            );
+            controller.select_model(&ModelId::new("b"))?;
+            let second = (
+                statuses
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|status| status.active_model),
+                states
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|state| state.models.len()),
+            );
+            let _ = shutdown_tx.send(());
+            Ok::<_, Box<dyn std::error::Error>>((first, second))
+        };
+
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+        assert_eq!(
+            client_res?,
+            ((Some(None), Some(0)), (Some(Some("b".to_owned())), Some(1)))
         );
         Ok(())
     }
