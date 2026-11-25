@@ -12,7 +12,7 @@ use naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
-const SHADERS: &[&str] = &["preprocess"];
+const SHADERS: &[&str] = &["depth_bounds", "depth_colour", "preprocess"];
 
 /// Why a shader could not be compiled.
 #[derive(Debug, thiserror::Error)]

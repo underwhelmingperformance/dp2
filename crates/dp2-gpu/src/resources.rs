@@ -104,6 +104,14 @@ impl<'context> HostBuffer<'context> {
         }
     }
 
+    /// The buffer's contents.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping covers `size` bytes. The GPU does not write to
+        // the buffer while `&self` is borrowed, because a submission needs
+        // `&mut` and waits for its fence.
+        unsafe { std::slice::from_raw_parts(self.mapped.as_ptr(), self.size) }
+    }
+
     /// The buffer's contents as `f32` values.
     #[expect(
         clippy::cast_ptr_alignment,
