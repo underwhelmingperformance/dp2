@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -110,11 +110,21 @@ enum DepthSupply {
     Models(Option<ModelId>),
 }
 
-/// The effect that was requested, the effect that produces output, and the
-/// depth supply that decides whether a depth effect can run.
+/// Whether the depth estimator's temporal state matches the frames that the
+/// pipeline published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepthContinuity {
+    /// Every published frame went through the estimator.
+    Continuous,
+    /// A frame was published without depth or dropped, or a reset was
+    /// requested. The estimator resets before its next estimate.
+    Stale,
+}
+
+/// The effect that was requested and the depth supply that decides whether
+/// it can run.
 struct OutputState {
     requested: BuiltEffect,
-    output: Option<BuiltEffect>,
     depth: DepthSupply,
     /// An installed estimator that the pipeline loop has not yet taken.
     pending_estimator: Option<Box<dyn DepthEstimator>>,
@@ -125,14 +135,12 @@ impl OutputState {
         !effect.effect.requires_depth() || self.depth != DepthSupply::Models(None)
     }
 
-    /// Cuts over to the requested effect once it can run. Until then the
-    /// pipeline produces no output. `set_effect` refuses a depth effect while
-    /// no model is installed, so the requested effect differs from the output
-    /// only at start-up, before the first model is installed.
-    fn reconcile(&mut self) {
-        self.output = self
-            .can_run(&self.requested)
-            .then(|| self.requested.clone());
+    /// The effect that produces output: the requested effect once it can
+    /// run. Until then the pipeline produces no output. `set_effect` refuses a
+    /// depth effect while no model is installed, so the requested effect has
+    /// no output only at start-up, before the first model is installed.
+    fn output(&self) -> Option<&BuiltEffect> {
+        self.can_run(&self.requested).then_some(&self.requested)
     }
 
     /// Copies the effect and the installed model into `status` and returns
@@ -161,7 +169,7 @@ struct ControllerInner {
     source: SourceSlot,
     latest_output: RwLock<Option<Arc<VideoFrame>>>,
     frame_epoch: AtomicU64,
-    reset_depth: AtomicBool,
+    depth_continuity: Mutex<DepthContinuity>,
     status_changes: ChangeNotifier,
     /// When the metrics were last published.
     metrics_published: Mutex<Option<Duration>>,
@@ -397,13 +405,11 @@ impl PipelineBuilder {
         };
         let source = SourceSlot::default();
         source.set_stay_alive(self.stay_alive);
-        let mut output = OutputState {
+        let output = OutputState {
             requested: initial,
-            output: None,
             depth,
             pending_estimator: None,
         };
-        output.reconcile();
 
         Ok(PipelineController {
             inner: Arc::new(ControllerInner {
@@ -417,7 +423,7 @@ impl PipelineBuilder {
                 source,
                 latest_output: RwLock::new(None),
                 frame_epoch: AtomicU64::new(0),
-                reset_depth: AtomicBool::new(false),
+                depth_continuity: Mutex::new(DepthContinuity::Continuous),
                 status_changes: ChangeNotifier::new(),
                 metrics_published: Mutex::new(None),
             }),
@@ -1292,7 +1298,7 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn request_depth_reset(&self) {
-        self.inner.reset_depth.store(true, Ordering::Release);
+        self.mark_depth_stale();
     }
 
     /// Stops the camera: the pipeline releases the input source, the virtual
@@ -1513,18 +1519,16 @@ impl PipelineController {
 
     fn output_effect(&self) -> Option<Arc<dyn FrameEffect>> {
         lock(&self.inner.output)
-            .output
-            .as_ref()
+            .output()
             .map(|output| Arc::clone(&output.effect))
     }
 
-    /// Applies `change` to the output state, cuts over to the requested effect
-    /// if it can now run, and notifies the observer if the status changed.
+    /// Applies `change` to the output state and notifies the observer if the
+    /// status changed.
     fn change_output(&self, change: impl FnOnce(&mut OutputState)) {
         let snapshot = {
             let mut output = lock(&self.inner.output);
             change(&mut output);
-            output.reconcile();
             let mut status = self
                 .inner
                 .status
@@ -1549,7 +1553,7 @@ impl PipelineController {
     /// changed the status.
     fn publish_state_with(&self, change: impl FnOnce(&mut PipelineStatus) -> bool) {
         let phase = self.inner.source.phase();
-        let producing = lock(&self.inner.output).output.is_some();
+        let producing = lock(&self.inner.output).output().is_some();
         let state = match phase {
             Phase::Stopped => CameraState::Stopped,
             Phase::WaitingForSource => CameraState::WaitingForSource,
@@ -1578,8 +1582,17 @@ impl PipelineController {
         }
     }
 
-    fn take_depth_reset(&self) -> bool {
-        self.inner.reset_depth.swap(false, Ordering::AcqRel)
+    fn mark_depth_stale(&self) {
+        *lock(&self.inner.depth_continuity) = DepthContinuity::Stale;
+    }
+
+    /// Returns whether the estimator must reset before its next estimate, and
+    /// records that the estimates continue from here.
+    fn take_stale_depth(&self) -> bool {
+        std::mem::replace(
+            &mut *lock(&self.inner.depth_continuity),
+            DepthContinuity::Continuous,
+        ) == DepthContinuity::Stale
     }
 
     fn set_running(&self, running: bool) {
@@ -1763,7 +1776,6 @@ pub struct Pipeline<S, K, D, C> {
     estimator: D,
     clock: C,
     controller: PipelineController,
-    depth_was_skipped: bool,
     last_frame: Option<FrameTiming>,
 }
 
@@ -1825,7 +1837,6 @@ where
             estimator,
             clock,
             controller,
-            depth_was_skipped: false,
             last_frame: None,
         }
     }
@@ -1956,13 +1967,10 @@ where
             self.controller.record_dropped(self.clock.now());
             return Ok(StepOutcome::Dropped);
         };
-        let needs_reset = self.controller.take_depth_reset();
-
         let (depth, inference_ms, focal_length_px) = if effect.requires_depth() {
-            if needs_reset || self.depth_was_skipped {
+            if self.controller.take_stale_depth() {
                 debug!("resetting depth estimator temporal state");
                 self.estimator.reset();
-                self.depth_was_skipped = false;
             }
 
             let t0 = self.clock.now();
@@ -1974,10 +1982,7 @@ where
             let focal = depth_map.focal_length_px();
             (Some(depth_map), Some(elapsed_ms), Some(focal))
         } else {
-            self.depth_was_skipped = true;
-            if needs_reset {
-                self.estimator.reset();
-            }
+            self.controller.mark_depth_stale();
             (None, None, None)
         };
 
@@ -2020,7 +2025,7 @@ where
     /// temporal state is reset before the next frame, because it no longer
     /// matches the frames that were published.
     fn drop_frame(&mut self, err: &dyn std::fmt::Display) -> StepOutcome {
-        self.depth_was_skipped = true;
+        self.controller.mark_depth_stale();
         let message = err.to_string();
         if self.controller.record_frame_error(message.clone()) {
             warn!(error = %message, "dropping frames that could not be processed");
@@ -2357,6 +2362,41 @@ mod tests {
             .map(|status| status.frames_processed)
             .collect();
         assert_eq!(published, vec![0, 1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_estimator_resets_after_a_request_and_after_frames_without_depth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (1..=5)
+            .map(|seq| test_frame(seq, [1, 2, 3]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        pipeline.step()?;
+        controller.request_depth_reset();
+        pipeline.step()?;
+        controller.set_effect(EffectConfig::Passthrough)?;
+        pipeline.step()?;
+        controller.set_effect(grey_depth_map(false))?;
+        pipeline.step()?;
+        pipeline.step()?;
+
+        let (_source, _sink, estimator) = pipeline.into_parts();
+        assert_eq!(estimator.reset_calls(), 2);
         Ok(())
     }
 
