@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::fmt;
+
+use ash::vk;
+use dp2_core::Dimensions;
+
+/// What a buffer or image is for, in errors about device memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPurpose {
+    /// Memory that the CPU writes frames into for the GPU to read.
+    Upload,
+    /// Memory for an image that only the GPU reads.
+    Image,
+    /// Memory that the GPU writes results into for the CPU to read.
+    Readback,
+}
+
+impl fmt::Display for MemoryPurpose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Upload => "uploads",
+            Self::Image => "images",
+            Self::Readback => "readback",
+        })
+    }
+}
+
+/// Why a GPU pass could not be set up or run.
+#[derive(Debug, thiserror::Error)]
+pub enum GpuError {
+    /// The Vulkan loader library could not be loaded.
+    #[error("could not load the Vulkan library")]
+    Loader(#[from] ash::LoadingError),
+    /// A Vulkan call returned an error.
+    #[error("a Vulkan call failed")]
+    Vulkan(#[from] vk::Result),
+    /// No Vulkan device has a queue that runs compute shaders.
+    #[error("no Vulkan device can run compute shaders")]
+    NoComputeDevice,
+    /// The device has no memory type that suits `purpose`.
+    #[error("the Vulkan device has no memory type for {purpose}")]
+    NoMemoryType {
+        /// What the memory was for.
+        purpose: MemoryPurpose,
+    },
+    /// An NV12 frame has fewer bytes than its dimensions need.
+    #[error("the NV12 frame has {actual} bytes but needs {required}")]
+    FrameTooSmall {
+        /// The number of bytes in the frame.
+        actual: usize,
+        /// The number of bytes that the dimensions need.
+        required: usize,
+    },
+    /// A frame's dimensions differ from the ones that a pass was built for.
+    #[error(
+        "the frame is {}x{} but the pass expects {}x{}",
+        actual.width(),
+        actual.height(),
+        expected.width(),
+        expected.height()
+    )]
+    WrongDimensions {
+        /// The dimensions that the pass was built for.
+        expected: Dimensions,
+        /// The frame's dimensions.
+        actual: Dimensions,
+    },
+    /// The compiled shader is not a whole number of SPIR-V words.
+    #[error("the compiled shader is not valid SPIR-V")]
+    Shader(#[source] std::io::Error),
+}

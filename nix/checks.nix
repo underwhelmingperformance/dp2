@@ -41,6 +41,18 @@
           kill "$xvfb"
         '';
       });
+    # The GPU passes' tests need a Vulkan device. lavapipe runs Vulkan on the
+    # CPU, so the check needs no GPU.
+    gpuPasses = craneLib.cargoTest (args
+      // {
+        pname = "dp2-gpu-passes";
+        cargoExtraArgs = "--locked --package dp2-gpu";
+        cargoTestExtraArgs = "-- --ignored";
+        env = {
+          LD_LIBRARY_PATH = "${pkgs.vulkan-loader}/lib";
+          VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
+        };
+      });
   in {
     checks =
       {
@@ -117,6 +129,7 @@
           '';
       }
       // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        gpu-passes = gpuPasses;
         settings-widgets = settingsWidgets;
       };
   };

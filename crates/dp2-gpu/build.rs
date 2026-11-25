@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Compiles the WGSL compute shaders in `shaders/` to SPIR-V in `OUT_DIR`.
+
+use std::{env, fs, io, path::PathBuf};
+
+use naga::{
+    back::spv,
+    front::wgsl,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
+
+const SHADERS: &[&str] = &["preprocess"];
+
+/// Why a shader could not be compiled.
+#[derive(Debug, thiserror::Error)]
+enum BuildError {
+    #[error("cargo did not set OUT_DIR")]
+    NoOutDir,
+    #[error("could not read {path}")]
+    Read {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path} is not valid WGSL")]
+    Parse {
+        path: String,
+        #[source]
+        source: wgsl::ParseError,
+    },
+    #[error("{path} failed validation")]
+    Validate {
+        path: String,
+        #[source]
+        source: Box<naga::WithSpan<naga::valid::ValidationError>>,
+    },
+    #[error("{path} could not be written as SPIR-V")]
+    Write {
+        path: String,
+        #[source]
+        source: spv::Error,
+    },
+    #[error("could not write the SPIR-V for {path}")]
+    Save {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+fn main() -> Result<(), BuildError> {
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::NoOutDir)?);
+    for name in SHADERS {
+        let path = format!("shaders/{name}.wgsl");
+        println!("cargo::rerun-if-changed={path}");
+        let source = fs::read_to_string(&path).map_err(|source| BuildError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let module = wgsl::parse_str(&source).map_err(|source| BuildError::Parse {
+            path: path.clone(),
+            source,
+        })?;
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .map_err(|source| BuildError::Validate {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+        let words =
+            spv::write_vec(&module, &info, &spv::Options::default(), None).map_err(|source| {
+                BuildError::Write {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        fs::write(out.join(format!("{name}.spv")), bytes)
+            .map_err(|source| BuildError::Save { path, source })?;
+    }
+    Ok(())
+}
