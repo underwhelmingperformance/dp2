@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Gio from "gi://Gio";
 import { afterEach, expect, it } from "vitest";
 
 import { VarlinkChannel } from "../src/channel.js";
+import { ExchangeCancelledError } from "../src/exchangeCancelled.js";
 import { FakeConnection, flushMicrotasks, type WireReply } from "./fakes.js";
 import { activeTimers, fireTimers } from "./stubs/glib.js";
 
@@ -69,6 +71,35 @@ it("reads replies until one does not continue", async () => {
     ],
     true,
   ]);
+});
+
+it("stops reading replies once the exchange is cancelled", async () => {
+  const { channel, connection } = channelWith([
+    { parameters: { step: 1 }, continues: true },
+    { parameters: { step: 2 }, continues: true },
+    { parameters: { step: 3 } },
+  ]);
+  const cancellable = new Gio.Cancellable();
+  const seen: unknown[] = [];
+
+  const error = await channel
+    .exchange(
+      "WatchModels",
+      {},
+      true,
+      (reply) => {
+        seen.push(reply);
+        cancellable.cancel();
+      },
+      cancellable,
+    )
+    .catch((err: unknown) => err);
+
+  expect([
+    seen,
+    error instanceof ExchangeCancelledError && error.method,
+    connection.closed,
+  ]).toStrictEqual([[{ step: 1 }], "WatchModels", true]);
 });
 
 it("rejects with the Varlink error of an error reply", async () => {

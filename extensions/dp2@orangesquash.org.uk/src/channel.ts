@@ -5,6 +5,7 @@
 import type Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
+import { ExchangeCancelledError } from "./exchangeCancelled.js";
 import { decodeReply, encodeCall } from "./protocol.js";
 
 /** One connection to the Varlink service. */
@@ -73,6 +74,11 @@ export class VarlinkChannel {
           ? await connection.receive()
           : await this.firstReply(method, connection, replyTimeoutMs);
       for (;;) {
+        // A read can complete from buffered data after the cancellable is
+        // cancelled, so the reply would still reach a caller that has gone.
+        if (cancellable?.is_cancelled() === true) {
+          throw new ExchangeCancelledError(method);
+        }
         const reply = decodeReply<T>(method, raw);
         onReply(reply.parameters);
         if (!more || !reply.continues) {

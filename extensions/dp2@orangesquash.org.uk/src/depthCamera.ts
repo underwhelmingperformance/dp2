@@ -48,6 +48,7 @@ export class DepthCamera {
   private readonly indicator: InstanceType<typeof DepthCameraIndicator>;
   private readonly toggle: InstanceType<typeof DepthCameraToggle>;
   private readonly link: DaemonLink;
+  private readonly menuHandler: number;
   private state: DaemonState = INITIAL_STATE;
 
   constructor() {
@@ -89,22 +90,28 @@ export class DepthCamera {
       (event) => this.apply(event),
       (err) => logError(err, "dp2: following the daemon failed"),
     );
-    this.toggle.menu.connect("open-state-changed", (_menu, open) => {
-      this.link.followPreview(open);
-      if (open) {
-        this.ledger.acknowledge();
-        this.render();
-      }
-    });
+    this.menuHandler = this.toggle.menu.connect(
+      "open-state-changed",
+      (_menu, open) => this.menuOpened(open),
+    );
     this.link.start();
   }
 
   destroy(): void {
+    this.toggle.menu.disconnect(this.menuHandler);
     this.link.stop();
     this.cancellable.cancel();
     this.notifier.destroy();
     this.toggle.destroy();
     this.indicator.destroy();
+  }
+
+  private menuOpened(open: boolean): void {
+    this.link.followPreview(open);
+    if (open) {
+      this.ledger.acknowledge();
+      this.render();
+    }
   }
 
   private apply(event: DaemonEvent): void {

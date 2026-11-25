@@ -528,6 +528,7 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
       signal: "open-state-changed",
       callback: (menu: PopupMenuBase, isOpen: boolean) => void,
     ): number;
+    disconnect(id: number): void;
   }
 
   export class PopupMenuSection extends PopupMenuBase {
