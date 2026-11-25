@@ -19,7 +19,11 @@ use crate::{
 
 struct ImportedEntry {
     descriptor: VideoDeviceDescriptor,
-    _publisher: LoopingVideoPublisher,
+    #[expect(
+        dead_code,
+        reason = "the publisher loops the video until it is dropped, so removing the entry stops it"
+    )]
+    publisher: LoopingVideoPublisher,
 }
 
 /// Manages PipeWire camera discovery, runtime [`PipeWireVideoSource`] opening,
@@ -180,7 +184,7 @@ impl SourceFactory for PipeWireSourceManager {
             node_name.clone(),
             ImportedEntry {
                 descriptor: descriptor.clone(),
-                _publisher: publisher,
+                publisher,
             },
         );
         drop(imported);
