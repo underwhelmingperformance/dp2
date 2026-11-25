@@ -13,7 +13,9 @@ use std::{
 };
 
 use crossbeam_channel::{Sender, bounded};
-use dp2_core::{ChangeSubscription, SinkInfo, SourceInfo, VideoDeviceDescriptor, VideoFrame};
+use dp2_core::{
+    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, VideoDeviceDescriptor, VideoFrame,
+};
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
 use tracing::{debug, info, warn};
@@ -452,8 +454,9 @@ impl Streams {
         let descriptor = VideoDeviceDescriptor {
             name: config.node_name.clone(),
             description: config.node_description,
-            is_imported_video: true,
-            video_path: Some(path.display().to_string()),
+            kind: SourceKind::ImportedVideo {
+                path: path.to_path_buf(),
+            },
         };
         self.videos.insert(
             config.node_name,

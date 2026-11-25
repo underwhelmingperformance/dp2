@@ -19,8 +19,9 @@ use crate::{
     DownloadPolicy, EstimatorSink, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress,
     JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
-    SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceStop,
-    StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind,
+    SourceStop, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -674,8 +675,7 @@ impl FakeSourceFactory {
         let descriptor = VideoDeviceDescriptor {
             name: name.clone(),
             description: description.into(),
-            is_imported_video: false,
-            video_path: None,
+            kind: SourceKind::Camera,
         };
         self.sources
             .lock()
@@ -811,8 +811,9 @@ impl SourceFactory for FakeSourceFactory {
         let descriptor = VideoDeviceDescriptor {
             name: name.clone(),
             description: format!("Video: {stem}"),
-            is_imported_video: true,
-            video_path: Some(path.display().to_string()),
+            kind: SourceKind::ImportedVideo {
+                path: path.to_path_buf(),
+            },
         };
         self.sources
             .lock()
@@ -834,7 +835,7 @@ impl SourceFactory for FakeSourceFactory {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get(name) {
-            Some(entry) if entry.descriptor.is_imported_video => {
+            Some(entry) if matches!(entry.descriptor.kind, SourceKind::ImportedVideo { .. }) => {
                 guard.remove(name);
                 drop(guard);
                 self.changes.notify();

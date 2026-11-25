@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use dp2_core::{ChangeNotifier, ChangeSubscription, VideoDeviceDescriptor};
+use dp2_core::{ChangeNotifier, ChangeSubscription, SourceKind, VideoDeviceDescriptor};
 
 /// The video sources that a connection can open: the `Video/Source` nodes in
 /// the PipeWire graph, kept up to date from registry events, and the videos
@@ -126,8 +126,7 @@ fn camera_from_properties<'a>(
     Some(VideoDeviceDescriptor {
         name: name.to_owned(),
         description: description.to_owned(),
-        is_imported_video: false,
-        video_path: None,
+        kind: SourceKind::Camera,
     })
 }
 
@@ -143,8 +142,7 @@ mod tests {
         VideoDeviceDescriptor {
             name: name.to_owned(),
             description: description.to_owned(),
-            is_imported_video: false,
-            video_path: None,
+            kind: SourceKind::Camera,
         }
     }
 

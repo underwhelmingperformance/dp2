@@ -53,7 +53,7 @@ pub use pipeline::{
 pub use ports::{
     Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
     ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice,
-    SettingsStore, SinkInfo, SourceFactory, SourceInfo, SystemClock, UserSettings,
+    SettingsStore, SinkInfo, SourceFactory, SourceInfo, SourceKind, SystemClock, UserSettings,
     VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{PreviewFrame, downsample_preview};
