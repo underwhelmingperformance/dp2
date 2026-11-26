@@ -160,6 +160,11 @@ pub enum DepthError {
     /// The input frame's pixels could not be read.
     #[error("could not read the input frame")]
     Frame(#[from] FrameError),
+
+    /// The thread that ran the depth estimator stopped, because the
+    /// estimator panicked.
+    #[error("the depth estimator's thread stopped")]
+    EstimatorStopped,
 }
 
 /// Errors returned when a model request cannot be queued.

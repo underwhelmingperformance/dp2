@@ -6,6 +6,7 @@
 //! orchestration for `dp2`.
 
 mod accelerator;
+mod async_depth;
 mod capture;
 mod changes;
 mod depth;
@@ -26,6 +27,7 @@ mod source_stop;
 pub mod testing;
 
 pub use accelerator::{ActiveModel, ComputeDevice, ExecutionProvider};
+pub use async_depth::{AsyncDepthEstimator, CompletedDepth, Submission, ThreadedDepth};
 pub use capture::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DmaBufPlane, FrameImporter,
     ImportError,

@@ -108,8 +108,12 @@ def wait_for_node(name, present):
 
 
 def wait_for_exit(pid):
-    """Waits until process `pid` exits. A pidfd becomes readable then."""
-    pidfd = os.pidfd_open(pid)
+    """Waits until process `pid` exits. A pidfd becomes readable then. A
+    process that has already exited has no pidfd, and the wait is over."""
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
     select.select([pidfd], [], [])
     os.close(pidfd)
 

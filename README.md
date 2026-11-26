@@ -278,11 +278,11 @@ mirror instead of `https://huggingface.co`.
 
 Frame rate depends on your hardware and chosen Depth Pro 2 model size:
 
-| Hardware and mode                     | Typical frame rate | Notes                                                           |
-| ------------------------------------- | ------------------ | --------------------------------------------------------------- |
-| CPU only (Depth Pro 2 Small, 640×480) | 2 to 4 FPS         | Around 2 FPS in a software VM, 3 to 4 FPS on a fast desktop CPU |
-| NVIDIA GPU (ONNX Runtime CUDA FP16)   | 85 to 114 FPS      | Around 87 FPS in streaming mode on an RTX 3090                  |
-| Passthrough                           | Native camera FPS  | Skips depth estimation completely                               |
+| Hardware and mode                     | Typical frame rate | Notes                                                          |
+| ------------------------------------- | ------------------ | -------------------------------------------------------------- |
+| CPU only (Depth Pro 2 Small, 640×480) | Native camera FPS  | Depth updates 2 to 4 times a second, around 2 in a software VM |
+| NVIDIA GPU (ONNX Runtime CUDA FP16)   | 85 to 114 FPS      | Around 87 FPS in streaming mode on an RTX 3090                 |
+| Passthrough                           | Native camera FPS  | Skips depth estimation completely                              |
 
 ## Contributing and internals
 
