@@ -15,7 +15,7 @@ use dp2_core::{
 };
 use dp2_gpu::LazyGpuContext;
 use half::f16;
-use ndarray::{Array1, ArrayD, IxDyn};
+use ndarray::{Array1, ArrayD, ArrayView4, IxDyn};
 use ort::{
     AsPointer,
     device::Device,
@@ -283,65 +283,57 @@ struct FocalSession {
     output_name: String,
 }
 
-/// Where an estimator gets the camera's focal length.
-enum FocalSource {
-    /// A focal length in pixels that the user gave.
-    Fixed(f32),
-    /// A horizontal field of view in degrees, from which the focal length
-    /// follows for each frame's width.
-    Fov(f32),
-    /// A focal length model, which runs once on the first frame after a reset.
-    Model {
-        session: FocalSession,
-        cached: Option<f32>,
-    },
-}
-
-/// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading.
-pub struct OnnxDepthPro2Estimator {
+/// A Depth Pro 2 model loaded into ONNX Runtime. It turns an input tensor
+/// into raw depth at the model's input size, and keeps a streaming graph's
+/// temporal state between calls. Everything that depends on the frame, such
+/// as preprocessing and resizing the depth map, happens outside it.
+pub struct DepthSession {
     _env: Environment,
     session: Session,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
-    focal: FocalSource,
+    focal_model: Option<FocalSession>,
     state: BTreeMap<String, DynValue>,
-    preprocessing: Preprocessing,
 }
 
-impl OnnxDepthPro2Estimator {
-    /// Loads the ONNX Runtime library and Depth Pro 2 model specified by
-    /// `config`.
+/// The depth that a [`DepthSession`] produced, at the model's input size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawDepth {
+    /// Metric depth for each pixel of the model's input, row by row.
+    pub values_meters: Vec<f32>,
+    /// The focal length in pixels at the model's input size, when the graph
+    /// estimates it.
+    pub focal_length_px: Option<f32>,
+}
+
+impl DepthSession {
+    /// Loads ONNX Runtime and the model that `config` names, and the focal
+    /// length model when `config` asks for one.
     ///
     /// # Errors
     ///
-    /// Returns [`DepthError::Inference`] if the ONNX Runtime shared library or
-    /// model file cannot be loaded, or if the model's input/output
-    /// signature is incompatible.
+    /// Returns [`DepthError::Inference`] if ONNX Runtime or a model cannot
+    /// be loaded, or a model's inputs and outputs do not suit dp2.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
     ///
-    /// let config = DepthPro2Config::new("models/model_stream4.onnx");
-    /// let _estimator = OnnxDepthPro2Estimator::from_config(&config)?;
+    /// let session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// println!("{}", session.execution_provider());
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
-    pub fn from_config(config: &DepthPro2Config) -> Result<Self, DepthError> {
+    pub fn load(config: &DepthPro2Config) -> Result<Self, DepthError> {
         let env = shared_ort_environment(ort_dylib_path(config), &config.provider_libraries)?;
-
         let (session, execution_provider) = build_session(&env, &config.model_path, config)?;
         let spec = parse_session_spec(&session)?;
-
-        let focal = match &config.focal_length {
-            FocalLengthPolicy::FixedPx(f_px) => FocalSource::Fixed(*f_px),
-            FocalLengthPolicy::HorizontalFovDegrees(fov) => FocalSource::Fov(*fov),
-            FocalLengthPolicy::EstimateWithModel(path) => FocalSource::Model {
-                session: load_focal_session(&env, path, config)?,
-                cached: None,
-            },
+        let focal_model = match &config.focal_length {
+            FocalLengthPolicy::EstimateWithModel(path) => {
+                Some(load_focal_session(&env, path, config)?)
+            }
+            FocalLengthPolicy::FixedPx(_) | FocalLengthPolicy::HorizontalFovDegrees(_) => None,
         };
-
         let state = zero_state_map(&spec.state_specs)?;
 
         info!(
@@ -359,37 +351,36 @@ impl OnnxDepthPro2Estimator {
             session,
             spec,
             execution_provider,
-            focal,
+            focal_model,
             state,
-            preprocessing: Preprocessing::detect(),
         })
     }
 
-    /// Returns the ONNX Runtime execution provider that runs this model.
+    /// The execution provider that runs the model.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
     ///
-    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
-    /// let _provider = estimator.active_execution_provider();
+    /// let session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let _provider = session.execution_provider();
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     #[must_use]
-    pub const fn active_execution_provider(&self) -> ExecutionProvider {
+    pub const fn execution_provider(&self) -> ExecutionProvider {
         self.execution_provider
     }
 
-    /// Returns the parsed ONNX graph specification for the loaded model.
+    /// The model's inputs and outputs.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
     ///
-    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
-    /// let _dims = estimator.graph_spec().input_dimensions;
+    /// let session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let _dims = session.graph_spec().input_dimensions;
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     #[must_use]
@@ -397,88 +388,56 @@ impl OnnxDepthPro2Estimator {
         &self.spec
     }
 
-    fn resolve_focal_length_for_input(&mut self, frame: &VideoFrame) -> Result<f32, DepthError> {
-        let input_width = frame.dimensions().width();
-        match &mut self.focal {
-            FocalSource::Fixed(f_px) => {
-                if !f_px.is_finite() || *f_px <= 0.0 {
-                    return Err(DepthError::InvalidFocalLength {
-                        focal_length_px: *f_px,
-                    });
-                }
-                Ok(*f_px)
-            }
-            FocalSource::Fov(fov) => focal_length_from_fov(input_width, *fov),
-            FocalSource::Model {
-                session: focal,
-                cached,
-            } => {
-                if let Some(cached) = cached {
-                    return Ok(*cached);
-                }
-
-                let tensor = frame_to_nchw_f32(frame, focal.input_dimensions)?;
-                let pixel_val = Tensor::from_array(tensor).map_err(|source| OnnxError::Tensor {
-                    tensor: "pixel_values".into(),
-                    source,
-                })?;
-
-                let outputs = focal
-                    .session
-                    .run(vec![(
-                        "pixel_values".to_string(),
-                        SessionInputValue::from(pixel_val),
-                    )])
-                    .map_err(|source| OnnxError::Run(OnnxModel::FocalLength, source))?;
-
-                let out_val = outputs.get(focal.output_name.as_str()).ok_or_else(|| {
-                    OnnxError::MissingOutput {
-                        model: OnnxModel::FocalLength,
-                        output: focal.output_name.clone(),
-                    }
-                })?;
-                let model_f_px = extract_scalar_f32(out_val, OnnxModel::FocalLength)?;
-                let input_f_px =
-                    scale_focal_length(model_f_px, focal.input_dimensions.width(), input_width);
-                *cached = Some(input_f_px);
-                debug!(
-                    focal_length_px = input_f_px,
-                    "estimated camera focal length"
-                );
-                Ok(input_f_px)
-            }
-        }
+    /// The input size of the focal length model, or `None` when none is
+    /// loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    ///
+    /// let session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// assert_eq!(session.focal_model_input(), None);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub fn focal_model_input(&self) -> Option<Dimensions> {
+        self.focal_model
+            .as_ref()
+            .map(|focal| focal.input_dimensions)
     }
-}
 
-impl DepthEstimator for OnnxDepthPro2Estimator {
-    fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
-        let _span = info_span!(
-            "depth_pro_2_infer",
-            input_width = frame.dimensions().width(),
-            input_height = frame.dimensions().height(),
-            model_width = self.spec.input_dimensions.width(),
-            model_height = self.spec.input_dimensions.height()
-        )
-        .entered();
-
-        let input_dims = frame.dimensions();
-        let model_dims = self.spec.input_dimensions;
-        // The focal length needs `&mut self`, so it comes before the input
-        // tensor, which borrows the GPU pass.
-        let input_f_px = if self.spec.focal == GraphFocal::Input {
-            Some(self.resolve_focal_length_for_input(frame)?)
-        } else {
-            None
-        };
-
-        let pixel_values = self.preprocessing.pixel_values(frame, model_dims)?;
-        let pixel_tensor = TensorRef::from_array_view(pixel_values.view()).map_err(|source| {
-            OnnxError::Tensor {
+    /// Runs the model on `pixels`, a 1x3xHxW tensor at the model's input
+    /// size. `focal_length_px`, at the model's input size, goes to a graph
+    /// that takes the focal length as an input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::Inference`] if ONNX Runtime fails, and
+    /// [`DepthError::LengthMismatch`] if the depth has the wrong size.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let depth = session.infer(&pixels.view(), Some(500.0))?;
+    /// assert_eq!(depth.values_meters.len(), 640 * 480);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        let pixel_tensor =
+            TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
                 tensor: "pixel_values".into(),
                 source,
-            }
-        })?;
+            })?;
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
         inputs.push((
@@ -486,8 +445,9 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             SessionInputValue::from(pixel_tensor),
         ));
 
-        if let Some(f_px_input) = input_f_px {
-            let f_px_model = scale_focal_length(f_px_input, input_dims.width(), model_dims.width());
+        if self.spec.focal == GraphFocal::Input
+            && let Some(f_px_model) = focal_length_px
+        {
             let f_tensor =
                 Tensor::from_array(Array1::from_vec(vec![f_px_model])).map_err(|source| {
                     OnnxError::Tensor {
@@ -517,11 +477,9 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
                 model: OnnxModel::Depth,
                 output: self.spec.depth_output_name.clone(),
             })?;
-        let raw_depth = extract_depth_vec(depth_val)?;
+        let values_meters = extract_depth_vec(depth_val)?;
 
-        let resolved_focal_px = if let Some(f_px) = input_f_px {
-            f_px
-        } else if let GraphFocal::Output(focal_name) = &self.spec.focal {
+        let focal_length_px = if let GraphFocal::Output(focal_name) = &self.spec.focal {
             let focal_val =
                 outputs
                     .get(focal_name.as_str())
@@ -529,10 +487,9 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
                         model: OnnxModel::Depth,
                         output: focal_name.clone(),
                     })?;
-            let model_f_px = extract_scalar_f32(focal_val, OnnxModel::Depth)?;
-            scale_focal_length(model_f_px, model_dims.width(), input_dims.width())
+            Some(extract_scalar_f32(focal_val, OnnxModel::Depth)?)
         } else {
-            focal_length_from_fov(input_dims.width(), DEFAULT_FOV_DEGREES)?
+            None
         };
 
         let mut next_state = BTreeMap::new();
@@ -550,24 +507,247 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             self.state = next_state;
         }
 
-        if raw_depth.len() != model_dims.pixel_count() {
+        let expected = self.spec.input_dimensions.pixel_count();
+        if values_meters.len() != expected {
             return Err(DepthError::LengthMismatch {
-                actual: raw_depth.len(),
-                expected: model_dims.pixel_count(),
+                actual: values_meters.len(),
+                expected,
             });
         }
+        Ok(RawDepth {
+            values_meters,
+            focal_length_px,
+        })
+    }
 
-        let resized = resize_depth_bilinear(&raw_depth, model_dims, input_dims);
+    /// Runs the focal length model on `pixels`, a 1x3xHxW tensor at
+    /// [`DepthSession::focal_model_input`], and returns the focal length in
+    /// pixels at that size, or `None` when no focal length model is loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::Inference`] if ONNX Runtime fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 384, 384));
+    /// assert_eq!(session.estimate_focal_length(&pixels.view())?, None);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn estimate_focal_length(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+    ) -> Result<Option<f32>, DepthError> {
+        let Some(focal) = &mut self.focal_model else {
+            return Ok(None);
+        };
+        let pixel_val =
+            TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
+                tensor: "pixel_values".into(),
+                source,
+            })?;
+        let outputs = focal
+            .session
+            .run(vec![(
+                "pixel_values".to_string(),
+                SessionInputValue::from(pixel_val),
+            )])
+            .map_err(|source| OnnxError::Run(OnnxModel::FocalLength, source))?;
+        let out_val =
+            outputs
+                .get(focal.output_name.as_str())
+                .ok_or_else(|| OnnxError::MissingOutput {
+                    model: OnnxModel::FocalLength,
+                    output: focal.output_name.clone(),
+                })?;
+        Ok(Some(extract_scalar_f32(out_val, OnnxModel::FocalLength)?))
+    }
+
+    /// Forgets the temporal state of a streaming graph.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    ///
+    /// let mut session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// session.reset();
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn reset(&mut self) {
+        if let Ok(fresh) = zero_state_map(&self.spec.state_specs) {
+            self.state = fresh;
+        }
+    }
+}
+
+/// Where an estimator gets the camera's focal length.
+enum FocalSource {
+    /// A focal length in pixels that the user gave.
+    Fixed(f32),
+    /// A horizontal field of view in degrees, from which the focal length
+    /// follows for each frame's width.
+    Fov(f32),
+    /// The session's focal length model, which runs once on the first frame
+    /// after a reset.
+    Model { cached: Option<f32> },
+}
+
+/// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading.
+pub struct OnnxDepthPro2Estimator {
+    session: DepthSession,
+    focal: FocalSource,
+    preprocessing: Preprocessing,
+}
+
+impl OnnxDepthPro2Estimator {
+    /// Loads the ONNX Runtime library and Depth Pro 2 model specified by
+    /// `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError::Inference`] if the ONNX Runtime shared library or
+    /// model file cannot be loaded, or if the model's input/output
+    /// signature is incompatible.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let config = DepthPro2Config::new("models/model_stream4.onnx");
+    /// let _estimator = OnnxDepthPro2Estimator::from_config(&config)?;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn from_config(config: &DepthPro2Config) -> Result<Self, DepthError> {
+        let session = DepthSession::load(config)?;
+        let focal = match &config.focal_length {
+            FocalLengthPolicy::FixedPx(f_px) => FocalSource::Fixed(*f_px),
+            FocalLengthPolicy::HorizontalFovDegrees(fov) => FocalSource::Fov(*fov),
+            FocalLengthPolicy::EstimateWithModel(_) => FocalSource::Model { cached: None },
+        };
+        Ok(Self {
+            session,
+            focal,
+            preprocessing: Preprocessing::detect(),
+        })
+    }
+
+    /// Returns the ONNX Runtime execution provider that runs this model.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
+    /// let _provider = estimator.active_execution_provider();
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub const fn active_execution_provider(&self) -> ExecutionProvider {
+        self.session.execution_provider()
+    }
+
+    /// Returns the parsed ONNX graph specification for the loaded model.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
+    /// let _dims = estimator.graph_spec().input_dimensions;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub const fn graph_spec(&self) -> &GraphSpec {
+        self.session.graph_spec()
+    }
+
+    fn resolve_focal_length_for_input(&mut self, frame: &VideoFrame) -> Result<f32, DepthError> {
+        let input_width = frame.dimensions().width();
+        match &mut self.focal {
+            FocalSource::Fixed(f_px) => {
+                if !f_px.is_finite() || *f_px <= 0.0 {
+                    return Err(DepthError::InvalidFocalLength {
+                        focal_length_px: *f_px,
+                    });
+                }
+                Ok(*f_px)
+            }
+            FocalSource::Fov(fov) => focal_length_from_fov(input_width, *fov),
+            FocalSource::Model { cached } => {
+                if let Some(cached) = cached {
+                    return Ok(*cached);
+                }
+                let Some(focal_input) = self.session.focal_model_input() else {
+                    return focal_length_from_fov(input_width, DEFAULT_FOV_DEGREES);
+                };
+                let tensor = frame_to_nchw_f32(frame, focal_input)?;
+                let Some(model_f_px) = self.session.estimate_focal_length(&tensor.view())? else {
+                    return focal_length_from_fov(input_width, DEFAULT_FOV_DEGREES);
+                };
+                let input_f_px = scale_focal_length(model_f_px, focal_input.width(), input_width);
+                *cached = Some(input_f_px);
+                debug!(
+                    focal_length_px = input_f_px,
+                    "estimated camera focal length"
+                );
+                Ok(input_f_px)
+            }
+        }
+    }
+}
+
+impl DepthEstimator for OnnxDepthPro2Estimator {
+    fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+        let model_dims = self.session.graph_spec().input_dimensions;
+        let _span = info_span!(
+            "depth_pro_2_infer",
+            input_width = frame.dimensions().width(),
+            input_height = frame.dimensions().height(),
+            model_width = model_dims.width(),
+            model_height = model_dims.height()
+        )
+        .entered();
+
+        let input_dims = frame.dimensions();
+        // The focal length needs `&mut self`, so it comes before the input
+        // tensor, which borrows the GPU pass.
+        let input_f_px = if self.session.graph_spec().focal == GraphFocal::Input {
+            Some(self.resolve_focal_length_for_input(frame)?)
+        } else {
+            None
+        };
+        let model_f_px =
+            input_f_px.map(|f_px| scale_focal_length(f_px, input_dims.width(), model_dims.width()));
+
+        let pixel_values = self.preprocessing.pixel_values(frame, model_dims)?;
+        let raw = self.session.infer(&pixel_values.view(), model_f_px)?;
+
+        let resolved_focal_px = match (input_f_px, raw.focal_length_px) {
+            (Some(f_px), _) => f_px,
+            (None, Some(model_f_px)) => {
+                scale_focal_length(model_f_px, model_dims.width(), input_dims.width())
+            }
+            (None, None) => focal_length_from_fov(input_dims.width(), DEFAULT_FOV_DEGREES)?,
+        };
+
+        let resized = resize_depth_bilinear(&raw.values_meters, model_dims, input_dims);
         DepthMap::new(input_dims, resized, resolved_focal_px)
     }
 
     fn reset(&mut self) {
-        if let FocalSource::Model { cached, .. } = &mut self.focal {
+        if let FocalSource::Model { cached } = &mut self.focal {
             *cached = None;
         }
-        if let Ok(fresh) = zero_state_map(&self.spec.state_specs) {
-            self.state = fresh;
-        }
+        self.session.reset();
     }
 }
 
