@@ -40,7 +40,7 @@ pub enum GpuError {
     #[error("could not load the Vulkan library")]
     Loader(#[from] ash::LoadingError),
     /// A Vulkan call returned an error.
-    #[error("a Vulkan call failed")]
+    #[error("a Vulkan call failed: {0}")]
     Vulkan(#[from] vk::Result),
     /// No Vulkan device has a queue that runs compute shaders.
     #[error("no Vulkan device can run compute shaders")]
