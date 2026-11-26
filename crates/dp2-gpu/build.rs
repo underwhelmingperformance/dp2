@@ -18,7 +18,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("background_replace", &["effect", "background_replace"]),
     ("colour_pop", &["effect", "colour_pop"]),
     ("depth_bounds", &["depth_bounds"]),
-    ("depth_colour", &["depth_colour"]),
+    ("depth_colour", &["palette", "depth_colour"]),
     ("depth_fog", &["effect", "depth_fog"]),
     ("preprocess", &["resample", "preprocess"]),
     ("statistics_count", &["statistics", "statistics_count"]),
