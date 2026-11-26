@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The GPU fog pass against the CPU fog effect.
+
+use dp2_core::{
+    DepthFogConfig, DepthFogEffect, DepthMap, Dimensions, FogDensity, FogTint, FrameEffect,
+    PixelFormat, VideoFrame,
+};
+use dp2_gpu::{FogPass, Frame, FrameLayout, GpuContext};
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+/// The largest difference in a channel that float rounding can explain. The
+/// GPU's `exp` is not correctly rounded, so a value next to a rounding
+/// boundary can round either way.
+const TOLERANCE: u8 = 1;
+
+/// Deterministic pixel bytes and depths for a scene with a near band across
+/// the middle and unusable depths mixed in.
+fn scene(width: usize, height: usize) -> (Vec<u8>, Vec<f32>) {
+    let mut state: u32 = 0x0bad_cafe;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state.to_be_bytes()[0]
+    };
+    let pixels = (0..width * height * 4).map(|_| next()).collect();
+    let depths = (0..width * height)
+        .map(|index| {
+            let row = index / width;
+            let noise = f32::from(next()) / 255.0;
+            match index % 31 {
+                3 => 0.0,
+                11 => f32::NAN,
+                _ if row > height / 3 && row < height * 2 / 3 => 0.8 + noise,
+                _ => 2.5 + noise * 8.0,
+            }
+        })
+        .collect();
+    (pixels, depths)
+}
+
+fn config(tint: FogTint, density: FogDensity) -> DepthFogConfig {
+    DepthFogConfig { density, tint }
+}
+
+#[rstest]
+#[case::mist_light(FrameLayout::Rgba8, config(FogTint::Mist, FogDensity::Light), false)]
+#[case::golden_medium(FrameLayout::Rgba8, config(FogTint::Golden, FogDensity::Medium), false)]
+#[case::cyber_heavy(FrameLayout::Rgba8, config(FogTint::Cyber, FogDensity::Heavy), false)]
+#[case::bgra(FrameLayout::Bgra8, config(FogTint::Golden, FogDensity::Heavy), false)]
+#[case::no_usable_depth(FrameLayout::Rgba8, config(FogTint::Mist, FogDensity::Medium), true)]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn the_gpu_fog_matches_the_cpu_effect(
+    #[case] layout: FrameLayout,
+    #[case] config: DepthFogConfig,
+    #[case] unusable: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, mut depths) = scene(45, 30);
+    if unusable {
+        depths.fill(f32::INFINITY);
+    }
+    let format = match layout {
+        FrameLayout::Bgra8 => PixelFormat::Bgra8,
+        FrameLayout::Rgba8 | FrameLayout::Nv12 => PixelFormat::Rgba8,
+    };
+    let frame = VideoFrame::packed(dimensions, format, 0, 0, pixels.clone())?;
+    let depth = DepthMap::new(dimensions, depths.clone(), 500.0)?;
+    let expected = DepthFogEffect::new(config).apply(&frame, Some(&depth))?;
+
+    let context = GpuContext::new()?;
+    let mut pass = FogPass::new(&context, layout, dimensions)?;
+    let actual = pass
+        .run(&Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
+        .to_vec();
+
+    let mismatches: Vec<(usize, u8, u8)> = expected
+        .data()
+        .iter()
+        .zip(&actual)
+        .enumerate()
+        .filter(|(_, (cpu, gpu))| cpu.abs_diff(**gpu) > TOLERANCE)
+        .map(|(index, (cpu, gpu))| (index, *cpu, *gpu))
+        .collect();
+    assert_eq!(
+        (actual.len(), mismatches),
+        (expected.data().len(), Vec::new())
+    );
+    Ok(())
+}

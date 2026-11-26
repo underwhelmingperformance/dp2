@@ -78,6 +78,9 @@ pub enum GpuError {
         /// The frame's layout.
         actual: FrameLayout,
     },
+    /// A pass cannot read frames laid out as the frame is.
+    #[error("the pass cannot read frames laid out as {0:?}")]
+    UnsupportedLayout(FrameLayout),
     /// A depth map has a different number of values than a pass was built
     /// for.
     #[error("the depth map has {actual} values but the pass expects {expected}")]

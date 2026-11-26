@@ -1,0 +1,262 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![expect(
+    unsafe_code,
+    reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
+)]
+
+use std::sync::Arc;
+
+use ash::vk;
+use dp2_core::{DepthFogConfig, Dimensions};
+
+use crate::{
+    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
+    resources::HostBuffer,
+    subject_depth::SubjectDepths,
+};
+
+const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_fog.spv"));
+const WORKGROUP: usize = 64;
+
+/// A per-pixel effect on the GPU: one shader that reads a frame's pixels,
+/// its depth map, the effect's settings and the scene's subject and
+/// background depths, and writes each output pixel.
+struct PixelEffectPass {
+    // Fields drop in this order, and dropping the submission waits for the
+    // GPU.
+    submission: Submission,
+    _pipeline: Pipeline,
+    _descriptors: DescriptorSet,
+    _subject_depths: SubjectDepths,
+    pixels: HostBuffer,
+    depth: HostBuffer,
+    settings: HostBuffer,
+    output: HostBuffer,
+    layout: FrameLayout,
+    dimensions: Dimensions,
+}
+
+impl PixelEffectPass {
+    fn new(
+        context: &Arc<GpuContext>,
+        shader: &[u8],
+        settings_len: usize,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        if layout == FrameLayout::Nv12 {
+            return Err(GpuError::UnsupportedLayout(layout));
+        }
+        let len = dimensions.pixel_count();
+        let buffer = |size, usage, purpose| HostBuffer::new(context, size, usage, purpose);
+        let pixels = buffer(
+            len * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryPurpose::Upload,
+        )?;
+        let depth = buffer(
+            len * size_of::<f32>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryPurpose::Upload,
+        )?;
+        let settings = buffer(
+            settings_len,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            MemoryPurpose::Upload,
+        )?;
+        let output = buffer(
+            len * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryPurpose::Readback,
+        )?;
+        let subject_depths = SubjectDepths::new(context, dimensions, depth.buffer)?;
+        let descriptors = DescriptorSet::new(
+            context,
+            &[
+                Binding::Storage(pixels.buffer),
+                Binding::Storage(depth.buffer),
+                Binding::Uniform(settings.buffer),
+                Binding::Storage(output.buffer),
+                Binding::Storage(subject_depths.result()),
+            ],
+        )?;
+        let pipeline = Pipeline::new(context, &descriptors, shader)?;
+        let groups = [
+            u32::try_from(len.div_ceil(WORKGROUP)).unwrap_or(u32::MAX),
+            1,
+            1,
+        ];
+        let submission = Submission::record(context, |device, command_buffer| {
+            subject_depths.record(device, command_buffer);
+            let to_effect = [buffer_barrier(
+                subject_depths.result(),
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )];
+            // SAFETY: the command buffer is recording, and the buffer lives as
+            // long as the pass.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &to_effect,
+                    &[],
+                );
+            }
+            pipeline.record_dispatch(device, command_buffer, &descriptors, groups);
+            let to_host = [buffer_barrier(
+                output.buffer,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            )];
+            // SAFETY: as above.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &to_host,
+                    &[],
+                );
+            }
+        })?;
+        Ok(Self {
+            submission,
+            _pipeline: pipeline,
+            _descriptors: descriptors,
+            _subject_depths: subject_depths,
+            pixels,
+            depth,
+            settings,
+            output,
+            layout,
+            dimensions,
+        })
+    }
+
+    /// Runs the effect on `frame` and `depth` with `settings`, which start
+    /// with the shader's layout flag, and returns the output frame's bytes.
+    fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        settings: &[u8],
+    ) -> Result<&[u8], GpuError> {
+        if frame.layout() != self.layout {
+            return Err(GpuError::WrongLayout {
+                expected: self.layout,
+                actual: frame.layout(),
+            });
+        }
+        if frame.dimensions() != self.dimensions {
+            return Err(GpuError::WrongDimensions {
+                expected: self.dimensions,
+                actual: frame.dimensions(),
+            });
+        }
+        if depth.len() != self.dimensions.pixel_count() {
+            return Err(GpuError::WrongDepthLength {
+                expected: self.dimensions.pixel_count(),
+                actual: depth.len(),
+            });
+        }
+        self.pixels.write(0, frame.bytes());
+        let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
+        self.depth.write(0, &depth_bytes);
+        self.settings.write(0, settings);
+        self.submission.run()?;
+        Ok(self.output.bytes())
+    }
+
+    fn bgra(&self) -> u32 {
+        u32::from(self.layout == FrameLayout::Bgra8)
+    }
+}
+
+/// Applies atmospheric fog on the GPU, as `DepthFogEffect` in `dp2-core`
+/// does. The subject and background depths that scale the fog are found on
+/// the GPU in the same submission.
+pub struct FogPass {
+    inner: PixelEffectPass,
+}
+
+impl FogPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FogPass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let _pass = FogPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(context, FOG_SHADER, 32, layout, dimensions)?,
+        })
+    }
+
+    /// Applies fog to `frame` with its depth map `depth`, in metres in
+    /// row-major order, and returns the output frame's bytes in the frame's
+    /// layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{DepthFogConfig, Dimensions};
+    /// use dp2_gpu::{FogPass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = FogPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// assert_eq!(
+    ///     pass.run(&frame, &[2.0], &DepthFogConfig::default())?.len(),
+    ///     4
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &DepthFogConfig,
+    ) -> Result<&[u8], GpuError> {
+        let [red, green, blue] = config.tint.rgb().map(f32::from);
+        let mut settings = Vec::with_capacity(32);
+        settings.extend_from_slice(&self.inner.bgra().to_le_bytes());
+        settings.extend_from_slice(&config.density.strength().to_le_bytes());
+        settings.extend_from_slice(&[0; 8]);
+        for value in [red, green, blue, 0.0] {
+            settings.extend_from_slice(&value.to_le_bytes());
+        }
+        self.inner.run(frame, depth, &settings)
+    }
+}
