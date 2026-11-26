@@ -48,6 +48,7 @@ _: {
       postBuild = ''
         wrapProgram "$out/bin/dp2" \
           --set-default ORT_DYLIB_PATH "${pkgs.onnxruntime}/lib/${ortLibName}" \
+          --set-default ORT_DISABLE_TELEMETRY 1 \
           ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--suffix LD_LIBRARY_PATH : ${lib.makeLibraryPath [pkgs.vulkan-loader]}"} \
           ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstreamerPlugins}"}
 
