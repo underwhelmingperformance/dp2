@@ -12,8 +12,8 @@ use tracing::warn;
 
 use crate::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
-    DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError, RelightPass,
-    SplitViewPass,
+    DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError,
+    LazyGpuContext, RelightPass, SplitViewPass,
 };
 
 /// A built-in effect that runs on the GPU and falls back to its CPU
@@ -23,7 +23,7 @@ use crate::{
 pub struct GpuEffect {
     cpu: Box<dyn FrameEffect>,
     built_in: Option<BuiltInEffect>,
-    context: Arc<GpuContext>,
+    context: Arc<LazyGpuContext>,
     pass: Mutex<PassState>,
 }
 
@@ -146,24 +146,28 @@ impl EffectPass {
 }
 
 impl GpuEffect {
-    /// Wraps `effect` so that it runs on the GPU of `context`. The caller
-    /// decides whether the device is worth using, for example with
-    /// [`GpuContext::is_hardware`].
+    /// Wraps `effect` so that it runs on the GPU of `context`, which opens
+    /// when the effect first sees a frame with depth.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use dp2_core::{EffectConfig, EffectRegistry};
-    /// use dp2_gpu::{GpuContext, GpuEffect};
+    /// use std::sync::Arc;
     ///
-    /// let context = GpuContext::new()?;
+    /// use dp2_core::{EffectConfig, EffectRegistry};
+    /// use dp2_gpu::{GpuEffect, LazyGpuContext};
+    ///
+    /// let context = Arc::new(LazyGpuContext::new(true));
     /// let registry = EffectRegistry::with_builtin_effects()
     ///     .with_decorator(move |effect| GpuEffect::wrap(&context, effect));
     /// let _effect = registry.build(&EffectConfig::Passthrough)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn wrap(context: &Arc<GpuContext>, effect: Box<dyn FrameEffect>) -> Box<dyn FrameEffect> {
+    pub fn wrap(
+        context: &Arc<LazyGpuContext>,
+        effect: Box<dyn FrameEffect>,
+    ) -> Box<dyn FrameEffect> {
         let built_in = effect.built_in();
         if built_in.is_none() {
             return effect;
@@ -195,16 +199,14 @@ impl GpuEffect {
         if matches!(*state, PassState::Failed) {
             return Ok(None);
         }
+        let Some(context) = self.context.get() else {
+            return Ok(None);
+        };
         if !reusable {
             *state = PassState::Built {
                 layout,
                 dimensions,
-                pass: Box::new(EffectPass::new(
-                    &self.context,
-                    built_in,
-                    layout,
-                    dimensions,
-                )?),
+                pass: Box::new(EffectPass::new(context, built_in, layout, dimensions)?),
             };
         }
         let PassState::Built { pass, .. } = &mut *state else {

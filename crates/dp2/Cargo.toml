@@ -22,6 +22,7 @@ workspace = true
 clap.workspace = true
 dp2-core = { workspace = true, features = ["clap"] }
 dp2-depth.workspace = true
+dp2-gpu.workspace = true
 dp2-pipewire.workspace = true
 dp2-varlink.workspace = true
 serde.workspace = true
