@@ -74,6 +74,34 @@ Other machines decode MJPEG on the CPU.
 [pw-dmabuf]:
   https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/1.6.6/doc/dox/internals/dma-buf.dox
 
+### Frames inside `dp2`
+
+A camera usually has about four buffers, and depth estimation takes far longer
+than one frame interval, so a frame that keeps a camera buffer for the whole
+pipeline step stalls capture. Each captured buffer is therefore converted into a
+frame that `dp2` owns as soon as it arrives, while PipeWire still owns the
+buffer. The capture stream gives the buffer to a `FrameImporter`, a port in
+`dp2-core`, on the PipeWire thread, and queues the buffer back when the import
+returns.
+
+- The CPU importer decodes the buffer into RGB or RGBA in host memory, as
+  capture does today.
+- The GPU importer uploads a mapped buffer, or imports a DMA-BUF, and converts
+  it into RGBA in a buffer on the GPU. The import returns once that conversion
+  has finished.
+
+A `VideoFrame` keeps its pixels in host memory or on a device. A device frame is
+a `DeviceFrame` trait object, which `dp2-gpu` implements and downcasts. The
+depth estimator's preprocessing and the GPU effects read a device frame where it
+is, and the GPU effects return device frames. Code that needs bytes, such as a
+CPU effect, the previews or the memory sink, asks the frame for them. The first
+request downloads a device frame, and the frame keeps that copy for later
+requests. On an integrated GPU the device buffers are host-visible cached
+memory, so a download is one copy in system memory.
+
+The GPU effects write into output buffers from a pool, so a frame that the
+preview keeps is never overwritten by the next frame.
+
 ### Vulkan
 
 The frame path uses `ash` directly. wgpu 30 imports single-plane DMA-BUFs and
