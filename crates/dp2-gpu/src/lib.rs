@@ -7,6 +7,7 @@
 //! buffers, images and pipeline that it needs.
 
 mod context;
+mod depth_bounds;
 mod depth_map;
 mod effect_pass;
 mod error;
@@ -18,7 +19,7 @@ mod subject_depth;
 
 pub use context::GpuContext;
 pub use depth_map::DepthMapPass;
-pub use effect_pass::{BackgroundReplacePass, ColourPopPass, FogPass};
+pub use effect_pass::{BackgroundReplacePass, ColourPopPass, FogPass, SplitViewPass};
 pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
 pub use preprocess::Preprocessor;
