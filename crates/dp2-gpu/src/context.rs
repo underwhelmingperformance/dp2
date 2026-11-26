@@ -142,7 +142,9 @@ impl GpuContext {
     }
 
     /// The functions that import DMA-BUFs, or `None` when the device lacks
-    /// `VK_KHR_external_memory_fd` or `VK_EXT_external_memory_dma_buf`.
+    /// `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf` or
+    /// `VK_EXT_queue_family_foreign`, or cannot import a DMA-BUF as a storage
+    /// buffer.
     pub(crate) const fn external_memory(&self) -> Option<&ash::khr::external_memory_fd::Device> {
         self.external_memory.as_ref()
     }
@@ -219,6 +221,27 @@ fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
     }
 }
 
+/// Whether the device can import a DMA-BUF as a storage buffer, as
+/// `vkGetPhysicalDeviceExternalBufferProperties` reports it.
+fn imports_dma_buf_storage(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let info = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut properties = vk::ExternalBufferProperties::default();
+    // SAFETY: `physical` came from this instance, and the structures outlive
+    // the call.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &info, &mut properties);
+    }
+    let memory = properties.external_memory_properties;
+    memory
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && memory
+            .compatible_handle_types
+            .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+}
+
 fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
     // SAFETY: the instance is valid for the duration of these queries.
     let physical_devices = unsafe { instance.enumerate_physical_devices()? };
@@ -250,12 +273,17 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
     let dma_buf_extensions = [
         ash::khr::external_memory_fd::NAME,
         ash::ext::external_memory_dma_buf::NAME,
+        ash::ext::queue_family_foreign::NAME,
     ];
     let dma_buf = dma_buf_extensions.iter().all(|wanted| {
         available
             .iter()
             .any(|extension| extension.extension_name_as_c_str() == Ok(*wanted))
-    });
+    }) && imports_dma_buf_storage(instance, physical);
+    // SAFETY: `physical` came from this instance.
+    let supported = unsafe { instance.get_physical_device_features(physical) };
+    let features = vk::PhysicalDeviceFeatures::default()
+        .robust_buffer_access(supported.robust_buffer_access == vk::TRUE);
     let extensions: Vec<*const std::ffi::c_char> = if dma_buf {
         dma_buf_extensions
             .iter()
@@ -271,7 +299,8 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
         .queue_priorities(&priorities)];
     let device_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queues)
-        .enabled_extension_names(&extensions);
+        .enabled_extension_names(&extensions)
+        .enabled_features(&features);
     // SAFETY: `physical` came from this instance, and the create infos
     // outlive the call.
     let device = unsafe { instance.create_device(physical, &device_info, None)? };
