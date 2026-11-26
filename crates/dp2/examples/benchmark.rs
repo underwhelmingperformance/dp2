@@ -46,6 +46,9 @@ struct Args {
     /// The ONNX Runtime library to load.
     #[arg(long)]
     ort_dylib: Option<PathBuf>,
+    /// A directory where execution providers keep compiled models.
+    #[arg(long)]
+    compiled_model_dir: Option<PathBuf>,
     /// The number of timed frames.
     #[arg(long, default_value_t = NonZeroU32::new(20).expect("20 is not zero"))]
     frames: NonZeroU32,
@@ -111,6 +114,7 @@ fn main() -> Result<(), BenchmarkError> {
         ort_dylib_path: args.ort_dylib.clone(),
         execution_provider: provider,
         provider_libraries: args.provider_library.clone(),
+        compiled_model_dir: args.compiled_model_dir.clone(),
         ..DepthPro2Config::new(model)
     };
     let measured = config(&args.model, args.provider);

@@ -65,12 +65,44 @@ pub(crate) fn plugin_provider(ep_name: &str) -> Option<ExecutionProvider> {
     match ep_name {
         "WebGpuExecutionProvider" => Some(ExecutionProvider::WebGpu),
         "CUDAExecutionProvider" => Some(ExecutionProvider::Cuda),
-        // AMD's plugin names its provider `migraphx-ep`.
+        // AMD's plugin reports the name that it was registered under, which
+        // dp2 takes from its file name, `libmigraphx-ep.so`.
         "MIGraphXExecutionProvider" | "migraphx-ep" => Some(ExecutionProvider::Migraphx),
         "OpenVINOExecutionProvider" => Some(ExecutionProvider::OpenVino),
         "CoreMLExecutionProvider" => Some(ExecutionProvider::CoreMl),
         _ => None,
     }
+}
+
+/// The directory where `provider` keeps the models that it compiles, below
+/// `compiled_model_dir`. `MIGraphX` compiles a model before its first run,
+/// which takes minutes, and keeps the compiled program only when it has a
+/// cache directory.
+pub(crate) fn compiled_model_cache(
+    provider: ExecutionProvider,
+    compiled_model_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    match provider {
+        ExecutionProvider::Migraphx => {
+            compiled_model_dir.map(|directory| directory.join("migraphx"))
+        }
+        _ => None,
+    }
+}
+
+/// The options for a plugin's device. `ort` passes on only the options whose
+/// keys start with the device's provider name, `ep_name`, and a dot.
+pub(crate) fn plugin_options(
+    provider: ExecutionProvider,
+    ep_name: &str,
+    compiled_model_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    compiled_model_cache(provider, compiled_model_dir).map_or_else(Vec::new, |cache| {
+        vec![(
+            format!("{ep_name}.cache_dir"),
+            cache.to_string_lossy().into_owned(),
+        )]
+    })
 }
 
 #[cfg(test)]
@@ -81,7 +113,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{ProviderLibrary, plugin_provider, provider_libraries};
+    use super::{ProviderLibrary, plugin_options, plugin_provider, provider_libraries};
 
     fn library(name: &str, path: &str) -> ProviderLibrary {
         ProviderLibrary {
@@ -142,5 +174,26 @@ mod tests {
         #[case] expected: Option<ExecutionProvider>,
     ) {
         assert_eq!(plugin_provider(ep_name), expected);
+    }
+
+    #[rstest]
+    #[case::migraphx_with_a_directory(
+        ExecutionProvider::Migraphx,
+        "migraphx-ep",
+        Some("/cache/dp2/compiled"),
+        vec![("migraphx-ep.cache_dir".to_owned(), "/cache/dp2/compiled/migraphx".to_owned())]
+    )]
+    #[case::migraphx_without_a_directory(ExecutionProvider::Migraphx, "migraphx-ep", None, vec![])]
+    #[case::webgpu(ExecutionProvider::WebGpu, "WebGpuExecutionProvider", Some("/cache/dp2/compiled"), vec![])]
+    fn migraphx_keeps_compiled_models_in_the_cache(
+        #[case] provider: ExecutionProvider,
+        #[case] ep_name: &str,
+        #[case] directory: Option<&str>,
+        #[case] expected: Vec<(String, String)>,
+    ) {
+        assert_eq!(
+            plugin_options(provider, ep_name, directory.map(Path::new)),
+            expected
+        );
     }
 }

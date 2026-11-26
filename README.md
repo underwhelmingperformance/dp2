@@ -227,7 +227,14 @@ such as the WebGPU provider, which runs on any GPU with a Vulkan driver. `dp2`
 registers each library passed with `--provider-library` or listed in
 `DP2_PROVIDER_LIBRARIES`, separated by colons, and the plugins that it knows
 when they are in the same directory as the ONNX Runtime library. A GPU device
-from a plugin comes before the built-in providers.
+from a plugin comes before the built-in providers. When you choose a provider
+with `--execution-provider`, `dp2` uses a plugin's device for that provider if
+one is registered, such as AMD's MIGraphX plugin, `libmigraphx-ep.so`.
+
+MIGraphX compiles a model before its first frame, which takes a few minutes.
+`dp2` keeps the compiled program in `$XDG_CACHE_HOME/dp2/compiled`, or in the
+directory given by `--compiled-model-dir`, so later loads of the same model skip
+the compilation.
 
 ### From the command line
 

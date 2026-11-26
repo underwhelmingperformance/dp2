@@ -1267,5 +1267,30 @@ pub fn default_model_cache_dir(
         .map(|h| h.join(".cache").join("dp2").join("models"))
 }
 
+/// Resolves the default directory where execution providers keep compiled
+/// models: `XDG_CACHE_HOME/dp2/compiled`, falling back to
+/// `HOME/.cache/dp2/compiled`.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{Path, PathBuf};
+///
+/// use dp2_depth::default_compiled_model_dir;
+///
+/// assert_eq!(
+///     default_compiled_model_dir(None, Some(Path::new("/home/u"))),
+///     Some(PathBuf::from("/home/u/.cache/dp2/compiled"))
+/// );
+/// ```
+#[must_use]
+pub fn default_compiled_model_dir(
+    xdg_cache_home: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    default_model_cache_dir(xdg_cache_home, home_dir)
+        .and_then(|models| models.parent().map(|dp2| dp2.join("compiled")))
+}
+
 #[cfg(test)]
 mod tests;

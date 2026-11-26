@@ -154,6 +154,9 @@ pub struct DepthPro2Config {
     /// dp2 also registers the plugins that it knows when they are in the
     /// same directory as the ONNX Runtime library.
     pub provider_libraries: Vec<PathBuf>,
+    /// A directory where execution providers keep the models that they
+    /// compile, so a model compiles once rather than at every load.
+    pub compiled_model_dir: Option<PathBuf>,
 }
 
 impl DepthPro2Config {
@@ -184,6 +187,7 @@ impl DepthPro2Config {
             intra_threads: None,
             execution_provider: ExecutionProviderPreference::Auto,
             provider_libraries: Vec::new(),
+            compiled_model_dir: None,
         }
     }
 }
