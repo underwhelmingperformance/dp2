@@ -533,7 +533,7 @@ fn write_json_line<W: Write, T: serde::Serialize>(
 /// The built-in effects, wrapped to run on the GPU when Vulkan offers a
 /// hardware device. Machines without a GPU use the CPU effects.
 fn effect_registry() -> EffectRegistry {
-    let context = Arc::new(LazyGpuContext::new(true));
+    let context = LazyGpuContext::shared();
     EffectRegistry::with_builtin_effects()
         .with_decorator(move |effect| GpuEffect::wrap(&context, effect))
 }
