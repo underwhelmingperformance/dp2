@@ -5,9 +5,10 @@
 
 The status, models and preview commands follow dp2's Varlink streams and
 print the first value that satisfies a Python expression, which the test
-script supplies and this script evaluates. The exit command
-waits on a pidfd. Each wait blocks until something happens, and the test
-driver's timeout is the only limit.
+script supplies and this script evaluates. The node command follows
+pw-dump's monitor output until a PipeWire node appears or disappears, and
+the exit command waits on a pidfd. Each wait blocks until something
+happens, and the test driver's timeout is the only limit.
 """
 
 import argparse
@@ -16,6 +17,7 @@ import json
 import os
 import select
 import socket
+import subprocess
 import sys
 
 INTERFACE = "uk.org.orangesquash.dp2"
@@ -42,6 +44,19 @@ def replies(method, parameters):
                 yield reply.get("parameters", {})
 
 
+def frames(count, parameters):
+    """Prints the first `count` preview frames with distinct sequences."""
+    seen = {}
+    for reply in replies("WatchPreview", parameters):
+        frame = reply.get("frame")
+        if frame is not None:
+            seen.setdefault(frame["sequence"], frame)
+        if len(seen) >= count:
+            print(json.dumps(list(seen.values())))
+            return
+    sys.exit("the WatchPreview stream ended early")
+
+
 def first(method, parameters, name, select_value, condition):
     """Prints the first value in the stream that satisfies `condition`."""
     for reply in replies(method, parameters):
@@ -61,6 +76,37 @@ def pixels(frame):
     return [tuple(data[i:i + 4]) for i in range(0, len(data), 4)]
 
 
+def wait_for_node(name, present):
+    """Waits until a PipeWire node called `name` exists, or no longer does.
+
+    pw-dump prints the whole graph and then each change as a JSON array,
+    and it prints a removed object with no info.
+    """
+    monitor = subprocess.Popen(
+        ["pw-dump", "--monitor", "--no-colors"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    nodes = {}
+    lines = []
+    for line in monitor.stdout:
+        lines.append(line)
+        if line.rstrip("\n") != "]":
+            continue
+        for change in json.loads("".join(lines)):
+            info = change.get("info")
+            if info is None:
+                nodes.pop(change["id"], None)
+            elif change.get("type") == "PipeWire:Interface:Node":
+                props = info.get("props") or {}
+                nodes[change["id"]] = props.get("node.name", nodes.get(change["id"]))
+        lines = []
+        if (name in nodes.values()) == present:
+            monitor.terminate()
+            return
+    sys.exit("pw-dump stopped")
+
+
 def wait_for_exit(pid):
     """Waits until process `pid` exits. A pidfd becomes readable then."""
     pidfd = os.pidfd_open(pid)
@@ -77,7 +123,11 @@ def main():
     preview = commands.add_parser("preview")
     preview.add_argument("--stage", default="output")
     preview.add_argument("--max-width", type=int, default=160)
+    preview.add_argument("--frames", type=int)
     preview.add_argument("condition", nargs="?", default="True")
+    node = commands.add_parser("node")
+    node.add_argument("name")
+    node.add_argument("--absent", action="store_true")
     exit_ = commands.add_parser("exit")
     exit_.add_argument("pid", type=int)
     args = parser.parse_args()
@@ -86,6 +136,8 @@ def main():
         first("WatchStatus", {}, "status", lambda r: r["status"], args.condition)
     elif args.command == "models":
         first("WatchModels", {}, "models", lambda r: r, args.condition)
+    elif args.command == "preview" and args.frames:
+        frames(args.frames, {"stage": args.stage, "max_width": args.max_width})
     elif args.command == "preview":
         first(
             "WatchPreview",
@@ -94,6 +146,8 @@ def main():
             lambda r: r.get("frame"),
             args.condition,
         )
+    elif args.command == "node":
+        wait_for_node(args.name, not args.absent)
     else:
         wait_for_exit(args.pid)
 
