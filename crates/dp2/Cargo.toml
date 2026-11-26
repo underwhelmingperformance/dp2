@@ -36,6 +36,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }
+half.workspace = true
 ndarray.workspace = true
 ort.workspace = true
 pretty_assertions.workspace = true
