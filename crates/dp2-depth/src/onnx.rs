@@ -631,6 +631,7 @@ fn shared_ort_environment(
             source,
         })?
         .with_name("dp2")
+        .with_telemetry(false)
         .build()
         .map_err(OnnxError::Environment)?;
     for library in provider_libraries(configured_libraries, dylib_path, Path::is_file) {
