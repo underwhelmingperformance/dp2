@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Built-in effects wrapped in `GpuEffect` against the same effects on the
+//! CPU.
+
+use dp2_core::{
+    Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
+    BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, BuiltInEffect,
+    Colormap, ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
+    DepthContoursConfig, DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthMap,
+    DepthMapConfig, DepthMapEffect, DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig,
+    DepthRelightEffect, Dimensions, EffectError, FogDensity, FogTint, FrameEffect, PixelFormat,
+    RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+};
+use dp2_gpu::{GpuContext, GpuEffect};
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+/// The largest difference in a channel that the passes' tests allow.
+const TOLERANCE: u8 = 1;
+
+/// Deterministic pixel bytes and depths for a scene with a near band across
+/// the middle and unusable depths mixed in.
+fn scene(width: usize, height: usize) -> (Vec<u8>, Vec<f32>) {
+    let mut state: u32 = 0x0bad_cafe;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state.to_be_bytes()[0]
+    };
+    let pixels = (0..width * height * 4).map(|_| next()).collect();
+    let depths = (0..width * height)
+        .map(|index| {
+            let row = index / width;
+            let noise = f32::from(next()) / 255.0;
+            match index % 31 {
+                3 => 0.0,
+                11 => f32::NAN,
+                _ if row > height / 3 && row < height * 2 / 3 => 0.8 + noise,
+                _ => 2.5 + noise * 8.0,
+            }
+        })
+        .collect();
+    (pixels, depths)
+}
+
+/// The CPU effect that `built_in` describes.
+fn effect_for(built_in: &BuiltInEffect) -> Result<Box<dyn FrameEffect>, EffectError> {
+    Ok(match built_in {
+        BuiltInEffect::DepthMap(config) => Box::new(DepthMapEffect::new(config)),
+        BuiltInEffect::DepthOfField(config) => Box::new(DepthOfFieldEffect::new(config)?),
+        BuiltInEffect::BackgroundBlur(config) => Box::new(BackgroundBlurEffect::new(config)?),
+        BuiltInEffect::BackgroundReplace(config) => Box::new(BackgroundReplaceEffect::new(config)?),
+        BuiltInEffect::ColourPop(config) => Box::new(ColourPopEffect::new(config)?),
+        BuiltInEffect::DepthFog(config) => Box::new(DepthFogEffect::new(*config)),
+        BuiltInEffect::DepthContours(config) => Box::new(DepthContoursEffect::new(*config)),
+        BuiltInEffect::DepthRelight(config) => Box::new(DepthRelightEffect::new(*config)),
+        BuiltInEffect::Anaglyph3d(config) => Box::new(Anaglyph3dEffect::new(*config)),
+        BuiltInEffect::SplitView(config) => Box::new(SplitViewEffect::new(*config)),
+    })
+}
+
+fn mismatches(expected: &[u8], actual: &[u8]) -> Vec<(usize, u8, u8)> {
+    expected
+        .iter()
+        .zip(actual)
+        .enumerate()
+        .filter(|(_, (cpu, gpu))| cpu.abs_diff(**gpu) > TOLERANCE)
+        .map(|(index, (cpu, gpu))| (index, *cpu, *gpu))
+        .collect()
+}
+
+#[rstest]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn wrapped_effects_match_the_cpu_effects(
+    #[values(
+        BuiltInEffect::DepthMap(DepthMapConfig {
+            colormap: Colormap::Viridis,
+            range: None,
+            invert: false,
+        }),
+        BuiltInEffect::DepthOfField(DepthOfFieldConfig {
+            blur_radius: 6,
+            focus_meters: None,
+        }),
+        BuiltInEffect::BackgroundBlur(BackgroundBlurConfig {
+            blur_radius: 6,
+            threshold_meters: None,
+        }),
+        BuiltInEffect::BackgroundReplace(BackgroundReplaceConfig {
+            backdrop: BackdropStyle::Gradient,
+            threshold_meters: None,
+        }),
+        BuiltInEffect::ColourPop(ColourPopConfig {
+            style: ColourPopStyle::Monochrome,
+            threshold_meters: None,
+        }),
+        BuiltInEffect::DepthFog(DepthFogConfig {
+            density: FogDensity::Medium,
+            tint: FogTint::Golden,
+        }),
+        BuiltInEffect::DepthContours(DepthContoursConfig {
+            style: ContourStyle::Overlay,
+            spacing: ContourSpacing::Medium,
+        }),
+        BuiltInEffect::DepthRelight(DepthRelightConfig {
+            preset: RelightPreset::Studio,
+        }),
+        BuiltInEffect::Anaglyph3d(Anaglyph3dConfig {
+            strength: AnaglyphStrength::Strong,
+        }),
+        BuiltInEffect::SplitView(SplitViewConfig {
+            colormap: Colormap::Turbo,
+        })
+    )]
+    built_in: BuiltInEffect,
+    #[values(PixelFormat::Rgba8, PixelFormat::Bgra8)] format: PixelFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, depths) = scene(45, 30);
+    let frame = VideoFrame::packed(dimensions, format, 7, 3, pixels)?;
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
+
+    let context = GpuContext::new()?;
+    let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
+    let actual = wrapped.apply(&frame, Some(&depth))?;
+
+    assert_eq!(
+        (
+            actual.dimensions(),
+            actual.format(),
+            actual.timestamp_ns(),
+            actual.sequence(),
+            mismatches(expected.data(), actual.data())
+        ),
+        (
+            expected.dimensions(),
+            expected.format(),
+            expected.timestamp_ns(),
+            expected.sequence(),
+            Vec::new()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn frames_that_the_gpu_does_not_read_use_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(6, 4)?;
+    let pixels: Vec<u8> = (0..6 * 4 * 3)
+        .map(|index| u8::try_from(index % 251).unwrap_or(0))
+        .collect();
+    let frame = VideoFrame::packed(dimensions, PixelFormat::Rgb8, 0, 0, pixels)?;
+    let depth = DepthMap::new(dimensions, vec![2.0; 24], 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+    let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
+
+    let context = GpuContext::new()?;
+    let actual = GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&frame, Some(&depth))?;
+
+    assert_eq!(actual, expected);
+    Ok(())
+}

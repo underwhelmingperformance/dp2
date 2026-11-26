@@ -90,6 +90,13 @@ pub enum GpuError {
         /// The number of values in the depth map.
         actual: usize,
     },
+    /// A pass was asked to run a different effect from the one that it was
+    /// built for.
+    #[error("the GPU pass was built for a different effect")]
+    PassMismatch,
+    /// A frame's bytes could not form a frame.
+    #[error("the GPU output could not form a frame")]
+    Frame(#[from] dp2_core::FrameError),
     /// The compiled shader is not a whole number of SPIR-V words.
     #[error("the compiled shader is not valid SPIR-V")]
     Shader(#[source] std::io::Error),
