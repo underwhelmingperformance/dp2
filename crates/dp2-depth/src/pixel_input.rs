@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use dp2_core::{Dimensions, FrameError, PixelFormat, VideoFrame};
-use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuError, LazyGpuContext, Preprocessor};
+use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuError, GpuFrame, LazyGpuContext, Preprocessor};
 use ndarray::{Array4, ArrayView4};
 use tracing::warn;
 
@@ -105,7 +105,8 @@ fn layout(format: PixelFormat) -> Option<FrameLayout> {
 }
 
 /// Runs the pass for `frame`, building a new one when the layout or a size
-/// changed.
+/// changed. A frame that is already on the pass's device is read where it
+/// is, and other frames are read from host memory.
 fn run(
     context: &Arc<GpuContext>,
     pass: &mut Option<Box<CachedPass>>,
@@ -125,10 +126,18 @@ fn run(
             preprocessor: Preprocessor::new(context, layout, input, target)?,
         }));
     }
-    if let Some(cached) = pass {
-        cached
+    let Some(cached) = pass else {
+        return Ok(());
+    };
+    let on_device = frame
+        .device()
+        .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+        .filter(|gpu| gpu.is_on(context));
+    match on_device {
+        Some(gpu) => cached.preprocessor.run_gpu_frame(gpu)?,
+        None => cached
             .preprocessor
-            .run(&Frame::new(layout, input, frame.data()?)?)?;
-    }
+            .run(&Frame::new(layout, input, frame.data()?)?)?,
+    };
     Ok(())
 }

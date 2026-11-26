@@ -14,6 +14,8 @@ mod effect_pass;
 mod error;
 mod frame;
 mod gpu_effect;
+mod gpu_frame;
+mod importer;
 mod lazy_context;
 mod pass;
 mod preprocess;
@@ -29,6 +31,8 @@ pub use effect_pass::{
 pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
 pub use gpu_effect::GpuEffect;
+pub use gpu_frame::GpuFrame;
+pub use importer::GpuImporter;
 pub use lazy_context::LazyGpuContext;
 pub use preprocess::Preprocessor;
 pub use subject_depth::SubjectDepthPass;

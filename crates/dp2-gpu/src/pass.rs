@@ -133,6 +133,26 @@ impl DescriptorSet {
     pub(crate) const fn set(&self) -> vk::DescriptorSet {
         self.set
     }
+
+    /// Points storage binding `index` at `buffer`.
+    ///
+    /// # Safety
+    ///
+    /// No submission that uses the set may be pending, and `buffer` must be
+    /// a live storage buffer of the set's device.
+    pub(crate) unsafe fn set_storage(&self, device: &ash::Device, index: u32, buffer: vk::Buffer) {
+        let buffers = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(index)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffers)];
+        // SAFETY: the caller guarantees that the set is idle and the buffer
+        // is live.
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
 }
 
 /// A compute pipeline for a shader whose entry point is `main`. Every
@@ -214,14 +234,15 @@ impl Pipeline {
     }
 }
 
-/// A command buffer that a pass records once and then submits for each
-/// frame, waiting for each submission to finish.
+/// A command buffer that a pass submits for each frame, waiting for each
+/// submission to finish. Most passes record it once. A pass whose buffers
+/// change from frame to frame records it again before each submission.
 pub(crate) struct Submission {
     context: Arc<GpuContext>,
     command_buffer: vk::CommandBuffer,
     // Fields drop in this order. The pool frees the command buffer.
     fence: Owned<vk::Fence>,
-    _pool: Owned<vk::CommandPool>,
+    pool: Owned<vk::CommandPool>,
 }
 
 impl Submission {
@@ -258,8 +279,31 @@ impl Submission {
             context: Arc::clone(context),
             command_buffer,
             fence,
-            _pool: pool,
+            pool,
         })
+    }
+
+    /// Records the command buffer again with `record`, then submits it and
+    /// waits for it to finish.
+    pub(crate) fn record_and_run(
+        &mut self,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), GpuError> {
+        let device = self.context.device();
+        // SAFETY: the previous submission has finished, because `run` waits
+        // for it, so resetting the pool releases nothing that the GPU uses.
+        unsafe {
+            device.reset_command_pool(self.pool.get(), vk::CommandPoolResetFlags::empty())?;
+            device.begin_command_buffer(
+                self.command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        record(device, self.command_buffer);
+        // SAFETY: recording began above.
+        unsafe { device.end_command_buffer(self.command_buffer)? };
+        self.run()
     }
 
     /// Submits the command buffer and waits for it to finish.

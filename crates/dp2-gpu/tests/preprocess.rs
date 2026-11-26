@@ -4,12 +4,16 @@
 
 //! The GPU preprocessing pass against the CPU path that it replaces.
 
+use std::sync::Arc;
+
 use dp2_core::{
     CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameError, FrameImporter, PixelFormat,
     VideoFrame,
 };
 use dp2_depth::frame_to_nchw_f32;
-use dp2_gpu::{Frame, FrameLayout, GpuContext, Preprocessor};
+use dp2_gpu::{
+    Frame, FrameLayout, GpuContext, GpuFrame, GpuImporter, LazyGpuContext, Preprocessor,
+};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -72,6 +76,45 @@ fn the_gpu_tensor_matches_the_cpu_tensor(
     let context = GpuContext::new()?;
     let mut pass = Preprocessor::new(&context, layout, input, target)?;
     let actual = pass.run(&Frame::new(layout, input, &bytes)?)?.to_vec();
+
+    let mismatches: Vec<(usize, f32, f32)> = expected
+        .iter()
+        .zip(&actual)
+        .enumerate()
+        .filter(|(_, (cpu, gpu))| (*cpu - *gpu).abs() > TOLERANCE)
+        .map(|(index, (cpu, gpu))| (index, *cpu, *gpu))
+        .collect();
+    assert_eq!((actual.len(), mismatches), (expected.len(), Vec::new()));
+    Ok(())
+}
+
+#[rstest]
+#[case::smaller(CaptureFormat::Nv12, (64, 48), (40, 30))]
+#[case::larger_from_odd_dimensions(CaptureFormat::Yuy2, (7, 5), (16, 9))]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn imported_gpu_frames_give_the_cpu_tensor(
+    #[case] format: CaptureFormat,
+    #[case] input: (u32, u32),
+    #[case] target: (u32, u32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = bytes(FrameLayout::Rgba8, input.0, input.1)?;
+    let input = Dimensions::new(input.0, input.1)?;
+    let target = Dimensions::new(target.0, target.1)?;
+    let captured = CapturedFrame::new(input, format, &raw, 0, 0, 0);
+    let expected: Vec<f32> = frame_to_nchw_f32(&CpuImporter.import(&captured)?, target)?
+        .iter()
+        .copied()
+        .collect();
+
+    let lazy = Arc::new(LazyGpuContext::new(false));
+    let imported = GpuImporter::new(Arc::clone(&lazy)).import(&captured)?;
+    let gpu = imported
+        .device()
+        .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+        .ok_or("the importer did not return a GPU frame")?;
+    let context = lazy.get().ok_or("no Vulkan device")?;
+    let mut pass = Preprocessor::new(context, FrameLayout::Rgba8, input, target)?;
+    let actual = pass.run_gpu_frame(gpu)?.to_vec();
 
     let mismatches: Vec<(usize, f32, f32)> = expected
         .iter()

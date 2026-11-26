@@ -90,6 +90,10 @@ pub enum GpuError {
         /// The number of values in the depth map.
         actual: usize,
     },
+    /// A frame on the GPU belongs to a different Vulkan device from the
+    /// pass's.
+    #[error("the frame belongs to a different Vulkan device")]
+    OtherDevice,
     /// A pass was asked to run a different effect from the one that it was
     /// built for.
     #[error("the GPU pass was built for a different effect")]

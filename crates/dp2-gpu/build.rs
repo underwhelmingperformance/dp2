@@ -21,6 +21,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("box_blur_horizontal", &["box_blur", "box_blur_horizontal"]),
     ("box_blur_vertical", &["box_blur", "box_blur_vertical"]),
     ("colour_pop", &["effect", "colour_pop"]),
+    ("convert", &["convert"]),
     ("depth_bounds", &["depth_bounds"]),
     ("depth_colour", &["palette", "depth_colour"]),
     ("depth_contours", &["effect", "palette", "depth_contours"]),

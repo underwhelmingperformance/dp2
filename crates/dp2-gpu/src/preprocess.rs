@@ -10,10 +10,10 @@
 use std::sync::Arc;
 
 use ash::vk;
-use dp2_core::Dimensions;
+use dp2_core::{DeviceFrame, Dimensions};
 
 use crate::{
-    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    Frame, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
     frame::{chroma_dimensions, luma_len},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::{COLOR, DeviceImage, HostBuffer},
@@ -34,14 +34,25 @@ pub struct Preprocessor {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
     submission: Submission,
-    _pipeline: Pipeline,
-    _descriptors: DescriptorSet,
+    pipeline: Pipeline,
+    descriptors: DescriptorSet,
     planes: Vec<Plane>,
     upload: HostBuffer,
     _sizes: HostBuffer,
     tensor: HostBuffer,
+    context: Arc<GpuContext>,
     layout: FrameLayout,
     input: Dimensions,
+    target: Dimensions,
+}
+
+/// Where the planes' bytes come from in a submission.
+#[derive(Clone, Copy)]
+enum PlaneSource {
+    /// The pass's upload buffer, at each plane's upload offset.
+    Upload(vk::Buffer),
+    /// A frame's buffer on the GPU, at each plane's offset in the frame.
+    Frame(vk::Buffer),
 }
 
 /// One image that the shader reads, and where its bytes come from.
@@ -133,48 +144,20 @@ impl Preprocessor {
             FrameLayout::Rgba8 | FrameLayout::Bgra8 => PACKED_SHADER,
         };
         let pipeline = Pipeline::new(context, &descriptors, shader)?;
-        let submission = Submission::record(context, |device, command_buffer| {
-            record_uploads(device, command_buffer, upload.buffer, &planes);
-            pipeline.record_dispatch(
-                device,
-                command_buffer,
-                &descriptors,
-                [
-                    target.width().div_ceil(WORKGROUP),
-                    target.height().div_ceil(WORKGROUP),
-                    1,
-                ],
-            );
-            let to_host = [buffer_barrier(
-                tensor.buffer,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::HOST_READ,
-            )];
-            // SAFETY: the command buffer is recording, and the tensor lives
-            // as long as the pass.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &to_host,
-                    &[],
-                );
-            }
-        })?;
+        let submission = Submission::record(context, |_, _| {})?;
 
         Ok(Self {
             submission,
-            _pipeline: pipeline,
-            _descriptors: descriptors,
+            pipeline,
+            descriptors,
             planes,
             upload,
             _sizes: sizes,
             tensor,
+            context: Arc::clone(context),
             layout,
             input,
+            target,
         })
     }
 
@@ -217,7 +200,103 @@ impl Preprocessor {
             self.upload
                 .write(plane.offset, &frame.bytes()[plane.source.clone()]);
         }
-        self.submission.run()?;
+        self.submit(PlaneSource::Upload(self.upload.buffer))
+    }
+
+    /// Converts `frame`, which is already on the GPU, without copying it
+    /// through host memory, and returns the tensor as [`Preprocessor::run`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`] or [`GpuError::WrongDimensions`] if
+    /// `frame` is not the kind of frame that the pass was built for,
+    /// [`GpuError::OtherDevice`] if it belongs to another device, and
+    /// [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, FrameImporter};
+    /// use dp2_gpu::{FrameLayout, GpuFrame, GpuImporter, LazyGpuContext, Preprocessor};
+    ///
+    /// let lazy = Arc::new(LazyGpuContext::new(false));
+    /// let size = Dimensions::new(2, 1)?;
+    /// let raw = [1, 2, 3, 4, 5, 6];
+    /// let frame = GpuImporter::new(Arc::clone(&lazy)).import(&CapturedFrame::new(
+    ///     size,
+    ///     CaptureFormat::Rgb,
+    ///     &raw,
+    ///     0,
+    ///     0,
+    ///     1,
+    /// ))?;
+    /// let gpu = frame
+    ///     .device()
+    ///     .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+    ///     .ok_or("the frame is not on the GPU")?;
+    /// let context = lazy.get().ok_or("no Vulkan device")?;
+    /// let mut pass = Preprocessor::new(context, FrameLayout::Rgba8, size, size)?;
+    /// assert_eq!(pass.run_gpu_frame(gpu)?.len(), 6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run_gpu_frame(&mut self, frame: &GpuFrame) -> Result<&[f32], GpuError> {
+        if frame.layout() != self.layout {
+            return Err(GpuError::WrongLayout {
+                expected: self.layout,
+                actual: frame.layout(),
+            });
+        }
+        if frame.dimensions() != self.input {
+            return Err(GpuError::WrongDimensions {
+                expected: self.input,
+                actual: frame.dimensions(),
+            });
+        }
+        if !frame.is_on(&self.context) {
+            return Err(GpuError::OtherDevice);
+        }
+        self.submit(PlaneSource::Frame(frame.buffer()))
+    }
+
+    /// Records the copies from `source`, the conversion and the barrier for
+    /// the host, then submits them and waits.
+    fn submit(&mut self, source: PlaneSource) -> Result<&[f32], GpuError> {
+        let (planes, pipeline, descriptors) = (&self.planes, &self.pipeline, &self.descriptors);
+        let (tensor, target) = (self.tensor.buffer, self.target);
+        self.submission.record_and_run(|device, command_buffer| {
+            record_uploads(device, command_buffer, source, planes);
+            pipeline.record_dispatch(
+                device,
+                command_buffer,
+                descriptors,
+                [
+                    target.width().div_ceil(WORKGROUP),
+                    target.height().div_ceil(WORKGROUP),
+                    1,
+                ],
+            );
+            let to_host = [buffer_barrier(
+                tensor,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            )];
+            // SAFETY: the command buffer is recording, and the tensor lives
+            // as long as the pass.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &to_host,
+                    &[],
+                );
+            }
+        })?;
         Ok(self.tensor.floats())
     }
 }
@@ -292,12 +371,12 @@ fn extent(width: u32, height: u32) -> vk::Extent2D {
     vk::Extent2D { width, height }
 }
 
-/// Records the copies of the planes from the upload buffer into their images
+/// Records the copies of the planes from `source` into their images
 /// and makes the images readable by the shader.
 fn record_uploads(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
-    upload: vk::Buffer,
+    source: PlaneSource,
     planes: &[Plane],
 ) {
     let to_transfer: Vec<_> = planes
@@ -337,12 +416,16 @@ fn record_uploads(
             &to_transfer,
         );
         for plane in planes {
+            let (buffer, offset) = match source {
+                PlaneSource::Upload(buffer) => (buffer, plane.offset),
+                PlaneSource::Frame(buffer) => (buffer, plane.source.start),
+            };
             device.cmd_copy_buffer_to_image(
                 command_buffer,
-                upload,
+                buffer,
                 plane.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &plane_copy(plane.offset, plane.extent.width, plane.extent.height),
+                &plane_copy(offset, plane.extent.width, plane.extent.height),
             );
         }
         device.cmd_pipeline_barrier(
