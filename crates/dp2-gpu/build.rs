@@ -17,6 +17,7 @@ use naga::{
 const SHADERS: &[(&str, &[&str])] = &[
     ("depth_bounds", &["depth_bounds"]),
     ("depth_colour", &["depth_colour"]),
+    ("depth_fog", &["effect", "depth_fog"]),
     ("preprocess", &["resample", "preprocess"]),
     ("statistics_count", &["statistics", "statistics_count"]),
     ("statistics_setup", &["statistics", "statistics_setup"]),
