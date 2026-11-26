@@ -221,6 +221,16 @@ declare module "gi://Cogl" {
   export default Cogl;
 }
 
+declare module "gi://Atk" {
+  namespace Atk {
+    export const Role: {
+      IMAGE: number;
+    };
+  }
+
+  export default Atk;
+}
+
 declare module "gi://Clutter" {
   namespace Clutter {
     export const Orientation: {
@@ -242,12 +252,15 @@ declare module "gi://Clutter" {
     export class Actor {
       visible: boolean;
       reactive: boolean;
+      accessible_name: string;
       constructor(params?: {
         width?: number;
         height?: number;
         content?: unknown;
         content_gravity?: number;
         visible?: boolean;
+        accessible_name?: string;
+        accessible_role?: number;
         x_align?: number;
         y_align?: number;
         x_expand?: boolean;
@@ -307,6 +320,7 @@ declare module "gi://St" {
         width?: number;
         height?: number;
         style_class?: string;
+        accessible_name?: string;
       });
       queue_repaint(): void;
       get_context(): CairoContext;
@@ -420,6 +434,7 @@ declare module "resource:///org/gnome/shell/ui/quickSettings.js" {
     subtitle?: string;
     iconName?: string;
     toggleMode?: boolean;
+    menuButtonAccessibleName?: string;
   }
 
   export class QuickMenuToggle extends St.Widget {

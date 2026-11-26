@@ -51,6 +51,7 @@ export const DepthCameraToggle = GObject.registerClass(
         title: _("Depth Camera"),
         iconName: ICON,
         toggleMode: false,
+        menuButtonAccessibleName: _("Open Depth Camera menu"),
       });
       this.handlers = {
         setCamera: () => {},
