@@ -7,9 +7,11 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Sender, bounded};
@@ -27,11 +29,18 @@ use super::{
     output::{self, Output},
     sources::SourceList,
 };
-use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
+use crate::{
+    PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, Playback, PlaybackEvent, RateOffer,
+    VideoPlayer,
+};
 
 /// Identifies a stream on a [`PipeWireConnection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct StreamId(u64);
+
+/// Identifies a published video, so its player's frames reach its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VideoId(u64);
 
 /// A request to the PipeWire thread.
 enum Command {
@@ -50,10 +59,15 @@ enum Command {
         frame: VideoFrame,
     },
     PublishVideo {
+        id: VideoId,
         config: PipeWireSinkConfig,
         path: PathBuf,
-        video: DecodedVideo,
+        playback: Playback,
         reply: Sender<Result<VideoDeviceDescriptor, PipeWireError>>,
+    },
+    VideoEvent {
+        id: VideoId,
+        event: PlaybackEvent,
     },
     RemoveVideo {
         name: SourceName,
@@ -80,6 +94,7 @@ pub struct PipeWireConnection {
 
 struct Inner {
     commands: pw::channel::Sender<Command>,
+    next_video: AtomicU64,
     sources: Arc<SourceList>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -166,6 +181,7 @@ impl PipeWireConnection {
 
         let inner = Arc::new(Inner {
             commands,
+            next_video: AtomicU64::new(0),
             sources,
             worker: Mutex::new(Some(worker)),
         });
@@ -270,48 +286,55 @@ impl PipeWireConnection {
         self.inner.sources.cameras()
     }
 
-    /// Publishes `video` as a looping camera node, named after `config`, and
-    /// returns its description. If another published video has that node name,
-    /// the node name gets a numeric suffix. The video stays until
-    /// [`Self::remove_video`] removes it or its stream ends.
+    /// Plays `path` in a loop with `player` and publishes it as a camera
+    /// node, named after `config`, at the video's own frame rate, and returns
+    /// its description. If another published video has that node name, the
+    /// node name gets a numeric suffix. The video stays until
+    /// [`Self::remove_video`] removes it, its stream ends, or its playback
+    /// stops.
     ///
     /// # Errors
     ///
-    /// Returns [`PipeWireError`] if `video` has no frames, the stream cannot be
-    /// created, or the PipeWire thread has stopped.
+    /// Returns [`PipeWireError`] if the video cannot be played, the stream
+    /// cannot be created, or the PipeWire thread has stopped.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use std::path::Path;
     ///
-    /// use dp2_core::{Dimensions, FrameRate, PixelFormat, VideoFrame};
-    /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
+    /// use dp2_core::Dimensions;
+    /// use dp2_pipewire::{GstVideoPlayer, PipeWireConnection, PipeWireSinkConfig};
     ///
-    /// let dimensions = Dimensions::new(2, 2)?;
-    /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
-    /// let video = DecodedVideo {
-    ///     dimensions,
-    ///     frame_rate: FrameRate::new(25, 1).expect("25 fps is a valid rate"),
-    ///     frames: vec![frame],
-    /// };
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
-    /// let published = connection.publish_video(config, Path::new("clip.webm"), video)?;
+    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", Dimensions::new(640, 480)?);
+    /// let published = connection.publish_video(config, Path::new("clip.webm"), &GstVideoPlayer)?;
     /// println!("published {}", published.name);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn publish_video(
         &self,
-        config: PipeWireSinkConfig,
+        mut config: PipeWireSinkConfig,
         path: &Path,
-        video: DecodedVideo,
+        player: &dyn VideoPlayer,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
+        let id = VideoId(self.inner.next_video.fetch_add(1, Ordering::Relaxed));
+        let commands = self.inner.commands.clone();
+        let playback = player.play(
+            path,
+            config.dimensions,
+            Box::new(move |event| {
+                let _ = commands.send(Command::VideoEvent { id, event });
+            }),
+        )?;
+        config.framerate = playback.frame_rate();
+        config.rate_offer = RateOffer::Exact;
         let path = path.to_path_buf();
         self.request(|reply| Command::PublishVideo {
+            id,
             config,
             path,
-            video,
+            playback,
             reply,
         })?
     }
@@ -405,13 +428,12 @@ impl PipeWireConnection {
     }
 }
 
-/// A video that the connection publishes in a loop.
+/// A video that the connection publishes in a loop. Its player sends each
+/// frame to the PipeWire thread when the frame is due.
 struct Video {
+    id: VideoId,
     output: Output,
-    frames: Vec<Rc<VideoFrame>>,
-    interval: Duration,
-    next_frame: usize,
-    due: Instant,
+    _playback: Playback,
 }
 
 /// The streams on the PipeWire thread.
@@ -423,6 +445,11 @@ struct Streams {
     captures: HashMap<StreamId, Capture>,
     outputs: HashMap<StreamId, Output>,
     videos: BTreeMap<SourceName, Video>,
+    /// Removed videos, which `drive` drops once the command handler has
+    /// returned. The command channel stays locked while it delivers a
+    /// command, and stopping a playback waits for a player thread that may be
+    /// blocked sending a frame to the channel.
+    stopping: Vec<Video>,
 }
 
 impl Streams {
@@ -461,13 +488,11 @@ impl Streams {
 
     fn publish_video(
         &mut self,
+        id: VideoId,
         mut config: PipeWireSinkConfig,
         path: &Path,
-        video: DecodedVideo,
+        playback: Playback,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
-        if video.frames.is_empty() {
-            return Err(PipeWireError::NoFrames);
-        }
         let name = self.unique_video_name(&config.node_name);
         config.node_name = name.to_string();
         self.sources.exclude(&config.node_name);
@@ -488,14 +513,9 @@ impl Streams {
         self.videos.insert(
             name,
             Video {
+                id,
                 output,
-                frames: video.frames.into_iter().map(Rc::new).collect(),
-                interval: video
-                    .frame_rate
-                    .frame_interval()
-                    .max(Duration::from_millis(1)),
-                next_frame: 0,
-                due: Instant::now(),
+                _playback: playback,
             },
         );
         self.sources.add_video(descriptor.clone());
@@ -504,9 +524,10 @@ impl Streams {
     }
 
     fn remove_video(&mut self, name: &SourceName) -> Result<(), PipeWireError> {
-        if self.videos.remove(name).is_none() {
+        let Some(video) = self.videos.remove(name) else {
             return Err(PipeWireError::UnknownVideo(name.clone()));
-        }
+        };
+        self.stopping.push(video);
         self.sources.include(name.as_str());
         self.sources.remove_video(name);
         Ok(())
@@ -526,28 +547,20 @@ impl Streams {
         }
     }
 
-    /// Publishes the next frame of every video whose frame is due at `now`.
-    fn advance_videos(&mut self, now: Instant) {
-        for video in self.videos.values_mut() {
-            if video.due > now {
-                continue;
-            }
-            video
-                .output
-                .publish(Rc::clone(&video.frames[video.next_frame]));
-            video.next_frame = (video.next_frame + 1) % video.frames.len();
-            video.due += video.interval;
-            // After a delay, continue from now instead of publishing every
-            // missed frame at once.
-            if video.due <= now {
-                video.due = now + video.interval;
+    /// Publishes the frame of video `id`, or removes the video when its
+    /// playback ended.
+    fn handle_video_event(&mut self, id: VideoId, event: PlaybackEvent) {
+        let Some((name, video)) = self.videos.iter().find(|(_, video)| video.id == id) else {
+            return;
+        };
+        match event {
+            PlaybackEvent::Frame(frame) => video.output.publish(Rc::new(frame)),
+            PlaybackEvent::Ended => {
+                let name = name.clone();
+                warn!(node = %name, "removed a published video because its playback stopped");
+                let _ = self.remove_video(&name);
             }
         }
-    }
-
-    /// Returns when the next video frame is due, if any video is published.
-    fn next_video_frame(&self) -> Option<Instant> {
-        self.videos.values().map(|video| video.due).min()
     }
 
     /// Handles `command` and returns whether the thread keeps running.
@@ -590,13 +603,15 @@ impl Streams {
                 }
             }
             Command::PublishVideo {
+                id,
                 config,
                 path,
-                video,
+                playback,
                 reply,
             } => {
-                let _ = reply.send(self.publish_video(config, &path, video));
+                let _ = reply.send(self.publish_video(id, config, &path, playback));
             }
+            Command::VideoEvent { id, event } => self.handle_video_event(id, event),
             Command::RemoveVideo { name, reply } => {
                 let _ = reply.send(self.remove_video(&name));
             }
@@ -610,7 +625,8 @@ impl Streams {
             Command::Quit => {
                 self.captures.clear();
                 self.outputs.clear();
-                self.videos.clear();
+                let videos = std::mem::take(&mut self.videos);
+                self.stopping.extend(videos.into_values());
                 return false;
             }
         }
@@ -645,6 +661,7 @@ fn run(
         captures: HashMap::new(),
         outputs: HashMap::new(),
         videos: BTreeMap::new(),
+        stopping: Vec::new(),
     }));
 
     let _registry_listener = follow_registry(&registry, sources, &streams);
@@ -724,31 +741,20 @@ fn follow_registry(
         .register()
 }
 
-/// Runs the loop until `running` becomes false. One timer publishes the
-/// frames of every video, and after each iteration it is armed for the next
-/// frame that is due.
+/// Runs the loop until `running` becomes false. After each iteration, it
+/// removes the videos that ended and stops the playback of removed videos.
 fn drive(
     mainloop: &pw::main_loop::MainLoopRc,
     streams: &Rc<RefCell<Streams>>,
     running: &Cell<bool>,
 ) {
-    let video_timer = mainloop.loop_().add_timer({
-        let streams = Rc::clone(streams);
-        move |_| streams.borrow_mut().advance_videos(Instant::now())
-    });
     while running.get() {
         mainloop.loop_().iterate(Timeout::Infinite);
-        let next_frame = {
+        let stopping = {
             let mut streams = streams.borrow_mut();
             streams.remove_ended_videos();
-            streams.next_video_frame()
+            std::mem::take(&mut streams.stopping)
         };
-        // A zero delay disarms the timer, so a frame that is already due waits
-        // one nanosecond.
-        let delay = next_frame.map(|due| {
-            due.saturating_duration_since(Instant::now())
-                .max(Duration::from_nanos(1))
-        });
-        let _ = video_timer.update_timer(delay, None);
+        drop(stopping);
     }
 }

@@ -12,7 +12,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,8 @@ use dp2_core::{
     SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
-    DecodedVideo, PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig,
+    PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, Playback,
+    PlaybackCallback, PlaybackEvent, VideoPlayer,
 };
 use pretty_assertions::assert_eq;
 
@@ -162,6 +163,55 @@ fn camera_names(connection: &PipeWireConnection) -> Vec<String> {
         .into_iter()
         .map(|camera: VideoDeviceDescriptor| camera.name.to_string())
         .collect()
+}
+
+/// A player that sends a grey frame every 10 milliseconds, as a 100 fps video
+/// does, until its playback drops. Like a GStreamer pipeline going to `NULL`,
+/// dropping the playback waits for the frame thread, which sends one last
+/// frame before it stops.
+struct GreyPlayer;
+
+impl VideoPlayer for GreyPlayer {
+    fn play(
+        &self,
+        _path: &Path,
+        dimensions: Dimensions,
+        mut on_event: PlaybackCallback,
+    ) -> Result<Playback, PipeWireError> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let bytes = dimensions.pixel_count() * PixelFormat::Rgba8.bytes_per_pixel();
+        let grey = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0x80; bytes])?;
+        let frames = thread::spawn(move || {
+            while stopped.recv_timeout(Duration::from_millis(10))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                on_event(PlaybackEvent::Frame(grey.clone()));
+            }
+            on_event(PlaybackEvent::Frame(grey));
+        });
+        Ok(Playback::new(
+            FrameRate::new(100, 1).expect("100 fps is a valid rate"),
+            Stopper {
+                stop,
+                worker: Some(frames),
+            },
+        ))
+    }
+}
+
+/// Stops a worker thread and waits for it when dropped.
+struct Stopper {
+    stop: mpsc::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn frame(dimensions: Dimensions) -> Result<VideoFrame, Box<dyn std::error::Error>> {
@@ -313,17 +363,10 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
     let publisher = PipeWireConnection::connect(Some(&pipewire.remote))?;
     let watcher = PipeWireConnection::connect(Some(&pipewire.remote))?;
     let changes = watcher.subscribe();
-    let video = || -> Result<DecodedVideo, Box<dyn std::error::Error>> {
-        Ok(DecodedVideo {
-            dimensions,
-            frame_rate: FrameRate::new(100, 1).expect("100 fps is a valid rate"),
-            frames: vec![frame(dimensions)?],
-        })
-    };
     let config = || PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
 
-    let first = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), video()?)?;
-    let second = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), video()?)?;
+    let first = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), &GreyPlayer)?;
+    let second = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), &GreyPlayer)?;
     let both_visible = wait_until(&changes, || {
         camera_names(&watcher) == ["dp2-video-clip", "dp2-video-clip-2"]
     });

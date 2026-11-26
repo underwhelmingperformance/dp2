@@ -64,10 +64,6 @@ pub enum PipeWireError {
     #[error("could not import a camera buffer")]
     Import(#[from] ImportError),
 
-    /// A looping video has no frames to publish.
-    #[error("cannot publish a looping video without frames")]
-    NoFrames,
-
     /// A video file could not be decoded.
     #[error(transparent)]
     Decode(#[from] VideoDecodeError),

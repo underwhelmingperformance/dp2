@@ -32,9 +32,10 @@ learning, and IPC adapters through dependency-injection traits:
   `gpu-passes` check.
 - `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink
   (`Video/Source`, `node.virtual=true`, `node.driver=true`), PipeWire source
-  discovery, and looping video file import via FFmpeg. Non-Linux hosts compile
-  the shared types and format helpers and return
-  `PipeWireError::UnsupportedPlatform` at runtime.
+  discovery, and looping video file import. GStreamer plays an imported file,
+  with a hardware decoder where it has one, and each frame is published when it
+  is due at the file's own frame rate. Non-Linux hosts compile the shared types
+  and format helpers and return `PipeWireError::UnsupportedPlatform` at runtime.
 - `crates/dp2-varlink`: Varlink control service (`uk.org.orangesquash.dp2`)
   using `zlink` with systemd `LISTEN_FDS` socket activation, plus a typed client
   proxy.

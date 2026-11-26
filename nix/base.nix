@@ -88,6 +88,8 @@
     craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rustToolchain;
 
     linuxBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+      pkgs.gst_all_1.gst-plugins-base
+      pkgs.gst_all_1.gstreamer
       pkgs.gtk4
       pkgs.libadwaita
       pkgs.pipewire
