@@ -4,16 +4,20 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::CStr,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, VideoFrame,
+    DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, PciAddress,
+    VideoFrame,
 };
+use dp2_gpu::LazyGpuContext;
 use half::f16;
 use ndarray::{Array1, ArrayD, IxDyn};
 use ort::{
+    AsPointer,
     device::Device,
     environment::Environment,
     memory::DeviceType,
@@ -26,7 +30,9 @@ use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
-    provider_library::{compiled_model_cache, plugin_options, plugin_provider, provider_libraries},
+    provider_library::{
+        choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
+    },
     resize_depth_bilinear, scale_focal_length,
 };
 
@@ -643,6 +649,7 @@ fn shared_ort_environment(
             execution_provider = device.ep().unwrap_or("unknown"),
             vendor = hardware.vendor().unwrap_or("unknown"),
             device_type = ?hardware.ty(),
+            pci_address = reported_pci_address(&device).map(|address| address.to_string()),
             "ONNX Runtime offers an execution provider device"
         );
     }
@@ -652,18 +659,80 @@ fn shared_ort_environment(
 }
 
 /// A device that a plugin library reports as a GPU, for a provider that dp2
-/// knows.
-fn plugin_gpu(env: &Environment) -> Option<(ExecutionProvider, Device<'_>)> {
-    env.devices().find_map(|device| {
-        let provider = device.ep().ok().and_then(plugin_provider)?;
-        (device.hardware_device().ty() == DeviceType::GPU).then_some((provider, device))
-    })
+/// knows, on the GPU at `vulkan`.
+fn plugin_gpu(
+    env: &Environment,
+    vulkan: Option<PciAddress>,
+) -> Option<(ExecutionProvider, Device<'_>)> {
+    let gpus: Vec<(ExecutionProvider, Device<'_>)> = env
+        .devices()
+        .filter_map(|device| {
+            let provider = device.ep().ok().and_then(plugin_provider)?;
+            (device.hardware_device().ty() == DeviceType::GPU).then_some((provider, device))
+        })
+        .collect();
+    let index = choose_logged(gpus.iter().map(|(_, device)| device), vulkan)?;
+    gpus.into_iter().nth(index)
 }
 
-/// A device that a plugin library offers for `wanted`.
-fn plugin_device(env: &Environment, wanted: ExecutionProvider) -> Option<Device<'_>> {
-    env.devices()
-        .find(|device| device.ep().ok().and_then(plugin_provider) == Some(wanted))
+/// A device that a plugin library offers for `wanted`, on the GPU at
+/// `vulkan`.
+fn plugin_device(
+    env: &Environment,
+    wanted: ExecutionProvider,
+    vulkan: Option<PciAddress>,
+) -> Option<Device<'_>> {
+    let devices: Vec<Device<'_>> = env
+        .devices()
+        .filter(|device| device.ep().ok().and_then(plugin_provider) == Some(wanted))
+        .collect();
+    let index = choose_logged(devices.iter(), vulkan)?;
+    devices.into_iter().nth(index)
+}
+
+/// Chooses one of `devices` with [`choose_device`], and logs when it
+/// chooses none of them.
+fn choose_logged<'a, 'e: 'a>(
+    devices: impl Iterator<Item = &'a Device<'e>>,
+    vulkan: Option<PciAddress>,
+) -> Option<usize> {
+    let addresses: Vec<Option<PciAddress>> = devices.map(reported_pci_address).collect();
+    let index = choose_device(&addresses, vulkan);
+    if index.is_none() && !addresses.is_empty() {
+        info!(
+            vulkan = vulkan.map(|address| address.to_string()),
+            plugin_devices = ?addresses.iter().map(|address| address.map(|a| a.to_string())).collect::<Vec<_>>(),
+            "no plugin device is on dp2's GPU, so a built-in provider runs inference"
+        );
+    }
+    index
+}
+
+/// The PCI address in a device's `pci_bus_id` metadata, which AMD's plugin
+/// reports.
+#[expect(
+    unsafe_code,
+    reason = "ort has no accessor for a hardware device's metadata, so only ONNX Runtime's C API can read it"
+)]
+fn reported_pci_address(device: &Device<'_>) -> Option<PciAddress> {
+    let hardware = device.hardware_device();
+    let api = ort::api();
+    // SAFETY: `hardware` belongs to an environment that outlives this call.
+    // ONNX Runtime owns the metadata and its strings, which live as long as
+    // the device, and the key is NUL-terminated.
+    let value = unsafe {
+        let metadata = (api.HardwareDevice_Metadata)(hardware.ptr());
+        if metadata.is_null() {
+            return None;
+        }
+        (api.GetKeyValue)(metadata, c"pci_bus_id".as_ptr())
+    };
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: the value is a NUL-terminated string that the metadata owns.
+    let value = unsafe { CStr::from_ptr(value) };
+    value.to_str().ok()?.parse().ok()
 }
 
 /// Whether a session builder took a plugin's device.
@@ -778,6 +847,7 @@ fn configure_execution_providers(
     env: &Environment,
     preference: ExecutionProviderPreference,
     compiled_model_dir: Option<&Path>,
+    vulkan: Option<PciAddress>,
 ) -> Result<(ort::session::builder::SessionBuilder, ExecutionProvider), DepthError> {
     use ort::ep;
 
@@ -786,7 +856,7 @@ fn configure_execution_providers(
         ExecutionProviderPreference::Auto => {
             // A plugin's GPU device comes first. OpenVINO counts as available
             // on machines where it can only use the CPU.
-            if let Some((provider, device)) = plugin_gpu(env) {
+            if let Some((provider, device)) = plugin_gpu(env, vulkan) {
                 match with_plugin_device(builder, provider, device, compiled_model_dir) {
                     PluginDevice::Used(with_device) => return Ok((with_device, provider)),
                     PluginDevice::Unused(unchanged) => builder = unchanged,
@@ -817,7 +887,7 @@ fn configure_execution_providers(
 
     // A provider that the user names comes from a plugin when one offers a
     // device for it, and otherwise from ONNX Runtime's built-in providers.
-    if let Some(device) = plugin_device(env, provider) {
+    if let Some(device) = plugin_device(env, provider, vulkan) {
         match with_plugin_device(builder, provider, device, compiled_model_dir) {
             PluginDevice::Used(with_device) => return Ok((with_device, provider)),
             PluginDevice::Unused(unchanged) => builder = unchanged,
@@ -855,11 +925,15 @@ fn build_session(
             source: err.into(),
         })?;
 
+    let vulkan = LazyGpuContext::shared()
+        .get()
+        .and_then(|context| context.pci_address());
     let (mut builder, active_provider) = configure_execution_providers(
         builder,
         env,
         config.execution_provider,
         config.compiled_model_dir.as_deref(),
+        vulkan,
     )?;
 
     if let Some(threads) = config.intra_threads {

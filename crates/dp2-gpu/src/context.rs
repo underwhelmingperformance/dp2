@@ -10,6 +10,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
+use dp2_core::PciAddress;
 use tracing::info;
 
 use crate::{GpuError, MemoryPurpose};
@@ -26,6 +27,7 @@ pub struct GpuContext {
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     hardware: bool,
+    pci_address: Option<PciAddress>,
     /// The functions that import DMA-BUFs, when the device can.
     external_memory: Option<ash::khr::external_memory_fd::Device>,
 }
@@ -37,6 +39,7 @@ struct OpenedDevice {
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     hardware: bool,
+    pci_address: Option<PciAddress>,
     dma_buf: bool,
 }
 
@@ -80,6 +83,7 @@ impl GpuContext {
                     .then(|| ash::khr::external_memory_fd::Device::new(&instance, &opened.device));
                 info!(
                     device = %opened.name,
+                    pci_address = opened.pci_address.map(|address| address.to_string()),
                     dma_buf = opened.dma_buf,
                     "opened a Vulkan compute device"
                 );
@@ -92,6 +96,7 @@ impl GpuContext {
                     memory: opened.memory,
                     name: opened.name,
                     hardware: opened.hardware,
+                    pci_address: opened.pci_address,
                     external_memory,
                 }))
             }
@@ -135,6 +140,25 @@ impl GpuContext {
     #[must_use]
     pub const fn is_hardware(&self) -> bool {
         self.hardware
+    }
+
+    /// The device's PCI address, or `None` when the driver does not report
+    /// one through `VK_EXT_pci_bus_info`, as CPU implementations do not.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_gpu::GpuContext;
+    ///
+    /// let context = GpuContext::new()?;
+    /// if let Some(address) = context.pci_address() {
+    ///     println!("the GPU is at {address}");
+    /// }
+    /// # Ok::<(), dp2_gpu::GpuError>(())
+    /// ```
+    #[must_use]
+    pub const fn pci_address(&self) -> Option<PciAddress> {
+        self.pci_address
     }
 
     pub(crate) const fn device(&self) -> &ash::Device {
@@ -280,6 +304,11 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
             .iter()
             .any(|extension| extension.extension_name_as_c_str() == Ok(*wanted))
     }) && imports_dma_buf_storage(instance, physical);
+    let pci_address = available
+        .iter()
+        .any(|extension| extension.extension_name_as_c_str() == Ok(ash::ext::pci_bus_info::NAME))
+        .then(|| pci_address(instance, physical))
+        .flatten();
     // SAFETY: `physical` came from this instance.
     let supported = unsafe { instance.get_physical_device_features(physical) };
     let features = vk::PhysicalDeviceFeatures::default()
@@ -313,6 +342,23 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
         memory,
         name,
         hardware,
+        pci_address,
         dma_buf,
+    })
+}
+
+/// The PCI address of `physical`, which supports `VK_EXT_pci_bus_info`, or
+/// `None` when the driver reports numbers outside PCI's ranges.
+fn pci_address(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Option<PciAddress> {
+    let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+    // SAFETY: `physical` came from this instance and supports the extension,
+    // and the structures outlive the call.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    Some(PciAddress {
+        domain: pci.pci_domain,
+        bus: u8::try_from(pci.pci_bus).ok()?,
+        device: u8::try_from(pci.pci_device).ok()?,
+        function: u8::try_from(pci.pci_function).ok()?,
     })
 }
