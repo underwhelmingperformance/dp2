@@ -10,7 +10,10 @@
 use std::sync::Arc;
 
 use ash::vk;
-use dp2_core::{ColourPopConfig, ColourPopStyle, DepthFogConfig, Dimensions};
+use dp2_core::{
+    BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle, DepthFogConfig,
+    Dimensions,
+};
 
 use crate::{
     Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
@@ -19,6 +22,8 @@ use crate::{
     subject_depth::SubjectDepths,
 };
 
+const BACKGROUND_REPLACE_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/background_replace.spv"));
 const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
 const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_fog.spv"));
 const WORKGROUP: usize = 64;
@@ -341,6 +346,103 @@ impl ColourPopPass {
         settings.extend_from_slice(&style.to_le_bytes());
         settings.extend_from_slice(&u32::from(config.threshold_meters.is_some()).to_le_bytes());
         settings.extend_from_slice(&config.threshold_meters.unwrap_or_default().to_le_bytes());
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Replaces the background with a solid colour or a gradient on the GPU, as
+/// `BackgroundReplaceEffect` in `dp2-core` does. Without a manual threshold,
+/// the cutoff comes from the subject and background depths, which the GPU
+/// finds in the same submission.
+pub struct BackgroundReplacePass {
+    inner: PixelEffectPass,
+}
+
+impl BackgroundReplacePass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{BackgroundReplacePass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(640, 480)?;
+    /// let _pass = BackgroundReplacePass::new(&context, FrameLayout::Rgba8, size)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                BACKGROUND_REPLACE_SHADER,
+                48,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Replaces the background of `frame` with its depth map `depth`, in
+    /// metres in row-major order, and returns the output frame's bytes in
+    /// the frame's layout. `config` must have passed the checks of
+    /// `BackgroundReplaceEffect::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{BackgroundReplaceConfig, Dimensions};
+    /// use dp2_gpu::{BackgroundReplacePass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = BackgroundReplacePass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// let config = BackgroundReplaceConfig::default();
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &BackgroundReplaceConfig,
+    ) -> Result<&[u8], GpuError> {
+        let (gradient, solid) = match config.backdrop {
+            BackdropStyle::Gradient => (1_u32, [0; 3]),
+            BackdropStyle::Solid(rgb) => (0, rgb),
+        };
+        let dimensions = self.inner.dimensions;
+        let words = [
+            self.inner.bgra(),
+            gradient,
+            u32::from(config.threshold_meters.is_some()),
+            config.threshold_meters.unwrap_or_default().to_bits(),
+            dimensions.width(),
+            dimensions.height(),
+            0,
+            0,
+        ];
+        let mut settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        for value in solid.map(f32::from).into_iter().chain([0.0]) {
+            settings.extend_from_slice(&value.to_le_bytes());
+        }
         self.inner.run(frame, depth, &settings)
     }
 }
