@@ -9,11 +9,12 @@
 
 use std::{
     io::{BufRead, BufReader},
+    os::{fd::OwnedFd, unix::net::UnixListener},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use assert_matches::assert_matches;
@@ -75,21 +76,22 @@ fn isolated(command: &str, dir: &Path) -> Command {
     command
 }
 
+/// Starts PipeWire on a socket that the test binds first. PipeWire adopts an
+/// inherited socket that is bound to its socket path, and clients can connect
+/// before the daemon is ready, so nothing waits for the socket to appear.
 fn start_pipewire(runtime_dir: &Path) -> Result<IsolatedPipeWire, Box<dyn std::error::Error>> {
+    let socket = runtime_dir.join(REMOTE_NAME);
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    // Activated services find their sockets from descriptor 3 on.
     let pipewire = ChildGuard(
-        isolated("pipewire", runtime_dir)
+        isolated("sh", runtime_dir)
+            .args(["-c", "exec pipewire 3<&0 0</dev/null"])
             .env("PIPEWIRE_CORE", REMOTE_NAME)
+            .env("LISTEN_FDS", "1")
+            .stdin(OwnedFd::from(listener))
             .spawn()?,
     );
-    let socket = runtime_dir.join(REMOTE_NAME);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the PipeWire socket did not appear"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
     let config = runtime_dir.join("config/wireplumber/wireplumber.conf.d");
     std::fs::create_dir_all(&config)?;
     std::fs::write(config.join("90-dp2-tests.conf"), WIREPLUMBER_CONFIG)?;
@@ -126,34 +128,17 @@ fn wait_for_wireplumber(runtime_dir: &Path) -> Result<(), Box<dyn std::error::Er
             .any(|line| line.starts_with("Found \"default\" metadata"));
         let _ = found_tx.send(found);
     });
-    match found_rx.recv_timeout(Duration::from_secs(30)) {
+    match found_rx.recv() {
         Ok(true) => Ok(()),
         _ => Err("WirePlumber did not create its default metadata".into()),
     }
 }
 
-/// Waits for changes until `condition` returns true, for at most five seconds,
-/// and returns the last result of `condition`.
-fn wait_until(changes: &ChangeSubscription, condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Waits for changes until `condition` returns true.
+fn wait_until(changes: &ChangeSubscription, condition: impl Fn() -> bool) {
     let mut changes = changes.clone();
-    loop {
-        if condition() {
-            return true;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        let (changed_tx, changed_rx) = mpsc::channel();
-        let mut waiter = changes.clone();
-        thread::spawn(move || {
-            futures_executor::block_on(waiter.changed());
-            let _ = changed_tx.send(waiter);
-        });
-        match changed_rx.recv_timeout(remaining) {
-            Ok(seen) => changes = seen,
-            Err(_) => return condition(),
-        }
+    while !condition() {
+        futures_executor::block_on(changes.changed());
     }
 }
 
@@ -214,6 +199,34 @@ impl Drop for Stopper {
     }
 }
 
+/// A camera that publishes a grey frame every 10 milliseconds, as a 100 fps
+/// camera does, until it drops.
+fn start_camera(
+    connection: &PipeWireConnection,
+    dimensions: Dimensions,
+) -> Result<Stopper, Box<dyn std::error::Error>> {
+    let mut output = connection.open_output(PipeWireSinkConfig::new(
+        "test-camera",
+        "Test Camera",
+        dimensions,
+    ))?;
+    let grey = frame(dimensions)?;
+    let (stop, stopped) = mpsc::channel::<()>();
+    let publisher = thread::spawn(move || {
+        while stopped.recv_timeout(Duration::from_millis(10))
+            == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            if output.publish_frame(&grey).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(Stopper {
+        stop,
+        worker: Some(publisher),
+    })
+}
+
 fn frame(dimensions: Dimensions) -> Result<VideoFrame, Box<dyn std::error::Error>> {
     let bytes = dimensions.pixel_count() * PixelFormat::Rgba8.bytes_per_pixel();
     Ok(VideoFrame::packed(
@@ -241,15 +254,12 @@ fn cameras_follow_the_graph_and_leave_out_the_connections_own_nodes()
         "Test Camera",
         dimensions,
     ))?;
-    let appeared = wait_until(&changes, || camera_names(&watcher) == ["test-camera"]);
+    wait_until(&changes, || camera_names(&watcher) == ["test-camera"]);
     let own_view = camera_names(&publisher);
     drop(camera);
-    let disappeared = wait_until(&changes, || camera_names(&watcher).is_empty());
+    wait_until(&changes, || camera_names(&watcher).is_empty());
 
-    assert_eq!(
-        (appeared, own_view, disappeared),
-        (true, Vec::<String>::new(), true)
-    );
+    assert_eq!(own_view, Vec::<String>::new());
     Ok(())
 }
 
@@ -264,43 +274,21 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
     let producer = PipeWireConnection::connect(Some(&pipewire.remote))?;
     let changes = consumer.subscribe();
 
-    let mut camera = producer.open_output(PipeWireSinkConfig::new(
-        "test-camera",
-        "Test Camera",
-        dimensions,
-    ))?;
-    assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
+    let camera = start_camera(&producer, dimensions)?;
+    wait_until(&changes, || camera_names(&consumer) == ["test-camera"]);
     let mut capture = consumer.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
         "test-camera",
     )))?;
 
-    let published = frame(dimensions)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let received = loop {
-        camera.publish_frame(&published)?;
-        if let Some(frame) = capture.recv_frame_timeout(Duration::from_millis(100))? {
-            break Some(frame);
-        }
-        if Instant::now() > deadline {
-            break None;
-        }
-    };
+    let received = capture.next_frame()?;
     let rate = capture.frame_rate();
     drop(camera);
-    let (ended_tx, ended_rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let ended = loop {
-            match capture.next_frame() {
-                Ok(Some(_)) => {}
-                other => break other.map(|_| ()),
-            }
-        };
-        let _ = ended_tx.send(ended);
-    });
-    let ended = ended_rx.recv_timeout(Duration::from_secs(10));
-    if ended.is_ok() {
-        reader.join().map_err(|_| "the reader thread panicked")?;
-    }
+    let ended = loop {
+        match capture.next_frame() {
+            Ok(Some(_)) => {}
+            other => break other.map(|_| ()),
+        }
+    };
 
     assert_eq!(
         (
@@ -317,7 +305,7 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
     // removed. Either way, the capture ends with an error.
     assert_matches!(
         ended,
-        Ok(Err(SourceError::Disconnected | SourceError::Backend(_)))
+        Err(SourceError::Disconnected | SourceError::Backend(_))
     );
     Ok(())
 }
@@ -336,7 +324,7 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
         "Test Camera",
         Dimensions::new(64, 48)?,
     ))?;
-    assert!(wait_until(&changes, || camera_names(&consumer) == ["test-camera"]));
+    wait_until(&changes, || camera_names(&consumer) == ["test-camera"]);
     let stop = SourceStop::new();
     let mut capture = consumer
         .open_capture(PipeWireSourceConfig::new(SourceTarget::named(
@@ -350,7 +338,7 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
     });
     stop.request();
 
-    assert_eq!(ended_rx.recv_timeout(Duration::from_secs(1)), Ok(Ok(None)));
+    assert_eq!(ended_rx.recv(), Ok(Ok(None)));
     Ok(())
 }
 
@@ -367,24 +355,22 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
 
     let first = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), &GreyPlayer)?;
     let second = publisher.publish_video(config(), Path::new("/tmp/clip.webm"), &GreyPlayer)?;
-    let both_visible = wait_until(&changes, || {
+    wait_until(&changes, || {
         camera_names(&watcher) == ["dp2-video-clip", "dp2-video-clip-2"]
     });
     let mut capture = watcher.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
         first.name.clone(),
     )))?;
-    let received = capture.recv_frame_timeout(Duration::from_secs(5))?;
+    let received = capture.next_frame()?;
     drop(capture);
     publisher.remove_video(&first.name)?;
-    let one_left = wait_until(&changes, || camera_names(&watcher) == ["dp2-video-clip-2"]);
+    wait_until(&changes, || camera_names(&watcher) == ["dp2-video-clip-2"]);
     let unknown = publisher.remove_video(&first.name);
 
     assert_eq!(
         (
             (first.name, second.name.clone(), second.kind.clone()),
-            both_visible,
             received.map(|frame| frame.dimensions()),
-            one_left,
             publisher
                 .videos()
                 .into_iter()
@@ -399,9 +385,7 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
                     path: "/tmp/clip.webm".into()
                 }
             ),
-            true,
             Some(dimensions),
-            true,
             vec![SourceName::new("dp2-video-clip-2")],
         )
     );

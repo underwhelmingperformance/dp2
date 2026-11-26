@@ -5,6 +5,7 @@
 use std::{
     env,
     io::Write,
+    os::unix::net::UnixListener as StdUnixListener,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -23,6 +24,7 @@ use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
+    serve_on_listener,
 };
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
@@ -393,13 +395,13 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = DynamicDepthEstimator::new(None, controller.clone());
 
-    let status = run_pipeline_with_varlink_opt(
+    let status = run_pipeline_and_serve(
         source,
         sink,
         estimator,
         SystemClock::new(),
         controller,
-        fallback_socket.as_deref(),
+        VarlinkListener::SystemdOrPath(fallback_socket.as_deref()),
     )
     .await;
     manager_runner.abort();
@@ -419,7 +421,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 /// # Examples
 ///
 /// ```
-/// use std::time::Duration;
+/// use std::{os::unix::net::UnixListener, time::Duration};
 ///
 /// use dp2::run_pipeline_with_varlink;
 /// use dp2_core::{
@@ -430,7 +432,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 /// # #[tokio::main]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let dir = tempfile::tempdir()?;
-/// let socket = dir.path().join("dp2.sock");
+/// let listener = UnixListener::bind(dir.path().join("dp2.sock"))?;
 /// let source = FakeVideoSource::empty("in", "Input");
 /// let sink = SpyVideoSink::new("out", "Output");
 /// let controller = PipelineController::new(
@@ -444,7 +446,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
 ///     FakeDepthEstimator::constant(2.0, 500.0),
 ///     FakeClock::with_step(Duration::from_millis(1)),
 ///     controller,
-///     &socket,
+///     listener,
 /// )
 /// .await?;
 /// assert_eq!(status.frames_processed, 0);
@@ -457,7 +459,7 @@ pub async fn run_pipeline_with_varlink<S, K, D, C>(
     estimator: D,
     clock: C,
     controller: PipelineController,
-    varlink_socket: &Path,
+    listener: StdUnixListener,
 ) -> Result<PipelineStatus, AppError>
 where
     S: VideoSource + 'static,
@@ -465,24 +467,33 @@ where
     D: DepthEstimator + 'static,
     C: Clock + 'static,
 {
-    run_pipeline_with_varlink_opt(
+    run_pipeline_and_serve(
         source,
         sink,
         estimator,
         clock,
         controller,
-        Some(varlink_socket),
+        VarlinkListener::Bound(listener),
     )
     .await
 }
 
-async fn run_pipeline_with_varlink_opt<S, K, D, C>(
+/// Where the daemon accepts Varlink connections.
+enum VarlinkListener<'a> {
+    /// The socket that systemd passes in, or else a new socket bound at the
+    /// path.
+    SystemdOrPath(Option<&'a Path>),
+    /// A socket that the caller has already bound.
+    Bound(StdUnixListener),
+}
+
+async fn run_pipeline_and_serve<S, K, D, C>(
     source: S,
     sink: K,
     estimator: D,
     clock: C,
     controller: PipelineController,
-    varlink_socket: Option<&Path>,
+    listener: VarlinkListener<'_>,
 ) -> Result<PipelineStatus, AppError>
 where
     S: VideoSource + 'static,
@@ -516,8 +527,14 @@ where
         }
     };
 
-    let server_result =
-        serve_from_systemd_or_socket(varlink_socket, controller, shutdown_signal).await;
+    let server_result = match listener {
+        VarlinkListener::SystemdOrPath(path) => {
+            serve_from_systemd_or_socket(path, controller, shutdown_signal).await
+        }
+        VarlinkListener::Bound(listener) => {
+            serve_on_listener(listener, controller, shutdown_signal).await
+        }
+    };
 
     let status = if let Some(res) = pipeline_result {
         res?
@@ -671,21 +688,17 @@ mod tests {
             sink.info(),
         )?;
 
-        let daemon_socket = socket_path.clone();
+        let listener = StdUnixListener::bind(&socket_path)?;
         let daemon = run_pipeline_with_varlink(
             source,
             sink,
             FakeDepthEstimator::horizontal_gradient(1.0, 4.0, 500.0),
             FakeClock::with_step(Duration::from_millis(2)),
             controller,
-            &daemon_socket,
+            listener,
         );
 
         let driver = async {
-            while !socket_path.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-
             let frame1 = VideoFrame::packed(
                 Dimensions::new(2, 1)?,
                 PixelFormat::Rgb8,

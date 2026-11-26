@@ -594,42 +594,48 @@ impl SpyObserver {
             .clone()
     }
 
-    /// Blocks until a recorded snapshot satisfies `predicate` and returns it,
-    /// or returns `None` once `timeout` has elapsed. Snapshots recorded before
-    /// the call also count.
+    /// Blocks until a recorded snapshot satisfies `predicate` and returns it.
+    /// Snapshots recorded before the call also count.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::time::Duration;
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, StateObserver,
+    ///     testing::SpyObserver,
+    /// };
     ///
-    /// use dp2_core::{CameraState, testing::SpyObserver};
-    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "dp2".into(),
+    ///         description: "Depth".into(),
+    ///     },
+    /// )?;
     /// let observer = SpyObserver::new();
+    /// observer.on_status_changed(&controller.status());
     /// assert_eq!(
-    ///     observer.wait_for(Duration::from_millis(1), |status| {
-    ///         status.state == CameraState::Exited
-    ///     }),
-    ///     None
+    ///     observer.wait_for(|status| status.frames_processed == 0),
+    ///     controller.status()
     /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn wait_for(
-        &self,
-        timeout: Duration,
-        predicate: impl Fn(&PipelineStatus) -> bool,
-    ) -> Option<PipelineStatus> {
-        let guard = self
+    pub fn wait_for(&self, predicate: impl Fn(&PipelineStatus) -> bool) -> PipelineStatus {
+        let mut snapshots = self
             .snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (guard, _) = self
-            .changed
-            .wait_timeout_while(guard, timeout, |snapshots| {
-                !snapshots.iter().any(&predicate)
-            })
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().find(|status| predicate(status)).cloned()
+        loop {
+            if let Some(status) = snapshots.iter().find(|status| predicate(status)) {
+                return status.clone();
+            }
+            snapshots = self
+                .changed
+                .wait(snapshots)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -654,14 +660,41 @@ struct RegisteredSource {
 pub struct FakeSourceFactory {
     sources: Mutex<BTreeMap<SourceName, RegisteredSource>>,
     changes: ChangeNotifier,
-    open: Arc<AtomicUsize>,
+    open: Arc<OpenSources>,
     on_next_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The number of a [`FakeSourceFactory`]'s sources that are open, which a
+/// test can wait on.
+#[derive(Debug, Default)]
+struct OpenSources {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl OpenSources {
+    fn change(&self, update: impl FnOnce(&mut usize)) {
+        update(
+            &mut self
+                .count
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.changed.notify_all();
+    }
+
+    fn get(&self) -> usize {
+        *self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// A [`FakeVideoSource`] that counts itself as open until it is dropped.
 struct CountedSource {
     inner: FakeVideoSource,
-    open: Arc<AtomicUsize>,
+    open: Arc<OpenSources>,
 }
 
 impl VideoSource for CountedSource {
@@ -680,7 +713,7 @@ impl VideoSource for CountedSource {
 
 impl Drop for CountedSource {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, Ordering::AcqRel);
+        self.open.change(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -765,7 +798,34 @@ impl FakeSourceFactory {
     /// ```
     #[must_use]
     pub fn open_sources(&self) -> usize {
-        self.open.load(Ordering::Acquire)
+        self.open.get()
+    }
+
+    /// Blocks until exactly `count` of the factory's sources are open.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SourceFactory, SourceStop, SourceTarget, testing::FakeSourceFactory};
+    ///
+    /// let factory = FakeSourceFactory::new();
+    /// factory.register_empty("cam0", "Camera");
+    /// let source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
+    /// drop(source);
+    /// factory.wait_for_open_sources(0);
+    /// # Ok::<(), dp2_core::SourceError>(())
+    /// ```
+    pub fn wait_for_open_sources(&self, count: usize) {
+        let open = self
+            .open
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _open = self
+            .open
+            .changed
+            .wait_while(open, |open| *open != count)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// Runs `hook` during the next [`SourceFactory::open_source`], after the
@@ -829,7 +889,7 @@ impl SourceFactory for FakeSourceFactory {
                 .ok_or_else(|| SourceError::UnknownSource(name.clone()))?,
             SourceTarget::Default => guard.values().next().ok_or(SourceError::NoDefaultSource)?,
         };
-        self.open.fetch_add(1, Ordering::AcqRel);
+        self.open.change(|count| *count += 1);
         let source = Box::new(CountedSource {
             inner: FakeVideoSource::from_frames(
                 entry.descriptor.name.clone(),

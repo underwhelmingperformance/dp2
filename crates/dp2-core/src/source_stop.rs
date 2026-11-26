@@ -146,7 +146,7 @@ impl SourceStop {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread, time::Duration};
+    use std::{sync::mpsc, thread};
 
     use pretty_assertions::assert_eq;
 
@@ -162,7 +162,7 @@ mod tests {
 
         let requester = stop.clone();
         let handle = thread::spawn(move || requester.request());
-        let woken = woken_rx.recv_timeout(Duration::from_secs(5));
+        let woken = woken_rx.recv();
         handle.join().expect("requesting thread panicked");
 
         assert_eq!((woken, stop.is_requested()), (Ok(()), true));

@@ -89,6 +89,7 @@ pub(crate) struct FakeSource {
     fetches: AtomicUsize,
     offsets: Mutex<Vec<u64>>,
     ignores_ranges: AtomicBool,
+    stalled: Arc<tokio::sync::Notify>,
 }
 
 impl FakeSource {
@@ -100,7 +101,14 @@ impl FakeSource {
             fetches: AtomicUsize::new(0),
             offsets: Mutex::new(Vec::new()),
             ignores_ranges: AtomicBool::new(false),
+            stalled: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Waits until a download from a [`Remote::Stalls`] remote has received
+    /// its first bytes and is waiting for the rest.
+    pub(crate) async fn stalled(&self) {
+        self.stalled.notified().await;
     }
 
     pub(crate) fn set(&self, remote: Remote) {
@@ -212,9 +220,13 @@ impl ModelSource for Arc<FakeSource> {
             Remote::Stalls { body, .. } => {
                 let rest = body.get(skip..).unwrap_or_default();
                 let first = Ok(Bytes::copy_from_slice(&rest[..rest.len().min(4)]));
+                let stalled = Arc::clone(&self.stalled);
                 let body: ByteStream = Box::pin(futures_util::StreamExt::chain(
                     stream::iter([first]),
-                    stream::pending(),
+                    stream::poll_fn(move |_| {
+                        stalled.notify_one();
+                        std::task::Poll::Pending
+                    }),
                 ));
                 Ok(Download {
                     offset: start,

@@ -352,11 +352,10 @@ async fn a_cancelled_download_resumes_from_its_partial_file()
     let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
     let id = ModelId::new("s");
 
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(50),
-        cache.ensure_model(&id, &no_progress),
-    )
-    .await;
+    let cancelled = tokio::select! {
+        result = cache.ensure_model(&id, &no_progress) => Some(result),
+        () = source.stalled() => None,
+    };
     let partial = staging_files(dir.path());
     source.set(Remote::Serves {
         revision: revision_of(&body, "c1"),
@@ -364,7 +363,7 @@ async fn a_cancelled_download_resumes_from_its_partial_file()
     });
     let path = cache.ensure_model(&id, &no_progress).await?;
 
-    assert_matches!(cancelled, Err(_));
+    assert_matches!(cancelled, None);
     assert_eq!(
         (
             partial,

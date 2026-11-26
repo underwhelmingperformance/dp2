@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, select};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
     CapturedFrame, Dimensions, DmaBufPlane, FrameImporter, FrameRate, SourceError, SourceInfo,
     SourceStop, VideoFrame, VideoSource,
@@ -148,38 +148,6 @@ impl PipeWireVideoSource {
         self.stop = stop;
         self.stop_requested = stop_requested;
         self
-    }
-
-    /// Attempts to receive the next frame within `timeout`, returning
-    /// `Ok(None)` if no frame arrives before the deadline or the stream has
-    /// ended.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] if frame decoding failed or the stream failed.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    ///
-    /// use dp2_core::SourceTarget;
-    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
-    ///
-    /// let connection = PipeWireConnection::connect(None)?;
-    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
-    /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn recv_frame_timeout(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Result<Option<VideoFrame>, SourceError> {
-        match self.frames.recv_timeout(timeout) {
-            Ok(Ok(frame)) => Ok(Some(self.received(frame))),
-            Ok(Err(err)) => Err(err.into()),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Ok(None),
-        }
     }
 }
 
