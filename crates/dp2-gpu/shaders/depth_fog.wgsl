@@ -18,8 +18,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&output) {
         return;
     }
-    let subject = subject_depths[0];
-    let span = max(max(subject_depths[1] - subject, subject * 0.35), 0.1);
+    let subject = subject_depth();
+    let span = max(max(background_depth() - subject, subject * 0.35), 0.1);
     let value = depth[id.x];
     var factor = 0.95;
     if usable(value) {

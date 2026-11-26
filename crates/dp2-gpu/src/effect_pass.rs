@@ -12,11 +12,13 @@ use std::sync::Arc;
 use ash::vk;
 use dp2_core::{
     BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle, DepthFogConfig,
-    Dimensions,
+    Dimensions, SplitViewConfig,
 };
 
 use crate::{
     Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    depth_bounds::DepthBounds,
+    depth_map::stop_bytes,
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
     subject_depth::SubjectDepths,
@@ -25,19 +27,68 @@ use crate::{
 const BACKGROUND_REPLACE_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/background_replace.spv"));
 const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
+const SPLIT_VIEW_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_view.spv"));
 const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_fog.spv"));
 const WORKGROUP: usize = 64;
 
+/// What an effect needs to know about the whole depth map before its shader
+/// runs.
+#[derive(Debug, Clone, Copy)]
+enum Statistic {
+    /// The subject and background depths.
+    SubjectDepths,
+    /// The nearest and farthest usable depths.
+    DepthBounds,
+}
+
+/// The component that finds an effect's [`Statistic`].
+enum Statistics {
+    SubjectDepths(Box<SubjectDepths>),
+    DepthBounds(DepthBounds),
+}
+
+impl Statistics {
+    fn new(
+        context: &Arc<GpuContext>,
+        statistic: Statistic,
+        dimensions: Dimensions,
+        depth: vk::Buffer,
+    ) -> Result<Self, GpuError> {
+        Ok(match statistic {
+            Statistic::SubjectDepths => {
+                Self::SubjectDepths(Box::new(SubjectDepths::new(context, dimensions, depth)?))
+            }
+            Statistic::DepthBounds => {
+                Self::DepthBounds(DepthBounds::new(context, dimensions, depth)?)
+            }
+        })
+    }
+
+    const fn result(&self) -> vk::Buffer {
+        match self {
+            Self::SubjectDepths(depths) => depths.result(),
+            Self::DepthBounds(bounds) => bounds.result(),
+        }
+    }
+
+    fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
+        match self {
+            Self::SubjectDepths(depths) => depths.record(device, command_buffer),
+            Self::DepthBounds(bounds) => bounds.record(device, command_buffer),
+        }
+    }
+}
+
 /// A per-pixel effect on the GPU: one shader that reads a frame's pixels,
-/// its depth map, the effect's settings and the scene's subject and
-/// background depths, and writes each output pixel.
+/// its depth map, the effect's settings and a [`Statistic`] of the depth
+/// map, and writes each output pixel.
 struct PixelEffectPass {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
     submission: Submission,
     _pipeline: Pipeline,
     _descriptors: DescriptorSet,
-    _subject_depths: SubjectDepths,
+    _statistics: Statistics,
     pixels: HostBuffer,
     depth: HostBuffer,
     settings: HostBuffer,
@@ -50,6 +101,7 @@ impl PixelEffectPass {
     fn new(
         context: &Arc<GpuContext>,
         shader: &[u8],
+        statistic: Statistic,
         settings_len: usize,
         layout: FrameLayout,
         dimensions: Dimensions,
@@ -79,7 +131,7 @@ impl PixelEffectPass {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Readback,
         )?;
-        let subject_depths = SubjectDepths::new(context, dimensions, depth.buffer)?;
+        let statistics = Statistics::new(context, statistic, dimensions, depth.buffer)?;
         let descriptors = DescriptorSet::new(
             context,
             &[
@@ -87,7 +139,7 @@ impl PixelEffectPass {
                 Binding::Storage(depth.buffer),
                 Binding::Uniform(settings.buffer),
                 Binding::Storage(output.buffer),
-                Binding::Storage(subject_depths.result()),
+                Binding::Storage(statistics.result()),
             ],
         )?;
         let pipeline = Pipeline::new(context, &descriptors, shader)?;
@@ -97,9 +149,9 @@ impl PixelEffectPass {
             1,
         ];
         let submission = Submission::record(context, |device, command_buffer| {
-            subject_depths.record(device, command_buffer);
+            statistics.record(device, command_buffer);
             let to_effect = [buffer_barrier(
-                subject_depths.result(),
+                statistics.result(),
                 vk::AccessFlags::SHADER_WRITE,
                 vk::AccessFlags::SHADER_READ,
             )];
@@ -139,7 +191,7 @@ impl PixelEffectPass {
             submission,
             _pipeline: pipeline,
             _descriptors: descriptors,
-            _subject_depths: subject_depths,
+            _statistics: statistics,
             pixels,
             depth,
             settings,
@@ -219,7 +271,14 @@ impl FogPass {
         dimensions: Dimensions,
     ) -> Result<Self, GpuError> {
         Ok(Self {
-            inner: PixelEffectPass::new(context, FOG_SHADER, 32, layout, dimensions)?,
+            inner: PixelEffectPass::new(
+                context,
+                FOG_SHADER,
+                Statistic::SubjectDepths,
+                32,
+                layout,
+                dimensions,
+            )?,
         })
     }
 
@@ -299,7 +358,14 @@ impl ColourPopPass {
         dimensions: Dimensions,
     ) -> Result<Self, GpuError> {
         Ok(Self {
-            inner: PixelEffectPass::new(context, COLOUR_POP_SHADER, 16, layout, dimensions)?,
+            inner: PixelEffectPass::new(
+                context,
+                COLOUR_POP_SHADER,
+                Statistic::SubjectDepths,
+                16,
+                layout,
+                dimensions,
+            )?,
         })
     }
 
@@ -386,6 +452,7 @@ impl BackgroundReplacePass {
             inner: PixelEffectPass::new(
                 context,
                 BACKGROUND_REPLACE_SHADER,
+                Statistic::SubjectDepths,
                 48,
                 layout,
                 dimensions,
@@ -443,6 +510,94 @@ impl BackgroundReplacePass {
         for value in solid.map(f32::from).into_iter().chain([0.0]) {
             settings.extend_from_slice(&value.to_le_bytes());
         }
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Shows the original video on the left and the colour-mapped depth on the
+/// right on the GPU, as `SplitViewEffect` in `dp2-core` does. The depth
+/// bounds that normalise the depth are found on the GPU in the same
+/// submission.
+pub struct SplitViewPass {
+    inner: PixelEffectPass,
+}
+
+impl SplitViewPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FrameLayout, GpuContext, SplitViewPass};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let _pass = SplitViewPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                SPLIT_VIEW_SHADER,
+                Statistic::DepthBounds,
+                160,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Draws the split view of `frame` and its depth map `depth`, in metres
+    /// in row-major order, and returns the output frame's bytes in the
+    /// frame's layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{Colormap, Dimensions, SplitViewConfig};
+    /// use dp2_gpu::{Frame, FrameLayout, GpuContext, SplitViewPass};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = SplitViewPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// let config = SplitViewConfig {
+    ///     colormap: Colormap::Turbo,
+    /// };
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &SplitViewConfig,
+    ) -> Result<&[u8], GpuError> {
+        let stop_count = u32::try_from(config.colormap.stops().len()).unwrap_or(u32::MAX);
+        let words = [
+            self.inner.bgra(),
+            self.inner.dimensions.width(),
+            stop_count,
+            0,
+        ];
+        let mut settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        settings.extend(stop_bytes(config.colormap));
         self.inner.run(frame, depth, &settings)
     }
 }

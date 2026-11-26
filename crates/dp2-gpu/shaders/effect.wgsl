@@ -9,9 +9,11 @@
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<storage, read> depth: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<u32>;
-// The subject depth, then the background depth, in metres, from the
-// subject-depth shaders, which run first in the same submission.
-@group(0) @binding(4) var<storage, read> subject_depths: array<f32, 2>;
+// Two words about the whole depth map, found by other shaders first in the
+// same submission: the subject and background depths for the effects that
+// scale to the scene, or the bit patterns of the nearest and farthest usable
+// depths for the effects that colour depth.
+@group(0) @binding(4) var<storage, read> statistics: array<u32, 2>;
 
 // The bit pattern of +inf. Patterns at or above it are infinite, NaN or
 // negative.
@@ -47,6 +49,14 @@ fn finite(value: f32) -> bool {
     return (bitcast<u32>(value) & INFINITY_BITS) != INFINITY_BITS;
 }
 
+fn subject_depth() -> f32 {
+    return bitcast<f32>(statistics[0]);
+}
+
+fn background_depth() -> f32 {
+    return bitcast<f32>(statistics[1]);
+}
+
 // The CPU effects' smoothstep, which treats a non-finite depth as background.
 fn smooth_step(edge0: f32, edge1: f32, x: f32) -> f32 {
     if !finite(x) {
@@ -64,8 +74,8 @@ fn cutoff_and_feather(manual: bool, threshold: f32) -> vec2<f32> {
     if manual {
         return vec2<f32>(threshold, clamp(threshold * 0.14, 0.05, 0.45));
     }
-    let subject = subject_depths[0];
-    let span = max(max(subject_depths[1] - subject, subject * 0.25), 0.05);
+    let subject = subject_depth();
+    let span = max(max(background_depth() - subject, subject * 0.25), 0.05);
     return vec2<f32>(subject + span * 0.40, max(span * 0.28, 0.03));
 }
 

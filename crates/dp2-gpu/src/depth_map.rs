@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ash::vk;
-use dp2_core::{DepthMapConfig, Dimensions};
+use dp2_core::{Colormap, DepthMapConfig, Dimensions};
 
 use crate::{
     GpuContext, GpuError, MemoryPurpose,
@@ -238,10 +238,6 @@ impl Recording<'_> {
 /// layout.
 fn settings(config: &DepthMapConfig) -> Vec<u8> {
     let stops = config.colormap.stops();
-    let stop_words = (0..MAX_STOPS).flat_map(|index| {
-        let [red, green, blue] = stops.get(index).copied().unwrap_or_default();
-        [red, green, blue, 0.0].map(f32::to_le_bytes)
-    });
     let (has_range, inverse_min, inverse_max) = config.range.map_or((0_u32, 0.0, 0.0), |range| {
         (1, 1.0 / range.max_meters(), 1.0 / range.min_meters())
     });
@@ -252,9 +248,23 @@ fn settings(config: &DepthMapConfig) -> Vec<u8> {
         inverse_min.to_le_bytes(),
         inverse_max.to_le_bytes(),
     ];
-    let mut bytes: Vec<u8> = stop_words.chain(scalars).flatten().collect();
+    let mut bytes = stop_bytes(config.colormap);
+    bytes.extend(scalars.into_iter().flatten());
     bytes.resize(SETTINGS_LEN, 0);
     bytes
+}
+
+/// The palette's stops as the shaders' `array<vec4<f32>, 9>`, with unused
+/// stops as zeros.
+pub(crate) fn stop_bytes(colormap: Colormap) -> Vec<u8> {
+    let stops = colormap.stops();
+    (0..MAX_STOPS)
+        .flat_map(|index| {
+            let [red, green, blue] = stops.get(index).copied().unwrap_or_default();
+            [red, green, blue, 0.0]
+        })
+        .flat_map(f32::to_le_bytes)
+        .collect()
 }
 
 #[cfg(test)]
