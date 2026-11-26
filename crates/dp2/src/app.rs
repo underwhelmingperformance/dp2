@@ -18,7 +18,7 @@ use dp2_core::{
     PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, UserSettings,
     VideoSink, VideoSource,
 };
-use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir};
+use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir, load_onnx_runtime};
 use dp2_gpu::{GpuEffect, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
@@ -323,6 +323,11 @@ async fn run_control_command<W: Write>(
 }
 
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
+    // Vulkan can load an older libstdc++ than ONNX Runtime needs, so ONNX
+    // Runtime loads before anything opens the GPU.
+    if let Err(err) = load_onnx_runtime(&args.depth_template()) {
+        warn!(error = %err, "could not load ONNX Runtime, so depth models will not load");
+    }
     let fallback_socket =
         default_varlink_socket(args.varlink_socket.as_deref(), xdg_runtime_dir).ok();
     let sink_cfg = args.sink_config()?;
