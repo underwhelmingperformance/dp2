@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Command-line access to `dp2_graph`.
+
+use std::{io::Write, path::PathBuf};
+
+use clap::{Parser, Subcommand};
+use dp2_graph::{GraphError, Model};
+
+#[derive(Debug, Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Prints a model's inputs, outputs and operator counts.
+    Inspect {
+        /// The model file.
+        model: PathBuf,
+    },
+    /// Prints each node's operator, name, inputs and outputs, in graph order.
+    Nodes {
+        /// The model file.
+        model: PathBuf,
+    },
+    /// Writes the part of a model that computes the given outputs from the
+    /// given inputs.
+    Extract {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the extracted model.
+        output: PathBuf,
+        /// A tensor that becomes an input of the extracted model.
+        #[arg(long = "input", required = true)]
+        inputs: Vec<String>,
+        /// A tensor that becomes an output of the extracted model.
+        #[arg(long = "output", required = true)]
+        outputs: Vec<String>,
+    },
+    /// Writes a copy of a model that also returns intermediate tensors: the
+    /// named ones and the outputs of every node with one of the given
+    /// operators.
+    Expose {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the model.
+        output: PathBuf,
+        /// A tensor to return.
+        #[arg(long = "tensor")]
+        tensors: Vec<String>,
+        /// An operator whose nodes' outputs to return.
+        #[arg(long = "operator")]
+        operators: Vec<String>,
+    },
+    /// Writes a copy of a model that computes in half precision, with
+    /// single-precision inputs and outputs.
+    Float16 {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the converted model.
+        output: PathBuf,
+        /// An operator, or the name of a node, that stays single precision,
+        /// with casts around it.
+        #[arg(long = "single-precision")]
+        single_precision: Vec<String>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn main() -> Result<(), CliError> {
+    let mut stdout = std::io::stdout().lock();
+    match Cli::parse().command {
+        Command::Inspect { model } => {
+            let model = Model::load(&model)?;
+            let (inputs, outputs) = model.interface()?;
+            for input in inputs {
+                writeln!(
+                    stdout,
+                    "input {} {} {:?}",
+                    input.name, input.element_type, input.shape
+                )?;
+            }
+            for output in outputs {
+                writeln!(
+                    stdout,
+                    "output {} {} {:?}",
+                    output.name, output.element_type, output.shape
+                )?;
+            }
+            for (operator, count) in model.operator_counts()? {
+                writeln!(stdout, "{operator} {count}")?;
+            }
+            let intermediate = model.intermediate_tensors()?;
+            writeln!(stdout, "typed intermediate tensors: {}", intermediate.len())?;
+        }
+        Command::Nodes { model } => {
+            for node in Model::load(&model)?.nodes()? {
+                writeln!(
+                    stdout,
+                    "{} {} {:?} -> {:?}",
+                    node.operator, node.name, node.inputs, node.outputs
+                )?;
+            }
+        }
+        Command::Extract {
+            model,
+            output,
+            inputs,
+            outputs,
+        } => {
+            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+            Model::load(&model)?
+                .extract(&inputs, &outputs)?
+                .save(&output)?;
+        }
+        Command::Expose {
+            model,
+            output,
+            tensors,
+            operators,
+        } => {
+            let model = Model::load(&model)?;
+            let mut names = tensors;
+            for node in model.nodes()? {
+                if operators.contains(&node.operator) {
+                    names.extend(node.outputs.into_iter().filter(|name| !name.is_empty()));
+                }
+            }
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            model.exposing(&names)?.save(&output)?;
+        }
+        Command::Float16 {
+            model,
+            output,
+            single_precision,
+        } => {
+            let single_precision: Vec<&str> = single_precision.iter().map(String::as_str).collect();
+            Model::load(&model)?
+                .to_float16(&single_precision)?
+                .save(&output)?;
+        }
+    }
+    Ok(())
+}
