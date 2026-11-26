@@ -322,12 +322,7 @@ impl OnnxDepthPro2Estimator {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     pub fn from_config(config: &DepthPro2Config) -> Result<Self, DepthError> {
-        let dylib_path = config
-            .ort_dylib_path
-            .as_deref()
-            .unwrap_or_else(|| Path::new(default_ort_dylib_name()));
-
-        let env = shared_ort_environment(dylib_path, &config.provider_libraries)?;
+        let env = shared_ort_environment(ort_dylib_path(config), &config.provider_libraries)?;
 
         let (session, execution_provider) = build_session(
             &env,
@@ -581,6 +576,40 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
 }
 
 static SHARED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+
+/// Loads the ONNX Runtime library and the execution provider plugins that
+/// `config` lists, unless an estimator or an earlier call has loaded them.
+///
+/// A process can contain only one `libstdc++`. A Vulkan driver from another
+/// build of the system can bring an older one into the process, and ONNX
+/// Runtime then fails to load. A program that opens Vulkan therefore calls
+/// this first.
+///
+/// # Errors
+///
+/// Returns [`DepthError::Inference`] if the library cannot be loaded or its
+/// environment cannot be created.
+///
+/// # Examples
+///
+/// ```no_run
+/// use dp2_depth::{DepthPro2Config, load_onnx_runtime};
+///
+/// load_onnx_runtime(&DepthPro2Config::new("models/model_stream4.onnx"))?;
+/// # Ok::<(), dp2_core::DepthError>(())
+/// ```
+pub fn load_onnx_runtime(config: &DepthPro2Config) -> Result<(), DepthError> {
+    shared_ort_environment(ort_dylib_path(config), &config.provider_libraries).map(drop)
+}
+
+/// The ONNX Runtime library that `config` specifies, or the platform's
+/// default name.
+fn ort_dylib_path(config: &DepthPro2Config) -> &Path {
+    config
+        .ort_dylib_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(default_ort_dylib_name()))
+}
 
 /// The process's ONNX Runtime environment. Creating it registers the
 /// provider plugin libraries, so the first configuration's libraries apply to

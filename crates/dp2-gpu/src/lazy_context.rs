@@ -9,11 +9,6 @@ use tracing::info;
 use crate::GpuContext;
 
 /// A [`GpuContext`] that opens on first use and remembers whether it could.
-///
-/// Opening Vulkan before ONNX Runtime has loaded made loading ONNX Runtime
-/// fail on the RADV test machine. The depth estimator opens the device after
-/// it has loaded ONNX Runtime, and the effects open it when they first see a
-/// frame with depth, which needs a loaded model.
 pub struct LazyGpuContext {
     context: OnceLock<Option<Arc<GpuContext>>>,
     require_hardware: bool,
