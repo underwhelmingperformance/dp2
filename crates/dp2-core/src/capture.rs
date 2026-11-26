@@ -519,9 +519,9 @@ pub enum ImportError {
     #[error("the importer cannot read a DMA-BUF")]
     NotMapped,
 
-    /// A DMA-BUF could not be mapped for reading on the CPU.
-    #[error("could not map the DMA-BUF")]
-    Mapping(#[source] ErrorCause),
+    /// A DMA-BUF could not be read.
+    #[error("could not read the DMA-BUF")]
+    DmaBuf(#[source] ErrorCause),
 
     /// The imported pixels do not form a valid frame.
     #[error("the imported pixels do not form a valid frame")]

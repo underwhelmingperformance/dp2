@@ -9,6 +9,7 @@ use std::{env, fs, io, path::PathBuf};
 use naga::{
     back::spv,
     front::wgsl,
+    proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
@@ -79,6 +80,19 @@ enum BuildError {
 }
 
 fn main() -> Result<(), BuildError> {
+    // Every index stays inside its array or buffer, so a frame whose size or
+    // offset comes from another process cannot make a shader read or write
+    // outside its buffers. naga cannot skip out-of-range atomic accesses,
+    // which the statistics shaders use, so buffer indices are clamped.
+    let options = spv::Options {
+        bounds_check_policies: BoundsCheckPolicies {
+            index: BoundsCheckPolicy::ReadZeroSkipWrite,
+            buffer: BoundsCheckPolicy::Restrict,
+            image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+            binding_array: BoundsCheckPolicy::Restrict,
+        },
+        ..spv::Options::default()
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or(BuildError::NoOutDir)?);
     for (name, parts) in SHADERS {
         let mut source = String::new();
@@ -103,11 +117,9 @@ fn main() -> Result<(), BuildError> {
                 source: Box::new(source),
             })?;
         let words =
-            spv::write_vec(&module, &info, &spv::Options::default(), None).map_err(|source| {
-                BuildError::Write {
-                    path: path.clone(),
-                    source,
-                }
+            spv::write_vec(&module, &info, &options, None).map_err(|source| BuildError::Write {
+                path: path.clone(),
+                source,
             })?;
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         fs::write(out.join(format!("{name}.spv")), bytes)

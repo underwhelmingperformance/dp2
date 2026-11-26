@@ -40,6 +40,11 @@ pub(crate) fn inode(fd: BorrowedFd<'_>) -> Result<u64, GpuError> {
     Ok(fstat(fd)?.st_ino)
 }
 
+/// The size of the DMA-BUF `fd` in bytes.
+pub(crate) fn size(fd: BorrowedFd<'_>) -> Result<u64, GpuError> {
+    Ok(seek(fd, SeekFrom::End(0))?)
+}
+
 /// The whole of a DMA-BUF, imported as a Vulkan storage buffer.
 pub(crate) struct ImportedDmaBuf {
     context: Arc<GpuContext>,
@@ -52,7 +57,7 @@ impl ImportedDmaBuf {
     pub(crate) fn new(context: &Arc<GpuContext>, fd: BorrowedFd<'_>) -> Result<Self, GpuError> {
         let external = context.external_memory().ok_or(GpuError::NoDmaBufImport)?;
         let device = context.device();
-        let size = seek(fd, SeekFrom::End(0))?;
+        let size = size(fd)?;
         let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
         let mut properties = vk::MemoryFdPropertiesKHR::default();
         // SAFETY: the file descriptor is open for the duration of the call.

@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::{
     GpuContext, GpuError, LazyGpuContext, MemoryPurpose,
-    dma_buf::{ImportedDmaBuf, MappedDmaBuf, inode},
+    dma_buf::{ImportedDmaBuf, MappedDmaBuf, inode, size as dma_buf_size},
     gpu_frame::{FRAME_READERS, FramePool, GpuFrame, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
@@ -102,6 +102,22 @@ impl GpuImporter {
 impl FrameImporter for GpuImporter {
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
         let len = frame.used_len()?;
+        if let CapturedPixels::DmaBuf(plane) = frame.source() {
+            // The producer reports the frame's offset and length. Check them
+            // against the DMA-BUF itself before the GPU or the CPU reads it.
+            let size = dma_buf_size(plane.fd())
+                .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
+            let available = usize::try_from(size)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(plane.offset());
+            if available < len {
+                return Err(ImportError::BufferTooSmall {
+                    format: frame.format(),
+                    actual: available,
+                    required: len,
+                });
+            }
+        }
         match self.import_on_gpu(frame, len) {
             Ok(Some(converted)) => {
                 return Ok(VideoFrame::on_device(
@@ -120,7 +136,7 @@ impl FrameImporter for GpuImporter {
             return CpuImporter.import(frame);
         };
         let mapped = MappedDmaBuf::new(plane.fd(), plane.offset() + len)
-            .map_err(|err| ImportError::Mapping(ErrorCause::new(err)))?;
+            .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
         let bytes = &mapped.bytes()[plane.offset()..];
         CpuImporter.import(&CapturedFrame::new(
             frame.dimensions(),
@@ -215,18 +231,18 @@ impl ConvertPass {
             && frame.row_stride() == self.stride
     }
 
-    /// The buffer that contains a frame from `source`, and the frame's
-    /// offset in it. Mapped bytes go through the upload buffer, and a
-    /// DMA-BUF is imported when it first arrives.
+    /// The buffer that contains a frame from `source`, the frame's offset in
+    /// it, and whether another queue family owns it. Mapped bytes go through
+    /// the upload buffer, and a DMA-BUF is imported when it first arrives.
     fn bind_source(
         &mut self,
         source: CapturedPixels<'_>,
         len: usize,
-    ) -> Result<(vk::Buffer, usize), GpuError> {
+    ) -> Result<(vk::Buffer, usize, bool), GpuError> {
         match source {
             CapturedPixels::Mapped(data) => {
                 self.upload.write(0, &data[..len]);
-                Ok((self.upload.buffer, 0))
+                Ok((self.upload.buffer, 0, false))
             }
             CapturedPixels::DmaBuf(plane) => {
                 let inode = inode(plane.fd())?;
@@ -242,14 +258,14 @@ impl ConvertPass {
                     .imports
                     .get(&inode)
                     .map_or(vk::Buffer::null(), |imported| imported.buffer);
-                Ok((buffer, plane.offset()))
+                Ok((buffer, plane.offset(), true))
             }
         }
     }
 
     /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`].
     fn run(&mut self, source: CapturedPixels<'_>, len: usize) -> Result<GpuFrame, GpuError> {
-        let (source_buffer, offset) = self.bind_source(source, len)?;
+        let (source_buffer, offset, foreign) = self.bind_source(source, len)?;
         let words = [
             self.dimensions.width(),
             self.dimensions.height(),
@@ -277,8 +293,25 @@ impl ConvertPass {
             1,
         ];
         let (pipeline, descriptors) = (&self.pipeline, &self.descriptors);
+        let family = self.context.queue_family();
         self.submission.record_and_run(|device, command_buffer| {
+            if foreign {
+                record_ownership(
+                    device,
+                    command_buffer,
+                    source_buffer,
+                    Ownership::Acquire(family),
+                );
+            }
             pipeline.record_dispatch(device, command_buffer, descriptors, groups);
+            if foreign {
+                record_ownership(
+                    device,
+                    command_buffer,
+                    source_buffer,
+                    Ownership::Release(family),
+                );
+            }
             let to_readers = [frame_barrier(output_buffer)];
             // SAFETY: the command buffer is recording, and the buffer lives
             // until the frame drops.
@@ -295,6 +328,59 @@ impl ConvertPass {
             }
         })?;
         Ok(GpuFrame::new(output, false, self.dimensions))
+    }
+}
+
+/// A transfer of a DMA-BUF between the device's queue family and the foreign
+/// queue family. Vulkan uses the foreign queue family for every owner outside
+/// Vulkan, such as the camera.
+#[derive(Clone, Copy)]
+enum Ownership {
+    /// The queue family takes the buffer before the shader reads it.
+    Acquire(u32),
+    /// The queue family gives the buffer back after the shader read it.
+    Release(u32),
+}
+
+/// Records the barrier for `transfer` of `buffer`, in a barrier call of its
+/// own, because a call that includes the host stage cannot transfer
+/// ownership.
+fn record_ownership(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    transfer: Ownership,
+) {
+    let (barrier, src_stage, dst_stage) = match transfer {
+        Ownership::Acquire(family) => (
+            vk::BufferMemoryBarrier::default()
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(family),
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        ),
+        Ownership::Release(family) => (
+            vk::BufferMemoryBarrier::default()
+                .src_queue_family_index(family)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT),
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        ),
+    };
+    let barriers = [barrier.buffer(buffer).size(vk::WHOLE_SIZE)];
+    // SAFETY: the command buffer is recording, and the imported buffer lives
+    // until the pass drops it, after the submission has finished.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &barriers,
+            &[],
+        );
     }
 }
 
