@@ -19,7 +19,7 @@ use dp2_core::{
     VideoSink, VideoSource,
 };
 use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir, load_onnx_runtime};
-use dp2_gpu::{GpuEffect, LazyGpuContext};
+use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
@@ -336,7 +336,10 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         name: sink_cfg.node_name.clone(),
         description: sink_cfg.node_description.clone(),
     };
-    let connection = PipeWireConnection::connect(args.pipewire_remote.as_deref())?;
+    let connection = PipeWireConnection::connect_with(
+        args.pipewire_remote.as_deref(),
+        Arc::new(GpuImporter::new(LazyGpuContext::shared())),
+    )?;
     let sink_connection = connection.clone();
     let sink = DeferredVideoSink::new(sink_info, move || {
         Ok(sink_connection.open_output(sink_cfg.clone())?)
