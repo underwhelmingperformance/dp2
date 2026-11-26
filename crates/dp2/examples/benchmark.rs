@@ -18,10 +18,12 @@
 use std::{io::Write, num::NonZeroU32, path::PathBuf, sync::mpsc, time::Instant};
 
 use clap::Parser;
+use dp2::GpuArg;
 use dp2_core::{DepthEstimator, Dimensions, VideoFrame};
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, load_onnx_runtime,
 };
+use dp2_gpu::LazyGpuContext;
 use dp2_pipewire::{GstVideoPlayer, PlaybackEvent, VideoPlayer};
 use serde::Serialize;
 
@@ -55,6 +57,9 @@ struct Args {
     /// The number of untimed frames that run first.
     #[arg(long, default_value_t = 2)]
     warmup: u32,
+    /// Which Vulkan devices preprocess frames for the model.
+    #[arg(long, value_enum, default_value_t = GpuArg::Hardware)]
+    gpu: GpuArg,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +111,7 @@ fn main() -> Result<(), BenchmarkError> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    LazyGpuContext::set_shared_policy(args.gpu.into());
 
     let total = usize::try_from(args.frames.get() + args.warmup).unwrap_or(usize::MAX);
     let frames = decode(&args, total)?;
