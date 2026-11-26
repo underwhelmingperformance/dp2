@@ -65,6 +65,11 @@
         type = t.package;
         description = "Program that prints a digest of the files that define the development shell";
       };
+
+      testModels = lib.mkOption {
+        type = t.attrsOf t.package;
+        description = "Depth Pro 2 models that the tests run";
+      };
     };
   });
 
@@ -132,6 +137,24 @@
       rustfmtBin = lib.getExe' rustfmtNightly "rustfmt";
 
       wrapscallion = pkgs.callPackage ./wrapscallion/package.nix {};
+
+      testModels = {
+        small = pkgs.fetchurl {
+          name = "depthpro2-s.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model.onnx";
+          hash = "sha256-hihlV45D9bIS8ANAD2HOahjr70Dj/hlhssR+QcwPXy8=";
+        };
+        smallStream4 = pkgs.fetchurl {
+          name = "depthpro2-s-stream4.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model_stream4.onnx";
+          hash = "sha256-kijf8FyIh1TdJMZ0h+zZDOOy+FhxGbn+ZyPQEjUeTkU=";
+        };
+        base = pkgs.fetchurl {
+          name = "depthpro2-b.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx";
+          hash = "sha256-OgvyUNCrdVxpozQDE7Y7/CaF8zt5CEd+EfCJmBGgnkk=";
+        };
+      };
 
       devShellDigest = pkgs.writeShellApplication {
         name = "dev-shell-digest";

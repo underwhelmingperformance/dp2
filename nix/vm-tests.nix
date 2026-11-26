@@ -10,23 +10,9 @@
     inherit (pkgs) lib;
     isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-    modelStream4 = pkgs.fetchurl {
-      name = "depthpro2-s-stream4.onnx";
-      url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model_stream4.onnx";
-      hash = "sha256-kijf8FyIh1TdJMZ0h+zZDOOy+FhxGbn+ZyPQEjUeTkU=";
-    };
-
-    modelSingle = pkgs.fetchurl {
-      name = "depthpro2-s.onnx";
-      url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model.onnx";
-      hash = "sha256-hihlV45D9bIS8ANAD2HOahjr70Dj/hlhssR+QcwPXy8=";
-    };
-
-    modelBase = pkgs.fetchurl {
-      name = "depthpro2-b.onnx";
-      url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx";
-      hash = "sha256-OgvyUNCrdVxpozQDE7Y7/CaF8zt5CEd+EfCJmBGgnkk=";
-    };
+    modelSingle = config.dp2.testModels.small;
+    modelStream4 = config.dp2.testModels.smallStream4;
+    modelBase = config.dp2.testModels.base;
 
     testVideoFile = pkgs.fetchurl {
       name = "flower.webm";

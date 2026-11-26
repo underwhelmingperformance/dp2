@@ -61,6 +61,19 @@
           VK_KHRONOS_VALIDATION_DEBUG_ACTION = "VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK";
         };
       });
+    # Runs Depth Pro 2 Small on ONNX Runtime's CPU provider and compares the
+    # depth with recorded values.
+    depthModel = craneLib.cargoTest (args
+      // {
+        pname = "dp2-depth-model";
+        cargoExtraArgs = "--locked --package dp2-depth --test onnx_model";
+        cargoTestExtraArgs = "-- --ignored";
+        env = {
+          DP2_TEST_MODEL = config.dp2.testModels.small;
+          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+          ORT_DISABLE_TELEMETRY = "1";
+        };
+      });
   in {
     checks =
       {
@@ -138,6 +151,7 @@
       }
       // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         gpu-passes = gpuPasses;
+        depth-model = depthModel;
         settings-widgets = settingsWidgets;
       };
   };
