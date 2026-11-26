@@ -15,10 +15,14 @@
 use std::time::{Duration, Instant};
 
 use dp2_core::{
-    DepthMap, DepthMapConfig, DepthMapEffect, Dimensions, FrameEffect, PixelFormat, VideoFrame,
+    BackgroundBlurConfig, DepthMap, DepthMapConfig, DepthMapEffect, Dimensions, FrameEffect,
+    PixelFormat, VideoFrame,
 };
 use dp2_depth::frame_to_nchw_f32;
-use dp2_gpu::{DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor};
+use dp2_gpu::{
+    BackgroundBlurPass, DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor,
+    SubjectDepthPass,
+};
 use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 
 const WARM_UP: u32 = 10;
@@ -91,6 +95,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "640x480 depth map effect: CPU {:.2} ms, GPU {:.2} ms",
         cpu.as_secs_f64() * 1000.0,
         gpu.as_secs_f64() * 1000.0
+    );
+
+    let input = Dimensions::new(1280, 720)?;
+    let depths: Vec<f32> = (0..input.pixel_count())
+        .map(|index| 0.5 + f32::from(u8::try_from(index % 200).unwrap_or(0)) / 20.0)
+        .collect();
+    let mut subject = SubjectDepthPass::new(&context, input)?;
+    let gpu = mean(|| {
+        std::hint::black_box(subject.run(&depths)?);
+        Ok(())
+    })?;
+    println!(
+        "1280x720 subject depths: GPU {:.2} ms",
+        gpu.as_secs_f64() * 1000.0
+    );
+
+    let rgba: Vec<u8> = (0..=250).cycle().take(input.pixel_count() * 4).collect();
+    let frame = Frame::new(FrameLayout::Rgba8, input, &rgba)?;
+    let config = BackgroundBlurConfig::default();
+    let mut blur = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, input)?;
+    let gpu = mean(|| {
+        // The daemon copies the output into a new frame, which reads it.
+        std::hint::black_box(blur.run(&frame, &depths, &config)?.to_vec());
+        Ok(())
+    })?;
+    let convert = mean(|| {
+        let bytes: Vec<u8> = depths
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        std::hint::black_box(bytes);
+        Ok(())
+    })?;
+    println!(
+        "1280x720 background blur: GPU {:.2} ms, of which converting the depth map to bytes {:.2} ms",
+        gpu.as_secs_f64() * 1000.0,
+        convert.as_secs_f64() * 1000.0
     );
     Ok(())
 }

@@ -38,12 +38,23 @@ impl HostBuffer {
         let buffer = unsafe { device.create_buffer(&info, None)? };
         // SAFETY: `buffer` was created from this device.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let allocated = context
-            .memory_type(
-                requirements,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                purpose,
-            )
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // The CPU reads readback buffers. Uncached memory, which drivers often
+        // list first, makes those reads many times slower.
+        let cached = (purpose == MemoryPurpose::Readback)
+            .then(|| {
+                context
+                    .memory_type(
+                        requirements,
+                        coherent | vk::MemoryPropertyFlags::HOST_CACHED,
+                        purpose,
+                    )
+                    .ok()
+            })
+            .flatten();
+        let allocated = cached
+            .map_or_else(|| context.memory_type(requirements, coherent, purpose), Ok)
             .and_then(|memory_type| allocate(context, requirements, memory_type));
         let memory = match allocated {
             Ok(memory) => memory,
