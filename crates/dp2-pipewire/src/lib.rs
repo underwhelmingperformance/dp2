@@ -15,8 +15,8 @@ mod stub;
 mod video_import;
 
 pub use config::{PipeWireSinkConfig, PipeWireSourceConfig};
-pub use error::{BufferLayout, PipeWireError};
-pub use format::{EncodedBuffer, SpaVideoFormat, decode_spa_frame, encode_spa_frame};
+pub use error::PipeWireError;
+pub use format::{EncodedBuffer, SpaVideoFormat, encode_spa_frame};
 #[cfg(target_os = "linux")]
 pub use linux::{PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
 pub use manager::PipeWireSourceManager;

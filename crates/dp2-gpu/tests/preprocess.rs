@@ -4,10 +4,12 @@
 
 //! The GPU preprocessing pass against the CPU path that it replaces.
 
-use dp2_core::{Dimensions, FrameError, PixelFormat, VideoFrame};
+use dp2_core::{
+    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameError, FrameImporter, PixelFormat,
+    VideoFrame,
+};
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{Frame, FrameLayout, GpuContext, Preprocessor};
-use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -28,21 +30,22 @@ fn bytes(layout: FrameLayout, width: u32, height: u32) -> Result<Vec<u8>, FrameE
         .collect())
 }
 
-/// The CPU frame for `bytes`, converted as dp2-pipewire converts frames.
+/// The CPU frame for `bytes`, imported as the CPU importer imports captured
+/// buffers.
 fn cpu_frame(
     layout: FrameLayout,
     input: Dimensions,
     bytes: &[u8],
 ) -> Result<VideoFrame, Box<dyn std::error::Error>> {
     Ok(match layout {
-        FrameLayout::Nv12 => decode_spa_frame(
+        FrameLayout::Nv12 => CpuImporter.import(&CapturedFrame::new(
+            input,
+            CaptureFormat::Nv12,
             bytes,
             input.width() as usize,
-            input,
-            SpaVideoFormat::Nv12,
             0,
             0,
-        )?,
+        ))?,
         FrameLayout::Rgba8 => VideoFrame::packed(input, PixelFormat::Rgba8, 0, 0, bytes.to_vec())?,
         FrameLayout::Bgra8 => VideoFrame::packed(input, PixelFormat::Bgra8, 0, 0, bytes.to_vec())?,
     })

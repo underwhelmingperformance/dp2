@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, FrameRate, SinkError, SinkInfo, SourceError, SourceInfo,
-    SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, FrameImporter, FrameRate, SinkError, SinkInfo, SourceError,
+    SourceInfo, SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
@@ -34,6 +34,31 @@ impl PipeWireConnection {
     /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
     /// ```
     pub fn connect(_remote_name: Option<&str>) -> Result<Self, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`] when compiled for
+    /// a non-Linux operating system.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::CpuImporter;
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireError};
+    ///
+    /// let result = PipeWireConnection::connect_with(None, Arc::new(CpuImporter));
+    /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
+    /// ```
+    pub fn connect_with(
+        _remote_name: Option<&str>,
+        _importer: Arc<dyn FrameImporter>,
+    ) -> Result<Self, PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }
 

@@ -6,6 +6,7 @@
 //! orchestration for `dp2`.
 
 mod accelerator;
+mod capture;
 mod changes;
 mod depth;
 mod dynamic;
@@ -24,6 +25,7 @@ mod source_stop;
 pub mod testing;
 
 pub use accelerator::{ActiveModel, ComputeDevice, ExecutionProvider};
+pub use capture::{CaptureFormat, CapturedFrame, CpuImporter, FrameImporter, ImportError};
 pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};

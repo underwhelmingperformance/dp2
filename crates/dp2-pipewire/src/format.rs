@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+use dp2_core::{CaptureFormat, Dimensions, PixelFormat, VideoFrame};
 
-use crate::{BufferLayout, PipeWireError};
+use crate::PipeWireError;
 
 /// Subset of SPA raw video formats supported by `dp2-pipewire`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +40,22 @@ impl From<PixelFormat> for SpaVideoFormat {
     }
 }
 
+impl From<SpaVideoFormat> for CaptureFormat {
+    fn from(format: SpaVideoFormat) -> Self {
+        match format {
+            SpaVideoFormat::Rgba => Self::Rgba,
+            SpaVideoFormat::Rgbx => Self::Rgbx,
+            SpaVideoFormat::Bgra => Self::Bgra,
+            SpaVideoFormat::Bgrx => Self::Bgrx,
+            SpaVideoFormat::Rgb => Self::Rgb,
+            SpaVideoFormat::Bgr => Self::Bgr,
+            SpaVideoFormat::Yuy2 => Self::Yuy2,
+            SpaVideoFormat::I420 => Self::I420,
+            SpaVideoFormat::Nv12 => Self::Nv12,
+        }
+    }
+}
+
 /// Converts the interleaved RGB formats. `RGBx` and `BGRx` become the formats
 /// with alpha, because the padding byte has the same layout. The YUV formats
 /// have no [`PixelFormat`].
@@ -68,205 +84,6 @@ pub struct EncodedBuffer {
     pub stride: usize,
 }
 
-/// Decodes raw bytes from a PipeWire capture buffer into a [`VideoFrame`].
-///
-/// RGB and BGR layouts are copied directly with their native stride
-/// (normalising `RGBx` to `Rgba8` and `BGRx` to `Bgra8`). `YUY2`, `I420`, and
-/// `NV12` buffers are converted to packed `Rgba8`.
-///
-/// # Errors
-///
-/// Returns [`PipeWireError::BufferTooSmall`] if `raw` does not contain enough
-/// bytes for the negotiated dimensions and pixel format, or propagates
-/// [`PipeWireError::Frame`].
-///
-/// # Examples
-///
-/// ```
-/// use dp2_core::{Dimensions, PixelFormat};
-/// use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
-///
-/// let dims = Dimensions::new(2, 1)?;
-/// let raw = [10, 20, 30, 255, 40, 50, 60, 255];
-/// let frame = decode_spa_frame(&raw, 8, dims, SpaVideoFormat::Rgba, 1_000, 1)?;
-/// assert_eq!(frame.format(), PixelFormat::Rgba8);
-/// assert_eq!(frame.data()?, &raw);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn decode_spa_frame(
-    raw: &[u8],
-    stride: usize,
-    dimensions: Dimensions,
-    format: SpaVideoFormat,
-    timestamp_ns: u64,
-    sequence: u64,
-) -> Result<VideoFrame, PipeWireError> {
-    match format {
-        SpaVideoFormat::Rgba | SpaVideoFormat::Rgbx => decode_direct(
-            raw,
-            stride,
-            dimensions,
-            PixelFormat::Rgba8,
-            timestamp_ns,
-            sequence,
-        ),
-        SpaVideoFormat::Bgra | SpaVideoFormat::Bgrx => decode_direct(
-            raw,
-            stride,
-            dimensions,
-            PixelFormat::Bgra8,
-            timestamp_ns,
-            sequence,
-        ),
-        SpaVideoFormat::Rgb => decode_direct(
-            raw,
-            stride,
-            dimensions,
-            PixelFormat::Rgb8,
-            timestamp_ns,
-            sequence,
-        ),
-        SpaVideoFormat::Bgr => decode_direct(
-            raw,
-            stride,
-            dimensions,
-            PixelFormat::Bgr8,
-            timestamp_ns,
-            sequence,
-        ),
-        SpaVideoFormat::Yuy2 => decode_yuy2(raw, stride, dimensions, timestamp_ns, sequence),
-        SpaVideoFormat::I420 => decode_i420(raw, dimensions, timestamp_ns, sequence),
-        SpaVideoFormat::Nv12 => decode_nv12(raw, dimensions, timestamp_ns, sequence),
-    }
-}
-
-fn decode_yuy2(
-    raw: &[u8],
-    stride: usize,
-    dimensions: Dimensions,
-    timestamp_ns: u64,
-    sequence: u64,
-) -> Result<VideoFrame, PipeWireError> {
-    let width = dimensions.width() as usize;
-    let height = dimensions.height() as usize;
-    let row_stride = if stride == 0 { width * 2 } else { stride };
-    let required = row_stride * height;
-    if raw.len() < required {
-        return Err(PipeWireError::BufferTooSmall {
-            layout: BufferLayout::Yuy2,
-            actual: raw.len(),
-            required,
-        });
-    }
-
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        let row = &raw[y * row_stride..y * row_stride + width * 2];
-        let (pairs, remainder) = row.as_chunks::<4>();
-        for &[y0, cb, y1, cr] in pairs {
-            let [r0, g0, b0] = yuv_to_rgb(y0, cb, cr);
-            let [r1, g1, b1] = yuv_to_rgb(y1, cb, cr);
-            rgba.extend_from_slice(&[r0, g0, b0, 255, r1, g1, b1, 255]);
-        }
-        if let Some(&luma) = remainder.first() {
-            let [red, green, blue] = yuv_to_rgb(luma, 128, 128);
-            rgba.extend_from_slice(&[red, green, blue, 255]);
-        }
-    }
-
-    Ok(VideoFrame::packed(
-        dimensions,
-        PixelFormat::Rgba8,
-        timestamp_ns,
-        sequence,
-        rgba,
-    )?)
-}
-
-fn decode_i420(
-    raw: &[u8],
-    dimensions: Dimensions,
-    timestamp_ns: u64,
-    sequence: u64,
-) -> Result<VideoFrame, PipeWireError> {
-    let width = dimensions.width() as usize;
-    let height = dimensions.height() as usize;
-    let y_size = width * height;
-    let uv_w = width.div_ceil(2);
-    let uv_h = height.div_ceil(2);
-    let uv_size = uv_w * uv_h;
-    let required = y_size + 2 * uv_size;
-    if raw.len() < required {
-        return Err(PipeWireError::BufferTooSmall {
-            layout: BufferLayout::I420,
-            actual: raw.len(),
-            required,
-        });
-    }
-
-    let y_plane = &raw[..y_size];
-    let u_plane = &raw[y_size..y_size + uv_size];
-    let v_plane = &raw[y_size + uv_size..required];
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let luma = y_plane[y * width + x];
-            let uv_idx = (y / 2) * uv_w + (x / 2);
-            let [red, green, blue] = yuv_to_rgb(luma, u_plane[uv_idx], v_plane[uv_idx]);
-            rgba.extend_from_slice(&[red, green, blue, 255]);
-        }
-    }
-
-    Ok(VideoFrame::packed(
-        dimensions,
-        PixelFormat::Rgba8,
-        timestamp_ns,
-        sequence,
-        rgba,
-    )?)
-}
-
-fn decode_nv12(
-    raw: &[u8],
-    dimensions: Dimensions,
-    timestamp_ns: u64,
-    sequence: u64,
-) -> Result<VideoFrame, PipeWireError> {
-    let width = dimensions.width() as usize;
-    let height = dimensions.height() as usize;
-    let y_size = width * height;
-    let uv_w = width.div_ceil(2);
-    let uv_h = height.div_ceil(2);
-    let required = y_size + uv_w * uv_h * 2;
-    if raw.len() < required {
-        return Err(PipeWireError::BufferTooSmall {
-            layout: BufferLayout::Nv12,
-            actual: raw.len(),
-            required,
-        });
-    }
-
-    let y_plane = &raw[..y_size];
-    let uv_plane = &raw[y_size..required];
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let luma = y_plane[y * width + x];
-            let uv_idx = ((y / 2) * uv_w + (x / 2)) * 2;
-            let [red, green, blue] = yuv_to_rgb(luma, uv_plane[uv_idx], uv_plane[uv_idx + 1]);
-            rgba.extend_from_slice(&[red, green, blue, 255]);
-        }
-    }
-
-    Ok(VideoFrame::packed(
-        dimensions,
-        PixelFormat::Rgba8,
-        timestamp_ns,
-        sequence,
-        rgba,
-    )?)
-}
-
 /// Encodes `frame` into a PipeWire output SPA buffer slice with the negotiated
 /// dimensions and pixel format.
 ///
@@ -276,7 +93,7 @@ fn decode_nv12(
 ///
 /// # Errors
 ///
-/// Returns [`PipeWireError::BufferTooSmall`] if `dst` is smaller than the
+/// Returns [`PipeWireError::OutputBufferTooSmall`] if `dst` is smaller than the
 /// encoded frame size.
 ///
 /// # Examples
@@ -306,8 +123,7 @@ pub fn encode_spa_frame(
     let dst_size = dst_stride * dst_h;
 
     if dst.len() < dst_size {
-        return Err(PipeWireError::BufferTooSmall {
-            layout: BufferLayout::Output,
+        return Err(PipeWireError::OutputBufferTooSmall {
             actual: dst.len(),
             required: dst_size,
         });
@@ -363,50 +179,6 @@ pub fn encode_spa_frame(
     })
 }
 
-fn decode_direct(
-    raw: &[u8],
-    stride: usize,
-    dimensions: Dimensions,
-    format: PixelFormat,
-    timestamp_ns: u64,
-    sequence: u64,
-) -> Result<VideoFrame, PipeWireError> {
-    let min_stride = (dimensions.width() as usize) * format.bytes_per_pixel();
-    let effective_stride = if stride == 0 { min_stride } else { stride };
-    let required = effective_stride * (dimensions.height() as usize);
-    if raw.len() < required {
-        return Err(PipeWireError::BufferTooSmall {
-            layout: BufferLayout::Packed,
-            actual: raw.len(),
-            required,
-        });
-    }
-    Ok(VideoFrame::new(
-        dimensions,
-        format,
-        effective_stride,
-        timestamp_ns,
-        sequence,
-        raw[..required].to_vec(),
-    )?)
-}
-
-fn yuv_to_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let y_shifted = i32::from(luma) - 16;
-    let chroma_blue = i32::from(cb) - 128;
-    let chroma_red = i32::from(cr) - 128;
-
-    let red = (298 * y_shifted + 409 * chroma_red + 128) >> 8;
-    let green = (298 * y_shifted - 100 * chroma_blue - 208 * chroma_red + 128) >> 8;
-    let blue = (298 * y_shifted + 516 * chroma_blue + 128) >> 8;
-
-    [clamp_u8(red), clamp_u8(green), clamp_u8(blue)]
-}
-
-fn clamp_u8(value: i32) -> u8 {
-    u8::try_from(value.clamp(0, 255)).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
@@ -442,34 +214,6 @@ mod tests {
             PixelFormat::try_from(SpaVideoFormat::from(format)).ok(),
             Some(format)
         );
-    }
-
-    #[test]
-    fn decode_yuy2_converts_neutral_grey() -> Result<(), Box<dyn std::error::Error>> {
-        let dims = Dimensions::new(2, 1)?;
-        let yuy2 = [126u8, 128, 126, 128];
-        let frame = decode_spa_frame(&yuy2, 4, dims, SpaVideoFormat::Yuy2, 10, 1)?;
-        assert_eq!(frame.format(), PixelFormat::Rgba8);
-        assert_eq!(frame.data()?, &[128, 128, 128, 255, 128, 128, 128, 255]);
-        Ok(())
-    }
-
-    #[test]
-    fn decode_i420_and_nv12_match_for_uniform_frame() -> Result<(), Box<dyn std::error::Error>> {
-        let dims = Dimensions::new(2, 2)?;
-        let i420 = [235u8, 235, 235, 235, 128, 128];
-        let nv12 = [235u8, 235, 235, 235, 128, 128];
-
-        let from_i420 = decode_spa_frame(&i420, 0, dims, SpaVideoFormat::I420, 0, 1)?;
-        let from_nv12 = decode_spa_frame(&nv12, 0, dims, SpaVideoFormat::Nv12, 0, 1)?;
-        assert_eq!(from_i420, from_nv12);
-        assert_eq!(
-            from_i420.data()?,
-            &[
-                255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-            ]
-        );
-        Ok(())
     }
 
     #[test]
@@ -517,8 +261,7 @@ mod tests {
                 Dimensions::new(2, 2)?,
                 &mut tiny
             ),
-            Err(PipeWireError::BufferTooSmall {
-                layout: BufferLayout::Output,
+            Err(PipeWireError::OutputBufferTooSmall {
                 actual: 4,
                 required: 16
             })

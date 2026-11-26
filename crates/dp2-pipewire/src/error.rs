@@ -2,39 +2,10 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::fmt;
-
-use dp2_core::{ErrorCause, FrameError, SinkError, SourceError, SourceName};
+use dp2_core::{ErrorCause, FrameError, ImportError, SinkError, SourceError, SourceName};
 use thiserror::Error;
 
 use crate::VideoDecodeError;
-
-/// The layout of a video buffer that dp2 reads or writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BufferLayout {
-    /// Packed YUV 4:2:2.
-    Yuy2,
-    /// Planar YUV 4:2:0.
-    I420,
-    /// Semi-planar YUV 4:2:0.
-    Nv12,
-    /// Packed RGB or RGBA.
-    Packed,
-    /// A buffer of the virtual camera's output stream.
-    Output,
-}
-
-impl fmt::Display for BufferLayout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Yuy2 => "YUY2",
-            Self::I420 => "I420",
-            Self::Nv12 => "NV12",
-            Self::Packed => "packed video",
-            Self::Output => "output",
-        })
-    }
-}
 
 /// Errors returned by the PipeWire video source and virtual camera sink
 /// adapters.
@@ -80,16 +51,18 @@ pub enum PipeWireError {
         height: u32,
     },
 
-    /// A video buffer is smaller than its format needs.
-    #[error("the {layout} buffer has {actual} bytes, and {required} are needed")]
-    BufferTooSmall {
-        /// The buffer's layout.
-        layout: BufferLayout,
+    /// An output buffer is smaller than the negotiated format needs.
+    #[error("the output buffer has {actual} bytes, and {required} are needed")]
+    OutputBufferTooSmall {
         /// The buffer's size.
         actual: usize,
         /// The size that the format needs.
         required: usize,
     },
+
+    /// A camera buffer could not be imported.
+    #[error("could not import a camera buffer")]
+    Import(#[from] ImportError),
 
     /// A looping video has no frames to publish.
     #[error("cannot publish a looping video without frames")]

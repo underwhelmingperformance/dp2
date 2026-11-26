@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use derive_more::Display;
+use thiserror::Error;
+
+use crate::{Dimensions, FrameError, PixelFormat, VideoFrame};
+
+/// The pixel layouts that a capture stream delivers.
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureFormat {
+    /// 4 bytes per pixel: red, green, blue, alpha.
+    #[display("RGBA")]
+    Rgba,
+    /// 4 bytes per pixel: red, green, blue and an unused byte.
+    #[display("RGBx")]
+    Rgbx,
+    /// 4 bytes per pixel: blue, green, red, alpha.
+    #[display("BGRA")]
+    Bgra,
+    /// 4 bytes per pixel: blue, green, red and an unused byte.
+    #[display("BGRx")]
+    Bgrx,
+    /// 3 bytes per pixel: red, green, blue.
+    #[display("RGB")]
+    Rgb,
+    /// 3 bytes per pixel: blue, green, red.
+    #[display("BGR")]
+    Bgr,
+    /// Packed YUV 4:2:2: luma, blue chroma, luma, red chroma for each pair
+    /// of pixels.
+    #[display("YUY2")]
+    Yuy2,
+    /// Planar YUV 4:2:0: a luma plane, then quarter-size blue and red
+    /// chroma planes.
+    #[display("I420")]
+    I420,
+    /// Semi-planar YUV 4:2:0: a luma plane, then a quarter-size plane of
+    /// interleaved blue and red chroma.
+    #[display("NV12")]
+    Nv12,
+}
+
+/// A camera buffer, mapped into host memory, while the capture stream still
+/// owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedFrame<'a> {
+    dimensions: Dimensions,
+    format: CaptureFormat,
+    data: &'a [u8],
+    stride: usize,
+    timestamp_ns: u64,
+    sequence: u64,
+}
+
+impl<'a> CapturedFrame<'a> {
+    /// Describes a buffer of `format` pixels. `stride` is the length of a
+    /// row of the first plane in bytes, or zero for tightly packed rows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgb,
+    ///     &[1, 2, 3],
+    ///     0,
+    ///     0,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.format(), CaptureFormat::Rgb);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn new(
+        dimensions: Dimensions,
+        format: CaptureFormat,
+        data: &'a [u8],
+        stride: usize,
+        timestamp_ns: u64,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            dimensions,
+            format,
+            data,
+            stride,
+            timestamp_ns,
+            sequence,
+        }
+    }
+
+    /// The frame's size.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let dims = Dimensions::new(1, 1)?;
+    /// let frame = CapturedFrame::new(dims, CaptureFormat::Rgb, &[1, 2, 3], 0, 0, 1);
+    /// assert_eq!(frame.dimensions(), dims);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn dimensions(&self) -> Dimensions {
+        self.dimensions
+    }
+
+    /// The layout of the pixels.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Bgr,
+    ///     &[1, 2, 3],
+    ///     0,
+    ///     0,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.format(), CaptureFormat::Bgr);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn format(&self) -> CaptureFormat {
+        self.format
+    }
+
+    /// The mapped bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgb,
+    ///     &[1, 2, 3],
+    ///     0,
+    ///     0,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.data(), &[1, 2, 3]);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// The length of a row of the first plane in bytes, or zero for tightly
+    /// packed rows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgb,
+    ///     &[1, 2, 3, 0],
+    ///     4,
+    ///     0,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.stride(), 4);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// The capture timestamp in nanoseconds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgb,
+    ///     &[1, 2, 3],
+    ///     0,
+    ///     42,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.timestamp_ns(), 42);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn timestamp_ns(&self) -> u64 {
+        self.timestamp_ns
+    }
+
+    /// The frame's sequence number.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgb,
+    ///     &[1, 2, 3],
+    ///     0,
+    ///     0,
+    ///     7,
+    /// );
+    /// assert_eq!(frame.sequence(), 7);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The length of a row of the first plane in bytes: the stride, or the
+    /// packed row length when the stride is zero. The planar YUV layouts
+    /// have tightly packed planes.
+    #[must_use]
+    pub const fn row_stride(&self) -> usize {
+        let bytes_per_pixel = match self.format {
+            CaptureFormat::Rgba
+            | CaptureFormat::Rgbx
+            | CaptureFormat::Bgra
+            | CaptureFormat::Bgrx => 4,
+            CaptureFormat::Rgb | CaptureFormat::Bgr => 3,
+            CaptureFormat::Yuy2 => 2,
+            CaptureFormat::I420 | CaptureFormat::Nv12 => 1,
+        };
+        match self.format {
+            CaptureFormat::I420 | CaptureFormat::Nv12 => self.dimensions.width() as usize,
+            _ if self.stride == 0 => (self.dimensions.width() as usize) * bytes_per_pixel,
+            _ => self.stride,
+        }
+    }
+
+    /// The bytes that the frame's format and size use, from the start of
+    /// the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::BufferTooSmall`] if the buffer is shorter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let raw = [1, 2, 3, 0, 0];
+    /// let frame = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
+    /// assert_eq!(frame.pixels()?, &[1, 2, 3]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn pixels(&self) -> Result<&'a [u8], ImportError> {
+        let width = self.dimensions.width() as usize;
+        let height = self.dimensions.height() as usize;
+        let chroma = width.div_ceil(2) * height.div_ceil(2);
+        let required = match self.format {
+            CaptureFormat::I420 | CaptureFormat::Nv12 => width * height + 2 * chroma,
+            _ => self.row_stride() * height,
+        };
+        self.data
+            .get(..required)
+            .ok_or(ImportError::BufferTooSmall {
+                format: self.format,
+                actual: self.data.len(),
+                required,
+            })
+    }
+}
+
+/// Errors returned when a captured buffer cannot be imported.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ImportError {
+    /// The buffer is shorter than its format and size need.
+    #[error("the {format} buffer has {actual} bytes, and the frame needs {required}")]
+    BufferTooSmall {
+        /// The buffer's format.
+        format: CaptureFormat,
+        /// The buffer's length in bytes.
+        actual: usize,
+        /// The length that the format and size need.
+        required: usize,
+    },
+
+    /// The imported pixels do not form a valid frame.
+    #[error("the imported pixels do not form a valid frame")]
+    Frame(#[from] FrameError),
+}
+
+/// Turns captured buffers into frames that `dp2` owns. The capture stream
+/// calls it while it still owns the buffer, and returns the buffer to the
+/// camera when the call returns.
+pub trait FrameImporter: Send + Sync {
+    /// Imports `frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] if the buffer is too short for its format and
+    /// size.
+    fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError>;
+}
+
+/// Imports captured buffers into host memory. The RGB layouts keep their
+/// stride, `RGBx` and `BGRx` become `Rgba8` and `Bgra8`, and the YUV layouts
+/// become packed `Rgba8` with BT.601 limited-range conversion.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuImporter;
+
+impl FrameImporter for CpuImporter {
+    fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+        match frame.format() {
+            CaptureFormat::Rgba | CaptureFormat::Rgbx => copy_packed(frame, PixelFormat::Rgba8),
+            CaptureFormat::Bgra | CaptureFormat::Bgrx => copy_packed(frame, PixelFormat::Bgra8),
+            CaptureFormat::Rgb => copy_packed(frame, PixelFormat::Rgb8),
+            CaptureFormat::Bgr => copy_packed(frame, PixelFormat::Bgr8),
+            CaptureFormat::Yuy2 => decode_yuy2(frame),
+            CaptureFormat::I420 => decode_i420(frame),
+            CaptureFormat::Nv12 => decode_nv12(frame),
+        }
+    }
+}
+
+fn copy_packed(frame: &CapturedFrame<'_>, format: PixelFormat) -> Result<VideoFrame, ImportError> {
+    let stride = frame.row_stride();
+    let bytes = frame.pixels()?;
+    Ok(VideoFrame::new(
+        frame.dimensions(),
+        format,
+        stride,
+        frame.timestamp_ns(),
+        frame.sequence(),
+        bytes.to_vec(),
+    )?)
+}
+
+fn decode_yuy2(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+    let width = frame.dimensions().width() as usize;
+    let height = frame.dimensions().height() as usize;
+    let row_stride = frame.row_stride();
+    let raw = frame.pixels()?;
+
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row = &raw[y * row_stride..y * row_stride + width * 2];
+        let (pairs, remainder) = row.as_chunks::<4>();
+        for &[y0, cb, y1, cr] in pairs {
+            let [r0, g0, b0] = yuv_to_rgb(y0, cb, cr);
+            let [r1, g1, b1] = yuv_to_rgb(y1, cb, cr);
+            rgba.extend_from_slice(&[r0, g0, b0, 255, r1, g1, b1, 255]);
+        }
+        if let Some(&luma) = remainder.first() {
+            let [red, green, blue] = yuv_to_rgb(luma, 128, 128);
+            rgba.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    packed_rgba(frame, rgba)
+}
+
+fn decode_i420(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+    let width = frame.dimensions().width() as usize;
+    let height = frame.dimensions().height() as usize;
+    let y_size = width * height;
+    let uv_w = width.div_ceil(2);
+    let uv_size = uv_w * height.div_ceil(2);
+    let raw = frame.pixels()?;
+
+    let (y_plane, chroma) = raw.split_at(y_size);
+    let (u_plane, v_plane) = chroma.split_at(uv_size);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let luma = y_plane[y * width + x];
+            let uv_idx = (y / 2) * uv_w + (x / 2);
+            let [red, green, blue] = yuv_to_rgb(luma, u_plane[uv_idx], v_plane[uv_idx]);
+            rgba.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    packed_rgba(frame, rgba)
+}
+
+fn decode_nv12(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+    let width = frame.dimensions().width() as usize;
+    let height = frame.dimensions().height() as usize;
+    let y_size = width * height;
+    let uv_w = width.div_ceil(2);
+    let raw = frame.pixels()?;
+
+    let (y_plane, uv_plane) = raw.split_at(y_size);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let luma = y_plane[y * width + x];
+            let uv_idx = ((y / 2) * uv_w + (x / 2)) * 2;
+            let [red, green, blue] = yuv_to_rgb(luma, uv_plane[uv_idx], uv_plane[uv_idx + 1]);
+            rgba.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    packed_rgba(frame, rgba)
+}
+
+fn packed_rgba(frame: &CapturedFrame<'_>, rgba: Vec<u8>) -> Result<VideoFrame, ImportError> {
+    Ok(VideoFrame::packed(
+        frame.dimensions(),
+        PixelFormat::Rgba8,
+        frame.timestamp_ns(),
+        frame.sequence(),
+        rgba,
+    )?)
+}
+
+/// Converts one BT.601 limited-range sample to RGB with integer arithmetic.
+fn yuv_to_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let y_shifted = i32::from(luma) - 16;
+    let chroma_blue = i32::from(cb) - 128;
+    let chroma_red = i32::from(cr) - 128;
+
+    let red = (298 * y_shifted + 409 * chroma_red + 128) >> 8;
+    let green = (298 * y_shifted - 100 * chroma_blue - 208 * chroma_red + 128) >> 8;
+    let blue = (298 * y_shifted + 516 * chroma_blue + 128) >> 8;
+
+    [clamp_u8(red), clamp_u8(green), clamp_u8(blue)]
+}
+
+fn clamp_u8(value: i32) -> u8 {
+    u8::try_from(value.clamp(0, 255)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_matches::assert_matches;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[test]
+    fn yuy2_neutral_grey_becomes_grey_rgba() -> Result<(), Box<dyn std::error::Error>> {
+        let yuy2 = [126u8, 128, 126, 128];
+        let captured =
+            CapturedFrame::new(Dimensions::new(2, 1)?, CaptureFormat::Yuy2, &yuy2, 4, 10, 1);
+
+        let frame = CpuImporter.import(&captured)?;
+
+        assert_eq!(
+            frame,
+            VideoFrame::packed(
+                Dimensions::new(2, 1)?,
+                PixelFormat::Rgba8,
+                10,
+                1,
+                vec![128, 128, 128, 255, 128, 128, 128, 255]
+            )?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::i420(CaptureFormat::I420)]
+    #[case::nv12(CaptureFormat::Nv12)]
+    fn uniform_white_yuv_420_becomes_white_rgba(
+        #[case] format: CaptureFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = [235u8, 235, 235, 235, 128, 128];
+        let captured = CapturedFrame::new(Dimensions::new(2, 2)?, format, &raw, 0, 0, 1);
+
+        let frame = CpuImporter.import(&captured)?;
+
+        assert_eq!(
+            frame,
+            VideoFrame::packed(
+                Dimensions::new(2, 2)?,
+                PixelFormat::Rgba8,
+                0,
+                1,
+                vec![255; 16]
+            )?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::rgbx(CaptureFormat::Rgbx, PixelFormat::Rgba8)]
+    #[case::bgrx(CaptureFormat::Bgrx, PixelFormat::Bgra8)]
+    fn padded_rgb_keeps_its_bytes_and_stride(
+        #[case] format: CaptureFormat,
+        #[case] expected: PixelFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = [1u8, 2, 3, 4, 9, 9, 5, 6, 7, 8, 9, 9];
+        let captured = CapturedFrame::new(Dimensions::new(1, 2)?, format, &raw, 6, 0, 1);
+
+        let frame = CpuImporter.import(&captured)?;
+
+        assert_eq!(
+            frame,
+            VideoFrame::new(Dimensions::new(1, 2)?, expected, 6, 0, 1, raw.to_vec())?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::rgb(CaptureFormat::Rgb, 6, 5)]
+    #[case::yuy2(CaptureFormat::Yuy2, 4, 3)]
+    #[case::nv12(CaptureFormat::Nv12, 4, 3)]
+    fn short_buffers_are_rejected(
+        #[case] format: CaptureFormat,
+        #[case] required: usize,
+        #[case] actual: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = vec![0; actual];
+        let captured = CapturedFrame::new(Dimensions::new(2, 1)?, format, &raw, 0, 0, 1);
+
+        assert_matches!(
+            CpuImporter.import(&captured),
+            Err(ImportError::BufferTooSmall { format: rejected, actual: got, required: needed })
+                if rejected == format && got == actual && needed == required
+        );
+        Ok(())
+    }
+}

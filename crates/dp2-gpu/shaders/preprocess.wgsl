@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Converts an NV12 frame to the depth model's input tensor: planar RGB (NCHW)
-// in [0, 1]. The conversion follows yuv_to_rgb in dp2-pipewire.
+// in [0, 1]. The conversion follows yuv_to_rgb in dp2-core.
 
 @group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
