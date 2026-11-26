@@ -9,7 +9,7 @@ use half::f16;
 use crate::{
     GraphError, Model,
     proto::{
-        AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto,
+        AttributeProto, GraphProto, NodeProto, TensorProto, TypeProto, ValueInfoProto,
         attribute_proto::AttributeType,
         tensor_proto::{DataLocation, DataType},
         type_proto,
@@ -122,15 +122,19 @@ fn convert_graph(graph: &mut GraphProto, single_precision: &[&str]) -> Result<()
     // The casts around the nodes that stay single precision go in before the
     // graph's inputs and outputs are renamed, so they see the tensors' own
     // names.
+    let mut added = Vec::new();
     let nodes = std::mem::take(&mut graph.node);
     for node in nodes {
         if plan.keeps(&node) {
-            graph.node.extend(plan.single_precision_node(node));
+            graph
+                .node
+                .extend(plan.single_precision_node(node, &mut added));
         } else {
             graph.node.push(node);
         }
     }
-    plan.cast_boundary(graph);
+    plan.cast_boundary(graph, &mut added);
+    graph.value_info.extend(added);
     Ok(())
 }
 
@@ -145,6 +149,8 @@ struct Plan<'a> {
     /// Graph outputs that a single-precision node writes, which stay single
     /// precision for the same reason.
     single_outputs: HashSet<String>,
+    /// The types that the source graph declares, by tensor name.
+    declared: HashMap<String, ValueInfoProto>,
 }
 
 impl<'a> Plan<'a> {
@@ -173,12 +179,39 @@ impl<'a> Plan<'a> {
                     .any(|value| value_name(value) == *output)
             })
             .collect();
+        let declared = graph
+            .input
+            .iter()
+            .chain(&graph.output)
+            .chain(&graph.value_info)
+            .map(|value| (value_name(value), value.clone()))
+            .collect();
         Self {
             single_precision,
             float_tensors: float_tensor_names(graph),
             single_tensors,
             single_outputs,
+            declared,
         }
+    }
+
+    /// The type of a tensor called `name` that the conversion adds as a copy
+    /// of `source` in `element` precision. It has `source`'s shape when the
+    /// source graph declares one.
+    fn added_value(&self, source: &str, name: &str, element: DataType) -> ValueInfoProto {
+        let mut value = self.declared.get(source).cloned().unwrap_or_default();
+        value.name = Some(name.to_owned());
+        let r#type = value.r#type.get_or_insert_with(TypeProto::default);
+        match r#type.value.as_mut() {
+            Some(type_proto::Value::TensorType(tensor)) => tensor.elem_type = Some(element as i32),
+            _ => {
+                r#type.value = Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: Some(element as i32),
+                    shape: None,
+                }));
+            }
+        }
+        value
     }
 
     fn keeps(&self, node: &NodeProto) -> bool {
@@ -187,8 +220,13 @@ impl<'a> Plan<'a> {
 
     /// Returns `node` with casts to single precision in front of its
     /// half-precision inputs and casts back to half precision behind its
-    /// half-precision outputs.
-    fn single_precision_node(&self, mut node: NodeProto) -> Vec<NodeProto> {
+    /// half-precision outputs, and adds the types of the single-precision
+    /// copies to `added`.
+    fn single_precision_node(
+        &self,
+        mut node: NodeProto,
+        added: &mut Vec<ValueInfoProto>,
+    ) -> Vec<NodeProto> {
         let label = node.name.clone().unwrap_or_else(|| node.output.join("_"));
         let mut casts_in = Vec::new();
         for (index, input) in node.input.iter_mut().enumerate() {
@@ -197,6 +235,7 @@ impl<'a> Plan<'a> {
             {
                 let single = format!("{label}_input{index}_single");
                 casts_in.push(cast(input, &single, DataType::Float));
+                added.push(self.added_value(input, &single, DataType::Float));
                 *input = single;
             }
         }
@@ -208,6 +247,7 @@ impl<'a> Plan<'a> {
             {
                 let single = format!("{output}_single");
                 casts_out.push(cast(&single, output, DataType::Float16));
+                added.push(self.added_value(output, &single, DataType::Float));
                 *output = single;
             }
         }
@@ -220,8 +260,9 @@ impl<'a> Plan<'a> {
 
     /// Casts each single-precision graph input to half precision where the
     /// graph reads it, and each half-precision result back to single
-    /// precision where the graph returns it.
-    fn cast_boundary(&self, graph: &mut GraphProto) {
+    /// precision where the graph returns it, and adds the types of the
+    /// half-precision copies to `added`.
+    fn cast_boundary(&self, graph: &mut GraphProto, added: &mut Vec<ValueInfoProto>) {
         let weights: HashSet<String> = graph
             .initializer
             .iter()
@@ -249,6 +290,7 @@ impl<'a> Plan<'a> {
             let internal = format!("{input}_float16");
             rename_uses(&mut graph.node, &input, &internal);
             casts_in.push(cast(&input, &internal, DataType::Float16));
+            added.push(self.added_value(&input, &internal, DataType::Float16));
         }
         for output in outputs {
             let internal = format!("{output}_float16");
@@ -261,6 +303,7 @@ impl<'a> Plan<'a> {
                 }
             }
             graph.node.push(cast(&internal, &output, DataType::Float));
+            added.push(self.added_value(&output, &internal, DataType::Float16));
         }
         graph.node.splice(0..0, casts_in);
     }
@@ -427,7 +470,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::proto::{ModelProto, TypeProto};
+    use crate::proto::{ModelProto, TensorShapeProto, tensor_shape_proto};
 
     fn tensor_value(name: &str, element: DataType) -> ValueInfoProto {
         ValueInfoProto {
@@ -505,7 +548,11 @@ mod tests {
                 initializer: vec![expected_weights],
                 input: vec![tensor_value("x", DataType::Float)],
                 output: vec![tensor_value("y", DataType::Float)],
-                value_info: vec![tensor_value("hidden", DataType::Float16)],
+                value_info: vec![
+                    tensor_value("hidden", DataType::Float16),
+                    tensor_value("x_float16", DataType::Float16),
+                    tensor_value("y_float16", DataType::Float16),
+                ],
                 ..GraphProto::default()
             })
         );
@@ -726,6 +773,57 @@ mod tests {
                 ("Cast".to_owned(), strings(&["h_single"])),
                 ("MatMul".to_owned(), strings(&["h", "w"])),
                 ("Cast".to_owned(), strings(&["y_float16"])),
+            ]
+        );
+        Ok(())
+    }
+
+    /// `s` has a recorded shape, which its single-precision copies keep, and
+    /// `y` has none.
+    #[test]
+    fn records_the_types_of_the_tensors_that_it_adds() -> Result<(), GraphError> {
+        let shaped = |name: &str, element: DataType| ValueInfoProto {
+            r#type: Some(TypeProto {
+                value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: Some(element as i32),
+                    shape: Some(TensorShapeProto {
+                        dim: vec![tensor_shape_proto::Dimension {
+                            value: Some(tensor_shape_proto::dimension::Value::DimValue(4)),
+                            ..tensor_shape_proto::Dimension::default()
+                        }],
+                    }),
+                })),
+                ..TypeProto::default()
+            }),
+            ..tensor_value(name, element)
+        };
+        let original = model(GraphProto {
+            node: vec![
+                node("MatMul", &["x", "w"], &["h"]),
+                node("Softmax", &["h"], &["s"]),
+                node("Mul", &["s", "w"], &["y"]),
+            ],
+            initializer: vec![weights(&[2.0])],
+            input: vec![tensor_value("x", DataType::Float)],
+            output: vec![tensor_value("y", DataType::Float)],
+            value_info: vec![
+                tensor_value("h", DataType::Float),
+                shaped("s", DataType::Float),
+            ],
+            ..GraphProto::default()
+        });
+
+        let converted = original.to_float16(&["Softmax"])?;
+
+        assert_eq!(
+            converted.graph()?.value_info,
+            vec![
+                tensor_value("h", DataType::Float16),
+                shaped("s", DataType::Float16),
+                tensor_value("s_input0_single", DataType::Float),
+                shaped("s_single", DataType::Float),
+                tensor_value("x_float16", DataType::Float16),
+                tensor_value("y_float16", DataType::Float16),
             ]
         );
         Ok(())
