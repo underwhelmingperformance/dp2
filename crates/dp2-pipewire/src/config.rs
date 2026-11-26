@@ -61,6 +61,22 @@ pub struct PipeWireSinkConfig {
     pub format: PixelFormat,
     /// Nominal frame rate advertised by the virtual camera stream.
     pub framerate: FrameRate,
+    /// Whether the stream offers [`PipeWireSinkConfig::framerate`] exactly or
+    /// as the preferred rate of a range.
+    pub rate_offer: RateOffer,
+}
+
+/// How a stream that dp2 publishes advertises its frame rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RateOffer {
+    /// The rate is preferred, and consumers may negotiate another rate up
+    /// to 120 frames per second. The virtual camera offers this, because
+    /// consumers ask for different rates.
+    #[default]
+    Range,
+    /// Only the rate itself. A published video offers this, because it plays
+    /// at its own rate whatever a consumer asks for.
+    Exact,
 }
 
 impl PipeWireSinkConfig {
@@ -94,6 +110,7 @@ impl PipeWireSinkConfig {
             dimensions,
             format: PixelFormat::Rgba8,
             framerate: DEFAULT_SINK_FRAMERATE,
+            rate_offer: RateOffer::Range,
         }
     }
 }

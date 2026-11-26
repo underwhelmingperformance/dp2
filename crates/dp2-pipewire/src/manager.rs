@@ -10,7 +10,7 @@ use dp2_core::{
 };
 
 use crate::{
-    FfmpegVideoDecoder, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig,
+    FfmpegVideoDecoder, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, RateOffer,
     VideoFileDecoder, slugify_video_node_name,
 };
 
@@ -134,6 +134,7 @@ impl SourceFactory for PipeWireSourceManager {
             .to_owned();
         let mut config = PipeWireSinkConfig::new(&base_name, description, decoded.dimensions);
         config.framerate = decoded.frame_rate;
+        config.rate_offer = RateOffer::Exact;
         Ok(self.connection.publish_video(config, path, decoded)?)
     }
 

@@ -16,7 +16,7 @@ use spa::{
     utils::{Fraction, Rectangle, SpaTypes},
 };
 
-use crate::{PipeWireError, PipeWireSinkConfig, SpaVideoFormat};
+use crate::{PipeWireError, PipeWireSinkConfig, RateOffer, SpaVideoFormat};
 
 pub(super) fn build_capture_format_pod() -> Result<Vec<u8>, PipeWireError> {
     let obj = spa::pod::object!(
@@ -85,7 +85,7 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
         denom: config.framerate.denominator(),
     };
 
-    let obj = spa::pod::object!(
+    let mut obj = spa::pod::object!(
         SpaTypes::ObjectParamFormat,
         ParamType::EnumFormat,
         spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -102,16 +102,22 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
             VideoFormat::BGR,
         ),
         spa::pod::property!(FormatProperties::VideoSize, Rectangle, rect),
-        spa::pod::property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            rate,
-            Fraction { num: 0, denom: 1 },
-            Fraction { num: 120, denom: 1 }
-        ),
     );
+    obj.properties.push(Property {
+        key: spa::sys::SPA_FORMAT_VIDEO_framerate,
+        flags: PropertyFlags::empty(),
+        value: match config.rate_offer {
+            RateOffer::Range => Value::Choice(spa::pod::ChoiceValue::Fraction(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Range {
+                    default: rate,
+                    min: Fraction { num: 0, denom: 1 },
+                    max: Fraction { num: 120, denom: 1 },
+                },
+            ))),
+            RateOffer::Exact => Value::Fraction(rate),
+        },
+    });
     serialize_object(obj)
 }
 
@@ -231,6 +237,7 @@ fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
 
 #[cfg(test)]
 mod tests {
+    use dp2_core::FrameRate;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
     use spa::{
@@ -239,6 +246,43 @@ mod tests {
     };
 
     use super::*;
+
+    #[rstest]
+    #[case::range(
+        RateOffer::Range,
+        Value::Choice(ChoiceValue::Fraction(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Range {
+                default: Fraction { num: 25, denom: 1 },
+                min: Fraction { num: 0, denom: 1 },
+                max: Fraction { num: 120, denom: 1 },
+            },
+        )))
+    )]
+    #[case::exact(RateOffer::Exact, Value::Fraction(Fraction { num: 25, denom: 1 }))]
+    fn the_sink_offers_its_frame_rate_as_configured(
+        #[case] rate_offer: RateOffer,
+        #[case] expected: Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = PipeWireSinkConfig::new("dp2-test", "Test", Dimensions::new(4, 2)?);
+        config.framerate = FrameRate::new(25, 1).ok_or("25 fps is a valid rate")?;
+        config.rate_offer = rate_offer;
+        let bytes = build_sink_format_pod(&config)?;
+
+        let (_, value) =
+            PodDeserializer::deserialize_any_from(&bytes).expect("the format is a valid pod");
+        let Value::Object(object) = value else {
+            panic!("the format is not an object");
+        };
+        let framerate = object
+            .properties
+            .into_iter()
+            .find(|property| property.key == spa::sys::SPA_FORMAT_VIDEO_framerate)
+            .map(|property| property.value);
+
+        assert_eq!(framerate, Some(expected));
+        Ok(())
+    }
 
     #[rstest]
     #[case::mapped(false, (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd))]
