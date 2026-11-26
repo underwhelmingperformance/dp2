@@ -17,6 +17,18 @@ use rstest::rstest;
 /// boundary can round either way.
 const TOLERANCE: u8 = 1;
 
+/// Which depths a case uses.
+#[derive(Debug, Clone, Copy)]
+enum Depths {
+    /// The scene's depths, with the background far behind the subject.
+    Scene,
+    /// Usable depths only between 2.0 and 2.3 metres, so the lower bound of
+    /// the span between subject and background applies.
+    Shallow,
+    /// No usable depth at all.
+    Unusable,
+}
+
 /// Deterministic pixel bytes and depths for a scene with a near band across
 /// the middle and unusable depths mixed in.
 fn scene(width: usize, height: usize) -> (Vec<u8>, Vec<f32>) {
@@ -46,21 +58,54 @@ fn config(tint: FogTint, density: FogDensity) -> DepthFogConfig {
 }
 
 #[rstest]
-#[case::mist_light(FrameLayout::Rgba8, config(FogTint::Mist, FogDensity::Light), false)]
-#[case::golden_medium(FrameLayout::Rgba8, config(FogTint::Golden, FogDensity::Medium), false)]
-#[case::cyber_heavy(FrameLayout::Rgba8, config(FogTint::Cyber, FogDensity::Heavy), false)]
-#[case::bgra(FrameLayout::Bgra8, config(FogTint::Golden, FogDensity::Heavy), false)]
-#[case::no_usable_depth(FrameLayout::Rgba8, config(FogTint::Mist, FogDensity::Medium), true)]
+#[case::mist_light(
+    FrameLayout::Rgba8,
+    config(FogTint::Mist, FogDensity::Light),
+    Depths::Scene
+)]
+#[case::golden_medium(
+    FrameLayout::Rgba8,
+    config(FogTint::Golden, FogDensity::Medium),
+    Depths::Scene
+)]
+#[case::cyber_heavy(
+    FrameLayout::Rgba8,
+    config(FogTint::Cyber, FogDensity::Heavy),
+    Depths::Scene
+)]
+#[case::bgra(
+    FrameLayout::Bgra8,
+    config(FogTint::Golden, FogDensity::Heavy),
+    Depths::Scene
+)]
+#[case::shallow(
+    FrameLayout::Rgba8,
+    config(FogTint::Mist, FogDensity::Heavy),
+    Depths::Shallow
+)]
+#[case::no_usable_depth(
+    FrameLayout::Rgba8,
+    config(FogTint::Mist, FogDensity::Medium),
+    Depths::Unusable
+)]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn the_gpu_fog_matches_the_cpu_effect(
     #[case] layout: FrameLayout,
     #[case] config: DepthFogConfig,
-    #[case] unusable: bool,
+    #[case] kind: Depths,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dimensions = Dimensions::new(45, 30)?;
     let (pixels, mut depths) = scene(45, 30);
-    if unusable {
-        depths.fill(f32::INFINITY);
+    match kind {
+        Depths::Scene => {}
+        Depths::Shallow => {
+            for (index, value) in depths.iter_mut().enumerate() {
+                if value.is_finite() && *value > 0.0 {
+                    *value = 2.0 + f32::from(u8::try_from(index % 30).unwrap_or(0)) / 100.0;
+                }
+            }
+        }
+        Depths::Unusable => depths.fill(f32::INFINITY),
     }
     let format = match layout {
         FrameLayout::Bgra8 => PixelFormat::Bgra8,
