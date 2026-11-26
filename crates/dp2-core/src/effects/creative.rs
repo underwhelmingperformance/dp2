@@ -1073,7 +1073,21 @@ impl FromStr for AnaglyphStrength {
 }
 
 impl AnaglyphStrength {
-    const fn max_shift_fraction(self) -> f32 {
+    /// The largest horizontal shift between the two eyes' views, as a
+    /// fraction of the frame's width.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::AnaglyphStrength;
+    ///
+    /// assert!(
+    ///     AnaglyphStrength::Strong.max_shift_fraction()
+    ///         > AnaglyphStrength::Subtle.max_shift_fraction()
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn max_shift_fraction(self) -> f32 {
         match self {
             Self::Subtle => 0.012,
             Self::Medium => 0.022,
