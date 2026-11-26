@@ -29,8 +29,8 @@ pub use manager::{
     EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, OnnxEstimatorLoader,
 };
 pub use onnx::{
-    GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, StateDtype, StateTensorSpec,
-    load_onnx_runtime,
+    DepthSession, GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, RawDepth,
+    StateDtype, StateTensorSpec, load_onnx_runtime,
 };
 pub use onnx_error::{OnnxError, OnnxModel};
 pub use preprocess::{
