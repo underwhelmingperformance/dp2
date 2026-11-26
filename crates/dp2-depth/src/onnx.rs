@@ -26,7 +26,7 @@ use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
-    provider_library::{plugin_provider, provider_libraries},
+    provider_library::{compiled_model_cache, plugin_options, plugin_provider, provider_libraries},
     resize_depth_bilinear, scale_focal_length,
 };
 
@@ -324,24 +324,14 @@ impl OnnxDepthPro2Estimator {
     pub fn from_config(config: &DepthPro2Config) -> Result<Self, DepthError> {
         let env = shared_ort_environment(ort_dylib_path(config), &config.provider_libraries)?;
 
-        let (session, execution_provider) = build_session(
-            &env,
-            &config.model_path,
-            config.intra_threads,
-            config.execution_provider,
-        )?;
+        let (session, execution_provider) = build_session(&env, &config.model_path, config)?;
         let spec = parse_session_spec(&session)?;
 
         let focal = match &config.focal_length {
             FocalLengthPolicy::FixedPx(f_px) => FocalSource::Fixed(*f_px),
             FocalLengthPolicy::HorizontalFovDegrees(fov) => FocalSource::Fov(*fov),
             FocalLengthPolicy::EstimateWithModel(path) => FocalSource::Model {
-                session: load_focal_session(
-                    &env,
-                    path,
-                    config.intra_threads,
-                    config.execution_provider,
-                )?,
+                session: load_focal_session(&env, path, config)?,
                 cached: None,
             },
         };
@@ -682,14 +672,22 @@ enum PluginDevice {
     Unused(ort::session::builder::SessionBuilder),
 }
 
-/// Adds `device` to `builder`. On failure, logs why and returns the
-/// builder unchanged.
+/// Adds `device` to `builder`, with the options that dp2 gives its provider.
+/// On failure, logs why and returns the builder unchanged.
 fn with_plugin_device(
     builder: ort::session::builder::SessionBuilder,
     provider: ExecutionProvider,
     device: Device<'_>,
+    compiled_model_dir: Option<&Path>,
 ) -> PluginDevice {
-    match builder.with_devices([device], None) {
+    if let Some(cache) = compiled_model_cache(provider, compiled_model_dir)
+        && let Err(err) = std::fs::create_dir_all(&cache)
+    {
+        warn!(directory = %cache.display(), error = %err, "could not create the compiled model cache");
+    }
+    let ep_name = device.ep().unwrap_or_default().to_owned();
+    let options = plugin_options(provider, &ep_name, compiled_model_dir);
+    match builder.with_devices([device], Some(&options)) {
         Ok(builder) => {
             info!(execution_provider = %provider, "using a device from an execution provider plugin");
             PluginDevice::Used(builder)
@@ -779,104 +777,75 @@ fn configure_execution_providers(
     mut builder: ort::session::builder::SessionBuilder,
     env: &Environment,
     preference: ExecutionProviderPreference,
+    compiled_model_dir: Option<&Path>,
 ) -> Result<(ort::session::builder::SessionBuilder, ExecutionProvider), DepthError> {
     use ort::ep;
 
     let cpu = ep::CPU::default().with_arena_allocator(true).build();
-
-    let active = match preference {
+    let (provider, built_in) = match preference {
         ExecutionProviderPreference::Auto => {
             // A plugin's GPU device comes first. OpenVINO counts as available
             // on machines where it can only use the CPU.
             if let Some((provider, device)) = plugin_gpu(env) {
-                match with_plugin_device(builder, provider, device) {
+                match with_plugin_device(builder, provider, device, compiled_model_dir) {
                     PluginDevice::Used(with_device) => return Ok((with_device, provider)),
                     PluginDevice::Unused(unchanged) => builder = unchanged,
                 }
             }
             let gpu = try_register_auto_gpu(&mut builder);
-            builder =
-                builder
-                    .with_execution_providers([cpu])
-                    .map_err(|err| OnnxError::Provider {
-                        provider: ExecutionProvider::Cpu,
-                        source: err.into(),
-                    })?;
-            gpu
+            let builder = with_providers(builder, ExecutionProvider::Cpu, [cpu])?;
+            return Ok((builder, gpu));
         }
         ExecutionProviderPreference::Cpu => {
-            builder =
-                builder
-                    .with_execution_providers([cpu])
-                    .map_err(|err| OnnxError::Provider {
-                        provider: ExecutionProvider::Cpu,
-                        source: err.into(),
-                    })?;
-            ExecutionProvider::Cpu
+            let builder = with_providers(builder, ExecutionProvider::Cpu, [cpu])?;
+            return Ok((builder, ExecutionProvider::Cpu));
         }
-        ExecutionProviderPreference::Cuda => {
-            builder = builder
-                .with_execution_providers([ep::CUDA::default().build().error_on_failure(), cpu])
-                .map_err(|err| OnnxError::Provider {
-                    provider: ExecutionProvider::Cuda,
-                    source: err.into(),
-                })?;
-            ExecutionProvider::Cuda
-        }
+        ExecutionProviderPreference::Cuda => (ExecutionProvider::Cuda, ep::CUDA::default().build()),
         ExecutionProviderPreference::Migraphx => {
-            builder = builder
-                .with_execution_providers([ep::MIGraphX::default().build().error_on_failure(), cpu])
-                .map_err(|err| OnnxError::Provider {
-                    provider: ExecutionProvider::Migraphx,
-                    source: err.into(),
-                })?;
-            ExecutionProvider::Migraphx
+            (ExecutionProvider::Migraphx, ep::MIGraphX::default().build())
         }
         ExecutionProviderPreference::OpenVino => {
-            builder = builder
-                .with_execution_providers([ep::OpenVINO::default().build().error_on_failure(), cpu])
-                .map_err(|err| OnnxError::Provider {
-                    provider: ExecutionProvider::OpenVino,
-                    source: err.into(),
-                })?;
-            ExecutionProvider::OpenVino
+            (ExecutionProvider::OpenVino, ep::OpenVINO::default().build())
         }
         ExecutionProviderPreference::WebGpu => {
-            if let Some(device) = plugin_device(env, ExecutionProvider::WebGpu) {
-                match with_plugin_device(builder, ExecutionProvider::WebGpu, device) {
-                    PluginDevice::Used(with_device) => {
-                        return Ok((with_device, ExecutionProvider::WebGpu));
-                    }
-                    PluginDevice::Unused(unchanged) => builder = unchanged,
-                }
-            }
-            builder = builder
-                .with_execution_providers([ep::WebGPU::default().build().error_on_failure(), cpu])
-                .map_err(|err| OnnxError::Provider {
-                    provider: ExecutionProvider::WebGpu,
-                    source: err.into(),
-                })?;
-            ExecutionProvider::WebGpu
+            (ExecutionProvider::WebGpu, ep::WebGPU::default().build())
         }
         ExecutionProviderPreference::CoreMl => {
-            builder = builder
-                .with_execution_providers([ep::CoreML::default().build().error_on_failure(), cpu])
-                .map_err(|err| OnnxError::Provider {
-                    provider: ExecutionProvider::CoreMl,
-                    source: err.into(),
-                })?;
-            ExecutionProvider::CoreMl
+            (ExecutionProvider::CoreMl, ep::CoreML::default().build())
         }
     };
 
-    Ok((builder, active))
+    // A provider that the user names comes from a plugin when one offers a
+    // device for it, and otherwise from ONNX Runtime's built-in providers.
+    if let Some(device) = plugin_device(env, provider) {
+        match with_plugin_device(builder, provider, device, compiled_model_dir) {
+            PluginDevice::Used(with_device) => return Ok((with_device, provider)),
+            PluginDevice::Unused(unchanged) => builder = unchanged,
+        }
+    }
+    let builder = with_providers(builder, provider, [built_in.error_on_failure(), cpu])?;
+    Ok((builder, provider))
+}
+
+/// Registers `providers` on `builder`, attributing a failure to `provider`.
+fn with_providers<const N: usize>(
+    builder: ort::session::builder::SessionBuilder,
+    provider: ExecutionProvider,
+    providers: [ort::ep::ExecutionProviderDispatch; N],
+) -> Result<ort::session::builder::SessionBuilder, DepthError> {
+    builder.with_execution_providers(providers).map_err(|err| {
+        OnnxError::Provider {
+            provider,
+            source: err.into(),
+        }
+        .into()
+    })
 }
 
 fn build_session(
     env: &Environment,
     model_path: &Path,
-    intra_threads: Option<usize>,
-    preference: ExecutionProviderPreference,
+    config: &DepthPro2Config,
 ) -> Result<(Session, ExecutionProvider), DepthError> {
     let builder = Session::builder(env)
         .map_err(OnnxError::SessionBuilder)?
@@ -886,9 +855,14 @@ fn build_session(
             source: err.into(),
         })?;
 
-    let (mut builder, active_provider) = configure_execution_providers(builder, env, preference)?;
+    let (mut builder, active_provider) = configure_execution_providers(
+        builder,
+        env,
+        config.execution_provider,
+        config.compiled_model_dir.as_deref(),
+    )?;
 
-    if let Some(threads) = intra_threads {
+    if let Some(threads) = config.intra_threads {
         builder = builder
             .with_intra_threads(threads)
             .map_err(|err| OnnxError::SessionOption {
@@ -933,10 +907,9 @@ fn parse_session_spec(session: &Session) -> Result<GraphSpec, DepthError> {
 fn load_focal_session(
     env: &Environment,
     path: &Path,
-    intra_threads: Option<usize>,
-    preference: ExecutionProviderPreference,
+    config: &DepthPro2Config,
 ) -> Result<FocalSession, DepthError> {
-    let (session, _) = build_session(env, path, intra_threads, preference)?;
+    let (session, _) = build_session(env, path, config)?;
     let spec = parse_session_spec(&session)?;
     let output_name = match spec.focal {
         GraphFocal::Output(name) => name,

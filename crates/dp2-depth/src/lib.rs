@@ -44,6 +44,6 @@ pub use reqwest::Url;
 pub use revision::{Commit, InvalidCommit, InvalidDigest, Sha256Digest};
 pub use store::{
     KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, ProgressFn, RefreshOutcome,
-    StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_model_cache_dir,
-    is_disk_full_error,
+    StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_compiled_model_dir,
+    default_model_cache_dir, is_disk_full_error,
 };

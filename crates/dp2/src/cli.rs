@@ -236,6 +236,12 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
 
+    /// Writable directory where execution providers keep the models that they
+    /// compile, so a model compiles once rather than at every load. Defaults
+    /// to `$XDG_CACHE_HOME/dp2/compiled`.
+    #[arg(long, env = "DP2_COMPILED_MODEL_DIR")]
+    pub compiled_model_dir: Option<PathBuf>,
+
     /// Disable downloading and refreshing Depth Pro 2 models, and stop clients
     /// from turning downloads on. Models already in the cache directory remain
     /// selectable and can be removed.
@@ -428,6 +434,7 @@ impl RunArgs {
             intra_threads: self.ort_threads,
             execution_provider: self.execution_provider,
             provider_libraries: self.provider_libraries.clone(),
+            compiled_model_dir: self.compiled_model_dir.clone(),
         }
     }
 

@@ -19,7 +19,10 @@ use dp2_core::{
     PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, UserSettings,
     VideoSink, VideoSource,
 };
-use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir, load_onnx_runtime};
+use dp2_depth::{
+    ModelManager, OnnxEstimatorLoader, default_compiled_model_dir, default_model_cache_dir,
+    load_onnx_runtime,
+};
 use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
@@ -128,6 +131,12 @@ fn user_cache_dir() -> Option<PathBuf> {
     let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
     let home = env::var_os("HOME").map(PathBuf::from);
     default_model_cache_dir(xdg_cache.as_deref(), home.as_deref())
+}
+
+fn user_compiled_model_dir() -> Option<PathBuf> {
+    let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    default_compiled_model_dir(xdg_cache.as_deref(), home.as_deref())
 }
 
 /// Logs a followed model job at info level when its state changes and when
@@ -325,6 +334,9 @@ async fn run_control_command<W: Write>(
 }
 
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
+    let mut args = args.clone();
+    args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
+    let args = &args;
     LazyGpuContext::set_shared_policy(args.gpu.into());
     // Vulkan can load an older libstdc++ than ONNX Runtime needs, so ONNX
     // Runtime loads before anything opens the GPU.
