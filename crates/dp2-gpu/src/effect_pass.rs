@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ash::vk;
-use dp2_core::{DepthFogConfig, Dimensions};
+use dp2_core::{ColourPopConfig, ColourPopStyle, DepthFogConfig, Dimensions};
 
 use crate::{
     Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
@@ -19,6 +19,7 @@ use crate::{
     subject_depth::SubjectDepths,
 };
 
+const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
 const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_fog.spv"));
 const WORKGROUP: usize = 64;
 
@@ -257,6 +258,89 @@ impl FogPass {
         for value in [red, green, blue, 0.0] {
             settings.extend_from_slice(&value.to_le_bytes());
         }
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Keeps the subject in colour and restyles the background on the GPU, as
+/// `ColourPopEffect` in `dp2-core` does. Without a manual threshold, the
+/// cutoff comes from the subject and background depths, which the GPU finds
+/// in the same submission.
+pub struct ColourPopPass {
+    inner: PixelEffectPass,
+}
+
+impl ColourPopPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{ColourPopPass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let _pass = ColourPopPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(context, COLOUR_POP_SHADER, 16, layout, dimensions)?,
+        })
+    }
+
+    /// Applies colour pop to `frame` with its depth map `depth`, in metres
+    /// in row-major order, and returns the output frame's bytes in the
+    /// frame's layout. `config` must have passed the checks of
+    /// `ColourPopEffect::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{ColourPopConfig, Dimensions};
+    /// use dp2_gpu::{ColourPopPass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = ColourPopPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// assert_eq!(
+    ///     pass.run(&frame, &[2.0], &ColourPopConfig::default())?.len(),
+    ///     4
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &ColourPopConfig,
+    ) -> Result<&[u8], GpuError> {
+        let style: u32 = match config.style {
+            ColourPopStyle::Monochrome => 0,
+            ColourPopStyle::Sepia => 1,
+            ColourPopStyle::Dimmed => 2,
+        };
+        let mut settings = Vec::with_capacity(16);
+        settings.extend_from_slice(&self.inner.bgra().to_le_bytes());
+        settings.extend_from_slice(&style.to_le_bytes());
+        settings.extend_from_slice(&u32::from(config.threshold_meters.is_some()).to_le_bytes());
+        settings.extend_from_slice(&config.threshold_meters.unwrap_or_default().to_le_bytes());
         self.inner.run(frame, depth, &settings)
     }
 }

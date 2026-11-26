@@ -15,6 +15,7 @@ use naga::{
 /// Each shader and the files that make it up, in order. WGSL has no
 /// `include`, so shared code is a file that goes in front.
 const SHADERS: &[(&str, &[&str])] = &[
+    ("colour_pop", &["effect", "colour_pop"]),
     ("depth_bounds", &["depth_bounds"]),
     ("depth_colour", &["depth_colour"]),
     ("depth_fog", &["effect", "depth_fog"]),
