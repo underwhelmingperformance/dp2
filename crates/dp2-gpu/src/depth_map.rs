@@ -13,7 +13,8 @@ use ash::vk;
 use dp2_core::{Colormap, DepthMapConfig, Dimensions};
 
 use crate::{
-    GpuContext, GpuError, MemoryPurpose,
+    FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
+    gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
 };
@@ -24,49 +25,59 @@ const WORKGROUP: u32 = 64;
 /// The number of palette stops that the colour shader has room for.
 const MAX_STOPS: usize = 9;
 /// The size of the colour shader's `Settings` uniform in the std140 layout:
-/// the stops as `vec4`s, five scalars, and padding to a multiple of 16.
+/// the stops as `vec4`s, six scalars, and padding to a multiple of 16.
 const SETTINGS_LEN: usize = 176;
 /// The bit pattern of `+inf`, which starts the search for the nearest depth.
 const INFINITY_BITS: u32 = 0x7f80_0000;
 
 /// Colours depth maps on the GPU as the depth-map effect in `dp2-core` does,
-/// and returns RGBA bytes.
+/// and returns frames in RGBA or BGRA.
 ///
-/// The pass is built for one depth map size. The colours stay in
-/// host-visible memory.
+/// The pass is built for one layout and one depth map size.
 pub struct DepthMapPass {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
     submission: Submission,
-    _bounds_pipeline: Pipeline,
-    _colour_pipeline: Pipeline,
-    _descriptors: DescriptorSet,
+    bounds_pipeline: Pipeline,
+    colour_pipeline: Pipeline,
+    descriptors: DescriptorSet,
     depth: HostBuffer,
-    _bounds: HostBuffer,
+    bounds: HostBuffer,
     settings: HostBuffer,
-    colours: HostBuffer,
-    len: usize,
+    frames: FramePool,
+    context: Arc<GpuContext>,
+    layout: FrameLayout,
+    dimensions: Dimensions,
+    groups: [u32; 3],
 }
 
 impl DepthMapPass {
-    /// Builds the pass for depth maps of `dimensions`.
+    /// Builds the pass for depth maps of `dimensions` and frames laid out as
+    /// `layout`.
     ///
     /// # Errors
     ///
-    /// Returns [`GpuError`] if the device cannot create the buffers or
-    /// pipelines.
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_gpu::{DepthMapPass, GpuContext};
+    /// use dp2_gpu::{DepthMapPass, FrameLayout, GpuContext};
     ///
     /// let context = GpuContext::new()?;
-    /// let _pass = DepthMapPass::new(&context, Dimensions::new(640, 480)?)?;
+    /// let _pass = DepthMapPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn new(context: &Arc<GpuContext>, dimensions: Dimensions) -> Result<Self, GpuError> {
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        if layout == FrameLayout::Nv12 {
+            return Err(GpuError::UnsupportedLayout(layout));
+        }
         let len = dimensions.pixel_count();
         let depth = HostBuffer::new(
             context,
@@ -86,19 +97,15 @@ impl DepthMapPass {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let colours = HostBuffer::new(
-            context,
-            len * size_of::<u32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryPurpose::Readback,
-        )?;
+        let frames = FramePool::new(context, dimensions);
+        let first = frames.take()?;
         let descriptors = DescriptorSet::new(
             context,
             &[
                 Binding::Storage(depth.buffer),
                 Binding::Storage(bounds.buffer),
                 Binding::Uniform(settings.buffer),
-                Binding::Storage(colours.buffer),
+                Binding::Storage(first.buffer()),
             ],
         )?;
         let bounds_pipeline = Pipeline::new(context, &descriptors, BOUNDS_SHADER)?;
@@ -108,34 +115,25 @@ impl DepthMapPass {
             1,
             1,
         ];
-        let recording = Recording {
-            bounds: bounds.buffer,
-            colours: colours.buffer,
-            bounds_pipeline: &bounds_pipeline,
-            colour_pipeline: &colour_pipeline,
-            descriptors: &descriptors,
-            groups,
-        };
-        let submission = Submission::record(context, |device, command_buffer| {
-            recording.record(device, command_buffer);
-        })?;
-
         Ok(Self {
-            submission,
-            _bounds_pipeline: bounds_pipeline,
-            _colour_pipeline: colour_pipeline,
-            _descriptors: descriptors,
+            submission: Submission::record(context, |_, _| {})?,
+            bounds_pipeline,
+            colour_pipeline,
+            descriptors,
             depth,
-            _bounds: bounds,
+            bounds,
             settings,
-            colours,
-            len,
+            frames,
+            context: Arc::clone(context),
+            layout,
+            dimensions,
+            groups,
         })
     }
 
     /// Colours `depth`, a depth map in metres in row-major order, as
-    /// `config` describes, and returns four bytes per pixel: red, green,
-    /// blue and an opaque alpha.
+    /// `config` describes, and returns the frame on the GPU, with an opaque
+    /// alpha, in the pass's layout.
     ///
     /// # Errors
     ///
@@ -147,26 +145,45 @@ impl DepthMapPass {
     ///
     /// ```no_run
     /// use dp2_core::{DepthMapConfig, Dimensions};
-    /// use dp2_gpu::{DepthMapPass, GpuContext};
+    /// use dp2_gpu::{DepthMapPass, FrameLayout, GpuContext};
     ///
     /// let context = GpuContext::new()?;
-    /// let mut pass = DepthMapPass::new(&context, Dimensions::new(2, 1)?)?;
-    /// let colours = pass.run(&[1.0, 2.0], &DepthMapConfig::default())?;
-    /// assert_eq!(colours.len(), 8);
+    /// let mut pass = DepthMapPass::new(&context, FrameLayout::Rgba8, Dimensions::new(2, 1)?)?;
+    /// let frame = pass.run(&[1.0, 2.0], &DepthMapConfig::default())?;
+    /// assert_eq!(frame.bytes().len(), 8);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(&mut self, depth: &[f32], config: &DepthMapConfig) -> Result<&[u8], GpuError> {
-        if depth.len() != self.len {
+    pub fn run(&mut self, depth: &[f32], config: &DepthMapConfig) -> Result<GpuFrame, GpuError> {
+        let len = self.dimensions.pixel_count();
+        if depth.len() != len {
             return Err(GpuError::WrongDepthLength {
-                expected: self.len,
+                expected: len,
                 actual: depth.len(),
             });
         }
+        let bgra = self.layout == FrameLayout::Bgra8;
         let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
         self.depth.write(0, &depth_bytes);
-        self.settings.write(0, &settings(config));
-        self.submission.run()?;
-        Ok(self.colours.bytes())
+        self.settings.write(0, &settings(config, bgra));
+        let output = self.frames.take()?;
+        // SAFETY: the previous submission has finished, and the output
+        // buffer lives until the returned frame drops.
+        unsafe {
+            self.descriptors
+                .set_storage(self.context.device(), 3, output.buffer());
+        }
+        let recording = Recording {
+            bounds: self.bounds.buffer,
+            colours: output.buffer(),
+            bounds_pipeline: &self.bounds_pipeline,
+            colour_pipeline: &self.colour_pipeline,
+            descriptors: &self.descriptors,
+            groups: self.groups,
+        };
+        self.submission.record_and_run(|device, command_buffer| {
+            recording.record(device, command_buffer);
+        })?;
+        Ok(GpuFrame::new(output, bgra, self.dimensions))
     }
 }
 
@@ -182,7 +199,7 @@ struct Recording<'pass> {
 
 impl Recording<'_> {
     /// Resets the bounds, runs the bounds pass and then the colour pass, and
-    /// makes the colours readable by the host.
+    /// makes the colours readable by the frame's readers.
     fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
         let barrier = |buffer, src, dst, src_stage, dst_stage| {
             let barriers = [buffer_barrier(buffer, src, dst)];
@@ -224,19 +241,26 @@ impl Recording<'_> {
         );
         self.colour_pipeline
             .record_dispatch(device, command_buffer, self.descriptors, self.groups);
-        barrier(
-            self.colours,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::AccessFlags::HOST_READ,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::HOST,
-        );
+        let to_readers = [frame_barrier(self.colours)];
+        // SAFETY: the command buffer is recording, and the frame's buffer
+        // lives until the frame drops.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                FRAME_READERS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &to_readers,
+                &[],
+            );
+        }
     }
 }
 
 /// The colour shader's `Settings` uniform for `config`, in the std140
-/// layout.
-fn settings(config: &DepthMapConfig) -> Vec<u8> {
+/// layout, for BGRA output when `bgra` is true.
+fn settings(config: &DepthMapConfig, bgra: bool) -> Vec<u8> {
     let stops = config.colormap.stops();
     let (has_range, inverse_min, inverse_max) = config.range.map_or((0_u32, 0.0, 0.0), |range| {
         (1, 1.0 / range.max_meters(), 1.0 / range.min_meters())
@@ -247,6 +271,7 @@ fn settings(config: &DepthMapConfig) -> Vec<u8> {
         has_range.to_le_bytes(),
         inverse_min.to_le_bytes(),
         inverse_max.to_le_bytes(),
+        u32::from(bgra).to_le_bytes(),
     ];
     let mut bytes = stop_bytes(config.colormap);
     bytes.extend(scalars.into_iter().flatten());

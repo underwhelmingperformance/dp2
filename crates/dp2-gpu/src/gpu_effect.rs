@@ -12,8 +12,8 @@ use tracing::warn;
 
 use crate::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
-    DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError,
-    LazyGpuContext, RelightPass, SplitViewPass,
+    DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError, GpuFrame,
+    LazyGpuContext, PassInput, RelightPass, SplitViewPass,
 };
 
 /// A built-in effect that runs on the GPU and falls back to its CPU
@@ -61,7 +61,9 @@ impl EffectPass {
         dimensions: Dimensions,
     ) -> Result<Self, GpuError> {
         Ok(match built_in {
-            BuiltInEffect::DepthMap(_) => Self::DepthMap(DepthMapPass::new(context, dimensions)?),
+            BuiltInEffect::DepthMap(_) => {
+                Self::DepthMap(DepthMapPass::new(context, layout, dimensions)?)
+            }
             BuiltInEffect::DepthOfField(_) => {
                 Self::DepthOfField(DepthOfFieldPass::new(context, layout, dimensions)?)
             }
@@ -92,56 +94,45 @@ impl EffectPass {
         })
     }
 
-    /// Runs the pass and returns the output frame's bytes in the frame's
-    /// layout.
+    /// Runs the pass on `input` and returns the output frame, in the
+    /// input's layout.
     fn run(
         &mut self,
         built_in: &BuiltInEffect,
-        frame: &Frame<'_>,
+        input: PassInput<'_>,
         depth: &[f32],
-    ) -> Result<Vec<u8>, GpuError> {
-        let bytes = match (self, built_in) {
-            (Self::DepthMap(pass), BuiltInEffect::DepthMap(config)) => {
-                let mut rgba = pass.run(depth, config)?.to_vec();
-                // The depth-map pass writes RGBA, and the CPU effect writes
-                // the frame's layout.
-                if frame.layout() == FrameLayout::Bgra8 {
-                    for pixel in rgba.as_chunks_mut::<4>().0 {
-                        pixel.swap(0, 2);
-                    }
-                }
-                return Ok(rgba);
-            }
+    ) -> Result<GpuFrame, GpuError> {
+        match (self, built_in) {
+            (Self::DepthMap(pass), BuiltInEffect::DepthMap(config)) => pass.run(depth, config),
             (Self::DepthOfField(pass), BuiltInEffect::DepthOfField(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::BackgroundBlur(pass), BuiltInEffect::BackgroundBlur(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::BackgroundReplace(pass), BuiltInEffect::BackgroundReplace(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::ColourPop(pass), BuiltInEffect::ColourPop(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::DepthFog(pass), BuiltInEffect::DepthFog(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::DepthContours(pass), BuiltInEffect::DepthContours(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::DepthRelight(pass), BuiltInEffect::DepthRelight(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::Anaglyph3d(pass), BuiltInEffect::Anaglyph3d(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
             (Self::SplitView(pass), BuiltInEffect::SplitView(config)) => {
-                pass.run(frame, depth, config)?
+                pass.run(input, depth, config)
             }
-            _ => return Err(GpuError::PassMismatch),
-        };
-        Ok(bytes.to_vec())
+            _ => Err(GpuError::PassMismatch),
+        }
     }
 }
 
@@ -181,14 +172,15 @@ impl GpuEffect {
     }
 
     /// Runs the effect on the GPU, building a pass when the frame's layout
-    /// or size changed.
+    /// or size changed. A frame that is already on the pass's device is
+    /// read where it is, and other frames are uploaded.
     fn run_on_gpu(
         &self,
         built_in: &BuiltInEffect,
         layout: FrameLayout,
         input: &VideoFrame,
         depth: &DepthMap,
-    ) -> Result<Option<Vec<u8>>, GpuError> {
+    ) -> Result<Option<GpuFrame>, GpuError> {
         let mut state = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         let dimensions = input.dimensions();
         let reusable = matches!(
@@ -212,8 +204,19 @@ impl GpuEffect {
         let PassState::Built { pass, .. } = &mut *state else {
             return Ok(None);
         };
-        let frame = Frame::new(layout, dimensions, input.data()?)?;
-        pass.run(built_in, &frame, depth.values_meters()).map(Some)
+        let on_device = input
+            .device()
+            .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+            .filter(|gpu| gpu.is_on(context));
+        let output = match on_device {
+            Some(gpu) => pass.run(built_in, PassInput::Gpu(gpu), depth.values_meters())?,
+            None => pass.run(
+                built_in,
+                Frame::new(layout, dimensions, input.data()?)?.into(),
+                depth.values_meters(),
+            )?,
+        };
+        Ok(Some(output))
     }
 
     fn fail(&self, err: &GpuError) {
@@ -249,14 +252,12 @@ impl FrameEffect for GpuEffect {
             && depth.dimensions() == input.dimensions()
         {
             match self.run_on_gpu(built_in, layout, input, depth) {
-                Ok(Some(bytes)) => {
-                    return Ok(VideoFrame::packed(
-                        input.dimensions(),
-                        input.format(),
+                Ok(Some(output)) => {
+                    return Ok(VideoFrame::on_device(
+                        Arc::new(output),
                         input.timestamp_ns(),
                         input.sequence(),
-                        bytes,
-                    )?);
+                    ));
                 }
                 Ok(None) => {}
                 Err(err) => self.fail(&err),

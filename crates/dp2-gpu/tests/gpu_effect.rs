@@ -10,13 +10,14 @@ use std::sync::Arc;
 use dp2_core::{
     Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
     BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, BuiltInEffect,
-    Colormap, ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
-    DepthContoursConfig, DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthMap,
-    DepthMapConfig, DepthMapEffect, DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig,
-    DepthRelightEffect, Dimensions, EffectError, FogDensity, FogTint, FrameEffect, PixelFormat,
-    RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+    CaptureFormat, CapturedFrame, Colormap, ColourPopConfig, ColourPopEffect, ColourPopStyle,
+    ContourSpacing, ContourStyle, CpuImporter, DepthContoursConfig, DepthContoursEffect,
+    DepthFogConfig, DepthFogEffect, DepthMap, DepthMapConfig, DepthMapEffect, DepthOfFieldConfig,
+    DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectError,
+    FogDensity, FogTint, FrameEffect, FrameImporter, PixelFormat, RelightPreset, SplitViewConfig,
+    SplitViewEffect, VideoFrame,
 };
-use dp2_gpu::{GpuEffect, LazyGpuContext};
+use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -131,6 +132,7 @@ fn wrapped_effects_match_the_cpu_effects(
 
     assert_eq!(
         (
+            actual.device().is_some(),
             actual.dimensions(),
             actual.format(),
             actual.timestamp_ns(),
@@ -138,12 +140,78 @@ fn wrapped_effects_match_the_cpu_effects(
             mismatches(expected.data()?, actual.data()?)
         ),
         (
+            true,
             expected.dimensions(),
             expected.format(),
             expected.timestamp_ns(),
             expected.sequence(),
             Vec::new()
         )
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::fog(BuiltInEffect::DepthFog(DepthFogConfig::default()))]
+#[case::background_blur(BuiltInEffect::BackgroundBlur(BackgroundBlurConfig {
+    blur_radius: 6,
+    threshold_meters: None,
+}))]
+#[case::depth_map(BuiltInEffect::DepthMap(DepthMapConfig::default()))]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn wrapped_effects_read_imported_gpu_frames(
+    #[case] built_in: BuiltInEffect,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, depths) = scene(45, 30);
+    let captured = CapturedFrame::new(dimensions, CaptureFormat::Rgba, &pixels, 0, 7, 3);
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let expected = effect_for(&built_in)?.apply(&CpuImporter.import(&captured)?, Some(&depth))?;
+
+    let context = Arc::new(LazyGpuContext::new(false));
+    let imported = GpuImporter::new(Arc::clone(&context)).import(&captured)?;
+    let actual =
+        GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&imported, Some(&depth))?;
+
+    assert_eq!(
+        (
+            imported.device().is_some(),
+            actual.device().is_some(),
+            mismatches(expected.data()?, actual.data()?)
+        ),
+        (true, true, Vec::new())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn outputs_keep_their_pixels_while_later_frames_are_processed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, depths) = scene(45, 30);
+    let inverted: Vec<u8> = pixels.iter().map(|byte| byte ^ 0xff).collect();
+    let first = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, pixels)?;
+    let second = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 2, inverted)?;
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+    let cpu = effect_for(&built_in)?;
+    let expected = (
+        cpu.apply(&first, Some(&depth))?,
+        cpu.apply(&second, Some(&depth))?,
+    );
+
+    let context = Arc::new(LazyGpuContext::new(false));
+    let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
+    let first_output = wrapped.apply(&first, Some(&depth))?;
+    let second_output = wrapped.apply(&second, Some(&depth))?;
+
+    assert_eq!(
+        (
+            mismatches(expected.0.data()?, first_output.data()?),
+            mismatches(expected.1.data()?, second_output.data()?)
+        ),
+        (Vec::new(), Vec::new())
     );
     Ok(())
 }

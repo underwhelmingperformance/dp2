@@ -16,7 +16,31 @@ use std::{
 use ash::vk;
 use dp2_core::{DeviceFrame, Dimensions, ErrorCause, PixelFormat};
 
-use crate::{FrameLayout, GpuContext, GpuError, MemoryPurpose, resources::HostBuffer};
+use crate::{
+    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose, pass::buffer_barrier,
+    resources::HostBuffer,
+};
+
+/// The stages that read a finished frame: the host, which downloads it, and
+/// later compute and transfer commands on the queue, which read it as a
+/// pass's input.
+pub(crate) const FRAME_READERS: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::HOST.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
+/// The barrier that makes a compute shader's writes to a frame's `buffer`
+/// visible to every reader in [`FRAME_READERS`]. A barrier's second scope
+/// includes commands in later submissions on the queue, so passes that read
+/// the frame later need no barrier of their own.
+pub(crate) fn frame_barrier(buffer: vk::Buffer) -> vk::BufferMemoryBarrier<'static> {
+    buffer_barrier(
+        buffer,
+        vk::AccessFlags::SHADER_WRITE,
+        vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+    )
+}
 
 /// The buffers of a pool that no frame uses.
 type FreeBuffers = Mutex<Vec<HostBuffer>>;
@@ -155,12 +179,81 @@ impl GpuFrame {
         self.buffer.is_on(context)
     }
 
+    /// The pixels, tightly packed in the frame's [`DeviceFrame::format`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, FrameImporter};
+    /// use dp2_gpu::{GpuFrame, GpuImporter, LazyGpuContext};
+    ///
+    /// let raw = [10, 20, 30];
+    /// let captured = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
+    /// let frame = GpuImporter::new(Arc::new(LazyGpuContext::new(false))).import(&captured)?;
+    /// let gpu = frame
+    ///     .device()
+    ///     .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+    ///     .ok_or("the frame is not on the GPU")?;
+    /// assert_eq!(gpu.bytes(), &[10, 20, 30, 255]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.buffer.bytes()
+    }
+
     /// How the pixels are laid out.
     pub(crate) const fn layout(&self) -> FrameLayout {
         match self.format {
             PixelFormat::Bgra8 => FrameLayout::Bgra8,
             PixelFormat::Rgba8 | PixelFormat::Rgb8 | PixelFormat::Bgr8 => FrameLayout::Rgba8,
         }
+    }
+}
+
+/// The frame that a pass reads: bytes in host memory, which the pass
+/// uploads, or a frame that is already on the pass's device.
+#[derive(Debug, Clone, Copy)]
+pub enum PassInput<'a> {
+    /// Bytes in host memory.
+    Host(Frame<'a>),
+    /// A frame on the GPU.
+    Gpu(&'a GpuFrame),
+}
+
+impl PassInput<'_> {
+    pub(crate) fn layout(&self) -> FrameLayout {
+        match self {
+            Self::Host(frame) => frame.layout(),
+            Self::Gpu(frame) => frame.layout(),
+        }
+    }
+
+    pub(crate) fn dimensions(&self) -> Dimensions {
+        match self {
+            Self::Host(frame) => frame.dimensions(),
+            Self::Gpu(frame) => frame.dimensions,
+        }
+    }
+}
+
+impl<'a> From<Frame<'a>> for PassInput<'a> {
+    fn from(frame: Frame<'a>) -> Self {
+        Self::Host(frame)
+    }
+}
+
+impl<'a, 'b: 'a> From<&'a Frame<'b>> for PassInput<'a> {
+    fn from(frame: &'a Frame<'b>) -> Self {
+        Self::Host(*frame)
+    }
+}
+
+impl<'a> From<&'a GpuFrame> for PassInput<'a> {
+    fn from(frame: &'a GpuFrame) -> Self {
+        Self::Gpu(frame)
     }
 }
 

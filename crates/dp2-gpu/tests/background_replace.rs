@@ -101,7 +101,8 @@ fn the_gpu_background_matches_the_cpu_effect(
     let context = GpuContext::new()?;
     let mut pass = BackgroundReplacePass::new(&context, layout, dimensions)?;
     let actual = pass
-        .run(&Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
+        .run(Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
+        .bytes()
         .to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected

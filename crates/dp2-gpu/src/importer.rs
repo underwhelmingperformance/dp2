@@ -17,8 +17,8 @@ use tracing::warn;
 
 use crate::{
     GpuContext, GpuError, LazyGpuContext, MemoryPurpose,
-    gpu_frame::{FramePool, GpuFrame},
-    pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
+    gpu_frame::{FRAME_READERS, FramePool, GpuFrame, frame_barrier},
+    pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
 };
 
@@ -204,21 +204,17 @@ impl ConvertPass {
         let (pipeline, descriptors) = (&self.pipeline, &self.descriptors);
         self.submission.record_and_run(|device, command_buffer| {
             pipeline.record_dispatch(device, command_buffer, descriptors, groups);
-            let to_host = [buffer_barrier(
-                output_buffer,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::HOST_READ | vk::AccessFlags::SHADER_READ,
-            )];
+            let to_readers = [frame_barrier(output_buffer)];
             // SAFETY: the command buffer is recording, and the buffer lives
             // until the frame drops.
             unsafe {
                 device.cmd_pipeline_barrier(
                     command_buffer,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    FRAME_READERS,
                     vk::DependencyFlags::empty(),
                     &[],
-                    &to_host,
+                    &to_readers,
                     &[],
                 );
             }
