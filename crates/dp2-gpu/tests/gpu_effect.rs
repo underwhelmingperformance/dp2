@@ -135,7 +135,7 @@ fn wrapped_effects_match_the_cpu_effects(
             actual.format(),
             actual.timestamp_ns(),
             actual.sequence(),
-            mismatches(expected.data(), actual.data())
+            mismatches(expected.data()?, actual.data()?)
         ),
         (
             expected.dimensions(),

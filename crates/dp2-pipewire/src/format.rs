@@ -90,7 +90,7 @@ pub struct EncodedBuffer {
 /// let raw = [10, 20, 30, 255, 40, 50, 60, 255];
 /// let frame = decode_spa_frame(&raw, 8, dims, SpaVideoFormat::Rgba, 1_000, 1)?;
 /// assert_eq!(frame.format(), PixelFormat::Rgba8);
-/// assert_eq!(frame.data(), &raw);
+/// assert_eq!(frame.data()?, &raw);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn decode_spa_frame(
@@ -314,7 +314,7 @@ pub fn encode_spa_frame(
     }
 
     if frame.dimensions() == dst_dimensions && frame.format() == dst_format {
-        let src = frame.data();
+        let src = frame.data()?;
         let src_stride = frame.stride();
         for y in 0..dst_h {
             let src_row = &src[y * src_stride..y * src_stride + dst_stride];
@@ -327,7 +327,7 @@ pub fn encode_spa_frame(
         });
     }
 
-    let rgb = frame.to_rgb8();
+    let rgb = frame.to_rgb8()?;
     let src_w = frame.dimensions().width() as usize;
     let src_h = frame.dimensions().height() as usize;
 
@@ -450,7 +450,7 @@ mod tests {
         let yuy2 = [126u8, 128, 126, 128];
         let frame = decode_spa_frame(&yuy2, 4, dims, SpaVideoFormat::Yuy2, 10, 1)?;
         assert_eq!(frame.format(), PixelFormat::Rgba8);
-        assert_eq!(frame.data(), &[128, 128, 128, 255, 128, 128, 128, 255]);
+        assert_eq!(frame.data()?, &[128, 128, 128, 255, 128, 128, 128, 255]);
         Ok(())
     }
 
@@ -464,7 +464,7 @@ mod tests {
         let from_nv12 = decode_spa_frame(&nv12, 0, dims, SpaVideoFormat::Nv12, 0, 1)?;
         assert_eq!(from_i420, from_nv12);
         assert_eq!(
-            from_i420.data(),
+            from_i420.data()?,
             &[
                 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             ]

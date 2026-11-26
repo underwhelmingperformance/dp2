@@ -20,8 +20,8 @@ use std::{
 };
 
 use dp2_core::{
-    Colormap, DepthMapConfig, Dimensions, EffectConfig, PixelFormat, SourceTarget, VideoFrame,
-    VideoSink,
+    Colormap, DepthMapConfig, Dimensions, EffectConfig, FrameError, PixelFormat, SourceTarget,
+    VideoFrame, VideoSink,
 };
 use dp2_pipewire::{
     PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSource,
@@ -151,16 +151,16 @@ fn wait_for_pipewire_node(runtime_dir: &Path, node_name: &str, timeout: Duration
     false
 }
 
-fn is_grayscale_frame(frame: &VideoFrame) -> bool {
-    let rgb = frame.to_rgb8();
+fn is_grayscale_frame(frame: &VideoFrame) -> Result<bool, FrameError> {
+    let rgb = frame.to_rgb8()?;
     let (pixels, _) = rgb.as_chunks::<3>();
-    pixels
+    Ok(pixels
         .iter()
-        .all(|&[r, g, b]| r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1)
+        .all(|&[r, g, b]| r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1))
 }
 
-fn luma_std_dev(frame: &VideoFrame) -> f64 {
-    let rgb = frame.to_rgb8();
+fn luma_std_dev(frame: &VideoFrame) -> Result<f64, FrameError> {
+    let rgb = frame.to_rgb8()?;
     let (pixels, _) = rgb.as_chunks::<3>();
     #[expect(
         clippy::cast_precision_loss,
@@ -180,24 +180,24 @@ fn luma_std_dev(frame: &VideoFrame) -> f64 {
         })
         .sum::<f64>()
         / count;
-    variance.sqrt()
+    Ok(variance.sqrt())
 }
 
-fn mean_abs_diff(a: &VideoFrame, b: &VideoFrame) -> f64 {
-    let a_rgb = a.to_rgb8();
-    let b_rgb = b.to_rgb8();
+fn mean_abs_diff(a: &VideoFrame, b: &VideoFrame) -> Result<f64, FrameError> {
+    let a_rgb = a.to_rgb8()?;
+    let b_rgb = b.to_rgb8()?;
     let len = a_rgb.len().min(b_rgb.len());
     #[expect(
         clippy::cast_precision_loss,
         reason = "byte count fits comfortably in f64 mantissa"
     )]
     let denom = len as f64;
-    a_rgb[..len]
+    Ok(a_rgb[..len]
         .iter()
         .zip(&b_rgb[..len])
         .map(|(&x, &y)| f64::from(x.abs_diff(y)))
         .sum::<f64>()
-        / denom
+        / denom)
 }
 
 fn spawn_dp2_daemon(
@@ -272,17 +272,17 @@ async fn verify_depth_and_hot_swap(
         .recv_frame_timeout(Duration::from_secs(30))?
         .expect("timed out waiting for Turbo depth map frame from dp2 PipeWire device");
     assert_eq!(depth_turbo_frame.dimensions(), dims);
+    let std_dev = luma_std_dev(&depth_turbo_frame)?;
     assert!(
-        luma_std_dev(&depth_turbo_frame) > 10.0,
-        "expected non-flat depth map output, got std_dev={}",
-        luma_std_dev(&depth_turbo_frame)
+        std_dev > 10.0,
+        "expected non-flat depth map output, got std_dev={std_dev}"
     );
     assert!(
-        !is_grayscale_frame(&depth_turbo_frame),
+        !is_grayscale_frame(&depth_turbo_frame)?,
         "expected coloured Turbo depth map"
     );
     assert!(
-        mean_abs_diff(&depth_turbo_frame, first_source_frame) > 20.0,
+        mean_abs_diff(&depth_turbo_frame, first_source_frame)? > 20.0,
         "depth map should differ substantially from raw input RGB frame"
     );
 
@@ -309,8 +309,8 @@ async fn verify_depth_and_hot_swap(
     let swap_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < swap_deadline {
         if let Some(frame) = consumer.recv_frame_timeout(Duration::from_secs(5))?
-            && is_grayscale_frame(&frame)
-            && luma_std_dev(&frame) > 5.0
+            && is_grayscale_frame(&frame)?
+            && luma_std_dev(&frame)? > 5.0
         {
             saw_grayscale = true;
             break;
@@ -326,7 +326,7 @@ async fn verify_depth_and_hot_swap(
     let passthrough_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < passthrough_deadline {
         if let Some(frame) = consumer.recv_frame_timeout(Duration::from_secs(5))?
-            && !is_grayscale_frame(&frame)
+            && !is_grayscale_frame(&frame)?
         {
             saw_passthrough_colour = true;
             break;

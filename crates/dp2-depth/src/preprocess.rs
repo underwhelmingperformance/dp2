@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{DepthError, Dimensions, VideoFrame};
+use dp2_core::{DepthError, Dimensions, FrameError, VideoFrame};
 use ndarray::Array4;
 
 /// Computes the horizontal focal length in pixels for a pinhole camera with
@@ -75,6 +75,11 @@ pub fn scale_focal_length(f_px_for_input: f32, input_width: u32, model_width: u3
 /// target_w]` with values normalised into `[0.0, 1.0]`, using bilinear
 /// interpolation when resizing.
 ///
+/// # Errors
+///
+/// Returns [`FrameError::DownloadFailed`] if the frame is on a device that
+/// cannot copy its pixels into host memory.
+///
 /// # Examples
 ///
 /// ```
@@ -88,15 +93,17 @@ pub fn scale_focal_length(f_px_for_input: f32, input_width: u32, model_width: u3
 ///     1,
 ///     vec![255, 0, 0, 0, 255, 0],
 /// )?;
-/// let tensor = frame_to_nchw_f32(&frame, Dimensions::new(2, 1)?);
+/// let tensor = frame_to_nchw_f32(&frame, Dimensions::new(2, 1)?)?;
 /// assert_eq!(tensor.shape(), &[1, 3, 1, 2]);
 /// assert_eq!(tensor[[0, 0, 0, 0]], 1.0);
 /// assert_eq!(tensor[[0, 1, 0, 1]], 1.0);
 /// # Ok::<(), dp2_core::FrameError>(())
 /// ```
-#[must_use]
-pub fn frame_to_nchw_f32(frame: &VideoFrame, target: Dimensions) -> Array4<f32> {
-    let rgb = frame.to_rgb8();
+pub fn frame_to_nchw_f32(
+    frame: &VideoFrame,
+    target: Dimensions,
+) -> Result<Array4<f32>, FrameError> {
+    let rgb = frame.to_rgb8()?;
     let src_w = frame.dimensions().width() as usize;
     let src_h = frame.dimensions().height() as usize;
     let dst_w = target.width() as usize;
@@ -113,7 +120,7 @@ pub fn frame_to_nchw_f32(frame: &VideoFrame, target: Dimensions) -> Array4<f32> 
                 tensor[[0, 2, y, x]] = f32::from(rgb[idx + 2]) / 255.0;
             }
         }
-        return tensor;
+        return Ok(tensor);
     }
 
     for y in 0..dst_h {
@@ -138,7 +145,7 @@ pub fn frame_to_nchw_f32(frame: &VideoFrame, target: Dimensions) -> Array4<f32> 
         }
     }
 
-    tensor
+    Ok(tensor)
 }
 
 /// Resizes a row-major metric depth buffer from `src` to `dst` using bilinear
@@ -271,7 +278,7 @@ mod tests {
             ],
         )?;
 
-        let tensor = frame_to_nchw_f32(&frame, Dimensions::new(1, 1)?);
+        let tensor = frame_to_nchw_f32(&frame, Dimensions::new(1, 1)?)?;
         assert_eq!(tensor.shape(), &[1, 3, 1, 1]);
         assert!((tensor[[0, 0, 0, 0]] - 0.5).abs() < 1e-5);
         assert!((tensor[[0, 1, 0, 0]] - 0.5).abs() < 1e-5);

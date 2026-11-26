@@ -23,7 +23,7 @@ pub(crate) fn require_depth<'a>(
             depth_height: depth.dimensions().height(),
         });
     }
-    Ok((input.to_rgb8(), depth))
+    Ok((input.to_rgb8()?, depth))
 }
 
 /// Converts packed RGB8 output bytes back into a [`VideoFrame`] matching the

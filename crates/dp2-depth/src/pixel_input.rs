@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+use dp2_core::{Dimensions, FrameError, PixelFormat, VideoFrame};
 use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuError, LazyGpuContext, Preprocessor};
 use ndarray::{Array4, ArrayView4};
 use tracing::warn;
@@ -63,7 +63,7 @@ impl Preprocessing {
         &mut self,
         frame: &VideoFrame,
         target: Dimensions,
-    ) -> PixelValues<'_> {
+    ) -> Result<PixelValues<'_>, FrameError> {
         let ran = match self {
             Self::Gpu { context, pass } => {
                 layout(frame.format()).map(|layout| run(context, pass, layout, frame, target))
@@ -80,7 +80,7 @@ impl Preprocessing {
                         cached.preprocessor.tensor(),
                     )
                 {
-                    return PixelValues::Mapped(view);
+                    return Ok(PixelValues::Mapped(view));
                 }
             }
             Some(Err(err)) => {
@@ -89,7 +89,7 @@ impl Preprocessing {
             }
             None => {}
         }
-        PixelValues::Owned(frame_to_nchw_f32(frame, target))
+        Ok(PixelValues::Owned(frame_to_nchw_f32(frame, target)?))
     }
 }
 
@@ -128,7 +128,7 @@ fn run(
     if let Some(cached) = pass {
         cached
             .preprocessor
-            .run(&Frame::new(layout, input, frame.data())?)?;
+            .run(&Frame::new(layout, input, frame.data()?)?)?;
     }
     Ok(())
 }

@@ -55,7 +55,7 @@ fn background_blur_keeps_foreground_sharp_and_blurs_background()
         threshold_meters: Some(2.5),
     })?;
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     // Near foreground pixel (x=1, y=2) stays vivid red-orange.
     let fg_idx = (2 * 8 + 1) * 3;
@@ -76,7 +76,7 @@ fn depth_of_field_keeps_focused_plane_sharp() -> Result<(), Box<dyn std::error::
         focus_meters: Some(1.0),
     })?;
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     let fg_idx = (2 * 8 + 1) * 3;
     assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
@@ -95,7 +95,7 @@ fn background_replace_swaps_far_pixels_with_chroma_colour() -> Result<(), Box<dy
         threshold_meters: Some(2.5),
     })?;
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     let fg_idx = (2 * 8 + 1) * 3;
     assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
@@ -114,7 +114,7 @@ fn colour_pop_keeps_foreground_colour_and_desaturates_background()
         threshold_meters: Some(2.5),
     })?;
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     let fg_idx = (2 * 8 + 1) * 3;
     assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
@@ -133,7 +133,7 @@ fn depth_fog_fades_distant_pixels_toward_fog_tint() -> Result<(), Box<dyn std::e
         tint: FogTint::Mist,
     });
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     let fg_idx = (2 * 8 + 1) * 3;
     assert_eq!(&out_rgb[fg_idx..fg_idx + 3], &[240, 80, 30]);
@@ -153,7 +153,7 @@ fn split_view_preserves_left_half_and_renders_depth_on_right()
         colormap: Colormap::Grayscale,
     });
     let out = effect.apply(&frame, Some(&depth))?;
-    let out_rgb = out.to_rgb8();
+    let out_rgb = out.to_rgb8()?;
 
     let original = [240, 80, 30];
     let divider = [245, 248, 255];

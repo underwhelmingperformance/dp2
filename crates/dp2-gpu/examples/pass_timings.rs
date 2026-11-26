@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cpu = mean(|| {
             let frame =
                 decode_spa_frame(&bytes, width as usize, input, SpaVideoFormat::Nv12, 0, 0)?;
-            std::hint::black_box(frame_to_nchw_f32(&frame, target));
+            std::hint::black_box(frame_to_nchw_f32(&frame, target)?);
             Ok(())
         })?;
         let mut pass = Preprocessor::new(&context, FrameLayout::Nv12, input, target)?;

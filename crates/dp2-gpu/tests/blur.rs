@@ -139,8 +139,8 @@ fn the_gpu_background_blur_matches_the_cpu_effect(
         .to_vec();
 
     assert_eq!(
-        (actual.len(), mismatches(expected.data(), &actual)),
-        (expected.data().len(), Vec::new())
+        (actual.len(), mismatches(expected.data()?, &actual)),
+        (expected.data()?.len(), Vec::new())
     );
     Ok(())
 }
@@ -179,8 +179,8 @@ fn the_gpu_depth_of_field_matches_the_cpu_effect(
         .to_vec();
 
     assert_eq!(
-        (actual.len(), mismatches(expected.data(), &actual)),
-        (expected.data().len(), Vec::new())
+        (actual.len(), mismatches(expected.data()?, &actual)),
+        (expected.data()?.len(), Vec::new())
     );
     Ok(())
 }

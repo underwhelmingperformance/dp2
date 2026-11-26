@@ -74,7 +74,7 @@ fn the_gpu_colours_match_the_cpu_effect(
     let actual = pass.run(&values, &config)?.to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected
-        .data()
+        .data()?
         .iter()
         .zip(&actual)
         .enumerate()
@@ -83,7 +83,7 @@ fn the_gpu_colours_match_the_cpu_effect(
         .collect();
     assert_eq!(
         (actual.len(), mismatches),
-        (expected.data().len(), Vec::new())
+        (expected.data()?.len(), Vec::new())
     );
     Ok(())
 }

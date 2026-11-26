@@ -5,6 +5,7 @@
 //! Deterministic test doubles for `dp2-core` traits.
 
 use std::{
+    any::Any,
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
@@ -16,12 +17,13 @@ use std::{
 
 use crate::{
     ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
-    DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, FrameRate, JobBoard, JobEnd,
-    JobHandle, JobId, JobKind, JobProgress, JobTarget, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus, ModelState,
-    ModelTier, ModelsSnapshot, PipelineStatus, SettingsStore, SinkError, SinkInfo, SourceError,
-    SourceFactory, SourceInfo, SourceKind, SourceName, SourceStop, SourceTarget, StateObserver,
-    UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    DeviceFrame, Dimensions, DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider,
+    FrameRate, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress, JobTarget, ModelControl,
+    ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus,
+    ModelState, ModelTier, ModelsSnapshot, PipelineStatus, PixelFormat, SettingsStore, SinkError,
+    SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind, SourceName, SourceStop,
+    SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -1285,4 +1287,115 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The error that a failing [`FakeDeviceFrame`] returns from every
+/// download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the fake device frame cannot be downloaded")]
+pub struct FakeDownloadError;
+
+/// A [`DeviceFrame`] that keeps its pixels in host memory and counts its
+/// downloads.
+#[derive(Debug)]
+pub struct FakeDeviceFrame {
+    dimensions: Dimensions,
+    format: PixelFormat,
+    /// The packed pixels, or `None` for a frame whose downloads fail.
+    pixels: Option<Vec<u8>>,
+    downloads: AtomicUsize,
+}
+
+impl FakeDeviceFrame {
+    /// A device frame with packed `pixels` in `format`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, PixelFormat, testing::FakeDeviceFrame};
+    ///
+    /// let frame = FakeDeviceFrame::new(Dimensions::new(1, 1)?, PixelFormat::Rgb8, vec![1, 2, 3]);
+    /// assert_eq!(frame.downloads(), 0);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn new(dimensions: Dimensions, format: PixelFormat, pixels: Vec<u8>) -> Self {
+        Self {
+            dimensions,
+            format,
+            pixels: Some(pixels),
+            downloads: AtomicUsize::new(0),
+        }
+    }
+
+    /// A device frame whose downloads fail with [`FakeDownloadError`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame, testing::FakeDeviceFrame};
+    ///
+    /// let device = FakeDeviceFrame::failing(Dimensions::new(1, 1)?, PixelFormat::Rgba8);
+    /// assert!(
+    ///     VideoFrame::on_device(Arc::new(device), 0, 0)
+    ///         .data()
+    ///         .is_err()
+    /// );
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn failing(dimensions: Dimensions, format: PixelFormat) -> Self {
+        Self {
+            dimensions,
+            format,
+            pixels: None,
+            downloads: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many times the frame has been downloaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame, testing::FakeDeviceFrame};
+    ///
+    /// let device = Arc::new(FakeDeviceFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     PixelFormat::Rgb8,
+    ///     vec![1, 2, 3],
+    /// ));
+    /// VideoFrame::on_device(device.clone(), 0, 0).data()?;
+    /// assert_eq!(device.downloads(), 1);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub fn downloads(&self) -> usize {
+        self.downloads.load(Ordering::SeqCst)
+    }
+}
+
+impl DeviceFrame for FakeDeviceFrame {
+    fn dimensions(&self) -> Dimensions {
+        self.dimensions
+    }
+
+    fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    fn download(&self) -> Result<Vec<u8>, ErrorCause> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        self.pixels
+            .clone()
+            .ok_or_else(|| ErrorCause::new(FakeDownloadError))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
