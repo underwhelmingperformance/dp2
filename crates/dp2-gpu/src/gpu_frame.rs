@@ -162,9 +162,9 @@ impl GpuFrame {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, FrameImporter};
-    /// use dp2_gpu::{GpuContext, GpuFrame, GpuImporter, LazyGpuContext};
+    /// use dp2_gpu::{GpuContext, GpuFrame, GpuImporter, GpuPolicy, LazyGpuContext};
     ///
-    /// let lazy = Arc::new(LazyGpuContext::new(false));
+    /// let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     /// let raw = [1, 2, 3];
     /// let captured = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
     /// let frame = GpuImporter::new(Arc::clone(&lazy)).import(&captured)?;
@@ -187,11 +187,12 @@ impl GpuFrame {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, FrameImporter};
-    /// use dp2_gpu::{GpuFrame, GpuImporter, LazyGpuContext};
+    /// use dp2_gpu::{GpuFrame, GpuImporter, GpuPolicy, LazyGpuContext};
     ///
     /// let raw = [10, 20, 30];
     /// let captured = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
-    /// let frame = GpuImporter::new(Arc::new(LazyGpuContext::new(false))).import(&captured)?;
+    /// let frame =
+    ///     GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any))).import(&captured)?;
     /// let gpu = frame
     ///     .device()
     ///     .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())

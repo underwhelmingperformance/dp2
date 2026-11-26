@@ -17,7 +17,7 @@ use dp2_core::{
     FogDensity, FogTint, FrameEffect, FrameImporter, PixelFormat, RelightPreset, SplitViewConfig,
     SplitViewEffect, VideoFrame,
 };
-use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
+use dp2_gpu::{GpuEffect, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -126,7 +126,7 @@ fn wrapped_effects_match_the_cpu_effects(
     let depth = DepthMap::new(dimensions, depths, 500.0)?;
     let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
 
-    let context = Arc::new(LazyGpuContext::new(false));
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
     let actual = wrapped.apply(&frame, Some(&depth))?;
 
@@ -168,7 +168,7 @@ fn wrapped_effects_read_imported_gpu_frames(
     let depth = DepthMap::new(dimensions, depths, 500.0)?;
     let expected = effect_for(&built_in)?.apply(&CpuImporter.import(&captured)?, Some(&depth))?;
 
-    let context = Arc::new(LazyGpuContext::new(false));
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let imported = GpuImporter::new(Arc::clone(&context)).import(&captured)?;
     let actual =
         GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&imported, Some(&depth))?;
@@ -201,7 +201,7 @@ fn outputs_keep_their_pixels_while_later_frames_are_processed()
         cpu.apply(&second, Some(&depth))?,
     );
 
-    let context = Arc::new(LazyGpuContext::new(false));
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
     let first_output = wrapped.apply(&first, Some(&depth))?;
     let second_output = wrapped.apply(&second, Some(&depth))?;
@@ -228,7 +228,7 @@ fn frames_that_the_gpu_does_not_read_use_the_cpu() -> Result<(), Box<dyn std::er
     let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
     let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
 
-    let context = Arc::new(LazyGpuContext::new(false));
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let actual = GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&frame, Some(&depth))?;
 
     assert_eq!(actual, expected);
