@@ -547,6 +547,7 @@ dependencies = [
  "clap",
  "dp2-core",
  "dp2-depth",
+ "dp2-gpu",
  "dp2-pipewire",
  "dp2-varlink",
  "pretty_assertions",

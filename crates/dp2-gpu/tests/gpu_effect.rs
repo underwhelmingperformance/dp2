@@ -5,6 +5,8 @@
 //! Built-in effects wrapped in `GpuEffect` against the same effects on the
 //! CPU.
 
+use std::sync::Arc;
+
 use dp2_core::{
     Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
     BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, BuiltInEffect,
@@ -14,7 +16,7 @@ use dp2_core::{
     DepthRelightEffect, Dimensions, EffectError, FogDensity, FogTint, FrameEffect, PixelFormat,
     RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
 };
-use dp2_gpu::{GpuContext, GpuEffect};
+use dp2_gpu::{GpuEffect, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -123,7 +125,7 @@ fn wrapped_effects_match_the_cpu_effects(
     let depth = DepthMap::new(dimensions, depths, 500.0)?;
     let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
 
-    let context = GpuContext::new()?;
+    let context = Arc::new(LazyGpuContext::new(false));
     let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
     let actual = wrapped.apply(&frame, Some(&depth))?;
 
@@ -158,7 +160,7 @@ fn frames_that_the_gpu_does_not_read_use_the_cpu() -> Result<(), Box<dyn std::er
     let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
     let expected = effect_for(&built_in)?.apply(&frame, Some(&depth))?;
 
-    let context = GpuContext::new()?;
+    let context = Arc::new(LazyGpuContext::new(false));
     let actual = GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&frame, Some(&depth))?;
 
     assert_eq!(actual, expected);

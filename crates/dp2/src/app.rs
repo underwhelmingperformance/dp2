@@ -19,6 +19,7 @@ use dp2_core::{
     VideoSink, VideoSource,
 };
 use dp2_depth::{ModelManager, OnnxEstimatorLoader, default_model_cache_dir};
+use dp2_gpu::{GpuEffect, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
@@ -350,16 +351,13 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         settings,
         Arc::new(OnnxEstimatorLoader),
     );
-    let controller = PipelineController::builder(
-        EffectRegistry::with_builtin_effects(),
-        args.initial_effect()?,
-        sink.info(),
-    )
-    .sources(source_manager)
-    .output_device(sink.device())
-    .models(Arc::new(manager))
-    .end_of_stream(args.end_of_stream())
-    .build()?;
+    let controller =
+        PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
+            .sources(source_manager)
+            .output_device(sink.device())
+            .models(Arc::new(manager))
+            .end_of_stream(args.end_of_stream())
+            .build()?;
     let manager_runner = tokio::spawn(manager_task.run(Arc::new(controller.clone())));
     if let Some(id) = primary_model_id {
         if let Err(err) = controller.select_model(&id) {
@@ -530,6 +528,14 @@ fn write_json_line<W: Write, T: serde::Serialize>(
     serde_json::to_writer(&mut *writer, value)?;
     writeln!(writer)?;
     Ok(())
+}
+
+/// The built-in effects, wrapped to run on the GPU when Vulkan offers a
+/// hardware device. Machines without a GPU use the CPU effects.
+fn effect_registry() -> EffectRegistry {
+    let context = Arc::new(LazyGpuContext::new(true));
+    EffectRegistry::with_builtin_effects()
+        .with_decorator(move |effect| GpuEffect::wrap(&context, effect))
 }
 
 #[cfg(test)]
