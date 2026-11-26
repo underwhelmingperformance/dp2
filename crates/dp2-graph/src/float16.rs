@@ -134,6 +134,9 @@ fn convert_graph(graph: &mut GraphProto, single_precision: &[&str]) -> Result<()
         }
     }
     plan.cast_boundary(graph, &mut added);
+    graph
+        .value_info
+        .retain(|value| plan.has_half_copy(&value_name(value)));
     graph.value_info.extend(added);
     Ok(())
 }
@@ -149,6 +152,11 @@ struct Plan<'a> {
     /// Graph outputs that a single-precision node writes, which stay single
     /// precision for the same reason.
     single_outputs: HashSet<String>,
+    /// Float tensors that single-precision nodes write, other than graph
+    /// outputs. Single-precision readers read them directly.
+    single_results: HashSet<String>,
+    /// Tensors that a half-precision node reads.
+    half_inputs: HashSet<String>,
     /// The types that the source graph declares, by tensor name.
     declared: HashMap<String, ValueInfoProto>,
 }
@@ -167,7 +175,7 @@ impl<'a> Plan<'a> {
             .chain(graph.input.iter().map(value_name))
             .filter(only_kept_read)
             .collect();
-        let single_outputs = graph
+        let single_outputs: HashSet<String> = graph
             .node
             .iter()
             .filter(|node| keeps(node))
@@ -179,6 +187,20 @@ impl<'a> Plan<'a> {
                     .any(|value| value_name(value) == *output)
             })
             .collect();
+        let float_tensors = float_tensor_names(graph);
+        let single_results = graph
+            .node
+            .iter()
+            .filter(|node| keeps(node))
+            .flat_map(|node| node.output.iter().cloned())
+            .filter(|output| float_tensors.contains(output) && !single_outputs.contains(output))
+            .collect();
+        let half_inputs = graph
+            .node
+            .iter()
+            .filter(|node| !keeps(node))
+            .flat_map(|node| node.input.iter().cloned())
+            .collect();
         let declared = graph
             .input
             .iter()
@@ -188,11 +210,20 @@ impl<'a> Plan<'a> {
             .collect();
         Self {
             single_precision,
-            float_tensors: float_tensor_names(graph),
+            float_tensors,
             single_tensors,
             single_outputs,
+            single_results,
+            half_inputs,
             declared,
         }
+    }
+
+    /// Whether the converted graph has a half-precision tensor called
+    /// `name`. A single-precision node's result has none when only
+    /// single-precision nodes read it.
+    fn has_half_copy(&self, name: &str) -> bool {
+        !self.single_results.contains(name) || self.half_inputs.contains(name)
     }
 
     /// The type of a tensor called `name` that the conversion adds as a copy
@@ -230,8 +261,13 @@ impl<'a> Plan<'a> {
         let label = node.name.clone().unwrap_or_else(|| node.output.join("_"));
         let mut casts_in = Vec::new();
         for (index, input) in node.input.iter_mut().enumerate() {
+            if self.single_results.contains(input.as_str()) {
+                *input = format!("{input}_single");
+                continue;
+            }
             if self.float_tensors.contains(input.as_str())
                 && !self.single_tensors.contains(input.as_str())
+                && !self.single_outputs.contains(input.as_str())
             {
                 let single = format!("{label}_input{index}_single");
                 casts_in.push(cast(input, &single, DataType::Float));
@@ -246,7 +282,9 @@ impl<'a> Plan<'a> {
                 && !self.single_outputs.contains(output.as_str())
             {
                 let single = format!("{output}_single");
-                casts_out.push(cast(&single, output, DataType::Float16));
+                if self.half_inputs.contains(output.as_str()) {
+                    casts_out.push(cast(&single, output, DataType::Float16));
+                }
                 added.push(self.added_value(output, &single, DataType::Float));
                 *output = single;
             }
@@ -773,6 +811,86 @@ mod tests {
                 ("Cast".to_owned(), strings(&["h_single"])),
                 ("MatMul".to_owned(), strings(&["h", "w"])),
                 ("Cast".to_owned(), strings(&["y_float16"])),
+            ]
+        );
+        Ok(())
+    }
+
+    /// `h` passes from one single-precision node to the other without a
+    /// round trip through half precision, where its values could overflow.
+    /// `Mul` reads `s` in half precision.
+    #[test]
+    fn passes_single_precision_between_single_precision_nodes() -> Result<(), GraphError> {
+        let original = model(GraphProto {
+            node: vec![
+                node("Mul", &["x", "w"], &["a"]),
+                node("MatMul", &["a", "w"], &["h"]),
+                node("Softmax", &["h"], &["s"]),
+                node("Mul", &["s", "w"], &["y"]),
+            ],
+            initializer: vec![weights(&[2.0])],
+            input: vec![tensor_value("x", DataType::Float)],
+            output: vec![tensor_value("y", DataType::Float)],
+            value_info: vec![
+                tensor_value("a", DataType::Float),
+                tensor_value("h", DataType::Float),
+                tensor_value("s", DataType::Float),
+            ],
+            ..GraphProto::default()
+        });
+
+        let converted = original.to_float16(&["MatMul", "Softmax"])?;
+
+        let operators: Vec<(String, Vec<String>, Vec<String>)> = converted
+            .graph()?
+            .node
+            .iter()
+            .map(|node| {
+                (
+                    node.op_type.clone().unwrap_or_default(),
+                    node.input.clone(),
+                    node.output.clone(),
+                )
+            })
+            .collect();
+        let strings =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+        assert_eq!(
+            operators,
+            vec![
+                ("Cast".to_owned(), strings(&["x"]), strings(&["x_float16"])),
+                (
+                    "Mul".to_owned(),
+                    strings(&["x_float16", "w"]),
+                    strings(&["a"])
+                ),
+                (
+                    "Cast".to_owned(),
+                    strings(&["a"]),
+                    strings(&["h_input0_single"])
+                ),
+                (
+                    "Cast".to_owned(),
+                    strings(&["w"]),
+                    strings(&["h_input1_single"])
+                ),
+                (
+                    "MatMul".to_owned(),
+                    strings(&["h_input0_single", "h_input1_single"]),
+                    strings(&["h_single"])
+                ),
+                (
+                    "Softmax".to_owned(),
+                    strings(&["h_single"]),
+                    strings(&["s_single"])
+                ),
+                ("Cast".to_owned(), strings(&["s_single"]), strings(&["s"])),
+                (
+                    "Mul".to_owned(),
+                    strings(&["s", "w"]),
+                    strings(&["y_float16"])
+                ),
+                ("Cast".to_owned(), strings(&["y_float16"]), strings(&["y"])),
             ]
         );
         Ok(())
