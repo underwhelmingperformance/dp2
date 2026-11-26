@@ -231,6 +231,15 @@ impl<'a> CapturedFrame<'a> {
     /// have tightly packed planes.
     #[must_use]
     pub const fn row_stride(&self) -> usize {
+        match self.format {
+            CaptureFormat::I420 | CaptureFormat::Nv12 => self.dimensions.width() as usize,
+            _ if self.stride == 0 => self.packed_row(),
+            _ => self.stride,
+        }
+    }
+
+    /// The length of one row of pixels of the first plane in bytes.
+    const fn packed_row(&self) -> usize {
         let bytes_per_pixel = match self.format {
             CaptureFormat::Rgba
             | CaptureFormat::Rgbx
@@ -240,11 +249,7 @@ impl<'a> CapturedFrame<'a> {
             CaptureFormat::Yuy2 => 2,
             CaptureFormat::I420 | CaptureFormat::Nv12 => 1,
         };
-        match self.format {
-            CaptureFormat::I420 | CaptureFormat::Nv12 => self.dimensions.width() as usize,
-            _ if self.stride == 0 => (self.dimensions.width() as usize) * bytes_per_pixel,
-            _ => self.stride,
-        }
+        (self.dimensions.width() as usize).saturating_mul(bytes_per_pixel)
     }
 
     /// The bytes that the frame's format and size use, from the start of
@@ -252,7 +257,9 @@ impl<'a> CapturedFrame<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`ImportError::BufferTooSmall`] if the buffer is shorter.
+    /// Returns [`ImportError::StrideTooSmall`] if the rows are shorter than
+    /// a row of pixels, and [`ImportError::BufferTooSmall`] if the buffer is
+    /// shorter than the rows of the frame.
     ///
     /// # Examples
     ///
@@ -267,10 +274,22 @@ impl<'a> CapturedFrame<'a> {
     pub fn pixels(&self) -> Result<&'a [u8], ImportError> {
         let width = self.dimensions.width() as usize;
         let height = self.dimensions.height() as usize;
-        let chroma = width.div_ceil(2) * height.div_ceil(2);
+        let row = self.row_stride();
+        if row < self.packed_row() {
+            return Err(ImportError::StrideTooSmall {
+                format: self.format,
+                stride: row,
+                min_stride: self.packed_row(),
+            });
+        }
         let required = match self.format {
-            CaptureFormat::I420 | CaptureFormat::Nv12 => width * height + 2 * chroma,
-            _ => self.row_stride() * height,
+            CaptureFormat::I420 | CaptureFormat::Nv12 => {
+                let chroma = width.div_ceil(2).saturating_mul(height.div_ceil(2));
+                width
+                    .saturating_mul(height)
+                    .saturating_add(chroma.saturating_mul(2))
+            }
+            _ => row.saturating_mul(height),
         };
         self.data
             .get(..required)
@@ -294,6 +313,19 @@ pub enum ImportError {
         actual: usize,
         /// The length that the format and size need.
         required: usize,
+    },
+
+    /// The buffer's rows are shorter than one row of pixels.
+    #[error(
+        "the {format} buffer has rows of {stride} bytes, and a row of pixels needs {min_stride}"
+    )]
+    StrideTooSmall {
+        /// The buffer's format.
+        format: CaptureFormat,
+        /// The length of the buffer's rows in bytes.
+        stride: usize,
+        /// The length of one row of pixels in bytes.
+        min_stride: usize,
     },
 
     /// The imported pixels do not form a valid frame.
@@ -507,6 +539,26 @@ mod tests {
         assert_eq!(
             frame,
             VideoFrame::new(Dimensions::new(1, 2)?, expected, 6, 0, 1, raw.to_vec())?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::rgb(CaptureFormat::Rgb, 5, 6)]
+    #[case::bgrx(CaptureFormat::Bgrx, 4, 8)]
+    #[case::yuy2(CaptureFormat::Yuy2, 2, 4)]
+    fn strides_shorter_than_a_row_are_rejected(
+        #[case] format: CaptureFormat,
+        #[case] stride: usize,
+        #[case] min_stride: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = vec![0; 64];
+        let captured = CapturedFrame::new(Dimensions::new(2, 2)?, format, &raw, stride, 0, 1);
+
+        assert_matches!(
+            CpuImporter.import(&captured),
+            Err(ImportError::StrideTooSmall { format: rejected, stride: got, min_stride: needed })
+                if rejected == format && got == stride && needed == min_stride
         );
         Ok(())
     }
