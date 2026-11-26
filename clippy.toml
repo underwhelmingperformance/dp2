@@ -6,4 +6,4 @@
 # unpublished crate unless this is set.
 cargo-ignore-publish = true
 
-doc-valid-idents = ["PipeWire", "WirePlumber", "Varlink", "DepthPro2", "ONNX", ".."]
+doc-valid-idents = ["PipeWire", "WirePlumber", "GStreamer", "Varlink", "DepthPro2", "ONNX", ".."]

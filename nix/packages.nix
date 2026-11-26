@@ -15,8 +15,16 @@ _: {
       then "libonnxruntime.dylib"
       else "libonnxruntime.so";
 
-    runtimePath = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-      pkgs.ffmpeg-headless
+    # The plugins that play imported videos: playbin3, appsink and
+    # videoconvertscale come from the core and base sets, the WebM demuxer and
+    # libvpx decoders from good, other software codecs from libav, and the
+    # VA-API hardware decoders from bad.
+    gstreamerPlugins = with pkgs.gst_all_1; [
+      gstreamer
+      gst-plugins-base
+      gst-plugins-good
+      gst-plugins-bad
+      gst-libav
     ];
 
     dp2Unwrapped = craneLib.buildPackage (commonArgs
@@ -41,7 +49,7 @@ _: {
         wrapProgram "$out/bin/dp2" \
           --set-default ORT_DYLIB_PATH "${pkgs.onnxruntime}/lib/${ortLibName}" \
           ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--suffix LD_LIBRARY_PATH : ${lib.makeLibraryPath [pkgs.vulkan-loader]}"} \
-          ${lib.optionalString (runtimePath != []) "--prefix PATH : ${lib.makeBinPath runtimePath}"}
+          ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstreamerPlugins}"}
 
         ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
           mkdir -p "$out/share/systemd/user"

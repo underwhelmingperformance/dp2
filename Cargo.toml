@@ -39,6 +39,9 @@ dp2-varlink = { path = "crates/dp2-varlink" }
 futures-executor = "0.3.34"
 futures-util = "0.3.32"
 gettext-rs = { version = "0.8.0", features = ["gettext-system"] }
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_12"] }
 half = "2.7.1"
 headers = "0.4.2"

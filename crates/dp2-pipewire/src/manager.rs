@@ -10,8 +10,8 @@ use dp2_core::{
 };
 
 use crate::{
-    FfmpegVideoDecoder, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, RateOffer,
-    VideoFileDecoder, slugify_video_node_name,
+    GstVideoPlayer, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, VideoPlayer,
+    slugify_video_node_name,
 };
 
 /// Manages PipeWire camera discovery, runtime [`crate::PipeWireVideoSource`]
@@ -20,14 +20,13 @@ use crate::{
 pub struct PipeWireSourceManager {
     connection: PipeWireConnection,
     import_dimensions: Dimensions,
-    max_import_frames: usize,
-    decoder: Arc<dyn VideoFileDecoder>,
+    player: Arc<dyn VideoPlayer>,
 }
 
 impl PipeWireSourceManager {
     /// Creates a source manager that opens cameras and publishes imported
-    /// videos on `connection`. Imported videos are scaled to
-    /// `import_dimensions`.
+    /// videos on `connection`. Imported videos play with [`GstVideoPlayer`],
+    /// scaled to `import_dimensions`.
     ///
     /// # Examples
     ///
@@ -44,52 +43,28 @@ impl PipeWireSourceManager {
         Self {
             connection,
             import_dimensions,
-            max_import_frames: 150,
-            decoder: Arc::new(FfmpegVideoDecoder::default()),
+            player: Arc::new(GstVideoPlayer),
         }
     }
 
-    /// Replaces the [`VideoFileDecoder`] used when importing video files.
+    /// Replaces the [`VideoPlayer`] that plays imported video files.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::{Dimensions, FrameRate};
-    /// use dp2_pipewire::{FfmpegVideoDecoder, PipeWireConnection, PipeWireSourceManager};
-    ///
-    /// let connection = PipeWireConnection::connect(None)?;
-    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?).with_decoder(
-    ///     Arc::new(FfmpegVideoDecoder::new(
-    ///         "ffmpeg",
-    ///         FrameRate::new(15, 1).expect("15 fps is a valid rate"),
-    ///     )),
-    /// );
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    #[must_use]
-    pub fn with_decoder(mut self, decoder: Arc<dyn VideoFileDecoder>) -> Self {
-        self.decoder = decoder;
-        self
-    }
-
-    /// Sets the maximum number of frames decoded from each imported video clip.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
     /// use dp2_core::Dimensions;
-    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
+    /// use dp2_pipewire::{GstVideoPlayer, PipeWireConnection, PipeWireSourceManager};
     ///
     /// let connection = PipeWireConnection::connect(None)?;
     /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?)
-    ///     .with_max_import_frames(60);
+    ///     .with_player(Arc::new(GstVideoPlayer));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn with_max_import_frames(mut self, max_frames: usize) -> Self {
-        self.max_import_frames = max_frames.max(1);
+    pub fn with_player(mut self, player: Arc<dyn VideoPlayer>) -> Self {
+        self.player = player;
         self
     }
 }
@@ -123,19 +98,16 @@ impl SourceFactory for PipeWireSourceManager {
     }
 
     fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
-        let decoded = self
-            .decoder
-            .decode(path, self.import_dimensions, self.max_import_frames)?;
         let base_name = slugify_video_node_name(path);
         let description = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(&base_name)
             .to_owned();
-        let mut config = PipeWireSinkConfig::new(&base_name, description, decoded.dimensions);
-        config.framerate = decoded.frame_rate;
-        config.rate_offer = RateOffer::Exact;
-        Ok(self.connection.publish_video(config, path, decoded)?)
+        let config = PipeWireSinkConfig::new(&base_name, description, self.import_dimensions);
+        Ok(self
+            .connection
+            .publish_video(config, path, self.player.as_ref())?)
     }
 
     fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {

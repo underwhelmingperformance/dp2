@@ -18,10 +18,11 @@ pub use config::{PipeWireSinkConfig, PipeWireSourceConfig, RateOffer};
 pub use error::PipeWireError;
 pub use format::{EncodedBuffer, SpaVideoFormat, encode_spa_frame};
 #[cfg(target_os = "linux")]
-pub use linux::{PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
+pub use linux::{GstVideoPlayer, PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
 pub use manager::PipeWireSourceManager;
 #[cfg(not(target_os = "linux"))]
-pub use stub::{PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
+pub use stub::{GstVideoPlayer, PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
 pub use video_import::{
-    DecodedVideo, FfmpegVideoDecoder, VideoDecodeError, VideoFileDecoder, slugify_video_node_name,
+    Playback, PlaybackCallback, PlaybackEvent, VideoDecodeError, VideoPlayer,
+    slugify_video_node_name,
 };

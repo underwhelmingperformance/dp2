@@ -9,7 +9,10 @@ use dp2_core::{
     SourceInfo, SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
-use crate::{DecodedVideo, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig};
+use crate::{
+    PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, Playback, PlaybackCallback,
+    VideoPlayer,
+};
 
 /// Placeholder PipeWire connection on non-Linux targets.
 #[derive(Debug, Clone)]
@@ -136,26 +139,19 @@ impl PipeWireConnection {
     /// ```no_run
     /// use std::path::Path;
     ///
-    /// use dp2_core::{Dimensions, FrameRate, PixelFormat, VideoFrame};
-    /// use dp2_pipewire::{DecodedVideo, PipeWireConnection, PipeWireSinkConfig};
+    /// use dp2_core::Dimensions;
+    /// use dp2_pipewire::{GstVideoPlayer, PipeWireConnection, PipeWireSinkConfig};
     ///
-    /// let dimensions = Dimensions::new(2, 2)?;
-    /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![0; 16])?;
-    /// let video = DecodedVideo {
-    ///     dimensions,
-    ///     frame_rate: FrameRate::new(25, 1).expect("25 fps is a valid rate"),
-    ///     frames: vec![frame],
-    /// };
     /// let connection = PipeWireConnection::connect(None)?;
-    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
-    /// let _published = connection.publish_video(config, Path::new("clip.webm"), video)?;
+    /// let config = PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", Dimensions::new(2, 2)?);
+    /// let _published = connection.publish_video(config, Path::new("clip.webm"), &GstVideoPlayer)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn publish_video(
         &self,
         _config: PipeWireSinkConfig,
         _path: &Path,
-        _video: DecodedVideo,
+        _player: &dyn VideoPlayer,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }
@@ -293,5 +289,20 @@ impl VideoSink for PipeWireVideoSink {
 
     fn publish_frame(&mut self, _frame: &VideoFrame) -> Result<(), SinkError> {
         Err(PipeWireError::UnsupportedPlatform.into())
+    }
+}
+
+/// Placeholder video player on non-Linux targets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GstVideoPlayer;
+
+impl VideoPlayer for GstVideoPlayer {
+    fn play(
+        &self,
+        _path: &Path,
+        _dimensions: dp2_core::Dimensions,
+        _on_event: PlaybackCallback,
+    ) -> Result<Playback, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
     }
 }
