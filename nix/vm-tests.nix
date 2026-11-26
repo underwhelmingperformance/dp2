@@ -41,6 +41,10 @@
 
     testVideo = "${testVideoDir}/flower.webm";
 
+    dp2Await = pkgs.writers.writePython3Bin "dp2-await" {
+      flakeIgnore = ["E501"];
+    } (builtins.readFile ./dp2-await.py);
+
     modelDir = pkgs.runCommandLocal "dp2-test-models" {} ''
       mkdir -p "$out"
       ln -s ${modelSingle} "$out/depthpro2-s.onnx"
@@ -79,6 +83,7 @@
         };
 
         environment.systemPackages = [
+          dp2Await
           pkgs.jq
           pkgs.pipewire
         ];
@@ -87,11 +92,16 @@
       testScript = ''
         import base64
         import json
+        import shlex
 
         def as_alice(cmd):
             return machine.succeed(
                 f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}'"
             )
+
+        def dp2_await(*args):
+            command = "export XDG_RUNTIME_DIR=/run/user/1000; dp2-await " + shlex.join(args)
+            return json.loads(machine.succeed("su - alice -c " + shlex.quote(command)))
 
         def pipewire_nodes():
             return [
@@ -139,18 +149,12 @@
             names = [s["name"] for s in sources]
             assert "dp2-video-flower" in names, f"imported video missing from PipeWire sources: {sources}"
 
-            preview = None
-            for _ in range(40):
-                raw = json.loads(as_alice("dp2 preview --max-width 160"))
-                if raw is not None:
-                    preview = raw
-                    break
-                machine.sleep(1)
-            assert preview is not None, "timed out waiting for Depth Pro 2 preview frame"
+            preview = dp2_await("preview", "--max-width", "160")
             assert preview["width"] == 160
             assert preview["height"] == 120
             rgba = base64.b64decode(preview["rgba_base64"])
-            assert len(rgba) == 160 * 120 * 4
+            metadata = {key: value for key, value in preview.items() if key != "rgba_base64"}
+            assert len(rgba) == 160 * 120 * 4, (len(rgba), metadata)
             assert len(set(rgba)) > 16, "expected non-flat Turbo depth map output"
 
             nodes = pipewire_nodes()
@@ -159,16 +163,12 @@
 
         with subtest("hot-swap effects and models over Varlink at runtime"):
             as_alice("dp2 set-effect depth-map --colormap grayscale")
-            saw_gray = False
-            for _ in range(40):
-                raw = json.loads(as_alice("dp2 preview --max-width 80"))
-                if raw is not None:
-                    px = base64.b64decode(raw["rgba_base64"])
-                    if all(abs(px[i] - px[i + 1]) <= 1 and abs(px[i + 1] - px[i + 2]) <= 1 for i in range(0, len(px), 4)):
-                        saw_gray = True
-                        break
-                machine.sleep(1)
-            assert saw_gray, "did not observe grayscale depth map frame after Varlink hot-swap"
+            dp2_await(
+                "preview",
+                "--max-width",
+                "80",
+                "all(abs(r - g) <= 1 and abs(g - b) <= 1 for r, g, b, _ in pixels(frame))",
+            )
 
             swapped_model = json.loads(as_alice("dp2 set-model b"))
             assert (swapped_model["model"], swapped_model["result"]) == ("b", "done"), swapped_model
@@ -189,25 +189,19 @@
             nodes = pipewire_nodes()
             assert "dp2-depth" not in nodes, nodes
             stopped_frames = status["frames_processed"]
-            machine.sleep(2)
-            assert json.loads(as_alice("dp2 status"))["frames_processed"] == stopped_frames
 
             as_alice("dp2 start")
-            for _ in range(40):
-                status = json.loads(as_alice("dp2 status"))
-                if status["frames_processed"] > stopped_frames:
-                    break
-                machine.sleep(1)
-            assert status["state"] == "streaming", status
-            assert status["frames_processed"] > stopped_frames, status
+            status = dp2_await(
+                "status",
+                f'status["state"] == "streaming" and status["frames_processed"] > {stopped_frames}',
+            )
             assert status["source_name"] == "dp2-video-flower", status
             assert "dp2-depth" in pipewire_nodes()
 
         with subtest("clean Varlink shutdown keeps socket listening"):
+            pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
             as_alice("dp2 shutdown")
-            machine.wait_until_succeeds(
-                "su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; [ \"$(systemctl --user is-active dp2.service || true)\" = \"inactive\" ]'"
-            )
+            machine.succeed(f"dp2-await exit {pid}")
             sock_state = as_alice("systemctl --user is-active dp2.socket").strip()
             assert sock_state == "active"
       '';

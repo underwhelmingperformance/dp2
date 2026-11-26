@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Waits in the VM tests for dp2's state or for a process to exit.
+
+The status, models and preview commands follow dp2's Varlink streams and
+print the first value that satisfies a Python expression, which the test
+script supplies and this script evaluates. The exit command
+waits on a pidfd. Each wait blocks until something happens, and the test
+driver's timeout is the only limit.
+"""
+
+import argparse
+import base64
+import json
+import os
+import select
+import socket
+import sys
+
+INTERFACE = "uk.org.orangesquash.dp2"
+SOCKET = f"/run/user/{os.getuid()}/{INTERFACE}"
+
+
+def replies(method, parameters):
+    """Yields the parameters of each reply to a streaming call."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.connect(SOCKET)
+        call = {
+            "method": f"{INTERFACE}.{method}",
+            "parameters": parameters,
+            "more": True,
+        }
+        connection.sendall(json.dumps(call).encode() + b"\0")
+        pending = b""
+        while chunk := connection.recv(1 << 20):
+            *messages, pending = (pending + chunk).split(b"\0")
+            for message in messages:
+                reply = json.loads(message)
+                if "error" in reply:
+                    sys.exit(f"{method} failed: {reply}")
+                yield reply.get("parameters", {})
+
+
+def first(method, parameters, name, select_value, condition):
+    """Prints the first value in the stream that satisfies `condition`."""
+    for reply in replies(method, parameters):
+        value = select_value(reply)
+        if value is None:
+            continue
+        scope = {name: value, "pixels": pixels}
+        if eval(condition, {}, scope):
+            print(json.dumps(value))
+            return
+    sys.exit(f"the {method} stream ended before {condition} held")
+
+
+def pixels(frame):
+    """Returns the RGBA values of each pixel of a preview frame."""
+    data = base64.b64decode(frame["rgba_base64"])
+    return [tuple(data[i:i + 4]) for i in range(0, len(data), 4)]
+
+
+def wait_for_exit(pid):
+    """Waits until process `pid` exits. A pidfd becomes readable then."""
+    pidfd = os.pidfd_open(pid)
+    select.select([pidfd], [], [])
+    os.close(pidfd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "models"):
+        command = commands.add_parser(name)
+        command.add_argument("condition", nargs="?", default="True")
+    preview = commands.add_parser("preview")
+    preview.add_argument("--stage", default="output")
+    preview.add_argument("--max-width", type=int, default=160)
+    preview.add_argument("condition", nargs="?", default="True")
+    exit_ = commands.add_parser("exit")
+    exit_.add_argument("pid", type=int)
+    args = parser.parse_args()
+
+    if args.command == "status":
+        first("WatchStatus", {}, "status", lambda r: r["status"], args.condition)
+    elif args.command == "models":
+        first("WatchModels", {}, "models", lambda r: r, args.condition)
+    elif args.command == "preview":
+        first(
+            "WatchPreview",
+            {"stage": args.stage, "max_width": args.max_width},
+            "frame",
+            lambda r: r.get("frame"),
+            args.condition,
+        )
+    else:
+        wait_for_exit(args.pid)
+
+
+main()
