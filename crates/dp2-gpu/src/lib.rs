@@ -6,6 +6,7 @@
 //! compute queue, and each pass, such as the [`Preprocessor`], owns the
 //! buffers, images and pipeline that it needs.
 
+mod box_blur;
 mod context;
 mod depth_bounds;
 mod depth_map;
@@ -20,8 +21,8 @@ mod subject_depth;
 pub use context::GpuContext;
 pub use depth_map::DepthMapPass;
 pub use effect_pass::{
-    AnaglyphPass, BackgroundReplacePass, ColourPopPass, ContoursPass, FogPass, RelightPass,
-    SplitViewPass,
+    AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
+    DepthOfFieldPass, FogPass, RelightPass, SplitViewPass,
 };
 pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
