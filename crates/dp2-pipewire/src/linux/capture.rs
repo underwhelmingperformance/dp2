@@ -4,14 +4,15 @@
 
 use std::{
     cell::{Cell, RefCell},
+    os::fd::BorrowedFd,
     rc::Rc,
     sync::Arc,
 };
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
-    CapturedFrame, Dimensions, FrameImporter, FrameRate, SourceError, SourceInfo, SourceStop,
-    VideoFrame, VideoSource,
+    CapturedFrame, Dimensions, DmaBufPlane, FrameImporter, FrameRate, SourceError, SourceInfo,
+    SourceStop, VideoFrame, VideoSource,
 };
 use pipewire as pw;
 use pw::{
@@ -20,6 +21,7 @@ use pw::{
     stream::{StreamListener, StreamRc, StreamState},
 };
 use spa::{
+    buffer::DataType,
     param::{
         ParamType,
         format::{MediaSubtype, MediaType},
@@ -258,6 +260,8 @@ fn end(queue: &SharedQueue, message: Option<PipeWireError>) -> bool {
 
 struct CaptureData {
     importer: Arc<dyn FrameImporter>,
+    /// Whether the importer reads DMA-BUFs, so the stream asks for them.
+    dma_buf: bool,
     format: Option<VideoInfoRaw>,
     sequence: u64,
     queue: SharedQueue,
@@ -316,6 +320,7 @@ pub(super) fn open(
 
     let queue = Rc::new(RefCell::new(Some(channels.queue)));
     let data = CaptureData {
+        dma_buf: importer.accepts_dma_buf(),
         importer,
         format: None,
         sequence: 0,
@@ -408,7 +413,7 @@ fn handle_param_changed(
     data.rates.replace(rate);
     data.format = Some(format);
 
-    match build_capture_buffers_pod() {
+    match build_capture_buffers_pod(data.dma_buf) {
         Ok(bytes) => {
             if let Some(pod) = Pod::from_bytes(&bytes) {
                 let mut params = [pod];
@@ -429,21 +434,6 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let (Some(format), Some(queue)) = (&data.format, queue.as_ref()) else {
         return;
     };
-    let datas = buffer.datas_mut();
-    let Some(plane) = datas.first_mut() else {
-        return;
-    };
-    let chunk = plane.chunk();
-    let offset = usize::try_from(chunk.offset()).unwrap_or(0);
-    let size = usize::try_from(chunk.size()).unwrap_or(0);
-    let stride = usize::try_from(chunk.stride()).unwrap_or(0);
-    let Some(slice) = plane.data() else {
-        return;
-    };
-    let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
-        return;
-    };
-
     let video_size = format.size();
     let Ok(dimensions) = Dimensions::new(video_size.width, video_size.height) else {
         return;
@@ -455,15 +445,56 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
             return;
         }
     };
-
+    let datas = buffer.datas_mut();
+    let Some(plane) = datas.first_mut() else {
+        return;
+    };
+    let chunk = plane.chunk();
+    let offset = usize::try_from(chunk.offset()).unwrap_or(0);
+    let size = usize::try_from(chunk.size()).unwrap_or(0);
+    let stride = usize::try_from(chunk.stride()).unwrap_or(0);
     data.sequence += 1;
-    let captured = CapturedFrame::new(
-        dimensions,
-        spa_format.into(),
-        valid,
-        stride,
-        0,
-        data.sequence,
-    );
+    let sequence = data.sequence;
+
+    if data.dma_buf && plane.type_() == DataType::DmaBuf {
+        let Some(fd) = borrow_fd(plane) else {
+            return;
+        };
+        let start = usize::try_from(plane.as_raw().mapoffset)
+            .unwrap_or(0)
+            .saturating_add(offset);
+        let captured = CapturedFrame::from_dma_buf(
+            dimensions,
+            spa_format.into(),
+            DmaBufPlane::new(fd, start, size),
+            stride,
+            0,
+            sequence,
+        );
+        queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
+        return;
+    }
+
+    let Some(slice) = plane.data() else {
+        return;
+    };
+    let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
+        return;
+    };
+    let captured = CapturedFrame::new(dimensions, spa_format.into(), valid, stride, 0, sequence);
     queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
+}
+
+/// Borrows the DMA-BUF of `data`, which belongs to a dequeued buffer, or
+/// returns `None` when the data has no file descriptor.
+#[expect(
+    unsafe_code,
+    reason = "pipewire-rs returns a buffer's file descriptor as a RawFd, and only unsafe code can borrow one"
+)]
+fn borrow_fd(data: &spa::buffer::Data) -> Option<BorrowedFd<'_>> {
+    let fd = data.fd();
+    // SAFETY: PipeWire keeps the file descriptors of a dequeued buffer open
+    // until the buffer is queued again, and the borrow cannot outlive
+    // `data`, which borrows the dequeued buffer.
+    (fd >= 0).then(|| unsafe { BorrowedFd::borrow_raw(fd) })
 }

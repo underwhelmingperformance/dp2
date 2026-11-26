@@ -33,9 +33,11 @@ Use British English for project-owned prose.
   `ModelControl` by running model jobs one at a time.
 - `dp2-gpu` contains the Vulkan compute passes of the GPU frame path
   (`docs/gpu-frame-path.md`), written with `ash`. Its shaders are WGSL, which
-  `build.rs` compiles to SPIR-V with `naga`. It is the only crate with `unsafe`
-  code, and each Vulkan module states why with `#[expect(unsafe_code)]`. The
-  tests compare each pass with the CPU code that it replaces; they need a Vulkan
+  `build.rs` compiles to SPIR-V with `naga`. Most of the workspace's `unsafe`
+  code is here, and each Vulkan module states why with `#[expect(unsafe_code)]`.
+  The only other `unsafe` code is one function in `dp2-pipewire`'s capture
+  stream, which borrows a dequeued buffer's DMA-BUF file descriptor. The tests
+  compare each pass with the CPU code that it replaces; they need a Vulkan
   device, and the `gpu-passes` check runs them on lavapipe.
 - `dp2-pipewire` implements `VideoSource` and `VideoSink` on Linux via
   `pipewire`. Non-Linux platforms compile the shared types and format helpers

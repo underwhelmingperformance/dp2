@@ -21,6 +21,7 @@ workspace = true
 [dependencies]
 ash.workspace = true
 dp2-core.workspace = true
+rustix = { workspace = true, features = ["mm"] }
 thiserror.workspace = true
 tracing.workspace = true
 

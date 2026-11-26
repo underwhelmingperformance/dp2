@@ -617,6 +617,7 @@ dependencies = [
  "naga",
  "pretty_assertions",
  "rstest",
+ "rustix",
  "thiserror",
  "tracing",
 ]
