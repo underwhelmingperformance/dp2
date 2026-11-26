@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use ash::vk;
 use dp2_core::{
-    BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle, ContourStyle,
-    DepthContoursConfig, DepthFogConfig, DepthRelightConfig, Dimensions, RelightPreset,
-    SplitViewConfig,
+    Anaglyph3dConfig, BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle,
+    ContourStyle, DepthContoursConfig, DepthFogConfig, DepthRelightConfig, Dimensions,
+    RelightPreset, SplitViewConfig,
 };
 
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
     subject_depth::SubjectDepths,
 };
 
+const ANAGLYPH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/anaglyph.spv"));
 const BACKGROUND_REPLACE_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/background_replace.spv"));
 const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
@@ -783,6 +784,93 @@ impl ContoursPass {
             config.spacing.bands().to_bits(),
             0,
         ];
+        let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Synthesises a red-cyan anaglyph from depth on the GPU, as
+/// `Anaglyph3dEffect` in `dp2-core` does. The depth bounds that normalise the
+/// depth are found on the GPU in the same submission.
+pub struct AnaglyphPass {
+    inner: PixelEffectPass,
+}
+
+impl AnaglyphPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{AnaglyphPass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let _pass = AnaglyphPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                ANAGLYPH_SHADER,
+                Statistic::DepthBounds,
+                16,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Synthesises the anaglyph of `frame` from its depth map `depth`, in
+    /// metres in row-major order, and returns the output frame's bytes in
+    /// the frame's layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{Anaglyph3dConfig, Dimensions};
+    /// use dp2_gpu::{AnaglyphPass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = AnaglyphPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// assert_eq!(
+    ///     pass.run(&frame, &[2.0], &Anaglyph3dConfig::default())?
+    ///         .len(),
+    ///     4
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &Anaglyph3dConfig,
+    ) -> Result<&[u8], GpuError> {
+        let width = self.inner.dimensions.width();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "frame widths are far below 2^24, as in Anaglyph3dEffect"
+        )]
+        let max_shift = width as f32 * config.strength.max_shift_fraction();
+        let words = [self.inner.bgra(), width, max_shift.to_bits(), 0];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.inner.run(frame, depth, &settings)
     }
