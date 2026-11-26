@@ -12,7 +12,7 @@ use std::sync::Arc;
 use ash::vk;
 use dp2_core::{
     BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle, DepthFogConfig,
-    Dimensions, SplitViewConfig,
+    DepthRelightConfig, Dimensions, RelightPreset, SplitViewConfig,
 };
 
 use crate::{
@@ -27,6 +27,7 @@ use crate::{
 const BACKGROUND_REPLACE_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/background_replace.spv"));
 const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
+const RELIGHT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_relight.spv"));
 const SPLIT_VIEW_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_view.spv"));
 const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_fog.spv"));
 const WORKGROUP: usize = 64;
@@ -598,6 +599,98 @@ impl SplitViewPass {
         ];
         let mut settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         settings.extend(stop_bytes(config.colormap));
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Relights frames from surface normals of their depth on the GPU, as
+/// `DepthRelightEffect` in `dp2-core` does. The depth bounds that normalise
+/// the depth are found on the GPU in the same submission.
+pub struct RelightPass {
+    inner: PixelEffectPass,
+}
+
+impl RelightPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FrameLayout, GpuContext, RelightPass};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let _pass = RelightPass::new(&context, FrameLayout::Rgba8, Dimensions::new(640, 480)?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                RELIGHT_SHADER,
+                Statistic::DepthBounds,
+                16,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Relights `frame` with its depth map `depth`, in metres in row-major
+    /// order, and returns the output frame's bytes in the frame's layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{DepthRelightConfig, Dimensions};
+    /// use dp2_gpu::{Frame, FrameLayout, GpuContext, RelightPass};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = RelightPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// assert_eq!(
+    ///     pass.run(&frame, &[2.0], &DepthRelightConfig::default())?
+    ///         .len(),
+    ///     4
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &DepthRelightConfig,
+    ) -> Result<&[u8], GpuError> {
+        let preset: u32 = match config.preset {
+            RelightPreset::Studio => 0,
+            RelightPreset::WarmRim => 1,
+            RelightPreset::Neon => 2,
+            RelightPreset::Noir => 3,
+        };
+        let dimensions = self.inner.dimensions;
+        let words = [
+            self.inner.bgra(),
+            dimensions.width(),
+            dimensions.height(),
+            preset,
+        ];
+        let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.inner.run(frame, depth, &settings)
     }
 }
