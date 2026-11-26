@@ -1,0 +1,142 @@
+<!--
+SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# Model variants
+
+Status: accepted.
+
+## Context
+
+`dp2` runs the ONNX file that it downloads, unchanged. Some backends run much
+faster on a modified copy. On a Radeon 860M, Depth Pro 2 Small at 640×480 takes
+141 ms per frame with MIGraphX in single precision and 50 ms in half precision,
+against 202 ms with OpenVINO on the CPU.
+
+A naive half-precision copy does not work, though. In the first transformer
+block, the attention logits reach 2.2 million, beyond half precision's largest
+value of 65504, while every other activation stays below 3500. A runtime that
+computes that block in half precision produces infinities, and the Softmax turns
+them into NaN everywhere. Keeping that block's query-key `MatMul` and `Softmax`
+in single precision gives depth within 0.27% of the single-precision result on
+average. The CPU providers hide the problem: ONNX Runtime's CPU provider casts
+operators without half-precision kernels back to single precision, and
+OpenVINO's CPU device computes in single precision anyway.
+
+Which nodes need single precision depends on the model, so `dp2` cannot ship a
+fixed list. The accuracy of a half-precision variant also depends on the
+backend. From the same file, MIGraphX gives depth within 0.27% of the
+single-precision result on average, and ONNX Runtime's WebGPU provider 0.5.0
+within 2.8%, with 22% at worst. A variant therefore has to be checked on the
+backend that will run it.
+
+The `dp2-graph` crate already converts a model to half precision with chosen
+operators or nodes kept in single precision, and exposes intermediate tensors so
+a runtime can report their range.
+
+## Decision
+
+### What a variant is
+
+A variant is a file that `dp2` derives from a downloaded model for one kind of
+backend. The first kind is a half-precision copy with calibrated
+single-precision nodes. A variant records:
+
+- the model and the revision that it comes from, by the source file's SHA-256;
+- the kind of variant and its parameters, such as the single-precision nodes;
+- the version of the conversion, so a change to `dp2-graph` invalidates old
+  variants;
+- the result of its validation on each backend where it was checked.
+
+### Calibration
+
+Calibration finds the tensors whose values come close to half precision's limit.
+The inference process (see [inference-process.md](inference-process.md)) runs
+the single-precision model on the CPU over a few frames, with every intermediate
+tensor exposed, and records each tensor's largest magnitude. The frames come
+from the current input, so calibration needs no bundled images, and nothing
+leaves the machine.
+
+A tensor is at risk when its largest magnitude exceeds a sixteenth of 65504,
+which leaves room for inputs brighter or more varied than the calibration
+frames. Every node that writes an at-risk tensor stays single precision, and so
+does every node that reads one, because the reader would otherwise receive the
+value already rounded or overflowed. The tensor itself passes between them in
+single precision. For Depth Pro 2 Small this selects exactly the first block's
+`MatMul` and `Softmax`.
+
+### Validation
+
+Before a backend uses a variant, the inference process runs it on that backend
+over the calibration frames and compares the depth with the single-precision
+result on the CPU. The variant passes if no pixel is infinite or NaN and the
+mean relative difference stays below 1%. A variant that fails is recorded as
+failed for that backend, with the versions of ONNX Runtime, the provider and the
+driver, and the backend uses the single-precision model. A newer provider or
+driver gets a new check.
+
+### When variants are made
+
+The model manager makes a variant as a model job, like a download, when a
+backend that benefits from one first loads a model. Until the variant has
+passed, the backend runs the single-precision model, so depth starts at once and
+gets faster when the job finishes. The job can be cancelled, and the clients see
+its progress.
+
+Conversion and calibration run in the inference process, which already maps the
+model and has a CPU session. The model file then never passes through the
+daemon, and a crash during conversion has the same consequences as a crash
+during inference.
+
+### Storage
+
+Variants live in the model cache, next to the files that they come from, and the
+cache's manifest lists them. Removing a model removes its variants. A refresh
+that brings a new revision removes the variants of the old one, because their
+source digest no longer matches. Partial files follow the cache's existing
+rules, and the manifest records a variant only once its file is complete.
+
+Compiled programs, such as MIGraphX's, stay in the separate compiled-model
+directory. Their providers key them by the model's contents, so a new variant
+gets a new compiled program without `dp2` tracking it.
+
+### Which backends use which variant
+
+Each backend declares the kinds of variant that it can use. MIGraphX, CUDA and
+WebGPU can use the half-precision variant. The CPU providers and OpenVINO's CPU
+device use the single-precision model, because they gain nothing from it. A
+backend that is not in the list uses the single-precision model.
+
+## Consequences
+
+- On machines where a GPU backend validates the half-precision variant, depth
+  runs several times faster after a one-off conversion.
+- A backend never uses a variant that it has not run accurately enough, so a
+  less precise half-precision path, as on WebGPU today, costs only the time of
+  the check.
+- The model cache gains derived files, which removal, refreshes and the manifest
+  must cover.
+- The inference process gains conversion, calibration and validation, which use
+  `dp2-graph` and its CPU session.
+
+## Testing
+
+- Unit tests cover the choice of single-precision nodes from recorded ranges,
+  the validation thresholds, the manifest's records and invalidation, all with
+  fakes.
+- `dp2-graph`'s tests cover the conversion itself.
+- An integration test calibrates and converts a small generated model with an
+  operator whose output exceeds half precision, and checks that the operator
+  stays single precision.
+- bonington covers MIGraphX and WebGPU with Depth Pro 2.
+
+## Unverified
+
+- Whether the calibration margin of sixteen is enough for every input that a
+  camera can produce, or too cautious for other models.
+- How the larger Depth Pro 2 models behave in half precision.
+- Whether every runtime keeps the casts around single-precision nodes. MIGraphX
+  removes a cast to half precision that is followed by a cast back, so a variant
+  must not depend on such a pair. `dp2-graph` no longer produces one.
