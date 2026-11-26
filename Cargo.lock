@@ -614,7 +614,6 @@ dependencies = [
  "ash",
  "dp2-core",
  "dp2-depth",
- "dp2-pipewire",
  "naga",
  "pretty_assertions",
  "rstest",

@@ -14,8 +14,8 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded};
 use dp2_core::{
-    ChangeSubscription, SinkInfo, SourceInfo, SourceKind, SourceName, SourceTarget,
-    VideoDeviceDescriptor, VideoFrame,
+    ChangeSubscription, CpuImporter, FrameImporter, SinkInfo, SourceInfo, SourceKind, SourceName,
+    SourceTarget, VideoDeviceDescriptor, VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -117,6 +117,32 @@ impl PipeWireConnection {
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     pub fn connect(remote_name: Option<&str>) -> Result<Self, PipeWireError> {
+        Self::connect_with(remote_name, Arc::new(CpuImporter))
+    }
+
+    /// Connects like [`PipeWireConnection::connect`], with captures that
+    /// give each camera buffer to `importer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipeWireError`] if the thread cannot start or the connection
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::CpuImporter;
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let _connection = PipeWireConnection::connect_with(None, Arc::new(CpuImporter))?;
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    pub fn connect_with(
+        remote_name: Option<&str>,
+        importer: Arc<dyn FrameImporter>,
+    ) -> Result<Self, PipeWireError> {
         let remote_name = remote_name.map(ToOwned::to_owned);
         let sources = Arc::new(SourceList::default());
         let (commands, commands_rx) = pw::channel::channel::<Command>();
@@ -128,6 +154,7 @@ impl PipeWireConnection {
             .spawn(move || {
                 if let Err(err) = run(
                     remote_name.as_deref(),
+                    importer,
                     &thread_sources,
                     commands_rx,
                     &ready_tx,
@@ -390,6 +417,7 @@ struct Video {
 /// The streams on the PipeWire thread.
 struct Streams {
     core: pw::core::CoreRc,
+    importer: Arc<dyn FrameImporter>,
     sources: Arc<SourceList>,
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
@@ -530,11 +558,14 @@ impl Streams {
                 channels,
                 reply,
             } => {
-                let opened = capture::open(&self.core, &config, channels).map(|capture| {
-                    let id = self.next_id();
-                    self.captures.insert(id, capture);
-                    id
-                });
+                let opened =
+                    capture::open(&self.core, &config, Arc::clone(&self.importer), channels).map(
+                        |capture| {
+                            let id = self.next_id();
+                            self.captures.insert(id, capture);
+                            id
+                        },
+                    );
                 let _ = reply.send(opened);
             }
             Command::OpenOutput {
@@ -589,6 +620,7 @@ impl Streams {
 
 fn run(
     remote_name: Option<&str>,
+    importer: Arc<dyn FrameImporter>,
     sources: &Arc<SourceList>,
     commands: pw::channel::Receiver<Command>,
     ready: &Sender<Result<(), PipeWireError>>,
@@ -607,6 +639,7 @@ fn run(
 
     let streams = Rc::new(RefCell::new(Streams {
         core: core.clone(),
+        importer,
         sources: Arc::clone(sources),
         next_id: 0,
         captures: HashMap::new(),

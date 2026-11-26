@@ -5,11 +5,13 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
-    Dimensions, FrameRate, SourceError, SourceInfo, SourceStop, VideoFrame, VideoSource,
+    CapturedFrame, Dimensions, FrameImporter, FrameRate, SourceError, SourceInfo, SourceStop,
+    VideoFrame, VideoSource,
 };
 use pipewire as pw;
 use pw::{
@@ -33,7 +35,7 @@ use super::{
     connection::{PipeWireConnection, StreamId},
     pods::{build_capture_buffers_pod, build_capture_format_pod},
 };
-use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat, decode_spa_frame};
+use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat};
 
 /// A captured frame, or the error that ended the capture stream.
 type FrameMessage = Result<VideoFrame, PipeWireError>;
@@ -255,6 +257,7 @@ fn end(queue: &SharedQueue, message: Option<PipeWireError>) -> bool {
 }
 
 struct CaptureData {
+    importer: Arc<dyn FrameImporter>,
     format: Option<VideoInfoRaw>,
     sequence: u64,
     queue: SharedQueue,
@@ -292,11 +295,12 @@ impl Capture {
     }
 }
 
-/// Creates a capture stream for `config` that delivers frames and frame rates
-/// to `channels`.
+/// Creates a capture stream for `config` that gives each buffer to
+/// `importer` and delivers the frames and frame rates to `channels`.
 pub(super) fn open(
     core: &pw::core::CoreRc,
     config: &PipeWireSourceConfig,
+    importer: Arc<dyn FrameImporter>,
     channels: CaptureSender,
 ) -> Result<Capture, PipeWireError> {
     let mut props = PropertiesBox::new();
@@ -312,6 +316,7 @@ pub(super) fn open(
 
     let queue = Rc::new(RefCell::new(Some(channels.queue)));
     let data = CaptureData {
+        importer,
         format: None,
         sequence: 0,
         queue: Rc::clone(&queue),
@@ -452,12 +457,13 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     };
 
     data.sequence += 1;
-    queue.push(decode_spa_frame(
+    let captured = CapturedFrame::new(
+        dimensions,
+        spa_format.into(),
         valid,
         stride,
-        dimensions,
-        spa_format,
         0,
         data.sequence,
-    ));
+    );
+    queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
 }

@@ -15,15 +15,14 @@
 use std::time::{Duration, Instant};
 
 use dp2_core::{
-    BackgroundBlurConfig, DepthMap, DepthMapConfig, DepthMapEffect, Dimensions, FrameEffect,
-    PixelFormat, VideoFrame,
+    BackgroundBlurConfig, CaptureFormat, CapturedFrame, CpuImporter, DepthMap, DepthMapConfig,
+    DepthMapEffect, Dimensions, FrameEffect, FrameImporter, PixelFormat, VideoFrame,
 };
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{
     BackgroundBlurPass, DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor,
     SubjectDepthPass,
 };
-use dp2_pipewire::{SpaVideoFormat, decode_spa_frame};
 
 const WARM_UP: u32 = 10;
 const RUNS: u32 = 100;
@@ -51,8 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bytes: Vec<u8> = (0..=250).cycle().take(len).collect();
 
         let cpu = mean(|| {
-            let frame =
-                decode_spa_frame(&bytes, width as usize, input, SpaVideoFormat::Nv12, 0, 0)?;
+            let captured =
+                CapturedFrame::new(input, CaptureFormat::Nv12, &bytes, width as usize, 0, 0);
+            let frame = CpuImporter.import(&captured)?;
             std::hint::black_box(frame_to_nchw_f32(&frame, target)?);
             Ok(())
         })?;

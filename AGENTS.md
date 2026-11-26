@@ -19,12 +19,12 @@ Use British English for project-owned prose.
 ## Architecture
 
 - `dp2-core` contains the domain model, the dependency-injection traits
-  (`VideoSource`, `VideoSink`, `OutputDevice`, `SourceFactory`,
+  (`VideoSource`, `VideoSink`, `OutputDevice`, `SourceFactory`, `FrameImporter`,
   `DepthEstimator`, `EstimatorSink`, `ModelControl`, `FrameEffect`,
-  `EffectFactory`, `Clock`), the `EffectRegistry` of built-in effects, the
-  `JobBoard` of model jobs, and the pipeline engine with its
-  `PipelineController`. It has no OS, PipeWire, ONNX, or IPC dependencies, and
-  all unit tests run without side effects.
+  `EffectFactory`, `Clock`), the `CpuImporter` of captured buffers, the
+  `EffectRegistry` of built-in effects, the `JobBoard` of model jobs, and the
+  pipeline engine with its `PipelineController`. It has no OS, PipeWire, ONNX,
+  or IPC dependencies, and all unit tests run without side effects.
 - `dp2-depth` implements `DepthEstimator` with Depth Pro 2 ONNX models via `ort`
   dynamic loading. Preprocessing and postprocessing are pure functions with unit
   tests that require no model files. The crate also contains the model

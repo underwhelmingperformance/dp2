@@ -30,6 +30,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 dp2-depth.workspace = true
-dp2-pipewire.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
