@@ -8,7 +8,7 @@ use dp2_core::{
     Colormap, DepthMap, DepthMapConfig, DepthMapEffect, DepthRange, Dimensions, FrameEffect,
     PixelFormat, VideoFrame,
 };
-use dp2_gpu::{DepthMapPass, GpuContext};
+use dp2_gpu::{DepthMapPass, FrameLayout, GpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -57,11 +57,16 @@ fn config(colormap: Colormap, invert: bool, range: Option<DepthRange>) -> DepthM
 fn the_gpu_colours_match_the_cpu_effect(
     #[case] values: Vec<f32>,
     #[case] config: DepthMapConfig,
+    #[values(FrameLayout::Rgba8, FrameLayout::Bgra8)] layout: FrameLayout,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dimensions = Dimensions::new(48, 32)?;
+    let format = match layout {
+        FrameLayout::Bgra8 => PixelFormat::Bgra8,
+        FrameLayout::Rgba8 | FrameLayout::Nv12 => PixelFormat::Rgba8,
+    };
     let frame = VideoFrame::packed(
         dimensions,
-        PixelFormat::Rgba8,
+        format,
         0,
         0,
         vec![0; dimensions.pixel_count() * 4],
@@ -70,8 +75,8 @@ fn the_gpu_colours_match_the_cpu_effect(
     let expected = DepthMapEffect::new(&config).apply(&frame, Some(&depth))?;
 
     let context = GpuContext::new()?;
-    let mut pass = DepthMapPass::new(&context, dimensions)?;
-    let actual = pass.run(&values, &config)?.to_vec();
+    let mut pass = DepthMapPass::new(&context, layout, dimensions)?;
+    let actual = pass.run(&values, &config)?.bytes().to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected
         .data()?

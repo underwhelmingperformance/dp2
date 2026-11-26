@@ -17,10 +17,11 @@ use dp2_core::{
 };
 
 use crate::{
-    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose, PassInput,
     box_blur::BoxBlur,
     depth_bounds::DepthBounds,
     depth_map::stop_bytes,
+    gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
     subject_depth::SubjectDepths,
@@ -95,16 +96,18 @@ struct PixelEffectPass {
     // Fields drop in this order, and dropping the submission waits for the
     // GPU.
     submission: Submission,
-    _pipeline: Pipeline,
-    _descriptors: DescriptorSet,
-    _statistics: Statistics,
+    pipeline: Pipeline,
+    descriptors: DescriptorSet,
+    statistics: Statistics,
     blurs: Vec<BoxBlur>,
     pixels: HostBuffer,
     depth: HostBuffer,
     settings: HostBuffer,
-    output: HostBuffer,
+    frames: FramePool,
+    context: Arc<GpuContext>,
     layout: FrameLayout,
     dimensions: Dimensions,
+    groups: [u32; 3],
 }
 
 impl PixelEffectPass {
@@ -137,11 +140,8 @@ impl PixelEffectPass {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let output = buffer(
-            len * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryPurpose::Readback,
-        )?;
+        let frames = FramePool::new(context, dimensions);
+        let output = frames.take()?;
         let statistics = Statistics::new(context, statistic, dimensions, depth.buffer)?;
         let blurs = (0..blur_count)
             .map(|_| BoxBlur::new(context, dimensions, pixels.buffer))
@@ -150,7 +150,7 @@ impl PixelEffectPass {
             Binding::Storage(pixels.buffer),
             Binding::Storage(depth.buffer),
             Binding::Uniform(settings.buffer),
-            Binding::Storage(output.buffer),
+            Binding::Storage(output.buffer()),
             Binding::Storage(statistics.result()),
         ];
         bindings.extend(blurs.iter().map(|blur| Binding::Storage(blur.output())));
@@ -161,50 +161,41 @@ impl PixelEffectPass {
             1,
             1,
         ];
-        let recording = EffectRecording {
-            blurs: &blurs,
-            statistics: &statistics,
-            pipeline: &pipeline,
-            descriptors: &descriptors,
-            output: output.buffer,
-            groups,
-        };
-        let submission = Submission::record(context, |device, command_buffer| {
-            recording.record(device, command_buffer);
-        })?;
         Ok(Self {
-            submission,
-            _pipeline: pipeline,
-            _descriptors: descriptors,
-            _statistics: statistics,
+            submission: Submission::record(context, |_, _| {})?,
+            pipeline,
+            descriptors,
+            statistics,
             blurs,
             pixels,
             depth,
             settings,
-            output,
+            frames,
+            context: Arc::clone(context),
             layout,
             dimensions,
+            groups,
         })
     }
 
-    /// Runs the effect on `frame` and `depth` with `settings`, which start
-    /// with the shader's layout flag, and returns the output frame's bytes.
+    /// Runs the effect on `input` and `depth` with `settings`, which start
+    /// with the shader's layout flag, and returns the output frame.
     fn run(
         &mut self,
-        frame: &Frame<'_>,
+        input: PassInput<'_>,
         depth: &[f32],
         settings: &[u8],
-    ) -> Result<&[u8], GpuError> {
-        if frame.layout() != self.layout {
+    ) -> Result<GpuFrame, GpuError> {
+        if input.layout() != self.layout {
             return Err(GpuError::WrongLayout {
                 expected: self.layout,
-                actual: frame.layout(),
+                actual: input.layout(),
             });
         }
-        if frame.dimensions() != self.dimensions {
+        if input.dimensions() != self.dimensions {
             return Err(GpuError::WrongDimensions {
                 expected: self.dimensions,
-                actual: frame.dimensions(),
+                actual: input.dimensions(),
             });
         }
         if depth.len() != self.dimensions.pixel_count() {
@@ -213,12 +204,45 @@ impl PixelEffectPass {
                 actual: depth.len(),
             });
         }
-        self.pixels.write(0, frame.bytes());
+        let source = match input {
+            PassInput::Host(frame) => {
+                self.pixels.write(0, frame.bytes());
+                self.pixels.buffer
+            }
+            PassInput::Gpu(frame) if frame.is_on(&self.context) => frame.buffer(),
+            PassInput::Gpu(_) => return Err(GpuError::OtherDevice),
+        };
         let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
         self.depth.write(0, &depth_bytes);
         self.settings.write(0, settings);
-        self.submission.run()?;
-        Ok(self.output.bytes())
+        let output = self.frames.take()?;
+        let device = self.context.device();
+        // SAFETY: the previous submission has finished, the source is the
+        // pass's own buffer or a frame that outlives this call, and the
+        // output buffer lives until the returned frame drops.
+        unsafe {
+            self.descriptors.set_storage(device, 0, source);
+            self.descriptors.set_storage(device, 3, output.buffer());
+            for blur in &self.blurs {
+                blur.set_source(device, source);
+            }
+        }
+        let recording = EffectRecording {
+            blurs: &self.blurs,
+            statistics: &self.statistics,
+            pipeline: &self.pipeline,
+            descriptors: &self.descriptors,
+            output: output.buffer(),
+            groups: self.groups,
+        };
+        self.submission.record_and_run(|device, command_buffer| {
+            recording.record(device, command_buffer);
+        })?;
+        Ok(GpuFrame::new(
+            output,
+            self.layout == FrameLayout::Bgra8,
+            self.dimensions,
+        ))
     }
 
     /// Sets the radius of blur `index` for the next submission.
@@ -245,7 +269,7 @@ struct EffectRecording<'pass> {
 
 impl EffectRecording<'_> {
     /// Records the blurs, the statistic and the effect, and makes the
-    /// output readable by the host.
+    /// output readable by the frame's readers.
     fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
         for blur in self.blurs {
             blur.record(device, command_buffer);
@@ -288,20 +312,16 @@ impl EffectRecording<'_> {
         }
         self.pipeline
             .record_dispatch(device, command_buffer, self.descriptors, self.groups);
-        let to_host = [buffer_barrier(
-            self.output,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::AccessFlags::HOST_READ,
-        )];
+        let to_readers = [frame_barrier(self.output)];
         // SAFETY: as above.
         unsafe {
             device.cmd_pipeline_barrier(
                 command_buffer,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
+                FRAME_READERS,
                 vk::DependencyFlags::empty(),
                 &[],
-                &to_host,
+                &to_readers,
                 &[],
             );
         }
@@ -352,7 +372,7 @@ impl FogPass {
     }
 
     /// Applies fog to `frame` with its depth map `depth`, in metres in
-    /// row-major order, and returns the output frame's bytes in the frame's
+    /// row-major order, and returns the output frame in the frame's
     /// layout.
     ///
     /// # Errors
@@ -372,17 +392,19 @@ impl FogPass {
     /// let mut pass = FogPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
-    ///     pass.run(&frame, &[2.0], &DepthFogConfig::default())?.len(),
+    ///     pass.run(&frame, &[2.0], &DepthFogConfig::default())?
+    ///         .bytes()
+    ///         .len(),
     ///     4
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &DepthFogConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let [red, green, blue] = config.tint.rgb().map(f32::from);
         let mut settings = Vec::with_capacity(32);
         settings.extend_from_slice(&self.inner.bgra().to_le_bytes());
@@ -391,7 +413,7 @@ impl FogPass {
         for value in [red, green, blue, 0.0] {
             settings.extend_from_slice(&value.to_le_bytes());
         }
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -440,7 +462,7 @@ impl ColourPopPass {
     }
 
     /// Applies colour pop to `frame` with its depth map `depth`, in metres
-    /// in row-major order, and returns the output frame's bytes in the
+    /// in row-major order, and returns the output frame in the
     /// frame's layout. `config` must have passed the checks of
     /// `ColourPopEffect::new`.
     ///
@@ -461,17 +483,19 @@ impl ColourPopPass {
     /// let mut pass = ColourPopPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
-    ///     pass.run(&frame, &[2.0], &ColourPopConfig::default())?.len(),
+    ///     pass.run(&frame, &[2.0], &ColourPopConfig::default())?
+    ///         .bytes()
+    ///         .len(),
     ///     4
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &ColourPopConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let style: u32 = match config.style {
             ColourPopStyle::Monochrome => 0,
             ColourPopStyle::Sepia => 1,
@@ -482,7 +506,7 @@ impl ColourPopPass {
         settings.extend_from_slice(&style.to_le_bytes());
         settings.extend_from_slice(&u32::from(config.threshold_meters.is_some()).to_le_bytes());
         settings.extend_from_slice(&config.threshold_meters.unwrap_or_default().to_le_bytes());
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -532,7 +556,7 @@ impl BackgroundReplacePass {
     }
 
     /// Replaces the background of `frame` with its depth map `depth`, in
-    /// metres in row-major order, and returns the output frame's bytes in
+    /// metres in row-major order, and returns the output frame in
     /// the frame's layout. `config` must have passed the checks of
     /// `BackgroundReplaceEffect::new`.
     ///
@@ -553,15 +577,15 @@ impl BackgroundReplacePass {
     /// let mut pass = BackgroundReplacePass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = BackgroundReplaceConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &BackgroundReplaceConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let (gradient, solid) = match config.backdrop {
             BackdropStyle::Gradient => (1_u32, [0; 3]),
             BackdropStyle::Solid(rgb) => (0, rgb),
@@ -581,7 +605,7 @@ impl BackgroundReplacePass {
         for value in solid.map(f32::from).into_iter().chain([0.0]) {
             settings.extend_from_slice(&value.to_le_bytes());
         }
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -630,7 +654,7 @@ impl SplitViewPass {
     }
 
     /// Draws the split view of `frame` and its depth map `depth`, in metres
-    /// in row-major order, and returns the output frame's bytes in the
+    /// in row-major order, and returns the output frame in the
     /// frame's layout.
     ///
     /// # Errors
@@ -652,15 +676,15 @@ impl SplitViewPass {
     /// let config = SplitViewConfig {
     ///     colormap: Colormap::Turbo,
     /// };
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &SplitViewConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let stop_count = u32::try_from(config.colormap.stops().len()).unwrap_or(u32::MAX);
         let words = [
             self.inner.bgra(),
@@ -670,7 +694,7 @@ impl SplitViewPass {
         ];
         let mut settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         settings.extend(stop_bytes(config.colormap));
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -718,7 +742,7 @@ impl RelightPass {
     }
 
     /// Relights `frame` with its depth map `depth`, in metres in row-major
-    /// order, and returns the output frame's bytes in the frame's layout.
+    /// order, and returns the output frame in the frame's layout.
     ///
     /// # Errors
     ///
@@ -738,17 +762,18 @@ impl RelightPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &DepthRelightConfig::default())?
+    ///         .bytes()
     ///         .len(),
     ///     4
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &DepthRelightConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let preset: u32 = match config.preset {
             RelightPreset::Studio => 0,
             RelightPreset::WarmRim => 1,
@@ -763,7 +788,7 @@ impl RelightPass {
             preset,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -811,7 +836,7 @@ impl ContoursPass {
     }
 
     /// Draws contours on `frame` from its depth map `depth`, in metres in
-    /// row-major order, and returns the output frame's bytes in the frame's
+    /// row-major order, and returns the output frame in the frame's
     /// layout.
     ///
     /// # Errors
@@ -832,17 +857,18 @@ impl ContoursPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &DepthContoursConfig::default())?
+    ///         .bytes()
     ///         .len(),
     ///     4
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &DepthContoursConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let style: u32 = match config.style {
             ContourStyle::Overlay => 0,
             ContourStyle::Lidar => 1,
@@ -855,7 +881,7 @@ impl ContoursPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -903,7 +929,7 @@ impl AnaglyphPass {
     }
 
     /// Synthesises the anaglyph of `frame` from its depth map `depth`, in
-    /// metres in row-major order, and returns the output frame's bytes in
+    /// metres in row-major order, and returns the output frame in
     /// the frame's layout.
     ///
     /// # Errors
@@ -924,17 +950,18 @@ impl AnaglyphPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &Anaglyph3dConfig::default())?
+    ///         .bytes()
     ///         .len(),
     ///     4
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &Anaglyph3dConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         let width = self.inner.dimensions.width();
         #[expect(
             clippy::cast_precision_loss,
@@ -943,7 +970,7 @@ impl AnaglyphPass {
         let max_shift = width as f32 * config.strength.max_shift_fraction();
         let words = [self.inner.bgra(), width, max_shift.to_bits(), 0];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -998,7 +1025,7 @@ impl BackgroundBlurPass {
     }
 
     /// Blurs the background of `frame` with its depth map `depth`, in metres
-    /// in row-major order, and returns the output frame's bytes in the
+    /// in row-major order, and returns the output frame in the
     /// frame's layout. `config` must have passed the checks of
     /// `BackgroundBlurEffect::new`.
     ///
@@ -1019,15 +1046,15 @@ impl BackgroundBlurPass {
     /// let mut pass = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = BackgroundBlurConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &BackgroundBlurConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         self.inner.set_blur_radius(0, radius(config.blur_radius));
         let words = [
             self.inner.bgra(),
@@ -1036,7 +1063,7 @@ impl BackgroundBlurPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }
 
@@ -1085,7 +1112,7 @@ impl DepthOfFieldPass {
     }
 
     /// Applies the depth of field to `frame` with its depth map `depth`, in
-    /// metres in row-major order, and returns the output frame's bytes in
+    /// metres in row-major order, and returns the output frame in
     /// the frame's layout. `config` must have passed the checks of
     /// `DepthOfFieldEffect::new`.
     ///
@@ -1106,15 +1133,15 @@ impl DepthOfFieldPass {
     /// let mut pass = DepthOfFieldPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = DepthOfFieldConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(
+    pub fn run<'f>(
         &mut self,
-        frame: &Frame<'_>,
+        input: impl Into<PassInput<'f>>,
         depth: &[f32],
         config: &DepthOfFieldConfig,
-    ) -> Result<&[u8], GpuError> {
+    ) -> Result<GpuFrame, GpuError> {
         self.inner
             .set_blur_radius(0, radius((config.blur_radius / 2).max(1)));
         self.inner.set_blur_radius(1, radius(config.blur_radius));
@@ -1125,6 +1152,6 @@ impl DepthOfFieldPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(frame, depth, &settings)
+        self.inner.run(input.into(), depth, &settings)
     }
 }

@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::hint::black_box(effect.apply(&frame, Some(&depth))?);
         Ok(())
     })?;
-    let mut pass = DepthMapPass::new(&context, target)?;
+    let mut pass = DepthMapPass::new(&context, FrameLayout::Rgba8, target)?;
     let gpu = mean(|| {
         std::hint::black_box(pass.run(&values, &config)?);
         Ok(())
@@ -116,8 +116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = BackgroundBlurConfig::default();
     let mut blur = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, input)?;
     let gpu = mean(|| {
-        // The daemon copies the output into a new frame, which reads it.
-        std::hint::black_box(blur.run(&frame, &depths, &config)?.to_vec());
+        // The sink downloads the output, which reads it.
+        std::hint::black_box(blur.run(frame, &depths, &config)?.bytes().to_vec());
         Ok(())
     })?;
     let convert = mean(|| {

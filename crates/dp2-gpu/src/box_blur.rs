@@ -89,6 +89,17 @@ impl BoxBlur {
         })
     }
 
+    /// Makes the blur read the pixels in `source` from the next submission.
+    ///
+    /// # Safety
+    ///
+    /// No submission that uses the blur may be pending, and `source` must
+    /// be a live storage buffer of the blur's device.
+    pub(crate) unsafe fn set_source(&self, device: &ash::Device, source: vk::Buffer) {
+        // SAFETY: the caller's guarantees are the binding's.
+        unsafe { self.steps[0].set_storage(device, 0, source) };
+    }
+
     /// Sets the radius for the next submission.
     pub(crate) fn set_radius(&mut self, radius: u32) {
         let words = [self.dimensions.width(), self.dimensions.height(), radius, 0];
