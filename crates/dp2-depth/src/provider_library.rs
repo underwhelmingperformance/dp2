@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dp2_core::ExecutionProvider;
+use dp2_core::{ExecutionProvider, PciAddress};
 
 /// File names of the execution provider plugins that dp2 looks for in the
 /// directory of the ONNX Runtime library. ONNX Runtime keeps its own
@@ -105,15 +105,38 @@ pub(crate) fn plugin_options(
     })
 }
 
+/// Chooses among a provider's GPU devices, given the PCI address that each
+/// one reports, so that inference runs on the GPU that dp2-gpu opened at
+/// `vulkan`. A device without an address can be chosen only when it is the
+/// only one. When dp2-gpu has no GPU or cannot tell its address, the first
+/// device is chosen.
+pub(crate) fn choose_device(
+    candidates: &[Option<PciAddress>],
+    vulkan: Option<PciAddress>,
+) -> Option<usize> {
+    let Some(vulkan) = vulkan else {
+        return (!candidates.is_empty()).then_some(0);
+    };
+    if let Some(index) = candidates
+        .iter()
+        .position(|&address| address == Some(vulkan))
+    {
+        return Some(index);
+    }
+    matches!(candidates, [None]).then_some(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use dp2_core::ExecutionProvider;
+    use dp2_core::{ExecutionProvider, PciAddress};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{ProviderLibrary, plugin_options, plugin_provider, provider_libraries};
+    use super::{
+        ProviderLibrary, choose_device, plugin_options, plugin_provider, provider_libraries,
+    };
 
     fn library(name: &str, path: &str) -> ProviderLibrary {
         ProviderLibrary {
@@ -195,5 +218,33 @@ mod tests {
             plugin_options(provider, ep_name, directory.map(Path::new)),
             expected
         );
+    }
+
+    const GPU: PciAddress = PciAddress {
+        domain: 0,
+        bus: 0xc3,
+        device: 0,
+        function: 0,
+    };
+    const OTHER_GPU: PciAddress = PciAddress {
+        domain: 0,
+        bus: 0x01,
+        device: 0,
+        function: 0,
+    };
+
+    #[rstest]
+    #[case::the_matching_device(vec![Some(OTHER_GPU), Some(GPU)], Some(GPU), Some(1))]
+    #[case::a_lone_device_without_an_address(vec![None], Some(GPU), Some(0))]
+    #[case::only_another_gpu(vec![Some(OTHER_GPU)], Some(GPU), None)]
+    #[case::several_devices_without_addresses(vec![None, None], Some(GPU), None)]
+    #[case::no_vulkan_address(vec![Some(OTHER_GPU), Some(GPU)], None, Some(0))]
+    #[case::no_devices(vec![], Some(GPU), None)]
+    fn chooses_the_gpu_that_dp2_gpu_uses(
+        #[case] candidates: Vec<Option<PciAddress>>,
+        #[case] vulkan: Option<PciAddress>,
+        #[case] expected: Option<usize>,
+    ) {
+        assert_eq!(choose_device(&candidates, vulkan), expected);
     }
 }

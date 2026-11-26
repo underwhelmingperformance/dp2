@@ -36,7 +36,9 @@ Use British English for project-owned prose.
   `build.rs` compiles to SPIR-V with `naga`. Most of the workspace's `unsafe`
   code is here, and each Vulkan module states why with `#[expect(unsafe_code)]`.
   The only other `unsafe` code is one function in `dp2-pipewire`'s capture
-  stream, which borrows a dequeued buffer's DMA-BUF file descriptor, and the
+  stream, which borrows a dequeued buffer's DMA-BUF file descriptor, one
+  function in `dp2-depth`, which reads a device's PCI address from ONNX
+  Runtime's device metadata because `ort` has no accessor for it, and the
   test-only `dp2-test-camera`. The tests compare each pass with the CPU code
   that it replaces; they need a Vulkan device, and the `gpu-passes` check runs
   them on lavapipe.

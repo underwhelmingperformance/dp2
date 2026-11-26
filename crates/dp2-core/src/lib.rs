@@ -16,6 +16,7 @@ mod error;
 mod frame;
 mod jobs;
 mod parameters;
+mod pci;
 mod pipeline;
 mod ports;
 mod preview;
@@ -57,6 +58,7 @@ pub use jobs::{
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
 };
 pub use parameters::{Choice, EffectGroup, ParameterKind, ParameterSpec};
+pub use pci::{InvalidPciAddress, PciAddress};
 pub use pipeline::{
     CameraState, EndOfStream, Pipeline, PipelineBuilder, PipelineController, PipelineStatus,
     StateObserver, StepOutcome,

@@ -25,10 +25,12 @@ learning, and IPC adapters through dependency-injection traits:
   streaming graphs (`past_*` / `present_*`) and optional focal-length
   estimation. It also contains the model cache, which downloads from Hugging
   Face with `reqwest` and verifies each file's SHA-256, and `ModelManager`,
-  which runs model downloads and loads as background jobs. Microsoft's builds of
-  ONNX Runtime 1.29 and later send telemetry by default, and they start it when
-  the library initialises, before any API call can turn it off. dp2 turns off
-  what the API controls, and a package must start dp2 with
+  which runs model downloads and loads as background jobs. When a plugin offers
+  several GPU devices, dp2 chooses the one at the same PCI address as the Vulkan
+  device that dp2-gpu opened, so preprocessing and inference use the same GPU.
+  Microsoft's builds of ONNX Runtime 1.29 and later send telemetry by default,
+  and they start it when the library initialises, before any API call can turn
+  it off. dp2 turns off what the API controls, and a package must start dp2 with
   `ORT_DISABLE_TELEMETRY=1`, which ONNX Runtime reads at initialisation. The Nix
   package's wrapper sets it.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
