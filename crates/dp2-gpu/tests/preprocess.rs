@@ -12,7 +12,7 @@ use dp2_core::{
 };
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{
-    Frame, FrameLayout, GpuContext, GpuFrame, GpuImporter, LazyGpuContext, Preprocessor,
+    Frame, FrameLayout, GpuContext, GpuFrame, GpuImporter, GpuPolicy, LazyGpuContext, Preprocessor,
 };
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -106,7 +106,7 @@ fn imported_gpu_frames_give_the_cpu_tensor(
         .copied()
         .collect();
 
-    let lazy = Arc::new(LazyGpuContext::new(false));
+    let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let imported = GpuImporter::new(Arc::clone(&lazy)).import(&captured)?;
     let gpu = imported
         .device()

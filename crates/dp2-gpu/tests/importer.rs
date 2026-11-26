@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dp2_core::{
     CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImporter, PixelFormat, VideoFrame,
 };
-use dp2_gpu::{GpuImporter, LazyGpuContext};
+use dp2_gpu::{GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -73,7 +73,7 @@ fn gpu_imports_match_cpu_imports(
     let captured = CapturedFrame::new(dimensions, format, &raw, stride, 11, 12);
     let expected = CpuImporter.import(&captured)?;
 
-    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(false)));
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)));
     let actual = importer.import(&captured)?;
 
     let mut expected_summary = summary(&expected)?;
@@ -87,12 +87,11 @@ fn gpu_imports_match_cpu_imports(
 
 #[test]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
-fn importers_that_need_a_gpu_import_on_the_cpu_without_one()
--> Result<(), Box<dyn std::error::Error>> {
+fn importers_without_a_gpu_import_on_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let raw = bytes(6 * 4 * 3);
     let captured = CapturedFrame::new(Dimensions::new(6, 4)?, CaptureFormat::Rgb, &raw, 0, 1, 2);
 
-    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(true)));
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Off)));
 
     assert_eq!(importer.import(&captured)?, CpuImporter.import(&captured)?);
     Ok(())
@@ -105,7 +104,7 @@ fn imported_frames_keep_their_pixels_while_later_frames_arrive()
     let dimensions = Dimensions::new(8, 2)?;
     let first_raw = bytes(8 * 2 * 4);
     let second_raw: Vec<u8> = first_raw.iter().map(|byte| byte ^ 0xff).collect();
-    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(false)));
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)));
 
     let first = importer.import(&CapturedFrame::new(
         dimensions,

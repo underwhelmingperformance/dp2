@@ -146,9 +146,9 @@ impl GpuEffect {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{EffectConfig, EffectRegistry};
-    /// use dp2_gpu::{GpuEffect, LazyGpuContext};
+    /// use dp2_gpu::{GpuEffect, GpuPolicy, LazyGpuContext};
     ///
-    /// let context = Arc::new(LazyGpuContext::new(true));
+    /// let context = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
     /// let registry = EffectRegistry::with_builtin_effects()
     ///     .with_decorator(move |effect| GpuEffect::wrap(&context, effect));
     /// let _effect = registry.build(&EffectConfig::Passthrough)?;

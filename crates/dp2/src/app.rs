@@ -323,6 +323,7 @@ async fn run_control_command<W: Write>(
 }
 
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
+    LazyGpuContext::set_shared_policy(args.gpu.into());
     // Vulkan can load an older libstdc++ than ONNX Runtime needs, so ONNX
     // Runtime loads before anything opens the GPU.
     if let Err(err) = load_onnx_runtime(&args.depth_template()) {

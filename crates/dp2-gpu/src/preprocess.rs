@@ -220,9 +220,9 @@ impl Preprocessor {
     /// use std::sync::Arc;
     ///
     /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, FrameImporter};
-    /// use dp2_gpu::{FrameLayout, GpuFrame, GpuImporter, LazyGpuContext, Preprocessor};
+    /// use dp2_gpu::{FrameLayout, GpuFrame, GpuImporter, GpuPolicy, LazyGpuContext, Preprocessor};
     ///
-    /// let lazy = Arc::new(LazyGpuContext::new(false));
+    /// let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     /// let size = Dimensions::new(2, 1)?;
     /// let raw = [1, 2, 3, 4, 5, 6];
     /// let frame = GpuImporter::new(Arc::clone(&lazy)).import(&CapturedFrame::new(

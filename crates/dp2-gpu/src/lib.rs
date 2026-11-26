@@ -34,6 +34,6 @@ pub use frame::{Frame, FrameLayout};
 pub use gpu_effect::GpuEffect;
 pub use gpu_frame::{GpuFrame, PassInput};
 pub use importer::GpuImporter;
-pub use lazy_context::LazyGpuContext;
+pub use lazy_context::{GpuPolicy, LazyGpuContext};
 pub use preprocess::Preprocessor;
 pub use subject_depth::SubjectDepthPass;

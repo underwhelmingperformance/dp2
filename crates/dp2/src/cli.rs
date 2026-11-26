@@ -20,6 +20,7 @@ use dp2_depth::{
     HUGGING_FACE_ENDPOINT, HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError,
     Url, builtin_model_specs,
 };
+use dp2_gpu::GpuPolicy;
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
 
@@ -287,6 +288,10 @@ pub struct RunArgs {
         value_delimiter = ':'
     )]
     pub provider_libraries: Vec<PathBuf>,
+
+    /// Which Vulkan devices process frames.
+    #[arg(long, value_enum, default_value_t = GpuArg::Hardware)]
+    pub gpu: GpuArg,
 
     /// Path where the Varlink control Unix socket will be bound when not
     /// inherited from systemd socket activation (`LISTEN_FDS`).
@@ -655,6 +660,27 @@ impl DownloadsArg {
     #[must_use]
     pub const fn allows(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+/// CLI selector for the Vulkan devices that process frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GpuArg {
+    /// Only a hardware GPU; machines without one use the CPU.
+    Hardware,
+    /// Any Vulkan device, including a CPU implementation such as lavapipe.
+    Any,
+    /// No GPU; frames are processed on the CPU.
+    Off,
+}
+
+impl From<GpuArg> for GpuPolicy {
+    fn from(value: GpuArg) -> Self {
+        match value {
+            GpuArg::Hardware => Self::Hardware,
+            GpuArg::Any => Self::Any,
+            GpuArg::Off => Self::Off,
+        }
     }
 }
 
@@ -1168,6 +1194,24 @@ mod tests {
         });
 
         assert_eq!(parsed.as_deref().map_err(|_| ()), expected);
+    }
+
+    #[rstest]
+    #[case::default(&[][..], GpuPolicy::Hardware)]
+    #[case::any(&["--gpu", "any"][..], GpuPolicy::Any)]
+    #[case::off(&["--gpu", "off"][..], GpuPolicy::Off)]
+    fn parses_the_gpu_policy(
+        #[case] flags: &[&str],
+        #[case] expected: GpuPolicy,
+    ) -> Result<(), clap::Error> {
+        let mut argv = vec!["dp2", "run"];
+        argv.extend_from_slice(flags);
+        let Command::Run(args) = Cli::try_parse_from(argv)?.command else {
+            panic!("expected run");
+        };
+
+        assert_eq!(GpuPolicy::from(args.gpu), expected);
+        Ok(())
     }
 
     #[rstest]
