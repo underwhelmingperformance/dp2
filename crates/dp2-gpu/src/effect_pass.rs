@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use ash::vk;
 use dp2_core::{
-    Anaglyph3dConfig, BackdropStyle, BackgroundReplaceConfig, ColourPopConfig, ColourPopStyle,
-    ContourStyle, DepthContoursConfig, DepthFogConfig, DepthRelightConfig, Dimensions,
-    RelightPreset, SplitViewConfig,
+    Anaglyph3dConfig, BackdropStyle, BackgroundBlurConfig, BackgroundReplaceConfig,
+    ColourPopConfig, ColourPopStyle, ContourStyle, DepthContoursConfig, DepthFogConfig,
+    DepthOfFieldConfig, DepthRelightConfig, Dimensions, RelightPreset, SplitViewConfig,
 };
 
 use crate::{
     Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    box_blur::BoxBlur,
     depth_bounds::DepthBounds,
     depth_map::stop_bytes,
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
@@ -26,6 +27,10 @@ use crate::{
 };
 
 const ANAGLYPH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/anaglyph.spv"));
+const BACKGROUND_BLUR_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/background_blur.spv"));
+const DEPTH_OF_FIELD_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/depth_of_field.spv"));
 const BACKGROUND_REPLACE_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/background_replace.spv"));
 const COLOUR_POP_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/colour_pop.spv"));
@@ -93,6 +98,7 @@ struct PixelEffectPass {
     _pipeline: Pipeline,
     _descriptors: DescriptorSet,
     _statistics: Statistics,
+    blurs: Vec<BoxBlur>,
     pixels: HostBuffer,
     depth: HostBuffer,
     settings: HostBuffer,
@@ -106,6 +112,7 @@ impl PixelEffectPass {
         context: &Arc<GpuContext>,
         shader: &[u8],
         statistic: Statistic,
+        blur_count: usize,
         settings_len: usize,
         layout: FrameLayout,
         dimensions: Dimensions,
@@ -136,66 +143,41 @@ impl PixelEffectPass {
             MemoryPurpose::Readback,
         )?;
         let statistics = Statistics::new(context, statistic, dimensions, depth.buffer)?;
-        let descriptors = DescriptorSet::new(
-            context,
-            &[
-                Binding::Storage(pixels.buffer),
-                Binding::Storage(depth.buffer),
-                Binding::Uniform(settings.buffer),
-                Binding::Storage(output.buffer),
-                Binding::Storage(statistics.result()),
-            ],
-        )?;
+        let blurs = (0..blur_count)
+            .map(|_| BoxBlur::new(context, dimensions, pixels.buffer))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bindings = vec![
+            Binding::Storage(pixels.buffer),
+            Binding::Storage(depth.buffer),
+            Binding::Uniform(settings.buffer),
+            Binding::Storage(output.buffer),
+            Binding::Storage(statistics.result()),
+        ];
+        bindings.extend(blurs.iter().map(|blur| Binding::Storage(blur.output())));
+        let descriptors = DescriptorSet::new(context, &bindings)?;
         let pipeline = Pipeline::new(context, &descriptors, shader)?;
         let groups = [
             u32::try_from(len.div_ceil(WORKGROUP)).unwrap_or(u32::MAX),
             1,
             1,
         ];
+        let recording = EffectRecording {
+            blurs: &blurs,
+            statistics: &statistics,
+            pipeline: &pipeline,
+            descriptors: &descriptors,
+            output: output.buffer,
+            groups,
+        };
         let submission = Submission::record(context, |device, command_buffer| {
-            statistics.record(device, command_buffer);
-            let to_effect = [buffer_barrier(
-                statistics.result(),
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::SHADER_READ,
-            )];
-            // SAFETY: the command buffer is recording, and the buffer lives as
-            // long as the pass.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &to_effect,
-                    &[],
-                );
-            }
-            pipeline.record_dispatch(device, command_buffer, &descriptors, groups);
-            let to_host = [buffer_barrier(
-                output.buffer,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::HOST_READ,
-            )];
-            // SAFETY: as above.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &to_host,
-                    &[],
-                );
-            }
+            recording.record(device, command_buffer);
         })?;
         Ok(Self {
             submission,
             _pipeline: pipeline,
             _descriptors: descriptors,
             _statistics: statistics,
+            blurs,
             pixels,
             depth,
             settings,
@@ -239,8 +221,90 @@ impl PixelEffectPass {
         Ok(self.output.bytes())
     }
 
+    /// Sets the radius of blur `index` for the next submission.
+    fn set_blur_radius(&mut self, index: usize, radius: u32) {
+        if let Some(blur) = self.blurs.get_mut(index) {
+            blur.set_radius(radius);
+        }
+    }
+
     fn bgra(&self) -> u32 {
         u32::from(self.layout == FrameLayout::Bgra8)
+    }
+}
+
+/// The objects that a per-pixel effect's command buffer refers to.
+struct EffectRecording<'pass> {
+    blurs: &'pass [BoxBlur],
+    statistics: &'pass Statistics,
+    pipeline: &'pass Pipeline,
+    descriptors: &'pass DescriptorSet,
+    output: vk::Buffer,
+    groups: [u32; 3],
+}
+
+impl EffectRecording<'_> {
+    /// Records the blurs, the statistic and the effect, and makes the
+    /// output readable by the host.
+    fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
+        for blur in self.blurs {
+            blur.record(device, command_buffer);
+        }
+        if !self.blurs.is_empty() {
+            let after_blurs = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            // SAFETY: the command buffer is recording.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &after_blurs,
+                    &[],
+                    &[],
+                );
+            }
+        }
+        self.statistics.record(device, command_buffer);
+        let to_effect = [buffer_barrier(
+            self.statistics.result(),
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        )];
+        // SAFETY: the command buffer is recording, and the buffer lives as
+        // long as the pass.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &to_effect,
+                &[],
+            );
+        }
+        self.pipeline
+            .record_dispatch(device, command_buffer, self.descriptors, self.groups);
+        let to_host = [buffer_barrier(
+            self.output,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::HOST_READ,
+        )];
+        // SAFETY: as above.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &to_host,
+                &[],
+            );
+        }
     }
 }
 
@@ -279,6 +343,7 @@ impl FogPass {
                 context,
                 FOG_SHADER,
                 Statistic::SubjectDepths,
+                0,
                 32,
                 layout,
                 dimensions,
@@ -366,6 +431,7 @@ impl ColourPopPass {
                 context,
                 COLOUR_POP_SHADER,
                 Statistic::SubjectDepths,
+                0,
                 16,
                 layout,
                 dimensions,
@@ -457,6 +523,7 @@ impl BackgroundReplacePass {
                 context,
                 BACKGROUND_REPLACE_SHADER,
                 Statistic::SubjectDepths,
+                0,
                 48,
                 layout,
                 dimensions,
@@ -554,6 +621,7 @@ impl SplitViewPass {
                 context,
                 SPLIT_VIEW_SHADER,
                 Statistic::DepthBounds,
+                0,
                 160,
                 layout,
                 dimensions,
@@ -641,6 +709,7 @@ impl RelightPass {
                 context,
                 RELIGHT_SHADER,
                 Statistic::DepthBounds,
+                0,
                 16,
                 layout,
                 dimensions,
@@ -733,6 +802,7 @@ impl ContoursPass {
                 context,
                 CONTOURS_SHADER,
                 Statistic::DepthBounds,
+                0,
                 16,
                 layout,
                 dimensions,
@@ -824,6 +894,7 @@ impl AnaglyphPass {
                 context,
                 ANAGLYPH_SHADER,
                 Statistic::DepthBounds,
+                0,
                 16,
                 layout,
                 dimensions,
@@ -871,6 +942,188 @@ impl AnaglyphPass {
         )]
         let max_shift = width as f32 * config.strength.max_shift_fraction();
         let words = [self.inner.bgra(), width, max_shift.to_bits(), 0];
+        let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// A blur radius as the shaders take it. `dp2-core` limits radii to 64.
+fn radius(pixels: usize) -> u32 {
+    u32::try_from(pixels).unwrap_or(u32::MAX)
+}
+
+/// Blurs the background behind a feathered depth cutoff on the GPU, as
+/// `BackgroundBlurEffect` in `dp2-core` does. The blur and, without a manual
+/// threshold, the subject and background depths are computed on the GPU in
+/// the same submission.
+pub struct BackgroundBlurPass {
+    inner: PixelEffectPass,
+}
+
+impl BackgroundBlurPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{BackgroundBlurPass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(640, 480)?;
+    /// let _pass = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                BACKGROUND_BLUR_SHADER,
+                Statistic::SubjectDepths,
+                1,
+                16,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Blurs the background of `frame` with its depth map `depth`, in metres
+    /// in row-major order, and returns the output frame's bytes in the
+    /// frame's layout. `config` must have passed the checks of
+    /// `BackgroundBlurEffect::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{BackgroundBlurConfig, Dimensions};
+    /// use dp2_gpu::{BackgroundBlurPass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// let config = BackgroundBlurConfig::default();
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &BackgroundBlurConfig,
+    ) -> Result<&[u8], GpuError> {
+        self.inner.set_blur_radius(0, radius(config.blur_radius));
+        let words = [
+            self.inner.bgra(),
+            u32::from(config.threshold_meters.is_some()),
+            config.threshold_meters.unwrap_or_default().to_bits(),
+            0,
+        ];
+        let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.inner.run(frame, depth, &settings)
+    }
+}
+
+/// Simulates a shallow depth of field on the GPU, as `DepthOfFieldEffect` in
+/// `dp2-core` does. The soft and strong blurs and the subject and background
+/// depths are computed on the GPU in the same submission.
+pub struct DepthOfFieldPass {
+    inner: PixelEffectPass,
+}
+
+impl DepthOfFieldPass {
+    /// Builds the pass for RGBA or BGRA frames of `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::UnsupportedLayout`] for NV12 frames, and
+    /// [`GpuError`] if the device cannot create the buffers or pipelines.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{DepthOfFieldPass, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(640, 480)?;
+    /// let _pass = DepthOfFieldPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        dimensions: Dimensions,
+    ) -> Result<Self, GpuError> {
+        Ok(Self {
+            inner: PixelEffectPass::new(
+                context,
+                DEPTH_OF_FIELD_SHADER,
+                Statistic::SubjectDepths,
+                2,
+                16,
+                layout,
+                dimensions,
+            )?,
+        })
+    }
+
+    /// Applies the depth of field to `frame` with its depth map `depth`, in
+    /// metres in row-major order, and returns the output frame's bytes in
+    /// the frame's layout. `config` must have passed the checks of
+    /// `DepthOfFieldEffect::new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::WrongLayout`], [`GpuError::WrongDimensions`] or
+    /// [`GpuError::WrongDepthLength`] if the frame or the depth map does not
+    /// fit the pass, and [`GpuError::Vulkan`] if the submission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{DepthOfFieldConfig, Dimensions};
+    /// use dp2_gpu::{DepthOfFieldPass, Frame, FrameLayout, GpuContext};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(1, 1)?;
+    /// let mut pass = DepthOfFieldPass::new(&context, FrameLayout::Rgba8, size)?;
+    /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
+    /// let config = DepthOfFieldConfig::default();
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.len(), 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn run(
+        &mut self,
+        frame: &Frame<'_>,
+        depth: &[f32],
+        config: &DepthOfFieldConfig,
+    ) -> Result<&[u8], GpuError> {
+        self.inner
+            .set_blur_radius(0, radius((config.blur_radius / 2).max(1)));
+        self.inner.set_blur_radius(1, radius(config.blur_radius));
+        let words = [
+            self.inner.bgra(),
+            u32::from(config.focus_meters.is_some()),
+            config.focus_meters.unwrap_or_default().to_bits(),
+            0,
+        ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.inner.run(frame, depth, &settings)
     }

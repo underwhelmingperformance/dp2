@@ -16,12 +16,16 @@ use naga::{
 /// `include`, so shared code is a file that goes in front.
 const SHADERS: &[(&str, &[&str])] = &[
     ("anaglyph", &["effect", "palette", "anaglyph"]),
+    ("background_blur", &["effect", "background_blur"]),
     ("background_replace", &["effect", "background_replace"]),
+    ("box_blur_horizontal", &["box_blur", "box_blur_horizontal"]),
+    ("box_blur_vertical", &["box_blur", "box_blur_vertical"]),
     ("colour_pop", &["effect", "colour_pop"]),
     ("depth_bounds", &["depth_bounds"]),
     ("depth_colour", &["palette", "depth_colour"]),
     ("depth_contours", &["effect", "palette", "depth_contours"]),
     ("depth_fog", &["effect", "depth_fog"]),
+    ("depth_of_field", &["effect", "depth_of_field"]),
     ("depth_relight", &["effect", "palette", "depth_relight"]),
     ("preprocess", &["resample", "preprocess"]),
     ("split_view", &["effect", "palette", "split_view"]),
