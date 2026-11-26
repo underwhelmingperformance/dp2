@@ -65,7 +65,8 @@ pub(crate) fn plugin_provider(ep_name: &str) -> Option<ExecutionProvider> {
     match ep_name {
         "WebGpuExecutionProvider" => Some(ExecutionProvider::WebGpu),
         "CUDAExecutionProvider" => Some(ExecutionProvider::Cuda),
-        "MIGraphXExecutionProvider" => Some(ExecutionProvider::Migraphx),
+        // AMD's plugin names its provider `migraphx-ep`.
+        "MIGraphXExecutionProvider" | "migraphx-ep" => Some(ExecutionProvider::Migraphx),
         "OpenVINOExecutionProvider" => Some(ExecutionProvider::OpenVino),
         "CoreMLExecutionProvider" => Some(ExecutionProvider::CoreMl),
         _ => None,
@@ -131,6 +132,7 @@ mod tests {
     #[case("WebGpuExecutionProvider", Some(ExecutionProvider::WebGpu))]
     #[case("CUDAExecutionProvider", Some(ExecutionProvider::Cuda))]
     #[case("MIGraphXExecutionProvider", Some(ExecutionProvider::Migraphx))]
+    #[case::amd_plugin("migraphx-ep", Some(ExecutionProvider::Migraphx))]
     #[case("OpenVINOExecutionProvider", Some(ExecutionProvider::OpenVino))]
     #[case("CoreMLExecutionProvider", Some(ExecutionProvider::CoreMl))]
     #[case("CPUExecutionProvider", None)]

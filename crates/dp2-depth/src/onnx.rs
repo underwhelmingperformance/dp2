@@ -646,6 +646,15 @@ fn shared_ort_environment(
             ),
         }
     }
+    for device in env.devices() {
+        let hardware = device.hardware_device();
+        debug!(
+            execution_provider = device.ep().unwrap_or("unknown"),
+            vendor = hardware.vendor().unwrap_or("unknown"),
+            device_type = ?hardware.ty(),
+            "ONNX Runtime offers an execution provider device"
+        );
+    }
 
     *guard = Some(env.clone());
     Ok(env)
