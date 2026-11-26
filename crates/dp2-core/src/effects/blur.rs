@@ -10,8 +10,8 @@ use super::helpers::{
     require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
-    DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup, EffectId,
-    FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
+    BuiltInEffect, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory,
+    EffectGroup, EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
 };
 
 fn parse_blur_radius(raw: &str) -> Result<usize, InvalidValue> {
@@ -139,6 +139,13 @@ impl DepthOfFieldEffect {
 impl FrameEffect for DepthOfFieldEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::DepthOfField(DepthOfFieldConfig {
+            blur_radius: self.blur_radius,
+            focus_meters: self.focus_meters,
+        }))
     }
 
     fn apply(
@@ -312,6 +319,13 @@ impl BackgroundBlurEffect {
 impl FrameEffect for BackgroundBlurEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::BackgroundBlur(BackgroundBlurConfig {
+            blur_radius: self.blur_radius,
+            threshold_meters: self.threshold_meters,
+        }))
     }
 
     fn apply(
@@ -541,6 +555,13 @@ impl BackgroundReplaceEffect {
 impl FrameEffect for BackgroundReplaceEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::BackgroundReplace(BackgroundReplaceConfig {
+            backdrop: self.backdrop,
+            threshold_meters: self.threshold_meters,
+        }))
     }
 
     #[expect(

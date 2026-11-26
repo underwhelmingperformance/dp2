@@ -28,8 +28,8 @@ pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
-    Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDescriptor, EffectFactory,
-    EffectId, EffectRegistry, FrameEffect, PassthroughEffect,
+    BuiltInEffect, Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDecorator,
+    EffectDescriptor, EffectFactory, EffectId, EffectRegistry, FrameEffect, PassthroughEffect,
 };
 pub use effects::{
     Anaglyph3dConfig, Anaglyph3dEffect, Anaglyph3dEffectFactory, AnaglyphStrength, BackdropStyle,
