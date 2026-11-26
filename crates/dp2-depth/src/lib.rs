@@ -30,7 +30,7 @@ pub use manager::{
 };
 pub use onnx::{
     DepthSession, GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, RawDepth,
-    StateDtype, StateTensorSpec, load_onnx_runtime,
+    StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime,
 };
 pub use onnx_error::{OnnxError, OnnxModel};
 pub use preprocess::{

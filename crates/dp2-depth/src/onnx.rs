@@ -296,6 +296,81 @@ pub struct DepthSession {
     state: BTreeMap<String, DynValue>,
 }
 
+/// A loaded Depth Pro 2 model that turns input tensors into raw depth at
+/// the model's input size. [`DepthSession`] runs the model in this process.
+pub trait TensorSession: Send {
+    /// The model's inputs and outputs.
+    fn graph_spec(&self) -> &GraphSpec;
+
+    /// The execution provider that runs the model.
+    fn execution_provider(&self) -> ExecutionProvider;
+
+    /// The input size of the focal length model, or `None` when none is
+    /// loaded.
+    fn focal_model_input(&self) -> Option<Dimensions>;
+
+    /// Runs the model on `pixels`, a 1x3xHxW tensor at the model's input
+    /// size, with `focal_length_px` at that size for a graph that takes the
+    /// focal length as an input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DepthError`] when the model cannot run.
+    fn infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError>;
+
+    /// Runs the focal length model on `pixels`, a tensor at
+    /// [`TensorSession::focal_model_input`], and returns the focal length at
+    /// that size, or `None` when no focal length model is loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DepthError`] when the model cannot run.
+    fn estimate_focal_length(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+    ) -> Result<Option<f32>, DepthError>;
+
+    /// Forgets the temporal state of a streaming graph.
+    fn reset(&mut self);
+}
+
+impl TensorSession for DepthSession {
+    fn graph_spec(&self) -> &GraphSpec {
+        Self::graph_spec(self)
+    }
+
+    fn execution_provider(&self) -> ExecutionProvider {
+        Self::execution_provider(self)
+    }
+
+    fn focal_model_input(&self) -> Option<Dimensions> {
+        Self::focal_model_input(self)
+    }
+
+    fn infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        Self::infer(self, pixels, focal_length_px)
+    }
+
+    fn estimate_focal_length(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+    ) -> Result<Option<f32>, DepthError> {
+        Self::estimate_focal_length(self, pixels)
+    }
+
+    fn reset(&mut self) {
+        Self::reset(self);
+    }
+}
+
 /// The depth that a [`DepthSession`] produced, at the model's input size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawDepth {
@@ -598,9 +673,11 @@ enum FocalSource {
     Model { cached: Option<f32> },
 }
 
-/// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading.
-pub struct OnnxDepthPro2Estimator {
-    session: DepthSession,
+/// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading. It
+/// turns each frame into the model's input tensor, runs the model in a
+/// [`TensorSession`], and resizes the depth to the frame.
+pub struct OnnxDepthPro2Estimator<S = DepthSession> {
+    session: S,
     focal: FocalSource,
     preprocessing: Preprocessing,
 }
@@ -625,17 +702,39 @@ impl OnnxDepthPro2Estimator {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     pub fn from_config(config: &DepthPro2Config) -> Result<Self, DepthError> {
-        let session = DepthSession::load(config)?;
-        let focal = match &config.focal_length {
+        Ok(Self::with_session(
+            DepthSession::load(config)?,
+            &config.focal_length,
+        ))
+    }
+}
+
+impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
+    /// An estimator that runs the model in `session` and finds the camera's
+    /// focal length as `focal_length` says.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession, FocalLengthPolicy, OnnxDepthPro2Estimator};
+    ///
+    /// let session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let _estimator =
+    ///     OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub fn with_session(session: S, focal_length: &FocalLengthPolicy) -> Self {
+        let focal = match focal_length {
             FocalLengthPolicy::FixedPx(f_px) => FocalSource::Fixed(*f_px),
             FocalLengthPolicy::HorizontalFovDegrees(fov) => FocalSource::Fov(*fov),
             FocalLengthPolicy::EstimateWithModel(_) => FocalSource::Model { cached: None },
         };
-        Ok(Self {
+        Self {
             session,
             focal,
             preprocessing: Preprocessing::detect(),
-        })
+        }
     }
 
     /// Returns the ONNX Runtime execution provider that runs this model.
@@ -650,7 +749,7 @@ impl OnnxDepthPro2Estimator {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     #[must_use]
-    pub const fn active_execution_provider(&self) -> ExecutionProvider {
+    pub fn active_execution_provider(&self) -> ExecutionProvider {
         self.session.execution_provider()
     }
 
@@ -666,7 +765,7 @@ impl OnnxDepthPro2Estimator {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     #[must_use]
-    pub const fn graph_spec(&self) -> &GraphSpec {
+    pub fn graph_spec(&self) -> &GraphSpec {
         self.session.graph_spec()
     }
 
@@ -705,7 +804,7 @@ impl OnnxDepthPro2Estimator {
     }
 }
 
-impl DepthEstimator for OnnxDepthPro2Estimator {
+impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
     fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
         let model_dims = self.session.graph_spec().input_dimensions;
         let _span = info_span!(
