@@ -67,6 +67,7 @@
 
     vmPipelineTest = pkgs.testers.runNixOSTest {
       name = "dp2-pipewire-pipeline";
+      globalTimeout = 600;
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
@@ -222,6 +223,7 @@
 
     vmGnomeExtensionTest = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-extension";
+      globalTimeout = 600;
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
@@ -477,6 +479,7 @@
 
     vmGnomeModelsTest = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-models";
+      globalTimeout = 1200;
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
@@ -883,6 +886,7 @@
 
     demoCaptureRaw = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-demo-capture";
+      globalTimeout = 1200;
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
