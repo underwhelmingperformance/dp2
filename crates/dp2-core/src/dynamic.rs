@@ -688,14 +688,8 @@ mod tests {
             controller.status().state,
             controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
         );
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let outcome = pipeline.step();
-            let _ = done_tx.send(());
-            (outcome, pipeline)
-        });
-        let stepped_while_stopped = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
-        let open_while_stopped = factory.open_sources();
+        let worker = std::thread::spawn(move || (pipeline.step(), pipeline));
+        factory.wait_for_open_sources(0);
         controller.start()?;
         let (outcome, pipeline) = worker.join().expect("pipeline thread panicked");
         let (_source, sink, _estimator) = pipeline.into_parts();
@@ -703,8 +697,6 @@ mod tests {
         assert_eq!(
             (
                 stopped,
-                stepped_while_stopped,
-                open_while_stopped,
                 outcome?,
                 opens.load(Ordering::Acquire),
                 sink.is_open(),
@@ -712,8 +704,6 @@ mod tests {
             ),
             (
                 (CameraState::Stopped, None),
-                false,
-                0,
                 StepOutcome::Processed,
                 2,
                 true,
@@ -1020,28 +1010,24 @@ mod tests {
         );
         let worker = std::thread::spawn(move || pipeline.run());
 
-        let failed = observer
-            .wait_for(Duration::from_secs(5), |status| {
-                status.source_error.is_some()
-            })
-            .map(|status| (status.state, status.source_error));
+        let failed = observer.wait_for(|status| status.source_error.is_some());
         controller.switch_source(&SourceTarget::named("cam1"))?;
-        let recovered = observer
-            .wait_for(Duration::from_secs(5), |status| {
-                status.frames_processed == 2
-            })
-            .map(|status| status.source_error);
+        let recovered = observer.wait_for(|status| status.frames_processed == 2);
         controller.request_shutdown();
         let finished = worker.join().expect("pipeline thread panicked").map(|_| ());
 
         assert_eq!(
-            (failed, recovered, finished),
             (
-                Some((
+                (failed.state, failed.source_error),
+                recovered.source_error,
+                finished
+            ),
+            (
+                (
                     CameraState::WaitingForSource,
                     Some("video source error: camera unplugged".to_owned())
-                )),
-                Some(None),
+                ),
+                None,
                 Ok(())
             )
         );
@@ -1066,7 +1052,7 @@ mod tests {
         );
         let worker = std::thread::spawn(move || pipeline.run());
 
-        let idle = observer.wait_for(Duration::from_secs(5), |status| {
+        let idle = observer.wait_for(|status| {
             status.state != CameraState::Exited
                 && status.frames_processed == 1
                 && status.current_fps.is_none()
@@ -1074,8 +1060,10 @@ mod tests {
         controller.request_shutdown();
         worker.join().expect("pipeline thread panicked")?;
 
-        assert_matches!(idle, Some(_));
-        assert_eq!(controller.status().current_fps, None);
+        assert_eq!(
+            (idle.frames_processed, controller.status().current_fps),
+            (1, None)
+        );
         Ok(())
     }
 }

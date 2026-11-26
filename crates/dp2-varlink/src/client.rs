@@ -1366,15 +1366,12 @@ mod tests {
 
         let driver = async {
             let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
-            let mut jobs = client.list_jobs().await?;
-            for _ in 0..500 {
-                if !jobs.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                jobs = client.list_jobs().await?;
-            }
-            let job = jobs.first().cloned().expect("model job was queued");
+            let mut watcher = Dp2VarlinkClient::connect(&socket_path).await?;
+            let models = watcher.watch_models().await?;
+            let mut queued = std::pin::pin!(models.filter_map(|state| async move {
+                state.map(|state| state.jobs.into_iter().next()).transpose()
+            }));
+            let job = queued.next().await.expect("the models stream ended")?;
 
             // The follower's call is still open, and this connection is
             // answered while the job is running.

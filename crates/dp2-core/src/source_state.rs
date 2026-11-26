@@ -521,7 +521,7 @@ impl SourceSlot {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use rstest::rstest;
@@ -565,8 +565,10 @@ mod tests {
         assert_eq!(slot.ended(initial), waits);
     }
 
+    /// The pipeline may start waiting before or after the request; either
+    /// way, the request ends the wait.
     #[test]
-    fn a_shutdown_request_wakes_a_waiting_pipeline() {
+    fn a_shutdown_request_ends_a_pipelines_wait() {
         let slot = Arc::new(SourceSlot::default());
         let waiter = Arc::clone(&slot);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -575,9 +577,8 @@ mod tests {
             let _ = done_tx.send(matches!(step, SourceStep::Shutdown));
         });
 
-        std::thread::sleep(Duration::from_millis(20));
         slot.request_shutdown();
-        let woke = done_rx.recv_timeout(Duration::from_secs(5));
+        let woke = done_rx.recv();
         worker.join().expect("waiting thread panicked");
 
         assert_eq!(woke, Ok(true));

@@ -5,7 +5,6 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
 };
 
 use assert_matches::assert_matches;
@@ -124,16 +123,12 @@ async fn collect(mut updates: JobSubscription) -> Vec<ModelJob> {
 /// Waits, for at most five seconds, until the job reaches a state matching
 /// `pred`, and returns that state.
 async fn wait_for(updates: &mut JobSubscription, pred: impl Fn(&ModelJob) -> bool) -> ModelJob {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let job = updates.next().await.expect("job finished early");
-            if pred(&job) {
-                return job;
-            }
+    loop {
+        let job = updates.next().await.expect("job finished early");
+        if pred(&job) {
+            return job;
         }
-    })
-    .await
-    .expect("timed out waiting for job state")
+    }
 }
 
 fn progress_of(states: &[ModelJob]) -> Vec<JobProgress> {
@@ -708,14 +703,13 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
     let runner = tokio::spawn(task.run(sink.clone()));
 
     let JobHandle { job, mut updates } = manager.select_model(&ModelId::new("s"))?;
-    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5))).await??;
+    tokio::task::spawn_blocking(move || started_rx.recv()).await??;
     manager.cancel_job(job.id)?;
-    let finished_during_load = tokio::time::timeout(
-        Duration::from_millis(200),
-        wait_for(&mut updates, ModelJob::is_finished),
-    )
-    .await
-    .is_ok();
+    // The test runtime has one thread, so yielding lets the manager's task
+    // handle the cancel request before the check.
+    tokio::task::yield_now().await;
+    let finished_during_load = std::iter::from_fn(|| updates.next().now_or_never().flatten())
+        .any(|update| update.is_finished());
     release_tx.send(())?;
     let ended = wait_for(&mut updates, ModelJob::is_finished).await;
     runner.abort();
@@ -808,7 +802,7 @@ async fn the_task_ends_when_every_handle_is_dropped() -> Result<(), Box<dyn std:
     drop(manager);
     drop(clone);
 
-    tokio::time::timeout(Duration::from_secs(5), task.run(sink)).await?;
+    task.run(sink).await;
     Ok(())
 }
 

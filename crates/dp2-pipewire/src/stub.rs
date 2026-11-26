@@ -234,32 +234,6 @@ impl PipeWireVideoSource {
     pub fn with_stop(self, _stop: SourceStop) -> Self {
         self
     }
-
-    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
-    ///
-    /// # Errors
-    ///
-    /// Always returns an unsupported-platform error on non-Linux targets.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::time::Duration;
-    ///
-    /// use dp2_core::SourceTarget;
-    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceConfig};
-    ///
-    /// let connection = PipeWireConnection::connect(None)?;
-    /// let mut source = connection.open_capture(PipeWireSourceConfig::new(SourceTarget::Default))?;
-    /// let _frame = source.recv_frame_timeout(Duration::from_secs(1))?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn recv_frame_timeout(
-        &mut self,
-        _timeout: std::time::Duration,
-    ) -> Result<Option<VideoFrame>, SourceError> {
-        Err(PipeWireError::UnsupportedPlatform.into())
-    }
 }
 
 impl VideoSource for PipeWireVideoSource {
