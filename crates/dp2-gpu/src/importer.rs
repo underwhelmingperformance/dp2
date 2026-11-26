@@ -7,16 +7,21 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use ash::vk;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImporter, ImportError, VideoFrame,
+    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause,
+    FrameImporter, ImportError, VideoFrame,
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     GpuContext, GpuError, LazyGpuContext, MemoryPurpose,
+    dma_buf::{ImportedDmaBuf, MappedDmaBuf, inode},
     gpu_frame::{FRAME_READERS, FramePool, GpuFrame, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
@@ -24,11 +29,18 @@ use crate::{
 
 const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv"));
 const WORKGROUP: usize = 64;
+/// The binding of the source buffer: the upload buffer or an imported
+/// DMA-BUF.
+const SOURCE_BINDING: u32 = 0;
 /// The binding of the output buffer, which changes for each frame.
 const OUTPUT_BINDING: u32 = 2;
+/// The size of the shader's `Settings` uniform: five words, padded to a
+/// multiple of 16 bytes.
+const SETTINGS_LEN: usize = 32;
 
 /// Imports captured buffers into RGBA frames on the GPU, and imports them on
-/// the CPU when the machine has no GPU or the GPU fails.
+/// the CPU when the machine has no GPU or the GPU fails. It reads mapped
+/// buffers and, when the device can import them, linear DMA-BUFs.
 pub struct GpuImporter {
     context: Arc<LazyGpuContext>,
     pass: Mutex<PassState>,
@@ -61,13 +73,13 @@ impl GpuImporter {
         }
     }
 
-    /// Converts `frame`, whose format and size use `pixels`, on the GPU,
+    /// Converts `frame`, whose format and size use `len` bytes, on the GPU,
     /// building a pass when the buffer's format or size changed. Returns
     /// `None` when the GPU is unavailable or has failed before.
     fn import_on_gpu(
         &self,
         frame: &CapturedFrame<'_>,
-        pixels: &[u8],
+        len: usize,
     ) -> Result<Option<GpuFrame>, GpuError> {
         let mut state = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, PassState::Failed) {
@@ -78,19 +90,19 @@ impl GpuImporter {
         };
         let reusable = matches!(&*state, PassState::Built(pass) if pass.accepts(frame));
         if !reusable {
-            *state = PassState::Built(Box::new(ConvertPass::new(context, frame, pixels.len())?));
+            *state = PassState::Built(Box::new(ConvertPass::new(context, frame, len)?));
         }
         let PassState::Built(pass) = &mut *state else {
             return Ok(None);
         };
-        pass.run(pixels).map(Some)
+        pass.run(frame.source(), len).map(Some)
     }
 }
 
 impl FrameImporter for GpuImporter {
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
-        let pixels = frame.pixels()?;
-        match self.import_on_gpu(frame, pixels) {
+        let len = frame.used_len()?;
+        match self.import_on_gpu(frame, len) {
             Ok(Some(converted)) => {
                 return Ok(VideoFrame::on_device(
                     Arc::new(converted),
@@ -104,9 +116,32 @@ impl FrameImporter for GpuImporter {
                 *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = PassState::Failed;
             }
         }
-        CpuImporter.import(frame)
+        let CapturedPixels::DmaBuf(plane) = frame.source() else {
+            return CpuImporter.import(frame);
+        };
+        let mapped = MappedDmaBuf::new(plane.fd(), plane.offset() + len)
+            .map_err(|err| ImportError::Mapping(ErrorCause::new(err)))?;
+        let bytes = &mapped.bytes()[plane.offset()..];
+        CpuImporter.import(&CapturedFrame::new(
+            frame.dimensions(),
+            frame.format(),
+            bytes,
+            frame.stride(),
+            frame.timestamp_ns(),
+            frame.sequence(),
+        ))
+    }
+
+    fn accepts_dma_buf(&self) -> bool {
+        self.context
+            .get()
+            .is_some_and(|context| context.external_memory().is_some())
     }
 }
+
+/// The most DMA-BUFs that a pass keeps imported. A camera has a few
+/// buffers, so more imports than this mean that the buffers changed.
+const MAX_IMPORTS: usize = 32;
 
 /// Converts buffers of one format and size into RGBA frames.
 struct ConvertPass {
@@ -115,8 +150,10 @@ struct ConvertPass {
     submission: Submission,
     pipeline: Pipeline,
     descriptors: DescriptorSet,
-    source: HostBuffer,
-    _settings: HostBuffer,
+    upload: HostBuffer,
+    settings: HostBuffer,
+    /// The camera's DMA-BUFs, imported once each and found by inode.
+    imports: HashMap<u64, ImportedDmaBuf>,
     frames: FramePool,
     context: Arc<GpuContext>,
     format: CaptureFormat,
@@ -132,33 +169,25 @@ impl ConvertPass {
         frame: &CapturedFrame<'_>,
         len: usize,
     ) -> Result<Self, GpuError> {
-        let source = HostBuffer::new(
+        let upload = HostBuffer::new(
             context,
             len.next_multiple_of(4).max(4),
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let mut settings = HostBuffer::new(
+        let settings = HostBuffer::new(
             context,
-            4 * size_of::<u32>(),
+            SETTINGS_LEN,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             MemoryPurpose::Upload,
         )?;
         let dimensions = frame.dimensions();
-        let words = [
-            dimensions.width(),
-            dimensions.height(),
-            u32::try_from(frame.row_stride()).unwrap_or(u32::MAX),
-            format_code(frame.format()),
-        ];
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        settings.write(0, &bytes);
         let frames = FramePool::new(context, dimensions);
         let first = frames.take()?;
         let descriptors = DescriptorSet::new(
             context,
             &[
-                Binding::Storage(source.buffer),
+                Binding::Storage(upload.buffer),
                 Binding::Uniform(settings.buffer),
                 Binding::Storage(first.buffer()),
             ],
@@ -168,8 +197,9 @@ impl ConvertPass {
             submission: Submission::record(context, |_, _| {})?,
             pipeline,
             descriptors,
-            source,
-            _settings: settings,
+            upload,
+            settings,
+            imports: HashMap::new(),
             frames,
             context: Arc::clone(context),
             format: frame.format(),
@@ -185,16 +215,61 @@ impl ConvertPass {
             && frame.row_stride() == self.stride
     }
 
-    /// Converts `pixels`, the bytes of a buffer that [`ConvertPass::accepts`].
-    fn run(&mut self, pixels: &[u8]) -> Result<GpuFrame, GpuError> {
-        self.source.write(0, pixels);
+    /// The buffer that contains a frame from `source`, and the frame's
+    /// offset in it. Mapped bytes go through the upload buffer, and a
+    /// DMA-BUF is imported when it first arrives.
+    fn bind_source(
+        &mut self,
+        source: CapturedPixels<'_>,
+        len: usize,
+    ) -> Result<(vk::Buffer, usize), GpuError> {
+        match source {
+            CapturedPixels::Mapped(data) => {
+                self.upload.write(0, &data[..len]);
+                Ok((self.upload.buffer, 0))
+            }
+            CapturedPixels::DmaBuf(plane) => {
+                let inode = inode(plane.fd())?;
+                if !self.imports.contains_key(&inode) {
+                    if self.imports.len() >= MAX_IMPORTS {
+                        self.imports.clear();
+                    }
+                    let imported = ImportedDmaBuf::new(&self.context, plane.fd())?;
+                    info!(inode, "imported a camera DMA-BUF");
+                    self.imports.insert(inode, imported);
+                }
+                let buffer = self
+                    .imports
+                    .get(&inode)
+                    .map_or(vk::Buffer::null(), |imported| imported.buffer);
+                Ok((buffer, plane.offset()))
+            }
+        }
+    }
+
+    /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`].
+    fn run(&mut self, source: CapturedPixels<'_>, len: usize) -> Result<GpuFrame, GpuError> {
+        let (source_buffer, offset) = self.bind_source(source, len)?;
+        let words = [
+            self.dimensions.width(),
+            self.dimensions.height(),
+            u32::try_from(self.stride).unwrap_or(u32::MAX),
+            format_code(self.format),
+            u32::try_from(offset).unwrap_or(u32::MAX),
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.settings.write(0, &bytes);
         let output = self.frames.take()?;
         let output_buffer = output.buffer();
-        // SAFETY: the previous submission has finished, and the pooled
-        // buffer lives until the frame that owns it drops.
+        // SAFETY: the previous submission has finished, the source buffer is
+        // the pass's own, and the pooled buffer lives until the frame that
+        // owns it drops.
         unsafe {
+            let device = self.context.device();
             self.descriptors
-                .set_storage(self.context.device(), OUTPUT_BINDING, output_buffer);
+                .set_storage(device, SOURCE_BINDING, source_buffer);
+            self.descriptors
+                .set_storage(device, OUTPUT_BINDING, output_buffer);
         }
         let groups = [
             u32::try_from(self.dimensions.pixel_count().div_ceil(WORKGROUP)).unwrap_or(u32::MAX),

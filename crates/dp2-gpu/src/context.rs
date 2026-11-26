@@ -26,6 +26,18 @@ pub struct GpuContext {
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
     hardware: bool,
+    /// The functions that import DMA-BUFs, when the device can.
+    external_memory: Option<ash::khr::external_memory_fd::Device>,
+}
+
+/// A device that [`open_device`] opened, and what dp2 needs to know about it.
+struct OpenedDevice {
+    device: ash::Device,
+    queue_family: u32,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    name: String,
+    hardware: bool,
+    dma_buf: bool,
 }
 
 impl GpuContext {
@@ -60,19 +72,27 @@ impl GpuContext {
         let instance = unsafe { entry.create_instance(&instance_info, None)? };
 
         match open_device(&instance) {
-            Ok((device, queue_family, memory, name, hardware)) => {
+            Ok(opened) => {
                 // SAFETY: the device was created with one queue in this family.
-                let queue = unsafe { device.get_device_queue(queue_family, 0) };
-                info!(device = %name, "opened a Vulkan compute device");
+                let queue = unsafe { opened.device.get_device_queue(opened.queue_family, 0) };
+                let external_memory = opened
+                    .dma_buf
+                    .then(|| ash::khr::external_memory_fd::Device::new(&instance, &opened.device));
+                info!(
+                    device = %opened.name,
+                    dma_buf = opened.dma_buf,
+                    "opened a Vulkan compute device"
+                );
                 Ok(Arc::new(Self {
                     _entry: entry,
                     instance,
-                    device,
+                    device: opened.device,
                     queue: Mutex::new(queue),
-                    queue_family,
-                    memory,
-                    name,
-                    hardware,
+                    queue_family: opened.queue_family,
+                    memory: opened.memory,
+                    name: opened.name,
+                    hardware: opened.hardware,
+                    external_memory,
                 }))
             }
             Err(err) => {
@@ -119,6 +139,12 @@ impl GpuContext {
 
     pub(crate) const fn device(&self) -> &ash::Device {
         &self.device
+    }
+
+    /// The functions that import DMA-BUFs, or `None` when the device lacks
+    /// `VK_KHR_external_memory_fd` or `VK_EXT_external_memory_dma_buf`.
+    pub(crate) const fn external_memory(&self) -> Option<&ash::khr::external_memory_fd::Device> {
+        self.external_memory.as_ref()
     }
 
     /// Submits `submits` to the queue, signalling `fence` when they finish.
@@ -193,18 +219,7 @@ fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
     }
 }
 
-fn open_device(
-    instance: &ash::Instance,
-) -> Result<
-    (
-        ash::Device,
-        u32,
-        vk::PhysicalDeviceMemoryProperties,
-        String,
-        bool,
-    ),
-    GpuError,
-> {
+fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
     // SAFETY: the instance is valid for the duration of these queries.
     let physical_devices = unsafe { instance.enumerate_physical_devices()? };
     let (physical, queue_family, properties) = physical_devices
@@ -230,16 +245,45 @@ fn open_device(
         |name| name.to_string_lossy().into_owned(),
     );
 
+    // SAFETY: `physical` came from this instance.
+    let available = unsafe { instance.enumerate_device_extension_properties(physical)? };
+    let dma_buf_extensions = [
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+    ];
+    let dma_buf = dma_buf_extensions.iter().all(|wanted| {
+        available
+            .iter()
+            .any(|extension| extension.extension_name_as_c_str() == Ok(*wanted))
+    });
+    let extensions: Vec<*const std::ffi::c_char> = if dma_buf {
+        dma_buf_extensions
+            .iter()
+            .map(|name| name.as_ptr())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let priorities = [1.0];
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family)
         .queue_priorities(&priorities)];
-    let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+    let device_info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .enabled_extension_names(&extensions);
     // SAFETY: `physical` came from this instance, and the create infos
     // outlive the call.
     let device = unsafe { instance.create_device(physical, &device_info, None)? };
     // SAFETY: `physical` came from this instance.
     let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
     let hardware = properties.device_type != vk::PhysicalDeviceType::CPU;
-    Ok((device, queue_family, memory, name, hardware))
+    Ok(OpenedDevice {
+        device,
+        queue_family,
+        memory,
+        name,
+        hardware,
+        dma_buf,
+    })
 }

@@ -12,13 +12,16 @@ struct Settings {
     stride: u32,
     // 0 RGBA, 1 RGBx, 2 BGRA, 3 BGRx, 4 RGB, 5 BGR, 6 YUY2, 7 I420, 8 NV12.
     format: u32,
+    // Where the frame starts in the source buffer, in bytes.
+    offset: u32,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<u32>;
 @group(0) @binding(1) var<uniform> settings: Settings;
 @group(0) @binding(2) var<storage, read_write> pixels: array<u32>;
 
-fn byte_at(index: u32) -> u32 {
+fn byte_at(frame_index: u32) -> u32 {
+    let index = settings.offset + frame_index;
     return (source[index / 4u] >> ((index % 4u) * 8u)) & 0xffu;
 }
 

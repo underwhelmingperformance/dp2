@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::os::fd::BorrowedFd;
+
 use derive_more::Display;
 use thiserror::Error;
 
-use crate::{Dimensions, FrameError, PixelFormat, VideoFrame};
+use crate::{Dimensions, ErrorCause, FrameError, PixelFormat, VideoFrame};
 
 /// The pixel layouts that a capture stream delivers.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,21 +44,142 @@ pub enum CaptureFormat {
     Nv12,
 }
 
-/// A camera buffer, mapped into host memory, while the capture stream still
-/// owns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A linear DMA-BUF that contains a captured frame.
+#[derive(Debug, Clone, Copy)]
+pub struct DmaBufPlane<'a> {
+    fd: BorrowedFd<'a>,
+    offset: usize,
+    len: usize,
+}
+
+impl<'a> DmaBufPlane<'a> {
+    /// The frame that starts `offset` bytes into the DMA-BUF `fd`, which has
+    /// `len` bytes from that offset onwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsFd;
+    ///
+    /// use dp2_core::DmaBufPlane;
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// let plane = DmaBufPlane::new(file.as_fd(), 0, 16);
+    /// assert_eq!(plane.len(), 16);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn new(fd: BorrowedFd<'a>, offset: usize, len: usize) -> Self {
+        Self { fd, offset, len }
+    }
+
+    /// The DMA-BUF's file descriptor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{AsFd, AsRawFd};
+    ///
+    /// use dp2_core::DmaBufPlane;
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// let plane = DmaBufPlane::new(file.as_fd(), 0, 16);
+    /// assert_eq!(plane.fd().as_raw_fd(), file.as_raw_fd());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn fd(&self) -> BorrowedFd<'a> {
+        self.fd
+    }
+
+    /// Where the frame starts in the DMA-BUF, in bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsFd;
+    ///
+    /// use dp2_core::DmaBufPlane;
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// assert_eq!(DmaBufPlane::new(file.as_fd(), 64, 16).offset(), 64);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The number of bytes in the DMA-BUF from the offset onwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsFd;
+    ///
+    /// use dp2_core::DmaBufPlane;
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// assert_eq!(DmaBufPlane::new(file.as_fd(), 0, 16).len(), 16);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the DMA-BUF has no bytes from the offset onwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsFd;
+    ///
+    /// use dp2_core::DmaBufPlane;
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// assert!(DmaBufPlane::new(file.as_fd(), 0, 0).is_empty());
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Where a captured frame's bytes are.
+#[derive(Debug, Clone, Copy)]
+pub enum CapturedPixels<'a> {
+    /// Mapped into host memory.
+    Mapped(&'a [u8]),
+    /// In a DMA-BUF, which only an importer that
+    /// [accepts DMA-BUFs](FrameImporter::accepts_dma_buf) receives.
+    DmaBuf(DmaBufPlane<'a>),
+}
+
+impl CapturedPixels<'_> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Mapped(data) => data.len(),
+            Self::DmaBuf(plane) => plane.len(),
+        }
+    }
+}
+
+/// A camera buffer while the capture stream still owns it.
+#[derive(Debug, Clone, Copy)]
 pub struct CapturedFrame<'a> {
     dimensions: Dimensions,
     format: CaptureFormat,
-    data: &'a [u8],
+    source: CapturedPixels<'a>,
     stride: usize,
     timestamp_ns: u64,
     sequence: u64,
 }
 
 impl<'a> CapturedFrame<'a> {
-    /// Describes a buffer of `format` pixels. `stride` is the length of a
-    /// row of the first plane in bytes, or zero for tightly packed rows.
+    /// Describes a mapped buffer of `format` pixels. `stride` is the length
+    /// of a row of the first plane in bytes, or zero for tightly packed rows.
     ///
     /// # Examples
     ///
@@ -86,7 +209,43 @@ impl<'a> CapturedFrame<'a> {
         Self {
             dimensions,
             format,
-            data,
+            source: CapturedPixels::Mapped(data),
+            stride,
+            timestamp_ns,
+            sequence,
+        }
+    }
+
+    /// Describes a DMA-BUF of `format` pixels, with `stride` as in
+    /// [`CapturedFrame::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsFd;
+    ///
+    /// use dp2_core::{CaptureFormat, CapturedFrame, CapturedPixels, Dimensions, DmaBufPlane};
+    ///
+    /// let file = std::fs::File::open("/dev/null")?;
+    /// let plane = DmaBufPlane::new(file.as_fd(), 0, 3);
+    /// let frame =
+    ///     CapturedFrame::from_dma_buf(Dimensions::new(1, 1)?, CaptureFormat::Rgb, plane, 0, 0, 1);
+    /// assert!(matches!(frame.source(), CapturedPixels::DmaBuf(_)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub const fn from_dma_buf(
+        dimensions: Dimensions,
+        format: CaptureFormat,
+        plane: DmaBufPlane<'a>,
+        stride: usize,
+        timestamp_ns: u64,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            dimensions,
+            format,
+            source: CapturedPixels::DmaBuf(plane),
             stride,
             timestamp_ns,
             sequence,
@@ -133,12 +292,12 @@ impl<'a> CapturedFrame<'a> {
         self.format
     }
 
-    /// The mapped bytes.
+    /// Where the frame's bytes are.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    /// use dp2_core::{CaptureFormat, CapturedFrame, CapturedPixels, Dimensions};
     ///
     /// let frame = CapturedFrame::new(
     ///     Dimensions::new(1, 1)?,
@@ -148,12 +307,12 @@ impl<'a> CapturedFrame<'a> {
     ///     0,
     ///     1,
     /// );
-    /// assert_eq!(frame.data(), &[1, 2, 3]);
+    /// assert!(matches!(frame.source(), CapturedPixels::Mapped(&[1, 2, 3])));
     /// # Ok::<(), dp2_core::FrameError>(())
     /// ```
     #[must_use]
-    pub const fn data(&self) -> &'a [u8] {
-        self.data
+    pub const fn source(&self) -> CapturedPixels<'a> {
+        self.source
     }
 
     /// The length of a row of the first plane in bytes, or zero for tightly
@@ -252,8 +411,8 @@ impl<'a> CapturedFrame<'a> {
         (self.dimensions.width() as usize).saturating_mul(bytes_per_pixel)
     }
 
-    /// The bytes that the frame's format and size use, from the start of
-    /// the buffer.
+    /// The number of bytes that the frame's format and size use, from the
+    /// start of the buffer, after checking that the buffer has them.
     ///
     /// # Errors
     ///
@@ -268,10 +427,10 @@ impl<'a> CapturedFrame<'a> {
     ///
     /// let raw = [1, 2, 3, 0, 0];
     /// let frame = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
-    /// assert_eq!(frame.pixels()?, &[1, 2, 3]);
+    /// assert_eq!(frame.used_len()?, 3);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn pixels(&self) -> Result<&'a [u8], ImportError> {
+    pub fn used_len(&self) -> Result<usize, ImportError> {
         let width = self.dimensions.width() as usize;
         let height = self.dimensions.height() as usize;
         let row = self.row_stride();
@@ -291,13 +450,40 @@ impl<'a> CapturedFrame<'a> {
             }
             _ => row.saturating_mul(height),
         };
-        self.data
-            .get(..required)
-            .ok_or(ImportError::BufferTooSmall {
+        if self.source.len() < required {
+            return Err(ImportError::BufferTooSmall {
                 format: self.format,
-                actual: self.data.len(),
+                actual: self.source.len(),
                 required,
-            })
+            });
+        }
+        Ok(required)
+    }
+
+    /// The mapped bytes that the frame's format and size use, from the start
+    /// of the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`CapturedFrame::used_len`], and
+    /// [`ImportError::NotMapped`] for a DMA-BUF.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let raw = [1, 2, 3, 0, 0];
+    /// let frame = CapturedFrame::new(Dimensions::new(1, 1)?, CaptureFormat::Rgb, &raw, 0, 0, 1);
+    /// assert_eq!(frame.pixels()?, &[1, 2, 3]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn pixels(&self) -> Result<&'a [u8], ImportError> {
+        let len = self.used_len()?;
+        match self.source {
+            CapturedPixels::Mapped(data) => Ok(&data[..len]),
+            CapturedPixels::DmaBuf(_) => Err(ImportError::NotMapped),
+        }
     }
 }
 
@@ -328,6 +514,15 @@ pub enum ImportError {
         min_stride: usize,
     },
 
+    /// The buffer is a DMA-BUF, and the importer reads only mapped
+    /// buffers.
+    #[error("the importer cannot read a DMA-BUF")]
+    NotMapped,
+
+    /// A DMA-BUF could not be mapped for reading on the CPU.
+    #[error("could not map the DMA-BUF")]
+    Mapping(#[source] ErrorCause),
+
     /// The imported pixels do not form a valid frame.
     #[error("the imported pixels do not form a valid frame")]
     Frame(#[from] FrameError),
@@ -342,8 +537,14 @@ pub trait FrameImporter: Send + Sync {
     /// # Errors
     ///
     /// Returns [`ImportError`] if the buffer is too short for its format and
-    /// size.
+    /// size, or is a DMA-BUF that the importer cannot read.
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError>;
+
+    /// Whether the importer reads DMA-BUFs. A capture stream asks the camera
+    /// for DMA-BUFs only when this is true.
+    fn accepts_dma_buf(&self) -> bool {
+        false
+    }
 }
 
 /// Imports captured buffers into host memory. The RGB layouts keep their
@@ -473,6 +674,8 @@ fn clamp_u8(value: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
+
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
@@ -539,6 +742,38 @@ mod tests {
         assert_eq!(
             frame,
             VideoFrame::new(Dimensions::new(1, 2)?, expected, 6, 0, 1, raw.to_vec())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_cpu_importer_reads_only_mapped_buffers() -> Result<(), Box<dyn std::error::Error>> {
+        let file = std::fs::File::open("/dev/null")?;
+        let plane = DmaBufPlane::new(file.as_fd(), 0, 12);
+        let captured =
+            CapturedFrame::from_dma_buf(Dimensions::new(2, 2)?, CaptureFormat::Rgb, plane, 0, 0, 1);
+
+        assert_matches!(
+            (CpuImporter.accepts_dma_buf(), CpuImporter.import(&captured)),
+            (false, Err(ImportError::NotMapped))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn short_dma_bufs_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let file = std::fs::File::open("/dev/null")?;
+        let plane = DmaBufPlane::new(file.as_fd(), 0, 11);
+        let captured =
+            CapturedFrame::from_dma_buf(Dimensions::new(2, 2)?, CaptureFormat::Rgb, plane, 0, 0, 1);
+
+        assert_eq!(
+            captured.used_len(),
+            Err(ImportError::BufferTooSmall {
+                format: CaptureFormat::Rgb,
+                actual: 11,
+                required: 12
+            })
         );
         Ok(())
     }

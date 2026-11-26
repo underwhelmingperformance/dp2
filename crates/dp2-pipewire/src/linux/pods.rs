@@ -177,10 +177,14 @@ pub(super) fn build_buffers_pod(
 /// Builds the `SPA_PARAM_Buffers` param that a capture stream sends once its
 /// format is negotiated. It accepts the buffer types that the stream can map
 /// into memory, so the camera allocates buffers that the stream can read.
-pub(super) fn build_capture_buffers_pod() -> Result<Vec<u8>, PipeWireError> {
-    let data_types =
-        i32::try_from((1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd))
-            .unwrap_or(1);
+pub(super) fn build_capture_buffers_pod(dma_buf: bool) -> Result<Vec<u8>, PipeWireError> {
+    let mapped = (1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd);
+    let dma_bufs = if dma_buf {
+        1u32 << spa::sys::SPA_DATA_DmaBuf
+    } else {
+        0
+    };
+    let data_types = i32::try_from(mapped | dma_bufs).unwrap_or(1);
     let obj = Object {
         type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
         id: spa::sys::SPA_PARAM_Buffers,
@@ -228,6 +232,7 @@ fn serialize_object(obj: Object) -> Result<Vec<u8>, PipeWireError> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
     use spa::{
         pod::{ChoiceValue, deserialize::PodDeserializer},
         utils::{Choice, ChoiceEnum, ChoiceFlags},
@@ -235,9 +240,19 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn the_capture_accepts_buffers_that_it_can_map() -> Result<(), PipeWireError> {
-        let bytes = build_capture_buffers_pod()?;
+    #[rstest]
+    #[case::mapped(false, (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd))]
+    #[case::dma_buf(
+        true,
+        (1 << spa::sys::SPA_DATA_MemPtr)
+            | (1 << spa::sys::SPA_DATA_MemFd)
+            | (1 << spa::sys::SPA_DATA_DmaBuf)
+    )]
+    fn the_capture_accepts_the_buffers_that_its_importer_reads(
+        #[case] dma_buf: bool,
+        #[case] data_types: i32,
+    ) -> Result<(), PipeWireError> {
+        let bytes = build_capture_buffers_pod(dma_buf)?;
 
         let (_, value) = PodDeserializer::deserialize_any_from(&bytes)
             .expect("the buffer params are a valid pod");
@@ -267,8 +282,7 @@ mod tests {
                     property(
                         spa::sys::SPA_PARAM_BUFFERS_dataType,
                         int_choice(ChoiceEnum::Flags {
-                            default: (1 << spa::sys::SPA_DATA_MemPtr)
-                                | (1 << spa::sys::SPA_DATA_MemFd),
+                            default: data_types,
                             flags: Vec::new(),
                         }),
                     ),

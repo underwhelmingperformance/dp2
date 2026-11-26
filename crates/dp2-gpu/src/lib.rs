@@ -10,6 +10,7 @@ mod box_blur;
 mod context;
 mod depth_bounds;
 mod depth_map;
+mod dma_buf;
 mod effect_pass;
 mod error;
 mod frame;

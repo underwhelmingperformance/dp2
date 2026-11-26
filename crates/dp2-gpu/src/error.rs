@@ -18,6 +18,8 @@ pub enum MemoryPurpose {
     Image,
     /// Memory that the GPU writes results into for the CPU to read.
     Readback,
+    /// Memory that imports a DMA-BUF.
+    DmaBuf,
 }
 
 impl fmt::Display for MemoryPurpose {
@@ -26,6 +28,7 @@ impl fmt::Display for MemoryPurpose {
             Self::Upload => "uploads",
             Self::Image => "images",
             Self::Readback => "readback",
+            Self::DmaBuf => "DMA-BUF imports",
         })
     }
 }
@@ -101,6 +104,15 @@ pub enum GpuError {
     /// A frame's bytes could not form a frame.
     #[error("the GPU output could not form a frame")]
     Frame(#[from] dp2_core::FrameError),
+    /// The device cannot import DMA-BUFs.
+    #[error("the Vulkan device cannot import DMA-BUFs")]
+    NoDmaBufImport,
+    /// A system call on a DMA-BUF failed.
+    #[error("a system call on a DMA-BUF failed")]
+    System(#[from] rustix::io::Errno),
+    /// A DMA-BUF's file descriptor could not be duplicated.
+    #[error("could not duplicate a DMA-BUF's file descriptor")]
+    Duplicate(#[from] std::io::Error),
     /// The compiled shader is not a whole number of SPIR-V words.
     #[error("the compiled shader is not valid SPIR-V")]
     Shader(#[source] std::io::Error),
