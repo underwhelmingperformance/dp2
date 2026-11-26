@@ -36,9 +36,10 @@ Use British English for project-owned prose.
   `build.rs` compiles to SPIR-V with `naga`. Most of the workspace's `unsafe`
   code is here, and each Vulkan module states why with `#[expect(unsafe_code)]`.
   The only other `unsafe` code is one function in `dp2-pipewire`'s capture
-  stream, which borrows a dequeued buffer's DMA-BUF file descriptor. The tests
-  compare each pass with the CPU code that it replaces; they need a Vulkan
-  device, and the `gpu-passes` check runs them on lavapipe.
+  stream, which borrows a dequeued buffer's DMA-BUF file descriptor, and the
+  test-only `dp2-test-camera`. The tests compare each pass with the CPU code
+  that it replaces; they need a Vulkan device, and the `gpu-passes` check runs
+  them on lavapipe.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors
@@ -71,6 +72,12 @@ Use British English for project-owned prose.
 - `dp2-test-hub` is a stand-in for the Hugging Face Hub that serves local model
   files over HTTP. `dp2-depth` uses it in tests, and the GNOME VM tests run its
   binary.
+- `dp2-test-camera` is a PipeWire camera for the DMA-BUF capture VM test. It
+  allocates its buffers as memfds, turns them into DMA-BUFs with `/dev/udmabuf`,
+  and shows colour bars. lavapipe imports a DMA-BUF by mapping it for writing,
+  so it cannot import the read-only DMA-BUFs that PipeWire exports from V4L2
+  cameras. The camera's `unsafe` code fills PipeWire's raw buffer structures and
+  makes the `UDMABUF_CREATE` ioctl.
 
 ## Licensing and provenance
 

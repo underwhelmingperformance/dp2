@@ -693,6 +693,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dp2-test-camera"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "pipewire",
+ "pretty_assertions",
+ "rstest",
+ "rustix",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dp2-test-hub"
 version = "0.1.0"
 dependencies = [
