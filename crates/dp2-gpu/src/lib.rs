@@ -13,6 +13,7 @@ mod depth_map;
 mod effect_pass;
 mod error;
 mod frame;
+mod gpu_effect;
 mod pass;
 mod preprocess;
 mod resources;
@@ -26,5 +27,6 @@ pub use effect_pass::{
 };
 pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
+pub use gpu_effect::GpuEffect;
 pub use preprocess::Preprocessor;
 pub use subject_depth::SubjectDepthPass;
