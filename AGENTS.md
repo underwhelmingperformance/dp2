@@ -39,6 +39,12 @@ Use British English for project-owned prose.
   stream, which borrows a dequeued buffer's DMA-BUF file descriptor. The tests
   compare each pass with the CPU code that it replaces; they need a Vulkan
   device, and the `gpu-passes` check runs them on lavapipe.
+- `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
+  vendored `onnx.proto`, so preparing a model for a runtime needs no Python
+  tooling. It inspects models, extracts subgraphs, exposes intermediate tensors
+  as outputs, and converts models to half precision with chosen operators or
+  nodes kept in single precision. Its `dp2-graph` binary offers the same
+  operations.
 - `dp2-pipewire` implements `VideoSource` and `VideoSink` on Linux via
   `pipewire`. Non-Linux platforms compile the shared types and format helpers
   and return `PipeWireError::UnsupportedPlatform` at runtime.

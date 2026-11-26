@@ -30,6 +30,11 @@ learning, and IPC adapters through dependency-injection traits:
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the
   `gpu-passes` check.
+- `crates/dp2-graph`: ONNX graph inspection and rewriting in Rust, built on
+  `prost` and a vendored `onnx.proto`. It extracts subgraphs, exposes
+  intermediate tensors as outputs, and converts a model to half precision while
+  keeping chosen operators or nodes in single precision. The `dp2-graph` binary
+  runs these operations from the command line.
 - `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink
   (`Video/Source`, `node.virtual=true`, `node.driver=true`), PipeWire source
   discovery, and looping video file import. GStreamer plays an imported file,
