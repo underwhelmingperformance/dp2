@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use dp2_core::{Dimensions, PixelFormat, VideoFrame};
-use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuError, Preprocessor};
+use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuError, LazyGpuContext, Preprocessor};
 use ndarray::{Array4, ArrayView4};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::frame_to_nchw_f32;
 
@@ -45,31 +45,15 @@ pub(crate) struct CachedPass {
 }
 
 impl Preprocessing {
-    /// Uses the GPU when Vulkan has a hardware device, and the CPU
-    /// otherwise.
+    /// Uses the process's shared GPU context when it has a hardware device,
+    /// and the CPU otherwise. The context logs which.
     pub(crate) fn detect() -> Self {
-        match GpuContext::new() {
-            Ok(context) if context.is_hardware() => {
-                info!(
-                    device = context.device_name(),
-                    "preprocessing frames on the GPU"
-                );
-                Self::Gpu {
-                    context,
-                    pass: None,
-                }
-            }
-            Ok(context) => {
-                info!(
-                    device = context.device_name(),
-                    "preprocessing frames on the CPU, because the Vulkan device is not a GPU"
-                );
-                Self::Cpu
-            }
-            Err(err) => {
-                info!(error = %err, "preprocessing frames on the CPU, because Vulkan is unavailable");
-                Self::Cpu
-            }
+        match LazyGpuContext::shared().get() {
+            Some(context) => Self::Gpu {
+                context: Arc::clone(context),
+                pass: None,
+            },
+            None => Self::Cpu,
         }
     }
 
