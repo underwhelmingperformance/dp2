@@ -386,14 +386,63 @@ impl<'a> CapturedFrame<'a> {
     }
 
     /// The length of a row of the first plane in bytes: the stride, or the
-    /// packed row length when the stride is zero. The planar YUV layouts
-    /// have tightly packed planes.
+    /// packed row length when the stride is zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let raw = [0; 12];
+    /// let frame = CapturedFrame::new(Dimensions::new(2, 2)?, CaptureFormat::Nv12, &raw, 4, 0, 1);
+    /// assert_eq!(frame.row_stride(), 4);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
     #[must_use]
     pub const fn row_stride(&self) -> usize {
+        if self.stride == 0 {
+            self.packed_row()
+        } else {
+            self.stride
+        }
+    }
+
+    /// The length of a row of the chroma planes of NV12 and I420 in bytes,
+    /// or zero for the other layouts. As in V4L2, NV12's chroma plane has
+    /// the stride of the luma plane, and I420's chroma planes have half of
+    /// it. Tightly packed chroma rows have one sample for every two pixels.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions};
+    ///
+    /// let raw = [0; 24];
+    /// let frame = CapturedFrame::new(Dimensions::new(2, 2)?, CaptureFormat::I420, &raw, 8, 0, 1);
+    /// assert_eq!(frame.chroma_stride(), 4);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn chroma_stride(&self) -> usize {
+        let samples = (self.dimensions.width() as usize).div_ceil(2);
         match self.format {
-            CaptureFormat::I420 | CaptureFormat::Nv12 => self.dimensions.width() as usize,
-            _ if self.stride == 0 => self.packed_row(),
-            _ => self.stride,
+            CaptureFormat::Nv12 if self.stride == 0 => samples * 2,
+            CaptureFormat::Nv12 => self.stride,
+            CaptureFormat::I420 if self.stride == 0 => samples,
+            CaptureFormat::I420 => self.stride / 2,
+            _ => 0,
+        }
+    }
+
+    /// The shortest stride that fits a row of pixels. An explicit stride
+    /// for NV12 or I420 must also fit a row of chroma samples, so it is at
+    /// least the width rounded up to an even number.
+    const fn min_stride(&self) -> usize {
+        match self.format {
+            CaptureFormat::I420 | CaptureFormat::Nv12 if self.stride != 0 => {
+                (self.dimensions.width() as usize).next_multiple_of(2)
+            }
+            _ => self.packed_row(),
         }
     }
 
@@ -431,24 +480,27 @@ impl<'a> CapturedFrame<'a> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn used_len(&self) -> Result<usize, ImportError> {
-        let width = self.dimensions.width() as usize;
         let height = self.dimensions.height() as usize;
         let row = self.row_stride();
-        if row < self.packed_row() {
+        if row < self.min_stride() {
             return Err(ImportError::StrideTooSmall {
                 format: self.format,
                 stride: row,
-                min_stride: self.packed_row(),
+                min_stride: self.min_stride(),
             });
         }
+        let luma = row.saturating_mul(height);
+        let chroma_rows = height.div_ceil(2);
         let required = match self.format {
-            CaptureFormat::I420 | CaptureFormat::Nv12 => {
-                let chroma = width.div_ceil(2).saturating_mul(height.div_ceil(2));
-                width
-                    .saturating_mul(height)
-                    .saturating_add(chroma.saturating_mul(2))
+            CaptureFormat::Nv12 => {
+                luma.saturating_add(self.chroma_stride().saturating_mul(chroma_rows))
             }
-            _ => row.saturating_mul(height),
+            CaptureFormat::I420 => luma.saturating_add(
+                self.chroma_stride()
+                    .saturating_mul(chroma_rows)
+                    .saturating_mul(2),
+            ),
+            _ => luma,
         };
         if self.source.len() < required {
             return Err(ImportError::BufferTooSmall {
@@ -606,18 +658,17 @@ fn decode_yuy2(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
 fn decode_i420(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
     let width = frame.dimensions().width() as usize;
     let height = frame.dimensions().height() as usize;
-    let y_size = width * height;
-    let uv_w = width.div_ceil(2);
-    let uv_size = uv_w * height.div_ceil(2);
+    let (row, chroma_row) = (frame.row_stride(), frame.chroma_stride());
+    let chroma_len = chroma_row * height.div_ceil(2);
     let raw = frame.pixels()?;
 
-    let (y_plane, chroma) = raw.split_at(y_size);
-    let (u_plane, v_plane) = chroma.split_at(uv_size);
+    let (y_plane, chroma) = raw.split_at(row * height);
+    let (u_plane, v_plane) = chroma.split_at(chroma_len);
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         for x in 0..width {
-            let luma = y_plane[y * width + x];
-            let uv_idx = (y / 2) * uv_w + (x / 2);
+            let luma = y_plane[y * row + x];
+            let uv_idx = (y / 2) * chroma_row + (x / 2);
             let [red, green, blue] = yuv_to_rgb(luma, u_plane[uv_idx], v_plane[uv_idx]);
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
@@ -628,16 +679,15 @@ fn decode_i420(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
 fn decode_nv12(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
     let width = frame.dimensions().width() as usize;
     let height = frame.dimensions().height() as usize;
-    let y_size = width * height;
-    let uv_w = width.div_ceil(2);
+    let (row, chroma_row) = (frame.row_stride(), frame.chroma_stride());
     let raw = frame.pixels()?;
 
-    let (y_plane, uv_plane) = raw.split_at(y_size);
+    let (y_plane, uv_plane) = raw.split_at(row * height);
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         for x in 0..width {
-            let luma = y_plane[y * width + x];
-            let uv_idx = ((y / 2) * uv_w + (x / 2)) * 2;
+            let luma = y_plane[y * row + x];
+            let uv_idx = (y / 2) * chroma_row + (x / 2) * 2;
             let [red, green, blue] = yuv_to_rgb(luma, uv_plane[uv_idx], uv_plane[uv_idx + 1]);
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
@@ -724,6 +774,52 @@ mod tests {
                 vec![255; 16]
             )?
         );
+        Ok(())
+    }
+
+    /// A 4x2 frame in `format`, with each row of the first plane padded to
+    /// `stride` bytes and the chroma rows padded as V4L2 pads them: NV12's
+    /// chroma plane has the same stride, and I420's chroma planes have half.
+    fn planar_4x2(format: CaptureFormat, stride: usize) -> Vec<u8> {
+        let luma = [[16u8, 60, 120, 235], [40, 90, 150, 200]];
+        let blue = [100u8, 200];
+        let red = [180u8, 50];
+        let pad = |row: &[u8], len: usize| {
+            let mut padded = row.to_vec();
+            padded.resize(len, 0xee);
+            padded
+        };
+        let mut bytes = Vec::new();
+        for row in luma {
+            bytes.extend(pad(&row, stride.max(4)));
+        }
+        if format == CaptureFormat::Nv12 {
+            let interleaved = [blue[0], red[0], blue[1], red[1]];
+            bytes.extend(pad(&interleaved, stride.max(4)));
+        } else {
+            let chroma_stride = if stride == 0 { 2 } else { stride / 2 };
+            bytes.extend(pad(&blue, chroma_stride));
+            bytes.extend(pad(&red, chroma_stride));
+        }
+        bytes
+    }
+
+    #[rstest]
+    #[case::nv12(CaptureFormat::Nv12)]
+    #[case::i420(CaptureFormat::I420)]
+    fn padded_yuv_420_rows_give_the_packed_frame(
+        #[case] format: CaptureFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dimensions = Dimensions::new(4, 2)?;
+        let packed = planar_4x2(format, 0);
+        let padded = planar_4x2(format, 8);
+
+        let expected =
+            CpuImporter.import(&CapturedFrame::new(dimensions, format, &packed, 0, 0, 1))?;
+        let actual =
+            CpuImporter.import(&CapturedFrame::new(dimensions, format, &padded, 8, 0, 1))?;
+
+        assert_eq!(actual, expected);
         Ok(())
     }
 

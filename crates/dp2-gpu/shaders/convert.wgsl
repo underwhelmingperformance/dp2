@@ -14,6 +14,8 @@ struct Settings {
     format: u32,
     // Where the frame starts in the source buffer, in bytes.
     offset: u32,
+    // The length of a row of the chroma planes of NV12 and I420.
+    chroma_stride: u32,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<u32>;
@@ -92,18 +94,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         case 7u: {
-            let chroma_width = (width + 1u) / 2u;
-            let chroma_len = chroma_width * ((height + 1u) / 2u);
-            let luma_len = width * height;
-            let chroma = (y / 2u) * chroma_width + x / 2u;
+            let luma_len = settings.stride * height;
+            let chroma_len = settings.chroma_stride * ((height + 1u) / 2u);
+            let chroma = (y / 2u) * settings.chroma_stride + x / 2u;
             let cb = byte_at(luma_len + chroma);
             let cr = byte_at(luma_len + chroma_len + chroma);
-            colour = pack(yuv_to_rgb(byte_at(index), cb, cr), 255u);
+            colour = pack(yuv_to_rgb(byte_at(row + x), cb, cr), 255u);
         }
         default: {
-            let chroma_width = (width + 1u) / 2u;
-            let chroma = width * height + ((y / 2u) * chroma_width + x / 2u) * 2u;
-            colour = pack(yuv_to_rgb(byte_at(index), byte_at(chroma), byte_at(chroma + 1u)), 255u);
+            let chroma = settings.stride * height + (y / 2u) * settings.chroma_stride + (x / 2u) * 2u;
+            colour = pack(yuv_to_rgb(byte_at(row + x), byte_at(chroma), byte_at(chroma + 1u)), 255u);
         }
     }
     pixels[index] = colour;

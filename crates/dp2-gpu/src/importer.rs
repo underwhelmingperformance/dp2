@@ -34,7 +34,7 @@ const WORKGROUP: usize = 64;
 const SOURCE_BINDING: u32 = 0;
 /// The binding of the output buffer, which changes for each frame.
 const OUTPUT_BINDING: u32 = 2;
-/// The size of the shader's `Settings` uniform: five words, padded to a
+/// The size of the shader's `Settings` uniform: six words, padded to a
 /// multiple of 16 bytes.
 const SETTINGS_LEN: usize = 32;
 
@@ -175,6 +175,7 @@ struct ConvertPass {
     format: CaptureFormat,
     dimensions: Dimensions,
     stride: usize,
+    chroma_stride: usize,
 }
 
 impl ConvertPass {
@@ -221,6 +222,7 @@ impl ConvertPass {
             format: frame.format(),
             dimensions,
             stride: frame.row_stride(),
+            chroma_stride: frame.chroma_stride(),
         })
     }
 
@@ -229,6 +231,7 @@ impl ConvertPass {
         frame.format() == self.format
             && frame.dimensions() == self.dimensions
             && frame.row_stride() == self.stride
+            && frame.chroma_stride() == self.chroma_stride
     }
 
     /// The buffer that contains a frame from `source`, the frame's offset in
@@ -272,6 +275,7 @@ impl ConvertPass {
             u32::try_from(self.stride).unwrap_or(u32::MAX),
             format_code(self.format),
             u32::try_from(offset).unwrap_or(u32::MAX),
+            u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.settings.write(0, &bytes);

@@ -46,7 +46,7 @@ fn cpu_frame(
             input,
             CaptureFormat::Nv12,
             bytes,
-            input.width() as usize,
+            0,
             0,
             0,
         ))?,
