@@ -7,6 +7,8 @@ import St from "gi://St";
 
 import * as QuickSettings from "resource:///org/gnome/shell/ui/quickSettings.js";
 
+import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
+
 import { ICON } from "./icon.js";
 import type { IndicatorView } from "./views.js";
 
@@ -27,11 +29,16 @@ export const DepthCameraIndicator = GObject.registerClass(
       this.fraction = null;
       this.camera = this._addIndicator();
       this.camera.icon_name = ICON;
-      this.ring = new St.DrawingArea({ style_class: "dp2-download-ring" });
+      this.camera.accessible_name = _("Depth Camera is on");
+      this.ring = new St.DrawingArea({
+        style_class: "dp2-download-ring",
+        accessible_name: _("Downloading a model"),
+      });
       this.ring.connect("repaint", (area) => this.paintRing(area));
       this.add_child(this.ring);
       this.badge = this._addIndicator();
       this.badge.icon_name = "dialog-warning-symbolic";
+      this.badge.accessible_name = _("A model download failed");
       this.render({
         visible: false,
         streaming: false,

@@ -3,6 +3,7 @@ src/client.ts
 src/daemonLink.ts
 src/depthCamera.ts
 src/dp2Error.ts
+src/exchangeCancelled.ts
 src/extension.ts
 src/icon.ts
 src/ids.ts

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import Atk from "gi://Atk";
 import Clutter from "gi://Clutter";
 import Cogl from "gi://Cogl";
 import GLib from "gi://GLib";
@@ -53,6 +54,8 @@ export const PreviewMenuItem = GObject.registerClass(
         content: this.imageContent,
         content_gravity: Clutter.ContentGravity.RESIZE_ASPECT,
         visible: false,
+        accessible_name: _("Camera preview"),
+        accessible_role: Atk.Role.IMAGE,
       });
 
       this.buildPlaceholder();
