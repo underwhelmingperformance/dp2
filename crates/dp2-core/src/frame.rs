@@ -2,11 +2,17 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{
+    any::Any,
+    fmt,
+    num::NonZeroU32,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::FrameError;
+use crate::{ErrorCause, FrameError};
 
 /// The nominal rate of a video stream, in frames per second, as a fraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -247,15 +253,73 @@ impl PixelFormat {
     }
 }
 
-/// A decoded video frame in host memory.
+/// Pixels that live on a device, such as a buffer on a GPU. The crate that
+/// implements this trait downcasts frames through [`DeviceFrame::as_any`] to
+/// use the pixels where they are, and everything else reads them through
+/// [`VideoFrame::data`].
+pub trait DeviceFrame: Send + Sync + fmt::Debug {
+    /// The frame's size.
+    fn dimensions(&self) -> Dimensions;
+
+    /// The layout of the pixels that [`DeviceFrame::download`] returns.
+    fn format(&self) -> PixelFormat;
+
+    /// Copies the pixels into host memory, tightly packed in
+    /// [`DeviceFrame::format`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if the copy fails.
+    fn download(&self) -> Result<Vec<u8>, ErrorCause>;
+
+    /// The frame as [`Any`], for downcasting to the implementing type.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Where a frame's pixels are.
+#[derive(Debug, Clone)]
+enum Pixels {
+    /// Rows of `stride` bytes in host memory.
+    Host { stride: usize, data: Vec<u8> },
+    /// Pixels on a device, with their packed copy in host memory once
+    /// something has read them.
+    Device {
+        frame: Arc<dyn DeviceFrame>,
+        host: OnceLock<Vec<u8>>,
+    },
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Host { stride, data },
+                Self::Host {
+                    stride: other_stride,
+                    data: other_data,
+                },
+            ) => stride == other_stride && data == other_data,
+            (Self::Device { frame, .. }, Self::Device { frame: other, .. }) => {
+                std::ptr::addr_eq(Arc::as_ptr(frame), Arc::as_ptr(other))
+            }
+            (Self::Host { .. }, Self::Device { .. }) | (Self::Device { .. }, Self::Host { .. }) => {
+                false
+            }
+        }
+    }
+}
+
+impl Eq for Pixels {}
+
+/// A decoded video frame, in host memory or on a device. Two frames on a
+/// device are equal only when they share the same [`DeviceFrame`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoFrame {
     dimensions: Dimensions,
     format: PixelFormat,
-    stride: usize,
     timestamp_ns: u64,
     sequence: u64,
-    data: Vec<u8>,
+    pixels: Pixels,
 }
 
 impl VideoFrame {
@@ -302,11 +366,59 @@ impl VideoFrame {
         Ok(Self {
             dimensions,
             format,
-            stride,
             timestamp_ns,
             sequence,
-            data,
+            pixels: Pixels::Host { stride, data },
         })
+    }
+
+    /// Creates a frame whose pixels stay on a device until something reads
+    /// them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame, testing::FakeDeviceFrame};
+    ///
+    /// let device = FakeDeviceFrame::new(Dimensions::new(1, 1)?, PixelFormat::Rgb8, vec![1, 2, 3]);
+    /// let frame = VideoFrame::on_device(Arc::new(device), 0, 1);
+    /// assert_eq!(frame.data()?, &[1, 2, 3]);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub fn on_device(frame: Arc<dyn DeviceFrame>, timestamp_ns: u64, sequence: u64) -> Self {
+        Self {
+            dimensions: frame.dimensions(),
+            format: frame.format(),
+            timestamp_ns,
+            sequence,
+            pixels: Pixels::Device {
+                frame,
+                host: OnceLock::new(),
+            },
+        }
+    }
+
+    /// The frame's pixels on a device, or `None` for a frame in host
+    /// memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, PixelFormat, VideoFrame};
+    ///
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 0, vec![0; 3])?;
+    /// assert!(frame.device().is_none());
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub fn device(&self) -> Option<&dyn DeviceFrame> {
+        match &self.pixels {
+            Pixels::Host { .. } => None,
+            Pixels::Device { frame, .. } => Some(frame.as_ref()),
+        }
     }
 
     /// Creates a tightly packed video frame whose stride equals `width *
@@ -372,7 +484,8 @@ impl VideoFrame {
         self.format
     }
 
-    /// Returns the row stride in bytes.
+    /// Returns the row stride in bytes. The pixels of a frame on a device
+    /// are tightly packed when [`VideoFrame::data`] reads them.
     ///
     /// # Examples
     ///
@@ -386,7 +499,12 @@ impl VideoFrame {
     /// ```
     #[must_use]
     pub const fn stride(&self) -> usize {
-        self.stride
+        match &self.pixels {
+            Pixels::Host { stride, .. } => *stride,
+            Pixels::Device { .. } => {
+                (self.dimensions.width() as usize) * self.format.bytes_per_pixel()
+            }
+        }
     }
 
     /// Returns the capture timestamp in nanoseconds.
@@ -423,7 +541,13 @@ impl VideoFrame {
         self.sequence
     }
 
-    /// Returns the raw pixel buffer.
+    /// Returns the raw pixel buffer. The first call on a frame on a device
+    /// downloads its pixels, and later calls return the same copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::DownloadFailed`] if the device cannot copy the
+    /// pixels into host memory. A later call tries again.
     ///
     /// # Examples
     ///
@@ -432,15 +556,28 @@ impl VideoFrame {
     ///
     /// let dims = Dimensions::new(1, 1)?;
     /// let frame = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 0, vec![1, 2, 3])?;
-    /// assert_eq!(frame.data(), &[1, 2, 3]);
+    /// assert_eq!(frame.data()?, &[1, 2, 3]);
     /// # Ok::<(), dp2_core::FrameError>(())
     /// ```
-    #[must_use]
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    pub fn data(&self) -> Result<&[u8], FrameError> {
+        match &self.pixels {
+            Pixels::Host { data, .. } => Ok(data),
+            Pixels::Device { frame, host } => {
+                if let Some(bytes) = host.get() {
+                    return Ok(bytes);
+                }
+                let bytes = frame.download().map_err(FrameError::DownloadFailed)?;
+                Ok(host.get_or_init(|| bytes))
+            }
+        }
     }
 
     /// Converts the frame into a tightly packed `Rgb8` byte vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::DownloadFailed`] if the frame is on a device
+    /// that cannot copy its pixels into host memory.
     ///
     /// # Examples
     ///
@@ -449,18 +586,19 @@ impl VideoFrame {
     ///
     /// let dims = Dimensions::new(1, 1)?;
     /// let frame = VideoFrame::packed(dims, PixelFormat::Bgra8, 0, 0, vec![30, 20, 10, 255])?;
-    /// assert_eq!(frame.to_rgb8(), vec![10, 20, 30]);
+    /// assert_eq!(frame.to_rgb8()?, vec![10, 20, 30]);
     /// # Ok::<(), dp2_core::FrameError>(())
     /// ```
-    #[must_use]
-    pub fn to_rgb8(&self) -> Vec<u8> {
+    pub fn to_rgb8(&self) -> Result<Vec<u8>, FrameError> {
+        let data = self.data()?;
+        let stride = self.stride();
         let width = self.dimensions.width() as usize;
         let height = self.dimensions.height() as usize;
         let bpp = self.format.bytes_per_pixel();
         let mut out = Vec::with_capacity(width * height * 3);
 
         for y in 0..height {
-            let row = &self.data[y * self.stride..y * self.stride + width * bpp];
+            let row = &data[y * stride..y * stride + width * bpp];
             for pixel in row.chunks_exact(bpp) {
                 match self.format {
                     PixelFormat::Rgba8 | PixelFormat::Rgb8 => {
@@ -473,7 +611,7 @@ impl VideoFrame {
             }
         }
 
-        out
+        Ok(out)
     }
 
     /// Builds a tightly packed frame in `format` from tightly packed `Rgb8`
@@ -493,7 +631,7 @@ impl VideoFrame {
     ///
     /// let dims = Dimensions::new(1, 1)?;
     /// let frame = VideoFrame::from_rgb8(dims, PixelFormat::Bgra8, 10, 2, &[10, 20, 30])?;
-    /// assert_eq!(frame.data(), &[30, 20, 10, 255]);
+    /// assert_eq!(frame.data()?, &[30, 20, 10, 255]);
     /// # Ok::<(), dp2_core::FrameError>(())
     /// ```
     pub fn from_rgb8(
@@ -533,6 +671,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::testing::FakeDeviceFrame;
 
     #[rstest]
     #[case::zero_width(0, 10)]
@@ -576,8 +715,101 @@ mod tests {
     ) -> Result<(), FrameError> {
         let dims = Dimensions::new(1, 1)?;
         let frame = VideoFrame::from_rgb8(dims, format, 123, 4, &[10, 20, 30])?;
-        assert_eq!(frame.data(), expected_bytes.as_slice());
-        assert_eq!(frame.to_rgb8(), vec![10, 20, 30]);
+        assert_eq!(
+            (frame.data()?, frame.to_rgb8()?),
+            (expected_bytes.as_slice(), vec![10, 20, 30])
+        );
+        Ok(())
+    }
+
+    /// A device frame with one BGRA pixel per test.
+    fn bgra_device_frame() -> Result<Arc<FakeDeviceFrame>, FrameError> {
+        Ok(Arc::new(FakeDeviceFrame::new(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Bgra8,
+            vec![30, 20, 10, 255, 3, 2, 1, 255],
+        )))
+    }
+
+    #[test]
+    fn device_frames_download_once() -> Result<(), FrameError> {
+        let device = bgra_device_frame()?;
+        let frame = VideoFrame::on_device(device.clone(), 5, 6);
+
+        let read = (
+            frame.dimensions(),
+            frame.format(),
+            frame.stride(),
+            frame.timestamp_ns(),
+            frame.sequence(),
+            frame.data()?.to_vec(),
+            frame.to_rgb8()?,
+            device.downloads(),
+        );
+
+        assert_eq!(
+            read,
+            (
+                Dimensions::new(2, 1)?,
+                PixelFormat::Bgra8,
+                8,
+                5,
+                6,
+                vec![30, 20, 10, 255, 3, 2, 1, 255],
+                vec![10, 20, 30, 1, 2, 3],
+                1
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_downloads_are_retried() -> Result<(), FrameError> {
+        let device = Arc::new(FakeDeviceFrame::failing(
+            Dimensions::new(1, 1)?,
+            PixelFormat::Rgba8,
+        ));
+        let frame = VideoFrame::on_device(device.clone(), 0, 0);
+
+        assert_matches!(frame.data(), Err(FrameError::DownloadFailed(_)));
+        assert_matches!(frame.data(), Err(FrameError::DownloadFailed(_)));
+        assert_eq!(device.downloads(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn device_frames_are_equal_only_to_the_same_device_frame() -> Result<(), FrameError> {
+        let device = bgra_device_frame()?;
+        let frame = VideoFrame::on_device(device.clone(), 0, 0);
+        let same = VideoFrame::on_device(device, 0, 0);
+        let copy = VideoFrame::on_device(bgra_device_frame()?, 0, 0);
+        let host = VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Bgra8,
+            0,
+            0,
+            vec![30, 20, 10, 255, 3, 2, 1, 255],
+        )?;
+
+        assert_eq!(
+            (frame == same, frame == copy, frame == host),
+            (true, false, false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_frames_return_their_device_pixels() -> Result<(), FrameError> {
+        let device = bgra_device_frame()?;
+        let frame = VideoFrame::on_device(device.clone(), 0, 0);
+        let host = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 0, vec![0; 3])?;
+
+        let found = frame
+            .device()
+            .and_then(|pixels| pixels.as_any().downcast_ref::<FakeDeviceFrame>())
+            .map(|pixels| std::ptr::eq(pixels, Arc::as_ptr(&device)));
+
+        assert_eq!((found, host.device().is_none()), (Some(true), true));
         Ok(())
     }
 
@@ -589,7 +821,10 @@ mod tests {
             7, 8, 9, 10, 11, 12, 88, 88, // row 1 with 2 padding bytes
         ];
         let frame = VideoFrame::new(dims, PixelFormat::Rgb8, 8, 0, 0, data)?;
-        assert_eq!(frame.to_rgb8(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            frame.to_rgb8()?,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
         Ok(())
     }
 }

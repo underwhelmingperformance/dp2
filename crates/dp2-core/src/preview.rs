@@ -169,7 +169,7 @@ pub fn downsample_preview(
         (max_width, dst_h)
     };
     let dimensions = Dimensions::new(dst_w, dst_h)?;
-    let rgb = frame.to_rgb8();
+    let rgb = frame.to_rgb8()?;
 
     let src_width = src_w as usize;
     let src_height = src_h as usize;

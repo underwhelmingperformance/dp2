@@ -426,7 +426,7 @@ impl OnnxDepthPro2Estimator {
                     return Ok(*cached);
                 }
 
-                let tensor = frame_to_nchw_f32(frame, focal.input_dimensions);
+                let tensor = frame_to_nchw_f32(frame, focal.input_dimensions)?;
                 let pixel_val = Tensor::from_array(tensor).map_err(|source| OnnxError::Tensor {
                     tensor: "pixel_values".into(),
                     source,
@@ -481,7 +481,7 @@ impl DepthEstimator for OnnxDepthPro2Estimator {
             None
         };
 
-        let pixel_values = self.preprocessing.pixel_values(frame, model_dims);
+        let pixel_values = self.preprocessing.pixel_values(frame, model_dims)?;
         let pixel_tensor = TensorRef::from_array_view(pixel_values.view()).map_err(|source| {
             OnnxError::Tensor {
                 tensor: "pixel_values".into(),

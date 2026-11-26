@@ -105,7 +105,7 @@ fn the_gpu_background_matches_the_cpu_effect(
         .to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected
-        .data()
+        .data()?
         .iter()
         .zip(&actual)
         .enumerate()
@@ -114,7 +114,7 @@ fn the_gpu_background_matches_the_cpu_effect(
         .collect();
     assert_eq!(
         (actual.len(), mismatches),
-        (expected.data().len(), Vec::new())
+        (expected.data()?.len(), Vec::new())
     );
     Ok(())
 }

@@ -931,7 +931,7 @@ mod tests {
                 input: &VideoFrame,
                 _depth: Option<&DepthMap>,
             ) -> Result<VideoFrame, EffectError> {
-                let rgb: Vec<u8> = input.to_rgb8().into_iter().map(|v| 255 - v).collect();
+                let rgb: Vec<u8> = input.to_rgb8()?.into_iter().map(|v| 255 - v).collect();
                 Ok(VideoFrame::from_rgb8(
                     input.dimensions(),
                     input.format(),
@@ -968,7 +968,7 @@ mod tests {
             vec![10, 20, 30],
         )?;
         let out = effect.apply(&frame, None)?;
-        assert_eq!(out.data(), &[245, 235, 225]);
+        assert_eq!(out.data()?, &[245, 235, 225]);
         Ok(())
     }
 }

@@ -104,6 +104,11 @@ pub enum FrameError {
         /// Minimum required byte length.
         expected: usize,
     },
+
+    /// The device that keeps a frame's pixels could not copy them into
+    /// host memory.
+    #[error("could not download the frame from its device")]
+    DownloadFailed(#[source] ErrorCause),
 }
 
 /// Errors returned by depth map construction or depth estimation.
@@ -151,6 +156,10 @@ pub enum DepthError {
         #[source]
         source: ErrorCause,
     },
+
+    /// The input frame's pixels could not be read.
+    #[error("could not read the input frame")]
+    Frame(#[from] FrameError),
 }
 
 /// Errors returned when a model request cannot be queued.

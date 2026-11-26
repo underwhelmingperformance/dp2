@@ -212,7 +212,7 @@ impl GpuEffect {
         let PassState::Built { pass, .. } = &mut *state else {
             return Ok(None);
         };
-        let frame = Frame::new(layout, dimensions, input.data())?;
+        let frame = Frame::new(layout, dimensions, input.data()?)?;
         pass.run(built_in, &frame, depth.values_meters()).map(Some)
     }
 

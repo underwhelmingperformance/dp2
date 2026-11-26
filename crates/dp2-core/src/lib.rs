@@ -46,7 +46,7 @@ pub use error::{
     DepthError, EffectError, ErrorCause, FrameError, InvalidValue, ModelControlError,
     PipelineError, SinkError, SourceError,
 };
-pub use frame::{Dimensions, FrameRate, PixelFormat, VideoFrame};
+pub use frame::{DeviceFrame, Dimensions, FrameRate, PixelFormat, VideoFrame};
 pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,

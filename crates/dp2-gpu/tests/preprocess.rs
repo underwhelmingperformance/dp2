@@ -65,7 +65,7 @@ fn the_gpu_tensor_matches_the_cpu_tensor(
     let target = Dimensions::new(target.0, target.1)?;
 
     let frame = cpu_frame(layout, input, &bytes)?;
-    let expected: Vec<f32> = frame_to_nchw_f32(&frame, target).iter().copied().collect();
+    let expected: Vec<f32> = frame_to_nchw_f32(&frame, target)?.iter().copied().collect();
     let context = GpuContext::new()?;
     let mut pass = Preprocessor::new(&context, layout, input, target)?;
     let actual = pass.run(&Frame::new(layout, input, &bytes)?)?.to_vec();
