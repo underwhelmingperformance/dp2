@@ -115,6 +115,11 @@ impl HostBuffer {
         }
     }
 
+    /// The device that the buffer belongs to.
+    pub(crate) const fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
     /// The buffer's contents.
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the mapping covers `size` bytes. The GPU does not write to
