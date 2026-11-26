@@ -285,7 +285,18 @@ impl FromStr for FogDensity {
 }
 
 impl FogDensity {
-    const fn strength(self) -> f32 {
+    /// The fog's extinction coefficient: how quickly the fog thickens with
+    /// distance beyond the subject.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FogDensity;
+    ///
+    /// assert!(FogDensity::Heavy.strength() > FogDensity::Light.strength());
+    /// ```
+    #[must_use]
+    pub const fn strength(self) -> f32 {
         match self {
             Self::Light => 1.2,
             Self::Medium => 2.4,
@@ -334,7 +345,17 @@ impl FromStr for FogTint {
 }
 
 impl FogTint {
-    const fn rgb(self) -> [u8; 3] {
+    /// The fog's colour as RGB bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::FogTint;
+    ///
+    /// assert_eq!(FogTint::Mist.rgb(), [206, 218, 232]);
+    /// ```
+    #[must_use]
+    pub const fn rgb(self) -> [u8; 3] {
         match self {
             Self::Mist => [206, 218, 232],
             Self::Golden => [246, 198, 134],
