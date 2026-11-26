@@ -15,11 +15,12 @@ The Rust workspace separates domain logic from operating system, machine
 learning, and IPC adapters through dependency-injection traits:
 
 - `crates/dp2-core`: video frame and depth map domain types, traits
-  (`VideoSource`, `VideoSink`, `FrameImporter`, `DepthEstimator`, `FrameEffect`,
-  `EffectFactory`, `SourceFactory`, `ModelControl`, `EstimatorSink`, `Clock`,
-  `StateObserver`), the CPU importer of captured buffers, built-in effects,
-  model job types, preview downsampling, and the runtime pipeline engine. It has
-  no OS, PipeWire, ONNX, or IPC dependencies.
+  (`VideoSource`, `VideoSink`, `FrameImporter`, `DepthEstimator`,
+  `AsyncDepthEstimator`, `FrameEffect`, `EffectFactory`, `SourceFactory`,
+  `ModelControl`, `EstimatorSink`, `Clock`, `StateObserver`), the CPU importer
+  of captured buffers, built-in effects, model job types, preview downsampling,
+  and the runtime pipeline engine. It has no OS, PipeWire, ONNX, or IPC
+  dependencies.
 - `crates/dp2-depth`: [Depth Pro 2][depth-pro-2] ONNX Runtime estimator via
   `ort` dynamic loading, supporting single-frame and temporally consistent
   streaming graphs (`past_*` / `present_*`) and optional focal-length
@@ -104,10 +105,16 @@ that is still pending is a model job:
 `SetEffect` changes `active_effect` between two frames. An effect that needs
 depth fails with `ModelRequired` until a model is installed, so the camera waits
 for a model only at start-up, while the daemon installs its first model in the
-background. If depth estimation or the effect fails for a frame, the pipeline
-drops that frame, reports the reason as `frame_error` until a frame is published
-again, and continues with the next frame. `frames_dropped` counts the frames
-that were read and not published.
+background.
+
+The daemon runs the depth estimator on a thread of its own (`ThreadedDepth`).
+The pipeline offers a frame whenever the estimator is idle and applies the
+newest finished depth map to every frame, so the camera keeps its own frame rate
+and a depth map can be a few frames older than the frame that it is applied to.
+Until the first depth map finishes, frames that need depth are dropped. If a
+depth result or the effect fails, the pipeline drops that frame, reports the
+reason as `frame_error` until a frame is published again, and continues with the
+next frame. `frames_dropped` counts the frames that were read and not published.
 
 If the source fails, for example because its camera is unplugged, the pipeline
 treats it as ended: `state` becomes `waiting_for_source`, and `source_error`

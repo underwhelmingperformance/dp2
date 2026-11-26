@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthEstimator, Dimensions,
-    EffectConfig, EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, FrameEffect,
-    FrameError, FrameRate, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor,
-    ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewStage, PreviewWidth,
-    SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName, SourceTarget,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    ActiveModel, AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, CompletedDepth,
+    DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError,
+    EffectRegistry, EstimatorSink, FrameEffect, FrameError, FrameRate, JobHandle, JobId,
+    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice,
+    PipelineError, PreviewFrame, PreviewStage, PreviewWidth, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, SourceName, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -2024,6 +2025,15 @@ pub struct Pipeline<S, K, D, C> {
     clock: C,
     controller: PipelineController,
     last_frame: Option<FrameTiming>,
+    /// The newest depth map that the estimator finished, which each frame
+    /// uses until a newer one finishes.
+    depth: Option<LatestDepth>,
+}
+
+/// A finished depth map and how long the estimator took to produce it.
+struct LatestDepth {
+    map: Arc<DepthMap>,
+    inference_ms: f64,
 }
 
 /// When the previous frame was published, and which uninterrupted run of
@@ -2038,7 +2048,7 @@ impl<S, K, D, C> Pipeline<S, K, D, C>
 where
     S: VideoSource,
     K: VideoSink,
-    D: DepthEstimator,
+    D: AsyncDepthEstimator,
     C: Clock,
 {
     /// Creates a new pipeline from injected source, sink, depth estimator,
@@ -2085,6 +2095,7 @@ where
             clock,
             controller,
             last_frame: None,
+            depth: None,
         }
     }
 
@@ -2223,23 +2234,36 @@ where
             if self.controller.take_stale_depth() {
                 debug!("resetting depth estimator temporal state");
                 self.estimator.reset();
+                self.depth = None;
             }
 
+            if let Some(done) = self.estimator.poll()
+                && let Err(err) = self.accept_depth(done, Duration::ZERO)
+            {
+                return Ok(self.drop_frame(&err));
+            }
             let t0 = self.clock.now();
-            let depth_map = match self.estimator.estimate(&frame) {
-                Ok(depth_map) => depth_map,
-                Err(err) => return Ok(self.drop_frame(&err)),
+            if let Submission::Completed(done) = self.estimator.submit(&frame) {
+                let elapsed = self.clock.now().saturating_sub(t0);
+                if let Err(err) = self.accept_depth(done, elapsed) {
+                    return Ok(self.drop_frame(&err));
+                }
+            }
+            let Some(latest) = &self.depth else {
+                debug!("no depth map has finished yet; dropping the frame");
+                self.controller.record_dropped(self.clock.now());
+                return Ok(StepOutcome::Dropped);
             };
-            let elapsed_ms = self.clock.now().saturating_sub(t0).as_secs_f64() * 1_000.0;
-            let focal = depth_map.focal_length_px();
-            (Some(depth_map), Some(elapsed_ms), Some(focal))
+            let map = Arc::clone(&latest.map);
+            let focal = map.focal_length_px();
+            (Some(map), Some(latest.inference_ms), Some(focal))
         } else {
             self.controller.mark_depth_stale();
             (None, None, None)
         };
 
         let t0 = self.clock.now();
-        let output = match effect.apply(&frame, depth.as_ref()) {
+        let output = match effect.apply(&frame, depth.as_deref()) {
             Ok(output) => output,
             Err(err) => return Ok(self.drop_frame(&err)),
         };
@@ -2271,6 +2295,19 @@ where
             .record_frame(output, now, fps, inference_ms, effect_ms, focal_length_px);
 
         Ok(StepOutcome::Processed)
+    }
+
+    /// Keeps a finished depth map for this frame and later ones, or returns
+    /// the estimator's error. `elapsed` is the time that the pipeline's clock
+    /// measured when the estimator finished inside `submit`.
+    fn accept_depth(&mut self, done: CompletedDepth, elapsed: Duration) -> Result<(), DepthError> {
+        let map = done.result?;
+        let inference = done.inference.unwrap_or(elapsed);
+        self.depth = Some(LatestDepth {
+            map: Arc::new(map),
+            inference_ms: inference.as_secs_f64() * 1_000.0,
+        });
+        Ok(())
     }
 
     /// Drops a frame that could not be processed. The depth estimator's
@@ -2364,13 +2401,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        time::Duration,
+    };
 
     use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::{
-        Colormap, DepthMapConfig, DepthRange, EffectId, PixelFormat, VideoFrame,
+        AsyncDepthEstimator, Colormap, CompletedDepth, DepthError, DepthMapConfig, DepthRange,
+        EffectId, PixelFormat, Submission, VideoFrame,
         testing::{FakeClock, FakeDepthEstimator, FakeVideoSource, SpyObserver, SpyVideoSink},
     };
 
@@ -2516,8 +2557,154 @@ mod tests {
         }
 
         fn reset(&mut self) {
-            self.inner.reset();
+            DepthEstimator::reset(&mut self.inner);
         }
+    }
+
+    /// A depth supply that returns scripted submissions and results, and
+    /// counts its resets.
+    struct ScriptedDepth {
+        submissions: VecDeque<Submission>,
+        polls: VecDeque<Option<CompletedDepth>>,
+        resets: usize,
+    }
+
+    impl AsyncDepthEstimator for ScriptedDepth {
+        fn submit(&mut self, _: &Arc<VideoFrame>) -> Submission {
+            self.submissions.pop_front().unwrap_or(Submission::Busy)
+        }
+
+        fn poll(&mut self) -> Option<CompletedDepth> {
+            self.polls.pop_front().flatten()
+        }
+
+        fn reset(&mut self) {
+            self.resets += 1;
+        }
+    }
+
+    fn one_metre(sequence: u64) -> Result<CompletedDepth, Box<dyn std::error::Error>> {
+        Ok(CompletedDepth {
+            sequence,
+            result: Ok(crate::DepthMap::new(
+                Dimensions::new(2, 1)?,
+                vec![1.0; 2],
+                500.0,
+            )?),
+            inference: Some(Duration::from_millis(40)),
+        })
+    }
+
+    #[test]
+    fn frames_keep_the_newest_depth_while_the_estimator_is_busy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![
+                test_frame(1, [1, 2, 3])?,
+                test_frame(2, [4, 5, 6])?,
+                test_frame(3, [7, 8, 9])?,
+            ],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([Submission::Taken, Submission::Busy, Submission::Busy]),
+            polls: VecDeque::from([None, Some(one_metre(1)?), None]),
+            resets: 0,
+        };
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            depth,
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller,
+        );
+
+        let outcomes = [pipeline.step()?, pipeline.step()?, pipeline.step()?];
+
+        let (_source, sink, depth) = pipeline.into_parts();
+        let output = |sequence: u64| {
+            VideoFrame::packed(
+                Dimensions::new(2, 1)?,
+                PixelFormat::Rgb8,
+                sequence * 33_000_000,
+                sequence,
+                vec![255; 6],
+            )
+        };
+        assert_eq!(
+            (outcomes, sink.frames(), depth.resets),
+            (
+                [
+                    StepOutcome::Dropped,
+                    StepOutcome::Processed,
+                    StepOutcome::Processed
+                ],
+                &[output(2)?, output(3)?][..],
+                0,
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_depth_result_drops_the_frame_and_resets_the_estimator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![test_frame(1, [1, 2, 3])?, test_frame(2, [4, 5, 6])?],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([Submission::Taken, Submission::Taken]),
+            polls: VecDeque::from([
+                Some(CompletedDepth {
+                    sequence: 0,
+                    result: Err(DepthError::NoModelLoaded),
+                    inference: None,
+                }),
+                None,
+            ]),
+            resets: 0,
+        };
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            depth,
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller.clone(),
+        );
+
+        let outcomes = [pipeline.step()?, pipeline.step()?];
+
+        let (_source, sink, depth) = pipeline.into_parts();
+        assert_eq!(
+            (
+                outcomes,
+                sink.frames().len(),
+                depth.resets,
+                controller.status().frame_error
+            ),
+            (
+                [StepOutcome::Dropped, StepOutcome::Dropped],
+                0,
+                1,
+                Some("no Depth Pro 2 model is loaded".to_owned()),
+            )
+        );
+        Ok(())
     }
 
     #[test]

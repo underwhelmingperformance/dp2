@@ -14,10 +14,10 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    Clock, DeferredVideoSink, DepthEstimator, DownloadPolicy, DynamicDepthEstimator,
+    AsyncDepthEstimator, Clock, DeferredVideoSink, DownloadPolicy, DynamicDepthEstimator,
     DynamicVideoSource, EffectRegistry, JobId, ModelId, Pipeline, PipelineController,
-    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, UserSettings,
-    VideoSink, VideoSource,
+    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, ThreadedDepth,
+    UserSettings, VideoSink, VideoSource,
 };
 use dp2_depth::{
     ModelManager, OnnxEstimatorLoader, default_compiled_model_dir, default_model_cache_dir,
@@ -405,7 +405,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     }
 
     let source = DynamicVideoSource::new(None, controller.clone());
-    let estimator = DynamicDepthEstimator::new(None, controller.clone());
+    let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
 
     let status = run_pipeline_and_serve(
         source,
@@ -476,7 +476,7 @@ pub async fn run_pipeline_with_varlink<S, K, D, C>(
 where
     S: VideoSource + 'static,
     K: VideoSink + 'static,
-    D: DepthEstimator + 'static,
+    D: AsyncDepthEstimator + 'static,
     C: Clock + 'static,
 {
     run_pipeline_and_serve(
@@ -510,7 +510,7 @@ async fn run_pipeline_and_serve<S, K, D, C>(
 where
     S: VideoSource + 'static,
     K: VideoSink + 'static,
-    D: DepthEstimator + 'static,
+    D: AsyncDepthEstimator + 'static,
     C: Clock + 'static,
 {
     let (done_tx, done_rx) = oneshot::channel::<Result<PipelineStatus, dp2_core::PipelineError>>();
