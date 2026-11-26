@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Exponential atmospheric fog, as DepthFogEffect in dp2-core applies it. The
-// subject and background depths come from the subject-depth shaders, which
-// run first in the same submission.
+// subject and background depths scale the fog.
 
 struct Settings {
     bgra: u32,
@@ -13,8 +12,6 @@ struct Settings {
 }
 
 @group(0) @binding(2) var<uniform> settings: Settings;
-// The subject depth, then the background depth, in metres.
-@group(0) @binding(4) var<storage, read> subject_depths: array<f32, 2>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {

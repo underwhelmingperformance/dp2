@@ -9,6 +9,9 @@
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<storage, read> depth: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<u32>;
+// The subject depth, then the background depth, in metres, from the
+// subject-depth shaders, which run first in the same submission.
+@group(0) @binding(4) var<storage, read> subject_depths: array<f32, 2>;
 
 // The bit pattern of +inf. Patterns at or above it are infinite, NaN or
 // negative.
@@ -38,6 +41,32 @@ fn store(index: u32, rgb: vec3<u32>, bgra: bool) {
 // by clamp does.
 fn round_byte(value: f32) -> u32 {
     return u32(clamp(floor(value + 0.5), 0.0, 255.0));
+}
+
+fn finite(value: f32) -> bool {
+    return (bitcast<u32>(value) & INFINITY_BITS) != INFINITY_BITS;
+}
+
+// The CPU effects' smoothstep, which treats a non-finite depth as background.
+fn smooth_step(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !finite(x) {
+        return 1.0;
+    }
+    let width = max(edge1 - edge0, 1e-5);
+    let t = clamp((x - edge0) / width, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// The cutoff and feather between foreground and background, as
+// resolve_cutoff_and_feather computes them: from a manual threshold when the
+// effect has one, otherwise from the subject and background depths.
+fn cutoff_and_feather(manual: bool, threshold: f32) -> vec2<f32> {
+    if manual {
+        return vec2<f32>(threshold, clamp(threshold * 0.14, 0.05, 0.45));
+    }
+    let subject = subject_depths[0];
+    let span = max(max(subject_depths[1] - subject, subject * 0.25), 0.05);
+    return vec2<f32>(subject + span * 0.40, max(span * 0.28, 0.03));
 }
 
 // The CPU effects' lerp_rgb.
