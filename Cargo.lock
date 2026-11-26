@@ -562,6 +562,8 @@ dependencies = [
  "dp2-gpu",
  "dp2-pipewire",
  "dp2-varlink",
+ "ndarray",
+ "ort",
  "pretty_assertions",
  "rstest",
  "serde",
