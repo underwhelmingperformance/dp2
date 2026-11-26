@@ -10,12 +10,13 @@ use rstest::rstest;
 
 use crate::{
     Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
-    BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, Colormap,
-    ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
+    BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, BuiltInEffect,
+    Colormap, ColourPopConfig, ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle,
     DepthContoursConfig, DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthMap,
-    DepthOfFieldConfig, DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions,
-    EffectConfig, EffectError, EffectGroup, EffectId, EffectRegistry, FogDensity, FogTint,
-    FrameEffect, PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+    DepthMapConfig, DepthMapEffect, DepthOfFieldConfig, DepthOfFieldEffect, DepthRange,
+    DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig, EffectDescriptor,
+    EffectError, EffectGroup, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
+    PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
     auto_subject_depth_meters,
 };
 
@@ -413,4 +414,107 @@ fn rejected_values_name_the_effect_parameter_and_accepted_values(
             expected: expected.into(),
         })
     );
+}
+
+/// The effect that `built_in` describes.
+fn effect_for(built_in: &BuiltInEffect) -> Result<Box<dyn FrameEffect>, EffectError> {
+    Ok(match built_in {
+        BuiltInEffect::DepthMap(config) => Box::new(DepthMapEffect::new(config)),
+        BuiltInEffect::DepthOfField(config) => Box::new(DepthOfFieldEffect::new(config)?),
+        BuiltInEffect::BackgroundBlur(config) => Box::new(BackgroundBlurEffect::new(config)?),
+        BuiltInEffect::BackgroundReplace(config) => Box::new(BackgroundReplaceEffect::new(config)?),
+        BuiltInEffect::ColourPop(config) => Box::new(ColourPopEffect::new(config)?),
+        BuiltInEffect::DepthFog(config) => Box::new(DepthFogEffect::new(*config)),
+        BuiltInEffect::DepthContours(config) => Box::new(DepthContoursEffect::new(*config)),
+        BuiltInEffect::DepthRelight(config) => Box::new(DepthRelightEffect::new(*config)),
+        BuiltInEffect::Anaglyph3d(config) => Box::new(Anaglyph3dEffect::new(*config)),
+        BuiltInEffect::SplitView(config) => Box::new(SplitViewEffect::new(*config)),
+    })
+}
+
+#[rstest]
+#[case::depth_map(BuiltInEffect::DepthMap(DepthMapConfig {
+    colormap: Colormap::Magma,
+    range: DepthRange::new(0.5, 4.0).ok(),
+    invert: true,
+}))]
+#[case::depth_of_field(BuiltInEffect::DepthOfField(DepthOfFieldConfig {
+    blur_radius: 7,
+    focus_meters: Some(1.25),
+}))]
+#[case::background_blur(BuiltInEffect::BackgroundBlur(BackgroundBlurConfig {
+    blur_radius: 9,
+    threshold_meters: Some(2.0),
+}))]
+#[case::background_replace(BuiltInEffect::BackgroundReplace(BackgroundReplaceConfig {
+    backdrop: BackdropStyle::Solid([1, 2, 3]),
+    threshold_meters: Some(3.5),
+}))]
+#[case::colour_pop(BuiltInEffect::ColourPop(ColourPopConfig {
+    style: ColourPopStyle::Sepia,
+    threshold_meters: Some(1.5),
+}))]
+#[case::depth_fog(BuiltInEffect::DepthFog(DepthFogConfig {
+    density: FogDensity::Heavy,
+    tint: FogTint::Cyber,
+}))]
+#[case::depth_contours(BuiltInEffect::DepthContours(DepthContoursConfig {
+    style: ContourStyle::Blueprint,
+    spacing: ContourSpacing::Wide,
+}))]
+#[case::depth_relight(BuiltInEffect::DepthRelight(DepthRelightConfig {
+    preset: RelightPreset::Noir,
+}))]
+#[case::anaglyph(BuiltInEffect::Anaglyph3d(Anaglyph3dConfig {
+    strength: AnaglyphStrength::Strong,
+}))]
+#[case::split_view(BuiltInEffect::SplitView(SplitViewConfig {
+    colormap: Colormap::Viridis,
+}))]
+fn built_in_effects_describe_their_configuration(
+    #[case] built_in: BuiltInEffect,
+) -> Result<(), EffectError> {
+    assert_eq!(effect_for(&built_in)?.built_in(), Some(built_in));
+    Ok(())
+}
+
+/// An effect that renames the effect it wraps.
+struct Renamed(Box<dyn FrameEffect>);
+
+impl FrameEffect for Renamed {
+    fn descriptor(&self) -> EffectDescriptor {
+        EffectDescriptor {
+            name: "Renamed".into(),
+            ..self.0.descriptor()
+        }
+    }
+
+    fn apply(
+        &self,
+        input: &VideoFrame,
+        depth: Option<&DepthMap>,
+    ) -> Result<VideoFrame, EffectError> {
+        self.0.apply(input, depth)
+    }
+}
+
+#[test]
+fn the_registry_decorates_every_effect_that_it_builds() -> Result<(), EffectError> {
+    let registry =
+        EffectRegistry::with_builtin_effects().with_decorator(|effect| Box::new(Renamed(effect)));
+
+    let names: Vec<String> = [
+        EffectConfig::Passthrough,
+        EffectConfig::DepthMap(DepthMapConfig::default()),
+    ]
+    .iter()
+    .map(|config| {
+        registry
+            .build(config)
+            .map(|effect| effect.descriptor().name)
+    })
+    .collect::<Result<_, _>>()?;
+
+    assert_eq!(names, vec!["Renamed".to_owned(), "Renamed".to_owned()]);
+    Ok(())
 }

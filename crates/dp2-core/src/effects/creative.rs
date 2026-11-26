@@ -9,8 +9,9 @@ use super::helpers::{
     output_frame, require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
-    Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory, EffectGroup,
-    EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame, effect::colormap_spec,
+    BuiltInEffect, Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory,
+    EffectGroup, EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
+    effect::colormap_spec,
 };
 
 #[expect(
@@ -201,6 +202,13 @@ impl ColourPopEffect {
 impl FrameEffect for ColourPopEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::ColourPop(ColourPopConfig {
+            style: self.style,
+            threshold_meters: self.threshold_meters,
+        }))
     }
 
     fn apply(
@@ -465,6 +473,13 @@ impl FrameEffect for DepthFogEffect {
         Self::static_descriptor()
     }
 
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::DepthFog(DepthFogConfig {
+            density: self.density,
+            tint: self.tint,
+        }))
+    }
+
     fn apply(
         &self,
         input: &VideoFrame,
@@ -713,6 +728,13 @@ impl DepthContoursEffect {
 impl FrameEffect for DepthContoursEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::DepthContours(DepthContoursConfig {
+            style: self.style,
+            spacing: self.spacing,
+        }))
     }
 
     fn apply(
@@ -970,6 +992,12 @@ impl FrameEffect for DepthRelightEffect {
         Self::static_descriptor()
     }
 
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::DepthRelight(DepthRelightConfig {
+            preset: self.preset,
+        }))
+    }
+
     fn apply(
         &self,
         input: &VideoFrame,
@@ -1187,6 +1215,12 @@ impl FrameEffect for Anaglyph3dEffect {
         Self::static_descriptor()
     }
 
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::Anaglyph3d(Anaglyph3dConfig {
+            strength: self.strength,
+        }))
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -1329,6 +1363,12 @@ impl SplitViewEffect {
 impl FrameEffect for SplitViewEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::SplitView(SplitViewConfig {
+            colormap: self.colormap,
+        }))
     }
 
     fn apply(

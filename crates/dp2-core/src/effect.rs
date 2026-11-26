@@ -308,6 +308,36 @@ pub struct EffectDescriptor {
     pub parameters: Vec<ParameterSpec>,
 }
 
+/// A built-in effect and its configuration. Code that runs the same effect
+/// another way, such as on a GPU, reads it from [`FrameEffect::built_in`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuiltInEffect {
+    /// [`DepthMapEffect`].
+    DepthMap(DepthMapConfig),
+    /// [`DepthOfFieldEffect`](crate::DepthOfFieldEffect).
+    DepthOfField(crate::DepthOfFieldConfig),
+    /// [`BackgroundBlurEffect`](crate::BackgroundBlurEffect).
+    BackgroundBlur(crate::BackgroundBlurConfig),
+    /// [`BackgroundReplaceEffect`](crate::BackgroundReplaceEffect).
+    BackgroundReplace(crate::BackgroundReplaceConfig),
+    /// [`ColourPopEffect`](crate::ColourPopEffect).
+    ColourPop(crate::ColourPopConfig),
+    /// [`DepthFogEffect`](crate::DepthFogEffect).
+    DepthFog(crate::DepthFogConfig),
+    /// [`DepthContoursEffect`](crate::DepthContoursEffect).
+    DepthContours(crate::DepthContoursConfig),
+    /// [`DepthRelightEffect`](crate::DepthRelightEffect).
+    DepthRelight(crate::DepthRelightConfig),
+    /// [`Anaglyph3dEffect`](crate::Anaglyph3dEffect).
+    Anaglyph3d(crate::Anaglyph3dConfig),
+    /// [`SplitViewEffect`](crate::SplitViewEffect).
+    SplitView(crate::SplitViewConfig),
+}
+
+/// Wraps each effect that an [`EffectRegistry`] builds, for example to run
+/// it on a GPU.
+pub type EffectDecorator = Box<dyn Fn(Box<dyn FrameEffect>) -> Box<dyn FrameEffect> + Send + Sync>;
+
 /// A frame transformation that can be swapped at runtime inside the pipeline.
 pub trait FrameEffect: Send + Sync {
     /// Returns metadata describing this effect.
@@ -331,6 +361,12 @@ pub trait FrameEffect: Send + Sync {
         input: &VideoFrame,
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError>;
+
+    /// Returns the built-in effect and its configuration, or `None` for an
+    /// effect that is not built in.
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        None
+    }
 }
 
 /// Constructs configured [`FrameEffect`] instances from an [`EffectConfig`].
@@ -351,6 +387,7 @@ pub trait EffectFactory: Send + Sync {
 /// runtime.
 pub struct EffectRegistry {
     factories: BTreeMap<EffectId, Box<dyn EffectFactory>>,
+    decorator: Option<EffectDecorator>,
 }
 
 impl Default for EffectRegistry {
@@ -374,6 +411,7 @@ impl EffectRegistry {
     pub fn empty() -> Self {
         Self {
             factories: BTreeMap::new(),
+            decorator: None,
         }
     }
 
@@ -473,7 +511,30 @@ impl EffectRegistry {
             .factories
             .get(&id)
             .ok_or_else(|| EffectError::UnknownEffect(id.clone()))?;
-        factory.build(config)
+        let effect = factory.build(config)?;
+        Ok(match &self.decorator {
+            Some(decorator) => decorator(effect),
+            None => effect,
+        })
+    }
+
+    /// Applies `decorator` to every effect that the registry builds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry};
+    ///
+    /// let registry = EffectRegistry::with_builtin_effects().with_decorator(|effect| effect);
+    /// assert!(registry.build(&EffectConfig::Passthrough).is_ok());
+    /// ```
+    #[must_use]
+    pub fn with_decorator(
+        mut self,
+        decorator: impl Fn(Box<dyn FrameEffect>) -> Box<dyn FrameEffect> + Send + Sync + 'static,
+    ) -> Self {
+        self.decorator = Some(Box::new(decorator));
+        self
     }
 }
 
@@ -556,6 +617,14 @@ impl DepthMapEffect {
 impl FrameEffect for DepthMapEffect {
     fn descriptor(&self) -> EffectDescriptor {
         Self::static_descriptor()
+    }
+
+    fn built_in(&self) -> Option<BuiltInEffect> {
+        Some(BuiltInEffect::DepthMap(DepthMapConfig {
+            colormap: self.colormap,
+            range: self.range,
+            invert: self.invert,
+        }))
     }
 
     fn apply(
