@@ -42,7 +42,10 @@
         '';
       });
     # The GPU passes' tests need a Vulkan device. lavapipe runs Vulkan on the
-    # CPU, so the check needs no GPU.
+    # CPU, so the check needs no GPU. The tests run under the Khronos
+    # validation layer with synchronisation validation, and the layer stops
+    # the test process at its first message, so any validation error or
+    # warning fails the check.
     gpuPasses = craneLib.cargoTest (args
       // {
         pname = "dp2-gpu-passes";
@@ -51,6 +54,11 @@
         env = {
           LD_LIBRARY_PATH = "${pkgs.vulkan-loader}/lib";
           VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
+          VK_ADD_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+          VK_INSTANCE_LAYERS = "VK_LAYER_KHRONOS_validation";
+          VK_KHRONOS_VALIDATION_VALIDATE_SYNC = "true";
+          VK_KHRONOS_VALIDATION_REPORT_FLAGS = "error,warn";
+          VK_KHRONOS_VALIDATION_DEBUG_ACTION = "VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK";
         };
       });
   in {
