@@ -593,7 +593,17 @@ impl FromStr for ContourSpacing {
 }
 
 impl ContourSpacing {
-    const fn bands(self) -> f32 {
+    /// The number of rings between the nearest and farthest depths.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ContourSpacing;
+    ///
+    /// assert!(ContourSpacing::Fine.bands() > ContourSpacing::Wide.bands());
+    /// ```
+    #[must_use]
+    pub const fn bands(self) -> f32 {
         match self {
             Self::Fine => 22.0,
             Self::Medium => 13.0,
