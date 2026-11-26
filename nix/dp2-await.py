@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Waits in the VM tests for dp2's state or for a process to exit.
 
-The status, models and preview commands follow dp2's Varlink streams and
+The status, models, sources and preview commands follow dp2's Varlink streams and
 print the first value that satisfies a Python expression, which the test
 script supplies and this script evaluates. The node command follows
 pw-dump's monitor output until a PipeWire node appears or disappears, and
@@ -117,7 +117,7 @@ def wait_for_exit(pid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "models"):
+    for name in ("status", "models", "sources"):
         command = commands.add_parser(name)
         command.add_argument("condition", nargs="?", default="True")
     preview = commands.add_parser("preview")
@@ -136,6 +136,8 @@ def main():
         first("WatchStatus", {}, "status", lambda r: r["status"], args.condition)
     elif args.command == "models":
         first("WatchModels", {}, "models", lambda r: r, args.condition)
+    elif args.command == "sources":
+        first("WatchSources", {}, "sources", lambda r: r["sources"], args.condition)
     elif args.command == "preview" and args.frames:
         frames(args.frames, {"stage": args.stage, "max_width": args.max_width})
     elif args.command == "preview":

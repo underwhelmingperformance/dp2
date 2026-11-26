@@ -63,6 +63,10 @@ learning, and IPC adapters through dependency-injection traits:
   model files with the same redirect and version headers, at a limited rate,
   optionally corrupted or offline. It lets tests download models without the
   network.
+- `crates/dp2-test-camera`: a PipeWire camera whose buffers are DMA-BUFs that
+  `/dev/udmabuf` makes from memfds. The DMA-BUF capture VM test uses it, because
+  lavapipe maps each DMA-BUF that it imports for writing and PipeWire exports
+  V4L2 camera buffers read-only.
 - `extensions/dp2@orangesquash.org.uk`: TypeScript GNOME Shell 48–51 extension,
   compiled to ESM JavaScript, that adds a Depth Camera toggle to Quick Settings
   and an indicator to the top bar. It talks Varlink to the daemon over its Unix

@@ -1136,8 +1136,104 @@
           -fps_mode passthrough \
           "$out/gnome-demo.webp"
       '';
+    vmDmaBufCaptureTest = pkgs.testers.runNixOSTest {
+      name = "dp2-dma-buf-capture";
+      globalTimeout = 600;
+
+      nodes.machine = {pkgs, ...}: {
+        imports = [self.nixosModules.default];
+
+        virtualisation = {
+          memorySize = 4096;
+          cores = 4;
+        };
+
+        hardware.graphics.enable = true;
+
+        users.users.alice = {
+          isNormalUser = true;
+          uid = 1000;
+          linger = true;
+          # The kvm group owns /dev/udmabuf.
+          extraGroups = ["audio" "video" "kvm"];
+        };
+
+        services.pipewire = {
+          enable = true;
+          wireplumber.enable = true;
+        };
+
+        systemd.user.services.dp2-test-camera = {
+          description = "PipeWire camera with udmabuf DMA-BUF buffers";
+          wantedBy = ["default.target"];
+          after = ["pipewire.service"];
+          wants = ["pipewire.service"];
+          serviceConfig.ExecStart = lib.getExe config.packages.dp2-test-camera;
+        };
+
+        services.dp2 = {
+          enable = true;
+          package = config.packages.dp2;
+          inherit modelDir;
+          extraArgs = ["--no-auto-download" "--gpu" "any"];
+        };
+
+        environment.systemPackages = [
+          dp2Await
+          pkgs.jq
+          pkgs.pipewire
+        ];
+      };
+
+      testScript = ''
+        import base64
+        import json
+        import shlex
+
+        def as_alice(cmd):
+            return machine.succeed(
+                f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}'"
+            )
+
+        def dp2_await(*args):
+            command = "export XDG_RUNTIME_DIR=/run/user/1000; dp2-await " + shlex.join(args)
+            return json.loads(machine.succeed("su - alice -c " + shlex.quote(command)))
+
+        machine.wait_for_unit("multi-user.target")
+        machine.wait_for_unit("user@1000.service")
+        machine.wait_for_file("/run/user/1000/pipewire-0")
+        machine.wait_for_file("/run/user/1000/uk.org.orangesquash.dp2")
+
+        with subtest("lavapipe imports the camera's DMA-BUFs"):
+            dp2_await("sources", 'any(s["name"] == "dp2-test-camera" for s in sources)')
+            as_alice("dp2 set-effect passthrough")
+            as_alice("dp2 set-source dp2-test-camera")
+            preview = dp2_await("preview", "--stage", "input", "--max-width", "160")
+            assert (preview["width"], preview["height"]) == (160, 90), preview
+
+            # The middle pixel of each of the camera's eight colour bars.
+            rgba = base64.b64decode(preview["rgba_base64"])
+            row = 45 * 160 * 4
+            bars = [tuple(rgba[row + x * 4:row + x * 4 + 3]) for x in range(10, 160, 20)]
+            assert bars == [
+                (255, 255, 255),
+                (255, 255, 0),
+                (0, 255, 255),
+                (0, 255, 0),
+                (255, 0, 255),
+                (255, 0, 0),
+                (0, 0, 255),
+                (0, 0, 0),
+            ], bars
+
+            journal = as_alice("journalctl --user -u dp2.service -o cat")
+            assert "imported a camera DMA-BUF" in journal, journal
+            assert "importing camera frames on the CPU" not in journal, journal
+      '';
+    };
   in {
     checks = lib.optionalAttrs isLinux {
+      vm-dma-buf-capture = vmDmaBufCaptureTest;
       vm-pipeline = vmPipelineTest;
       vm-gnome-extension = vmGnomeExtensionTest;
       vm-gnome-models = vmGnomeModelsTest;

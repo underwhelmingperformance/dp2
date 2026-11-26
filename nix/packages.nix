@@ -99,6 +99,20 @@ _: {
         };
       });
 
+    dp2TestCamera = craneLib.buildPackage (commonArgs
+      // {
+        inherit cargoArtifacts;
+        pname = "dp2-test-camera";
+        cargoExtraArgs = "--locked --package dp2-test-camera";
+        doCheck = false;
+        meta = {
+          description = "PipeWire camera with udmabuf DMA-BUF buffers for dp2's VM tests";
+          license = pkgs.lib.licenses.gpl3Plus;
+          platforms = pkgs.lib.platforms.unix;
+          mainProgram = "dp2-test-camera";
+        };
+      });
+
     dp2Settings = craneLib.buildPackage (commonArgs
       // {
         inherit cargoArtifacts;
@@ -204,6 +218,7 @@ _: {
       default = dp2Wrapped;
       dp2 = dp2Wrapped;
       dp2-unwrapped = dp2Unwrapped;
+      dp2-test-camera = dp2TestCamera;
       dp2-test-hub = dp2TestHub;
       dp2-settings = dp2Settings;
       dp2-wire-ts = dp2WireTs;
