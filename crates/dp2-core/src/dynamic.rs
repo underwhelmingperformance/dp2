@@ -90,7 +90,7 @@ impl VideoSource for DynamicVideoSource {
                 continue;
             };
             let waits = match source.next_frame() {
-                Ok(Some(frame)) => return Ok(Some(frame)),
+                Ok(Some(frame)) => return Ok(Some(frame.with_source_generation(self.generation))),
                 Ok(None) => {
                     self.current = None;
                     self.controller.source_ended(self.generation)
@@ -363,6 +363,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -373,12 +374,14 @@ mod tests {
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
     use crate::{
-        CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
-        EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline, PipelineBuilder, PixelFormat,
-        PreviewStage, PreviewWidth, SinkInfo, SourceName, SourceTarget, StepOutcome,
+        AsyncDepthEstimator, CameraState, Colormap, CompletedDepth, DepthMapConfig, DepthRange,
+        Dimensions, EffectConfig, EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline,
+        PipelineBuilder, PixelFormat, PreviewStage, PreviewWidth, SinkInfo, SourceName,
+        SourceTarget, StepOutcome, Submission,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -436,6 +439,9 @@ mod tests {
         assert_eq!(preview1.rgba, [255, 255, 255, 255].repeat(8));
 
         controller.switch_source(&SourceTarget::named("cam1")?)?;
+        let previews_after_switch = [PreviewStage::Input, PreviewStage::Output]
+            .map(|stage| controller.preview_frame(stage, PreviewWidth::MIN));
+        assert_eq!(previews_after_switch, [Ok(None), Ok(None)]);
         controller.select_model(&ModelId::new("b"))?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
@@ -891,29 +897,37 @@ mod tests {
         Ok(())
     }
 
-    /// Estimator that stops the camera while it estimates, as a stop request
-    /// does when it arrives during a slow inference.
     struct StoppingEstimator {
         controller: PipelineController,
         inner: FakeDepthEstimator,
+        restart: bool,
     }
 
     impl DepthEstimator for StoppingEstimator {
         fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
-            self.controller.stop();
+            if self.inner.estimate_calls() == 1 {
+                self.controller.stop();
+                if self.restart {
+                    self.controller.start().expect("the test camera restarts");
+                }
+            }
             self.inner.estimate(frame)
         }
 
         fn reset(&mut self) {
-            self.inner.reset();
+            DepthEstimator::reset(&mut self.inner);
         }
     }
 
-    #[test]
-    fn a_frame_that_finishes_after_stop_is_dropped() -> Result<(), Box<dyn std::error::Error>> {
+    #[rstest]
+    #[case::stop(false)]
+    #[case::restart(true)]
+    fn a_frame_that_finishes_after_stop_is_dropped(
+        #[case] restart: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Stoppable {
             controller, sink, ..
-        } = stoppable_pipeline(1)?;
+        } = stoppable_pipeline(2)?;
         controller.set_effect(grey_depth_map())?;
         controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
@@ -922,22 +936,159 @@ mod tests {
             StoppingEstimator {
                 controller: controller.clone(),
                 inner: FakeDepthEstimator::constant(1.0, 500.0),
+                restart,
             },
             FakeClock::with_step(Duration::from_millis(5)),
             controller.clone(),
         );
 
-        let outcome = pipeline.step()?;
+        let first = pipeline.step()?;
+        let interrupted = pipeline.step()?;
 
         let (_source, sink, _estimator) = pipeline.into_parts();
         assert_eq!(
             (
-                outcome,
+                [first, interrupted],
                 controller.status().frames_processed,
                 controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
                 sink.is_open(),
             ),
-            (StepOutcome::Dropped, 0, None, false)
+            (
+                [StepOutcome::Processed, StepOutcome::Dropped],
+                1,
+                None,
+                false
+            )
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct LateDepth {
+        pending: VecDeque<CompletedDepth>,
+    }
+
+    impl AsyncDepthEstimator for LateDepth {
+        fn submit(&mut self, frame: &Arc<VideoFrame>) -> Submission {
+            let mut estimator = FakeDepthEstimator::constant(1.0, 500.0);
+            let Submission::Completed(done) = estimator.submit(frame) else {
+                panic!("the fake estimator completes inside submit");
+            };
+            self.pending.push_back(done);
+            Submission::Taken
+        }
+
+        fn poll(&mut self) -> Option<CompletedDepth> {
+            if self.pending.len() < 2 {
+                return None;
+            }
+            self.pending.pop_front()
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn a_late_depth_result_cannot_match_a_reused_sequence_after_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller, sink, ..
+        } = stoppable_pipeline(3)?;
+        controller.set_effect(grey_depth_map())?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            LateDepth::default(),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        let before_stop = pipeline.step()?;
+        controller.stop();
+        controller.start()?;
+        let after_start = pipeline.step()?;
+        let stale_result = pipeline.step()?;
+        let stale_preview = controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?;
+        let fresh_result = pipeline.step()?;
+
+        assert_eq!(
+            (
+                before_stop,
+                after_start,
+                stale_result,
+                stale_preview,
+                fresh_result
+            ),
+            (
+                StepOutcome::Dropped,
+                StepOutcome::Dropped,
+                StepOutcome::Dropped,
+                None,
+                StepOutcome::Processed
+            )
+        );
+        Ok(())
+    }
+
+    struct RestartingSource {
+        controller: PipelineController,
+        inner: FakeVideoSource,
+        replacement: SourceTarget,
+    }
+
+    impl VideoSource for RestartingSource {
+        fn info(&self) -> Option<SourceInfo> {
+            self.inner.info()
+        }
+
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
+            let old_frame = self.inner.next_frame()?;
+            self.controller.stop();
+            self.controller.switch_source(&self.replacement)?;
+            self.controller.start()?;
+            Ok(old_frame)
+        }
+
+        fn frame_rate(&self) -> Option<crate::FrameRate> {
+            self.inner.frame_rate()
+        }
+    }
+
+    #[test]
+    fn a_read_that_returns_after_restart_cannot_replace_the_input_preview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller, sink, ..
+        } = stoppable_pipeline(1)?;
+        let frame = VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Rgb8,
+            0,
+            100,
+            vec![7; 6],
+        )?;
+        let old = RestartingSource {
+            controller: controller.clone(),
+            inner: FakeVideoSource::from_frames("old", "Old", vec![frame]),
+            replacement: SourceTarget::named("cam0")?,
+        };
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(Some(Box::new(old)), controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(1.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        let outcome = pipeline.step()?;
+        let input = controller.preview_frame(PreviewStage::Input, PreviewWidth::MIN)?;
+        let output = controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?;
+        let next = pipeline.step()?;
+
+        assert_eq!(
+            (outcome, input, output, next),
+            (StepOutcome::Dropped, None, None, StepOutcome::Processed)
         );
         Ok(())
     }
