@@ -40,3 +40,30 @@ pub enum InferenceError {
     #[error("the inference process reported an invalid size")]
     InvalidSize(#[from] dp2_core::FrameError),
 }
+
+impl InferenceError {
+    /// Whether the child process itself failed: the connection closed, the
+    /// child missed a deadline, or the session's runtime stopped. A child that
+    /// returns an error has not failed in this sense.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_inference::InferenceError;
+    ///
+    /// let hung = InferenceError::DeadlineExceeded {
+    ///     limit: Duration::from_secs(2),
+    /// };
+    /// assert!(hung.is_child_failure());
+    /// assert!(!InferenceError::NoSocket.is_child_failure());
+    /// ```
+    #[must_use]
+    pub const fn is_child_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Varlink(_) | Self::DeadlineExceeded { .. } | Self::Stopped
+        )
+    }
+}
