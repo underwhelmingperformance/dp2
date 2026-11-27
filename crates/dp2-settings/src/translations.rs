@@ -19,26 +19,24 @@ fn msgids(po: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The labels that the daemon sends: effect names, parameter labels and
-/// choice labels.
-fn daemon_labels() -> BTreeSet<String> {
-    let mut labels = BTreeSet::new();
+fn daemon_strings() -> BTreeSet<String> {
+    let mut strings = BTreeSet::new();
     for effect in EffectRegistry::with_builtin_effects().descriptors() {
-        labels.insert(effect.name);
+        strings.extend([effect.name, effect.description]);
         for parameter in effect.parameters {
-            labels.insert(parameter.label);
+            strings.insert(parameter.label);
             if let ParameterKind::Choice(choices) = parameter.kind {
-                labels.extend(choices.into_iter().map(|choice| choice.label));
+                strings.extend(choices.into_iter().map(|choice| choice.label));
             }
         }
     }
-    labels
+    strings
 }
 
 #[test]
 fn every_british_entry_translates_a_string_that_exists() {
     let template = msgids(include_str!("../po/dp2-settings.pot"));
-    let daemon = daemon_labels();
+    let daemon = daemon_strings();
 
     let unknown: Vec<String> = msgids(include_str!("../po/en_GB.po"))
         .into_iter()

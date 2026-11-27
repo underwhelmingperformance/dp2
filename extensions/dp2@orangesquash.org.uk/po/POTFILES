@@ -11,6 +11,7 @@ src/indicator.ts
 src/jobLedger.ts
 src/jobs.ts
 src/notifications.ts
+src/performance.ts
 src/presence.ts
 src/preview.ts
 src/previewWidth.ts

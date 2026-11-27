@@ -530,7 +530,7 @@ impl BackgroundReplaceEffect {
         EffectDescriptor {
             id: EffectId::new(Self::ID),
             name: "Virtual Background".into(),
-            description: "Replaces the background with a gradient, solid colour, or chroma key"
+            description: "Replaces the background with a gradient, solid color, or chroma key"
                 .into(),
             requires_depth: true,
             group: Some(EffectGroup::Background),

@@ -15,7 +15,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-# The daemon sends these effect and parameter labels.
+# The daemon sends these effect descriptions and labels.
 msgid "Color Map"
 msgstr "Colour Map"
 
@@ -27,3 +27,12 @@ msgstr "Fog Colour"
 
 msgid "Grayscale"
 msgstr "Greyscale"
+
+msgid "Replaces the background with a gradient, solid color, or chroma key"
+msgstr "Replaces the background with a gradient, solid colour, or chroma key"
+
+msgid "Keeps the subject in color while turning the background monochrome"
+msgstr "Keeps the subject in colour while turning the background monochrome"
+
+msgid "Synthesizes a red-cyan stereoscopic 3D image from live depth"
+msgstr "Synthesises a red-cyan stereoscopic 3D image from live depth"
