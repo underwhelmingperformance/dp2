@@ -625,6 +625,10 @@ pub struct StatusSnapshot {
     pub input_fps: Option<f64>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
+    /// The age in milliseconds of the depth map for the most recent frame,
+    /// from the submission of the map's frame to the submission of the most
+    /// recent frame.
+    pub depth_age_ms: Option<f64>,
     /// Most recent effect duration in milliseconds.
     pub last_effect_ms: Option<f64>,
     /// Most recent focal length in pixels.
@@ -664,6 +668,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             current_fps: value.current_fps,
             input_fps: value.input_frame_rate.map(FrameRate::per_second),
             last_inference_ms: value.last_inference_ms,
+            depth_age_ms: value.depth_age_ms,
             last_effect_ms: value.last_effect_ms,
             last_focal_length_px: value.last_focal_length_px.map(f64::from),
             frame_dimensions: value.frame_dimensions.map(DimensionsInfo::from),

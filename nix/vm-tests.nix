@@ -169,6 +169,9 @@
                 "80",
                 "all(abs(r - g) <= 1 and abs(g - b) <= 1 for r, g, b, _ in pixels(frame))",
             )
+            # The child finishes each depth map after the pipeline has read
+            # later frames, so the map in use always describes an earlier one.
+            dp2_await("status", '(status["depth_age_ms"] or 0) > 0')
 
             swapped_model = json.loads(as_alice("dp2 set-model b"))
             assert (swapped_model["model"], swapped_model["result"]) == ("b", "done"), swapped_model
