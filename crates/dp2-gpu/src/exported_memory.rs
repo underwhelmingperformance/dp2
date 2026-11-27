@@ -107,6 +107,17 @@ impl ExportedMemory {
             unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
                 .map_err(|err| release(err.into()))?;
         let mapping = NonNull::new(mapping).ok_or_else(|| release(GpuError::NoDmaBufExport))?;
+        // The consumer can map the whole allocation, so clear it before the
+        // export: new device memory may still contain another process's data.
+        // SAFETY: the mapping covers the whole allocation, which is
+        // host-coherent and not yet in use.
+        unsafe {
+            std::ptr::write_bytes(
+                mapping.as_ptr().cast::<u8>(),
+                0,
+                usize::try_from(requirements.size).unwrap_or(0),
+            );
+        }
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
             .handle_type(handle_type);
