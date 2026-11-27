@@ -342,6 +342,10 @@ impl DeviceFrame for GpuFrame {
         Ok(self.bytes().map_err(ErrorCause::new)?.to_vec())
     }
 
+    fn mapped_bytes(&self) -> Result<Option<&[u8]>, ErrorCause> {
+        self.bytes().map(Some).map_err(ErrorCause::new)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
