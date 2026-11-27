@@ -22,8 +22,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::{
-    Commit, Download, ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision,
-    Sha256Digest,
+    CONVERSION_VERSION, Commit, Download, ModelMetadata, ModelSource, RemoteError, RemoteFile,
+    RemoteRevision, Sha256Digest, VariantKind,
 };
 
 /// A partial download is kept so the next attempt can resume it. One that
@@ -207,6 +207,10 @@ pub enum ModelStoreError {
     /// Resolving or downloading the remote file failed.
     #[error(transparent)]
     Remote(#[from] RemoteError),
+    /// The cache has no record of the model, so it cannot record a variant of
+    /// it.
+    #[error("the cache has no record of model '{0}'")]
+    NotRecorded(ModelId),
     /// The remote server reported a zero-byte model file.
     #[error("remote model '{id}' is empty")]
     EmptyDownload {
@@ -467,6 +471,20 @@ impl RefreshOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct CacheManifest {
     models: BTreeMap<ModelId, CachedModelMetadata>,
+    #[serde(default)]
+    variants: BTreeMap<ModelId, Vec<CachedVariant>>,
+}
+
+/// A variant of a model, recorded once its file is complete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CachedVariant {
+    kind: VariantKind,
+    filename: String,
+    /// The SHA-256 of the model file that the variant came from.
+    source_sha256: Sha256Digest,
+    /// The [`CONVERSION_VERSION`] that made the variant.
+    conversion: u32,
+    single_precision: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,10 +710,207 @@ impl<S> ModelCache<S> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(classify_io_error(&target, err)),
         }
-        self.update_manifest(|manifest| manifest.models.remove(id).is_some())?;
+        self.update_manifest(|manifest| {
+            let variants = manifest.variants.remove(id).unwrap_or_default();
+            let had_variants = !variants.is_empty();
+            self.remove_variant_files(variants, |_| false);
+            manifest.models.remove(id).is_some() || had_variants
+        })?;
         self.remove_partials(spec, None);
         info!(model = %id, path = %target.display(), "removed Depth Pro 2 model from cache");
         Ok(())
+    }
+
+    /// The file name of `id`'s variant of `kind`, beside the model's file.
+    fn variant_filename(&self, id: &ModelId, kind: VariantKind) -> Option<String> {
+        let spec = self.specs.get(id)?;
+        let stem = spec
+            .filename
+            .strip_suffix(".onnx")
+            .unwrap_or(&spec.filename);
+        Some(format!("{stem}.{}.onnx", kind.file_suffix()))
+    }
+
+    /// The file that a variant of `kind` of `id` is written to while it is
+    /// made. [`ModelCache::install_variant`] moves it into place.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{path::Path, sync::Arc};
+    ///
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::{
+    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    /// };
+    ///
+    /// let cache = ModelCache::new(
+    ///     "/tmp/dp2-models",
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
+    /// );
+    /// assert_eq!(
+    ///     cache
+    ///         .variant_staging_path(&ModelId::new("s"), VariantKind::HalfPrecision)
+    ///         .as_deref(),
+    ///     Some(Path::new(
+    ///         "/tmp/dp2-models/.variant-depthpro2-s.fp16.onnx.part"
+    ///     ))
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn variant_staging_path(&self, id: &ModelId, kind: VariantKind) -> Option<PathBuf> {
+        let filename = self.variant_filename(id, kind)?;
+        Some(self.cache_dir.join(format!(".variant-{filename}.part")))
+    }
+
+    /// Moves the variant of `kind` that was written to
+    /// [`ModelCache::variant_staging_path`] into place, and records it for
+    /// the model's current file with the nodes that it keeps in
+    /// `single_precision`. Returns the variant's path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelStoreError::UnknownModel`] for a model that the cache
+    /// does not know, [`ModelStoreError::NotRecorded`] for a model that the
+    /// manifest does not list, and [`ModelStoreError::Io`] if the file cannot
+    /// be moved.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::{
+    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    /// };
+    ///
+    /// let cache = ModelCache::new(
+    ///     "/tmp/dp2-models",
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
+    /// );
+    /// let path = cache.install_variant(
+    ///     &ModelId::new("s"),
+    ///     VariantKind::HalfPrecision,
+    ///     &["node_MatMul_250".to_owned()],
+    /// )?;
+    /// println!("{}", path.display());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn install_variant(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        single_precision: &[String],
+    ) -> Result<PathBuf, ModelStoreError> {
+        let filename = self
+            .variant_filename(id, kind)
+            .ok_or_else(|| ModelStoreError::UnknownModel(id.clone()))?;
+        let staging = self.cache_dir.join(format!(".variant-{filename}.part"));
+        let target = self.cache_dir.join(&filename);
+        let source_sha256 = self
+            .load_manifest()
+            .models
+            .get(id)
+            .map(|entry| entry.sha256)
+            .ok_or_else(|| ModelStoreError::NotRecorded(id.clone()))?;
+        fs::rename(&staging, &target).map_err(|err| classify_io_error(&target, err))?;
+        let variant = CachedVariant {
+            kind,
+            filename,
+            source_sha256,
+            conversion: CONVERSION_VERSION,
+            single_precision: single_precision.to_vec(),
+        };
+        self.update_manifest(|manifest| {
+            let variants = manifest.variants.entry(id.clone()).or_default();
+            variants.retain(|existing| existing.kind != kind);
+            variants.push(variant);
+            true
+        })?;
+        info!(model = %id, path = %target.display(), "installed a model variant");
+        Ok(target)
+    }
+
+    /// The path of `id`'s variant of `kind`, when the cache has one that the
+    /// current conversion made from the model's current file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::ModelId;
+    /// use dp2_depth::{
+    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    /// };
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let cache = ModelCache::new(
+    ///     dir.path(),
+    ///     builtin_model_specs(),
+    ///     HfModelSource::new()?,
+    ///     Arc::new(OsStagingStorage),
+    /// );
+    /// assert_eq!(
+    ///     cache.variant(&ModelId::new("s"), VariantKind::HalfPrecision),
+    ///     None
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn variant(&self, id: &ModelId, kind: VariantKind) -> Option<PathBuf> {
+        let manifest = self.load_manifest();
+        let source = manifest.models.get(id)?;
+        let variant = manifest
+            .variants
+            .get(id)?
+            .iter()
+            .find(|variant| variant.kind == kind)?;
+        if variant.source_sha256 != source.sha256 || variant.conversion != CONVERSION_VERSION {
+            return None;
+        }
+        let path = self.cache_dir.join(&variant.filename);
+        path.is_file().then_some(path)
+    }
+
+    /// Removes the files of the variants that `keep` rejects, and returns the
+    /// variants that remain.
+    fn remove_variant_files(
+        &self,
+        variants: Vec<CachedVariant>,
+        keep: impl Fn(&CachedVariant) -> bool,
+    ) -> Vec<CachedVariant> {
+        let (kept, removed): (Vec<_>, Vec<_>) = variants.into_iter().partition(|v| keep(v));
+        for variant in removed {
+            let path = self.cache_dir.join(&variant.filename);
+            match fs::remove_file(&path) {
+                Ok(()) => info!(path = %path.display(), "removed a model variant"),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "could not remove a model variant");
+                }
+            }
+        }
+        kept
+    }
+
+    /// Records `entry` as the current file of `id` in `manifest`, and removes
+    /// the variants that came from another file.
+    fn record_model(&self, manifest: &mut CacheManifest, id: &ModelId, entry: CachedModelMetadata) {
+        if let Some(variants) = manifest.variants.remove(id) {
+            let kept = self
+                .remove_variant_files(variants, |variant| variant.source_sha256 == entry.sha256);
+            if !kept.is_empty() {
+                manifest.variants.insert(id.clone(), kept);
+            }
+        }
+        manifest.models.insert(id.clone(), entry);
     }
 
     /// Returns whether a partial download of `id` is in the cache.
@@ -950,7 +1165,7 @@ impl<S: ModelSource> ModelCache<S> {
             let up_to_date = local.sha256 == revision.sha256;
             self.update_manifest(|manifest| {
                 let changed = manifest.models.get(&spec.id) != Some(&local);
-                manifest.models.insert(spec.id.clone(), local);
+                self.record_model(manifest, &spec.id, local);
                 changed
             })?;
             if up_to_date {
@@ -970,7 +1185,7 @@ impl<S: ModelSource> ModelCache<S> {
             updated_unix_secs: unix_now_secs(),
         };
         if let Err(err) = self.update_manifest(|manifest| {
-            manifest.models.insert(spec.id.clone(), entry);
+            self.record_model(manifest, &spec.id, entry);
             true
         }) {
             warn!(model = %spec.id, error = %err, "failed to persist model cache manifest");
