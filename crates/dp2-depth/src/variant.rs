@@ -21,9 +21,6 @@ pub const CONVERSION_VERSION: u32 = 1;
 pub enum VariantKind {
     /// A half-precision copy with calibrated single-precision nodes.
     HalfPrecision,
-    /// A half-precision copy that also keeps `Conv`, `Gemm` and `MatMul` in
-    /// single precision for WebGPU.
-    WebGpuHalfPrecision,
 }
 
 impl VariantKind {
@@ -40,27 +37,6 @@ impl VariantKind {
     pub const fn file_suffix(self) -> &'static str {
         match self {
             Self::HalfPrecision => "fp16",
-            Self::WebGpuHalfPrecision => "fp16-webgpu",
-        }
-    }
-
-    /// The operators that this kind keeps in single precision in addition
-    /// to the nodes selected by calibration.
-    ///
-    /// # Examples
-    /// ```
-    /// use dp2_depth::VariantKind;
-    ///
-    /// assert_eq!(
-    ///     VariantKind::WebGpuHalfPrecision.single_precision_operators(),
-    ///     &["Conv", "Gemm", "MatMul"],
-    /// );
-    /// ```
-    #[must_use]
-    pub const fn single_precision_operators(self) -> &'static [&'static str] {
-        match self {
-            Self::HalfPrecision => &[],
-            Self::WebGpuHalfPrecision => &["Conv", "Gemm", "MatMul"],
         }
     }
 
@@ -83,8 +59,9 @@ impl VariantKind {
     #[must_use]
     pub const fn for_provider(provider: ExecutionProvider) -> Option<Self> {
         match provider {
-            ExecutionProvider::Cuda | ExecutionProvider::Migraphx => Some(Self::HalfPrecision),
-            ExecutionProvider::WebGpu => Some(Self::WebGpuHalfPrecision),
+            ExecutionProvider::Cuda | ExecutionProvider::Migraphx | ExecutionProvider::WebGpu => {
+                Some(Self::HalfPrecision)
+            }
             ExecutionProvider::Cpu | ExecutionProvider::OpenVino | ExecutionProvider::CoreMl => {
                 None
             }
@@ -197,10 +174,10 @@ pub struct CheckEnvironment(pub String);
 /// The result of [`VariantMaker::make`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum VariantOutcome {
-    /// The variant passed its check.
+    /// The variant passed its check, and it keeps these nodes in single
+    /// precision.
     Passed {
-        /// The node names and operator types that the variant keeps in single
-        /// precision.
+        /// The nodes that the variant keeps in single precision.
         single_precision: Vec<String>,
     },
     /// The variant failed its check on the backend.
@@ -242,7 +219,7 @@ mod tests {
     #[rstest]
     #[case::cuda(ExecutionProvider::Cuda, Some(VariantKind::HalfPrecision))]
     #[case::migraphx(ExecutionProvider::Migraphx, Some(VariantKind::HalfPrecision))]
-    #[case::webgpu(ExecutionProvider::WebGpu, Some(VariantKind::WebGpuHalfPrecision))]
+    #[case::webgpu(ExecutionProvider::WebGpu, Some(VariantKind::HalfPrecision))]
     #[case::cpu(ExecutionProvider::Cpu, None)]
     #[case::openvino(ExecutionProvider::OpenVino, None)]
     #[case::coreml(ExecutionProvider::CoreMl, None)]

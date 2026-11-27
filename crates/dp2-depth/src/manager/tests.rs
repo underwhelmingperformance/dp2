@@ -1380,13 +1380,6 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
     1,
     true
 )]
-#[case::webgpu_loads_its_own_variant(
-    ExecutionProvider::WebGpu,
-    VariantOutcome::Passed { single_precision: vec!["node_MatMul_250".to_owned()] },
-    &["depthpro2-s.onnx", "depthpro2-s.fp16-webgpu.onnx"],
-    1,
-    true
-)]
 #[case::a_rejected_variant_keeps_the_model(
     ExecutionProvider::Migraphx,
     VariantOutcome::Rejected(VariantCheck::NonFinite { pixels: 3 }),
@@ -1446,11 +1439,14 @@ async fn a_backend_that_uses_variants_gets_one_made(
                 .made
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            VariantKind::for_provider(provider).is_some_and(|kind| {
-                cache
-                    .variant(&id, kind, provider, &CheckEnvironment("fake".to_owned()))
-                    .is_some()
-            }),
+            cache
+                .variant(
+                    &id,
+                    VariantKind::HalfPrecision,
+                    provider,
+                    &CheckEnvironment("fake".to_owned())
+                )
+                .is_some(),
             staging_files(dir.path()),
             manager.snapshot().jobs,
         ),

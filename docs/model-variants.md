@@ -45,8 +45,7 @@ backend. The first kind is a half-precision copy with calibrated
 single-precision nodes. A variant records:
 
 - the model and the revision that it comes from, by the source file's SHA-256;
-- the kind of variant and its parameters, such as the nodes and operator types
-  kept in single precision;
+- the kind of variant and its parameters, such as the single-precision nodes;
 - the version of the conversion, so a change to `dp2-graph` invalidates old
   variants;
 - the result of its validation on each backend where it was checked.
@@ -105,12 +104,10 @@ gets a new compiled program without `dp2` tracking it.
 
 ### Which backends use which variant
 
-MIGraphX and CUDA use the calibrated half-precision variant. WebGPU uses a
-separate variant that also keeps `Conv`, `Gemm` and `MatMul` in single
-precision. Half-precision attention value multiplications account for most of
-the depth error on the WebGPU plugin. Single-precision `Conv` and `Gemm` reduce
-the error further and let the variant pass validation on more inputs. Backends
-without a variant use the single-precision model.
+Each backend declares the kinds of variant that it can use. MIGraphX, CUDA and
+WebGPU can use the half-precision variant. The CPU providers and OpenVINO's CPU
+device use the single-precision model, because they gain nothing from it. A
+backend that is not in the list uses the single-precision model.
 
 ## Consequences
 
