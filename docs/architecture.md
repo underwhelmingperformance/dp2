@@ -151,7 +151,7 @@ WirePlumber leave a stream whose camera has gone unlinked and paused without
 reporting an error.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
-frame, so while the camera waits for a model no application can receive the
+frame, so while the camera waits for a model, no application can receive the
 unprocessed input. Requesting the effect or the source that is already selected
 leaves the pipeline unchanged.
 
@@ -160,8 +160,12 @@ every change. A change to `state`, the effect, the model, the source or
 `frame_error` is sent at once. While frames are processed, the metrics
 (`frames_processed`, `frames_dropped`, `current_fps` and the timings) are sent
 at most once a second. The status also reports `input_fps`, the source's nominal
-frame rate, and `accelerator`, the execution provider that runs the active model
-with the kind of device that it uses.
+frame rate, `input_format`, the format in which the source sends its frames,
+`depth_fps`, the rate at which depth maps finish, and `accelerator`, the
+execution provider that runs the active model with the kind of device that it
+uses. A camera can send fewer frames than its nominal rate, for example while
+its privacy shutter is closed, so `current_fps` shows the rate at which frames
+actually arrive.
 
 The preview images are not part of the status. `GetPreview` returns the newest
 frame of a stage: `input`, the frames that the source delivers, or `output`, the
