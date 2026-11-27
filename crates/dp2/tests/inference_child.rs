@@ -10,15 +10,37 @@
 
 #![cfg(target_os = "linux")]
 
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, process::Command, sync::Arc, time::Duration};
 
-use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
+use dp2_core::{
+    DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
+};
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
+    RawDepth, TensorSession,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
-use dp2_inference::RemoteSession;
+use dp2_inference::{Backoff, InferenceError, RemoteSession, SupervisedSession};
+use ndarray::Array4;
 use pretty_assertions::assert_eq;
+
+/// The `dp2` binary that this test builds, which the sessions start as
+/// `dp2 infer`.
+fn dp2_executable() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dp2"))
+}
+
+/// Depth Pro 2 Small from `DP2_TEST_MODEL` on the CPU provider. The child
+/// gets the CPU provider, so this process never opens Vulkan.
+fn child_config() -> Result<DepthPro2Config, Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    Ok(DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(model)
+    })
+}
 
 /// The frame of `dp2-depth`'s `onnx_model` test: red, green and blue vary
 /// across, down and diagonally.
@@ -65,15 +87,7 @@ fn centimetre_grid(values: &[f32]) -> Vec<i64> {
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn the_child_gives_the_same_depth_as_the_daemon() -> Result<(), Box<dyn std::error::Error>> {
-    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
-    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
-    let config = DepthPro2Config {
-        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
-        execution_provider: ExecutionProviderPreference::Cpu,
-        ..DepthPro2Config::new(model)
-    };
-    let session =
-        RemoteSession::start(PathBuf::from(env!("CARGO_BIN_EXE_dp2")).as_path(), &config)?;
+    let session = RemoteSession::start(&dp2_executable(), &child_config()?)?;
     let mut estimator =
         OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::default());
 
@@ -89,18 +103,68 @@ fn the_child_gives_the_same_depth_as_the_daemon() -> Result<(), Box<dyn std::err
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn a_session_can_be_dropped_inside_an_async_task() -> Result<(), Box<dyn std::error::Error>> {
-    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
-    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
-    let config = DepthPro2Config {
-        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
-        execution_provider: ExecutionProviderPreference::Cpu,
-        ..DepthPro2Config::new(model)
-    };
-    let session =
-        RemoteSession::start(PathBuf::from(env!("CARGO_BIN_EXE_dp2")).as_path(), &config)?;
+    let session = RemoteSession::start(&dp2_executable(), &child_config()?)?;
 
     // The daemon replaces a model's estimator inside an async task, which
     // drops the old session there.
     tokio::runtime::Runtime::new()?.block_on(async move { drop(session) });
+    Ok(())
+}
+
+/// What a call to a supervised session gave.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Depth,
+    Restarting,
+    Failed,
+}
+
+impl From<Result<RawDepth, DepthError>> for Outcome {
+    fn from(result: Result<RawDepth, DepthError>) -> Self {
+        match result {
+            Ok(_) => Self::Depth,
+            Err(DepthError::Inference(cause))
+                if matches!(
+                    cause.downcast_ref::<InferenceError>(),
+                    Some(InferenceError::Restarting)
+                ) =>
+            {
+                Self::Restarting
+            }
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = Arc::new(FakeClock::with_step(Duration::ZERO));
+    let mut session = SupervisedSession::start(&dp2_executable(), &child_config()?, clock.clone())?;
+    let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    // Depth Pro 2 Small takes the focal length as an input.
+    let focal_length_px = Some(500.0);
+    let first = session.pid().ok_or("the first child has no process ID")?;
+
+    let killed = Command::new("kill")
+        .args(["-KILL", &first.to_string()])
+        .status()?;
+    let outcomes = [
+        Outcome::from(session.infer(&pixels.view(), focal_length_px)),
+        Outcome::from(session.infer(&pixels.view(), focal_length_px)),
+    ];
+    clock.advance(Backoff::FIRST);
+    let restarted = Outcome::from(session.infer(&pixels.view(), focal_length_px));
+    let second = session.pid().ok_or("the second child has no process ID")?;
+
+    assert_eq!(
+        (killed.success(), outcomes, restarted, first == second),
+        (
+            true,
+            [Outcome::Failed, Outcome::Restarting],
+            Outcome::Depth,
+            false
+        )
+    );
     Ok(())
 }

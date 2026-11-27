@@ -228,6 +228,74 @@ impl RemoteSession {
     }
 }
 
+impl RemoteSession {
+    /// The child's process ID.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    ///
+    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_inference::RemoteSession;
+    ///
+    /// let session = RemoteSession::start(
+    ///     Path::new("/proc/self/exe"),
+    ///     &DepthPro2Config::new("model.onnx"),
+    /// )?;
+    /// println!("{:?}", session.pid());
+    /// # Ok::<(), dp2_inference::InferenceError>(())
+    /// ```
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Runs the model on `pixels`, as [`TensorSession::infer`] does, and
+    /// returns the session's own error. A caller can then tell an error that
+    /// the child returned from a child or connection that has failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError::Service`] when the child returns an error,
+    /// and another variant when the child or the connection fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    ///
+    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_inference::RemoteSession;
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = RemoteSession::start(
+    ///     Path::new("/proc/self/exe"),
+    ///     &DepthPro2Config::new("model.onnx"),
+    /// )?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let _depth = session.try_infer(&pixels.view(), None)?;
+    /// # Ok::<(), dp2_inference::InferenceError>(())
+    /// ```
+    pub fn try_infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, InferenceError> {
+        slot::write(self.input.as_fd(), &values(pixels))?;
+        let reply = self
+            .runtime
+            .block_on(self.connection.infer(SESSION, focal_length_px))
+            .ok_or(InferenceError::Stopped)???;
+        let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
+        slot::read(self.output.as_fd(), &mut values_meters, &mut self.bytes)?;
+        Ok(RawDepth {
+            values_meters,
+            focal_length_px: reply.focal_length_px,
+        })
+    }
+}
+
 fn depth_error(error: impl Into<InferenceError>) -> DepthError {
     DepthError::Inference(ErrorCause::new(error.into()))
 }
@@ -257,21 +325,7 @@ impl TensorSession for RemoteSession {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
-        slot::write(self.input.as_fd(), &values(pixels)).map_err(depth_error)?;
-        let reply = self
-            .runtime
-            .block_on(self.connection.infer(SESSION, focal_length_px))
-            .ok_or(InferenceError::Stopped)
-            .map_err(depth_error)?
-            .map_err(depth_error)?
-            .map_err(depth_error)?;
-        let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
-        slot::read(self.output.as_fd(), &mut values_meters, &mut self.bytes)
-            .map_err(depth_error)?;
-        Ok(RawDepth {
-            values_meters,
-            focal_length_px: reply.focal_length_px,
-        })
+        self.try_infer(pixels, focal_length_px).map_err(depth_error)
     }
 
     fn estimate_focal_length(

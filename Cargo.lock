@@ -673,6 +673,8 @@ dependencies = [
  "dp2-gpu",
  "listenfd",
  "ndarray",
+ "pretty_assertions",
+ "rstest",
  "rustix",
  "serde",
  "thiserror",

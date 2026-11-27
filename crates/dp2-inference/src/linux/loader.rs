@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
-use dp2_core::{DepthError, ErrorCause};
+use dp2_core::{DepthError, ErrorCause, SystemClock};
 use dp2_depth::{
     DepthPro2Config, EstimatorLoader, LoadedEstimator, OnnxDepthPro2Estimator, TensorSession,
 };
 use dp2_gpu::LazyGpuContext;
 
-use super::RemoteSession;
+use super::SupervisedSession;
 
 /// An [`EstimatorLoader`] that loads each model in a child process started
-/// from `executable`, which is the daemon's own executable.
+/// from `executable`, which is the daemon's own executable. A
+/// [`SupervisedSession`] starts the child again when it fails.
 #[derive(Debug, Clone)]
 pub struct ChildEstimatorLoader {
     executable: PathBuf,
@@ -47,12 +48,12 @@ impl EstimatorLoader for ChildEstimatorLoader {
             }),
             ..config.clone()
         };
-        let session = RemoteSession::start(&self.executable, &config).map_err(|err| {
-            DepthError::LoadFailed {
+        let session =
+            SupervisedSession::start(&self.executable, &config, Arc::new(SystemClock::default()))
+                .map_err(|err| DepthError::LoadFailed {
                 path: config.model_path.clone(),
                 source: ErrorCause::new(err),
-            }
-        })?;
+            })?;
         let execution_provider = session.execution_provider();
         Ok(LoadedEstimator {
             estimator: Box::new(OnnxDepthPro2Estimator::with_session(

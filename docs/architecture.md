@@ -40,7 +40,11 @@ learning, and IPC adapters through dependency-injection traits:
   `Reset` and `Unload`. `RemoteSession` starts the child, loads a model in it,
   and runs it through `dp2-depth`'s `TensorSession`. The tensors travel through
   sealed memfds, and the `inference-child` check compares the child's depth with
-  the depth that the same model gives in-process.
+  the depth that the same model gives in-process. The daemon loads models
+  through `SupervisedSession`. When the child exits or its connection fails, the
+  frame gets an error and the session starts a new child on a later frame. The
+  delay starts at 0.5 s, doubles with each failure in a row up to 30 s, and
+  resets after a frame succeeds.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the

@@ -20,6 +20,9 @@ pub enum InferenceError {
     /// The child returned an error.
     #[error(transparent)]
     Service(#[from] InferenceServiceError),
+    /// The inference process failed, and the next one has not started yet.
+    #[error("the inference process is restarting")]
+    Restarting,
     /// The runtime that drives the connection has shut down.
     #[error("the connection to the inference process has shut down")]
     Stopped,
