@@ -257,7 +257,7 @@ impl From<&EffectConfig> for EffectSettings {
             EffectConfig::Custom { id, parameters } => Self {
                 id: id.to_string(),
                 depth_map: None,
-                parameters: Some(parameters.clone()),
+                parameters: (!parameters.is_empty()).then(|| parameters.clone()),
             },
         }
     }
@@ -1271,6 +1271,20 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_passthrough_round_trips_without_parameters() -> Result<(), EffectError> {
+        let config = EffectConfig::Custom {
+            id: EffectId::new("passthrough"),
+            parameters: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            EffectConfig::try_from(EffectSettings::from(&config))?,
+            EffectConfig::Passthrough
+        );
         Ok(())
     }
 
