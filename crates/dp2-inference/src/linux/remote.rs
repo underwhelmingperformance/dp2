@@ -10,7 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use command_fds::{CommandFdExt, FdMapping};
@@ -139,6 +139,12 @@ impl ChildProcess {
             return InferenceError::OutOfMemory;
         }
         error
+    }
+
+    fn hung(&mut self, limit: Duration) -> InferenceError {
+        warn!(?limit, "the inference process did not answer in time");
+        self.kill();
+        self.failure(InferenceError::DeadlineExceeded { limit })
     }
 
     pub(super) fn reply<T>(
@@ -272,10 +278,7 @@ impl RemoteSession {
             })
             .ok_or_else(|| child.failure(InferenceError::Stopped))?;
         let Ok(loaded) = loaded else {
-            child.kill();
-            return Err(child.failure(InferenceError::DeadlineExceeded {
-                limit: Deadline::FIRST,
-            }));
+            return Err(child.hung(Deadline::FIRST));
         };
         let loaded = child.reply(Some(loaded))?;
 
@@ -294,13 +297,13 @@ impl RemoteSession {
             bound.push(focal_input.try_clone()?);
         }
         child.reply(runtime.block_on(connection.bind(SESSION, bound)))?;
-        let execution_provider = loaded.execution_provider.into();
+        let execution_provider: ExecutionProvider = loaded.execution_provider.into();
 
         Ok(Self {
             connection,
             runtime,
             child,
-            deadline: Deadline::default(),
+            deadline: Deadline::for_provider(execution_provider),
             // The child keeps the graph's tensor names. The estimator needs
             // only the input size and how the graph handles the focal length.
             spec: GraphSpec {
@@ -485,24 +488,17 @@ impl RemoteSession {
         focal_length_px: Option<f32>,
         device_input: bool,
     ) -> Result<(RawDepth, Duration), InferenceError> {
-        let limit = self.deadline.limit();
-        let started = Instant::now();
-        let connection = &mut self.connection;
+        let request = self
+            .connection
+            .infer(SESSION, focal_length_px, device_input);
         let reply = self
             .runtime
-            .block_on(async move {
-                tokio::time::timeout(
-                    limit,
-                    connection.infer(SESSION, focal_length_px, device_input),
-                )
-                .await
-            })
-            .ok_or_else(|| self.child.failure(InferenceError::Stopped))?;
-        let Ok(reply) = reply else {
-            return Err(self.hung(limit));
-        };
-        let reply = self.child.reply(Some(reply))?;
-        self.deadline.record(started.elapsed());
+            .block_on(Self::infer_reply(
+                &mut self.child,
+                &mut self.deadline,
+                request,
+            ))
+            .ok_or_else(|| self.child.failure(InferenceError::Stopped))??;
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
         slot::read(self.output.as_fd(), &mut values_meters)?;
         Ok((
@@ -513,16 +509,20 @@ impl RemoteSession {
             Duration::from_nanos(reply.elapsed_ns),
         ))
     }
-}
 
-impl RemoteSession {
-    /// Kills a child that did not answer within `limit`. Later calls fail
-    /// because the connection closes.
-    fn hung(&mut self, limit: Duration) -> InferenceError {
-        warn!(?limit, "the inference process did not answer in time");
-        self.child.kill();
-        self.child
-            .failure(InferenceError::DeadlineExceeded { limit })
+    async fn infer_reply(
+        child: &mut ChildProcess,
+        deadline: &mut Deadline,
+        request: impl Future<Output = zlink::Result<Result<InferReply, InferenceServiceError>>>,
+    ) -> Result<InferReply, InferenceError> {
+        let limit = deadline.limit();
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(limit, request)
+            .await
+            .map_err(|_| child.hung(limit))?;
+        let reply = child.reply(Some(reply))?;
+        deadline.record(started.elapsed());
+        Ok(reply)
     }
 }
 
@@ -694,5 +694,78 @@ impl RemoteSession {
                 .block_on(self.connection.estimate_focal_length(SESSION)),
         )?;
         Ok(reply.focal_length_px)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future, pin::pin, time::Duration};
+
+    use assert_matches::assert_matches;
+    use dp2_core::ExecutionProvider;
+    use futures_util::poll;
+    use pretty_assertions::assert_eq;
+    use tokio::{sync::oneshot, time};
+
+    use super::{ChildProcess, Deadline, InferReply, InferenceError, RemoteSession};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_migraphx_first_call_that_never_replies_times_out() {
+        let mut child = ChildProcess {
+            child: None,
+            scope: None,
+        };
+        let mut deadline = Deadline::for_provider(ExecutionProvider::Migraphx);
+        let hung = RemoteSession::infer_reply(&mut child, &mut deadline, future::pending()).await;
+
+        assert_matches!(hung, Err(InferenceError::DeadlineExceeded { limit }) => {
+            assert_eq!(limit, Duration::from_secs(1200));
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_migraphx_first_reply_does_not_extend_the_steady_deadline() {
+        let mut child = ChildProcess {
+            child: None,
+            scope: None,
+        };
+        let mut deadline = Deadline::for_provider(ExecutionProvider::Migraphx);
+        {
+            let (finish, reply) = oneshot::channel();
+            let mut first = pin!(RemoteSession::infer_reply(
+                &mut child,
+                &mut deadline,
+                async { Ok(Ok(reply.await.expect("the compiler finishes"))) }
+            ));
+
+            assert!(poll!(first.as_mut()).is_pending());
+            time::advance(Duration::from_secs(301)).await;
+            assert!(poll!(first.as_mut()).is_pending());
+            let completed = InferReply {
+                focal_length_px: None,
+                elapsed_ns: 301_000_000_000,
+            };
+            assert!(finish.send(completed).is_ok());
+            assert_matches!(
+                first.await,
+                Ok(InferReply {
+                    focal_length_px: None,
+                    elapsed_ns: 301_000_000_000
+                })
+            );
+        }
+
+        let completed = InferReply {
+            focal_length_px: None,
+            elapsed_ns: 50_000_000,
+        };
+        RemoteSession::infer_reply(&mut child, &mut deadline, future::ready(Ok(Ok(completed))))
+            .await
+            .expect("the second inference finishes");
+        let hung = RemoteSession::infer_reply(&mut child, &mut deadline, future::pending()).await;
+
+        assert_matches!(hung, Err(InferenceError::DeadlineExceeded { limit }) => {
+            assert_eq!(limit, Duration::from_secs(2));
+        });
     }
 }

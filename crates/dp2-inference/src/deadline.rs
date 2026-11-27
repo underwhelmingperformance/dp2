@@ -4,21 +4,23 @@
 
 use std::time::Duration;
 
+use dp2_core::ExecutionProvider;
+
 /// How long an inference process may take to answer a call before the
 /// session treats it as hung. The limit is [`Deadline::MULTIPLE`] times the
 /// session's typical inference time, and at least [`Deadline::SHORTEST`].
 ///
-/// The first call's time is ignored, because an execution provider can
-/// compile the model during that call. Until the session has a measurement,
-/// the limit is [`Deadline::FIRST`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The first successful inference may include model compilation. It does
+/// not contribute to the running average. A session on `MIGraphX` has a
+/// longer deadline for that first inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadline {
-    calls: u32,
+    first: Option<Duration>,
     typical: Option<Duration>,
 }
 
 impl Deadline {
-    /// The limit until the session has measured an inference.
+    /// The usual limit before the session has a timing sample.
     pub const FIRST: Duration = Duration::from_secs(300);
 
     /// The shortest limit.
@@ -26,6 +28,31 @@ impl Deadline {
 
     /// The limit as a multiple of the typical inference time.
     pub const MULTIPLE: u32 = 8;
+
+    /// Starts the deadline for a session on `provider`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ExecutionProvider;
+    /// use dp2_inference::Deadline;
+    ///
+    /// assert_eq!(
+    ///     Deadline::for_provider(ExecutionProvider::Cpu).limit(),
+    ///     Deadline::FIRST
+    /// );
+    /// ```
+    #[must_use]
+    pub fn for_provider(provider: ExecutionProvider) -> Self {
+        let first = match provider {
+            ExecutionProvider::Migraphx => Duration::from_mins(20),
+            _ => Self::FIRST,
+        };
+        Self {
+            first: Some(first),
+            typical: None,
+        }
+    }
 
     /// Records that a call took `elapsed`.
     ///
@@ -42,8 +69,7 @@ impl Deadline {
     /// assert_eq!(deadline.limit(), Duration::from_secs(8));
     /// ```
     pub fn record(&mut self, elapsed: Duration) {
-        self.calls = self.calls.saturating_add(1);
-        if self.calls == 1 {
+        if self.first.take().is_some() {
             return;
         }
         // Each measurement moves the typical time a quarter of the way
@@ -64,9 +90,16 @@ impl Deadline {
     /// ```
     #[must_use]
     pub fn limit(&self) -> Duration {
-        self.typical.map_or(Self::FIRST, |typical| {
-            typical.saturating_mul(Self::MULTIPLE).max(Self::SHORTEST)
-        })
+        self.typical
+            .map_or(self.first.unwrap_or(Self::FIRST), |typical| {
+                typical.saturating_mul(Self::MULTIPLE).max(Self::SHORTEST)
+            })
+    }
+}
+
+impl Default for Deadline {
+    fn default() -> Self {
+        Self::for_provider(ExecutionProvider::Cpu)
     }
 }
 
@@ -74,10 +107,30 @@ impl Deadline {
 mod tests {
     use std::time::Duration;
 
+    use dp2_core::ExecutionProvider;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
     use super::Deadline;
+
+    #[rstest]
+    #[case::cpu(ExecutionProvider::Cpu, Duration::from_secs(300))]
+    #[case::migraphx(ExecutionProvider::Migraphx, Duration::from_secs(1200))]
+    fn only_the_first_call_gets_the_provider_limit(
+        #[case] provider: ExecutionProvider,
+        #[case] first: Duration,
+    ) {
+        let mut deadline = Deadline::for_provider(provider);
+        let before_first = deadline.limit();
+        deadline.record(first);
+        let after_first = deadline.limit();
+        deadline.record(Duration::from_millis(50));
+
+        assert_eq!(
+            (before_first, after_first, deadline.limit()),
+            (first, Deadline::FIRST, Deadline::SHORTEST)
+        );
+    }
 
     /// The limit after calls that took `elapsed` milliseconds each, in order.
     #[rstest]
