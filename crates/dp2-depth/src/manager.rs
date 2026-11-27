@@ -10,17 +10,17 @@ use std::{
 
 use dp2_core::{
     ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy,
-    ErrorCause, EstimatorSink, ExecutionProvider, JobBoard, JobEnd, JobHandle, JobId, JobKind,
-    JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId,
-    ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState,
-    ModelsSnapshot, SettingsStore, UserSettings,
+    ErrorCause, EstimatorSink, ExecutionProvider, InputFrames, JobBoard, JobEnd, JobHandle, JobId,
+    JobKind, JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor,
+    ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus,
+    ModelState, ModelsSnapshot, SettingsStore, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelOrigin, ModelSource,
-    OnnxDepthPro2Estimator, RefreshOutcome,
+    OnnxDepthPro2Estimator, RefreshOutcome, VariantKind, VariantMaker, VariantOutcome,
 };
 
 /// Dependency-injection port for turning a model file into a depth estimator.
@@ -192,6 +192,8 @@ struct State {
     board: JobBoard<Arc<CancelHandle>>,
     /// The model installed in the pipeline.
     installed: Option<ModelId>,
+    /// The execution provider that runs the installed model.
+    installed_provider: Option<ExecutionProvider>,
     models: HashMap<ModelId, ModelRecord>,
     downloads: DownloadPolicy,
 }
@@ -230,7 +232,8 @@ impl State {
                 JobTarget::SelectModel(_)
                 | JobTarget::DownloadModel(_)
                 | JobTarget::RefreshModels
-                | JobTarget::RestartModel(_) => None,
+                | JobTarget::RestartModel(_)
+                | JobTarget::MakeVariant(_) => None,
             })
     }
 
@@ -260,7 +263,9 @@ impl State {
         let (model, outcome) = match &job.target {
             JobTarget::SelectModel(model) => (model, ModelOutcome::Selection(end.clone())),
             JobTarget::DownloadModel(model) => (model, ModelOutcome::Download(end.clone())),
-            JobTarget::RefreshModels | JobTarget::RestartModel(_) => return,
+            JobTarget::RefreshModels | JobTarget::RestartModel(_) | JobTarget::MakeVariant(_) => {
+                return;
+            }
         };
         if let Some(record) = self.models.get_mut(model) {
             record.last_job = Some(ModelJobOutcome {
@@ -296,8 +301,22 @@ struct Inner<S> {
     cache: Option<ModelCache<S>>,
     settings: Arc<dyn SettingsStore>,
     loader: Arc<dyn EstimatorLoader>,
+    variants: Option<VariantSupport>,
+    /// Queues jobs that the manager starts itself. A weak sender lets the
+    /// task end when every [`ModelManager`] handle has been dropped.
+    commands: mpsc::WeakUnboundedSender<JobId>,
     state: Arc<Mutex<State>>,
     changes: ChangeNotifier,
+}
+
+/// What the manager needs to make variants of models, as
+/// `docs/model-variants.md` describes.
+pub struct VariantSupport {
+    /// Makes and checks variants.
+    pub maker: Arc<dyn VariantMaker>,
+    /// The frames from the current input, which variants are calibrated and
+    /// checked on.
+    pub frames: Arc<dyn InputFrames>,
 }
 
 /// The [`RestartObserver`] of one loaded model, which reports its restarts as
@@ -349,6 +368,12 @@ impl RestartObserver for ModelRestarts {
     }
 
     fn restarted(&self, execution_provider: ExecutionProvider) {
+        {
+            let mut state = lock(&self.state);
+            if state.installed.as_ref() == Some(&self.model) {
+                state.installed_provider = Some(execution_provider);
+            }
+        }
         self.sink
             .set_execution_provider(&self.model, execution_provider);
         self.finish(JobEnd::Done);
@@ -441,6 +466,7 @@ impl<S: ModelSource> ModelManager<S> {
     ///     DownloadPolicy::Allowed,
     ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
+    ///     None,
     /// );
     /// let snapshot = manager.snapshot();
     /// assert_eq!(
@@ -455,6 +481,7 @@ impl<S: ModelSource> ModelManager<S> {
         downloads: DownloadPolicy,
         settings: Arc<dyn SettingsStore>,
         loader: Arc<dyn EstimatorLoader>,
+        variants: Option<VariantSupport>,
     ) -> (Self, ModelManagerTask<S>) {
         let downloads = if cache.is_some() {
             downloads
@@ -478,9 +505,12 @@ impl<S: ModelSource> ModelManager<S> {
             cache,
             settings,
             loader,
+            variants,
+            commands: commands_tx.downgrade(),
             state: Arc::new(Mutex::new(State {
                 board: JobBoard::new(),
                 installed: None,
+                installed_provider: None,
                 models,
                 downloads,
             })),
@@ -713,7 +743,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
                     JobTarget::SelectModel(model) | JobTarget::DownloadModel(model) => {
                         !state.is_local(model)
                     }
-                    JobTarget::RestartModel(_) => false,
+                    JobTarget::RestartModel(_) | JobTarget::MakeVariant(_) => false,
                 })
                 .map(|job| job.id)
                 .collect();
@@ -752,6 +782,7 @@ impl<S: ModelSource> ModelManagerTask<S> {
     ///     DownloadPolicy::Locked,
     ///     Arc::new(FakeSettingsStore::new()),
     ///     Arc::new(OnnxEstimatorLoader),
+    ///     None,
     /// );
     /// let controller = PipelineController::builder(
     ///     EffectRegistry::with_builtin_effects(),
@@ -932,6 +963,7 @@ impl<S: ModelSource> Inner<S> {
             // A restart job starts running when the manager creates it, so it
             // never reaches the queue.
             JobTarget::RestartModel(_) => return,
+            JobTarget::MakeVariant(model) => self.make_variant(model, &cancel, sink).await,
         };
         self.finish(id, end);
     }
@@ -1032,6 +1064,101 @@ impl<S: ModelSource> Inner<S> {
         if activation == Activation::IfIdle && !state.is_idle() {
             return Ok(());
         }
+        let provider = loaded.execution_provider;
+        sink.install_estimator(
+            ActiveModel {
+                id: model.clone(),
+                execution_provider: provider,
+            },
+            loaded.estimator,
+        );
+        state.installed = Some(model.clone());
+        state.installed_provider = Some(provider);
+        self.queue_variant(&mut state, model, provider);
+        Ok(())
+    }
+
+    /// Queues a [`JobTarget::MakeVariant`] job for `model` when its provider
+    /// uses a kind of variant, the manager can make variants and store them,
+    /// and no such job is queued already.
+    fn queue_variant(&self, state: &mut State, model: &ModelId, provider: ExecutionProvider) {
+        if self.variants.is_none()
+            || self.cache.is_none()
+            || VariantKind::for_provider(provider).is_none()
+        {
+            return;
+        }
+        let target = JobTarget::MakeVariant(model.clone());
+        if state.board.jobs().iter().any(|job| job.target == target) {
+            return;
+        }
+        let Some(commands) = self.commands.upgrade() else {
+            return;
+        };
+        let handle = state.board.create(target, Arc::default());
+        if commands.send(handle.job.id).is_err() {
+            state.board.finish(
+                handle.job.id,
+                JobEnd::Failed {
+                    message: "the model manager has stopped".into(),
+                },
+            );
+        }
+    }
+
+    /// Switches the installed `model` to its variant for the installed
+    /// provider, making the variant first when the cache has none that passed
+    /// on that provider.
+    async fn make_variant(
+        &self,
+        model: &ModelId,
+        cancel: &CancelHandle,
+        sink: &Arc<dyn EstimatorSink>,
+    ) -> JobEnd {
+        let (Some(support), Some(cache)) = (&self.variants, &self.cache) else {
+            return JobEnd::Done;
+        };
+        let replaced = || JobEnd::Canceled {
+            reason: "another model replaced it".into(),
+        };
+        let provider = {
+            let state = lock(&self.state);
+            if state.installed.as_ref() != Some(model) {
+                return replaced();
+            }
+            state.installed_provider
+        };
+        let Some((provider, kind)) =
+            provider.and_then(|provider| Some((provider, VariantKind::for_provider(provider)?)))
+        else {
+            return JobEnd::Done;
+        };
+        let path = match cache.variant(model, kind, provider) {
+            Some(path) => path,
+            None => match self
+                .build_variant(model, kind, provider, support, cache)
+                .await
+            {
+                Ok(path) => path,
+                Err(end) => return end,
+            },
+        };
+
+        let loaded = match self.load(model, self.catalog.config_for(path), sink).await {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                return JobEnd::Failed {
+                    message: err.to_string(),
+                };
+            }
+        };
+        let mut state = self.change();
+        if let Some(reason) = cancel.reason() {
+            return JobEnd::Canceled { reason };
+        }
+        if state.installed.as_ref() != Some(model) {
+            return replaced();
+        }
         sink.install_estimator(
             ActiveModel {
                 id: model.clone(),
@@ -1039,8 +1166,51 @@ impl<S: ModelSource> Inner<S> {
             },
             loaded.estimator,
         );
-        state.installed = Some(model.clone());
-        Ok(())
+        state.installed_provider = Some(loaded.execution_provider);
+        JobEnd::Done
+    }
+
+    /// Makes `model`'s variant of `kind` from the latest input frame, checks
+    /// it on `provider`, and installs it in the cache if it passes.
+    async fn build_variant(
+        &self,
+        model: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+        support: &VariantSupport,
+        cache: &ModelCache<S>,
+    ) -> Result<PathBuf, JobEnd> {
+        let failed = |message: String| JobEnd::Failed { message };
+        let frame = support.frames.latest_input().ok_or_else(|| {
+            failed("no input frame is available to calibrate the variant on".into())
+        })?;
+        let source = cache
+            .cached_path(model)
+            .ok_or_else(|| failed(format!("model '{model}' has no file in the cache")))?;
+        let staging = cache
+            .variant_staging_path(model, kind)
+            .ok_or_else(|| failed(format!("the cache does not know model '{model}'")))?;
+        let config = self.catalog.config_for(source);
+        let maker = Arc::clone(&support.maker);
+        let output = staging.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || maker.make(&config, kind, &[frame], &output))
+                .await
+                .map_err(|err| failed(err.to_string()))?
+                .map_err(|err| failed(err.to_string()))?;
+        match outcome {
+            VariantOutcome::Passed { single_precision } => cache
+                .install_variant(model, kind, &single_precision, provider)
+                .map_err(|err| failed(err.to_string())),
+            VariantOutcome::Rejected(check) => {
+                if let Err(err) = std::fs::remove_file(&staging) {
+                    debug!(error = %err, "could not remove a rejected variant");
+                }
+                Err(failed(format!(
+                    "the variant failed its check on {provider}: {check:?}"
+                )))
+            }
+        }
     }
 
     async fn refresh(
