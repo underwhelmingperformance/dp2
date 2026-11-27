@@ -67,8 +67,8 @@ impl VariantWorker {
     }
 
     /// Converts the model at `model` to half precision and writes the
-    /// converted model to `output` from its start. The nodes in
-    /// `single_precision` stay in single precision.
+    /// converted model to `output` from its start. Nodes whose operator type
+    /// or name appears in `single_precision` stay in single precision.
     ///
     /// # Errors
     ///

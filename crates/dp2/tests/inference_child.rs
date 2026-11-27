@@ -20,7 +20,8 @@ use std::{
 };
 
 use dp2_core::{
-    DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
+    DepthError, DepthEstimator, Dimensions, ExecutionProvider, PixelFormat, VideoFrame,
+    testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
@@ -377,17 +378,25 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-#[test]
+#[rstest::rstest]
+#[case::migraphx(ExecutionProvider::Migraphx, &["node_MatMul_250", "node_Softmax_251"])]
+#[case::webgpu(
+    ExecutionProvider::WebGpu,
+    &["node_MatMul_250", "node_Softmax_251", "Conv", "Gemm", "MatMul"]
+)]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
-fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu(
+    #[case] provider: ExecutionProvider,
+    #[case] single_precision: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
     let config = child_config()?;
     let dir = tempfile::tempdir()?;
     let variant = dir.path().join("variant.onnx");
+    let kind = VariantKind::for_provider(provider).ok_or("the provider uses a variant")?;
 
     let outcome = ChildVariantMaker::new(dp2_executable()).make(
         &config,
-        VariantKind::HalfPrecision,
+        kind,
         &[Arc::new(synthetic_frame())],
         &variant,
     )?;
@@ -396,7 +405,10 @@ fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu()
         (outcome, variant.is_file()),
         (
             VariantOutcome::Passed {
-                single_precision: vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()],
+                single_precision: single_precision
+                    .iter()
+                    .map(|&selector| selector.to_owned())
+                    .collect(),
             },
             true
         )
