@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
+    io::Write,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::UnixStream as StdUnixStream,
@@ -16,6 +17,7 @@ use dp2_core::{Dimensions, ExecutionProvider};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
 };
+use dp2_graph::Model;
 use ndarray::ArrayView4;
 use rustix::net::{AddressFamily, SocketType};
 use tracing::info;
@@ -23,8 +25,8 @@ use zlink::{Connection, Server, Service, interface};
 
 use super::{InferenceError, slot};
 use crate::{
-    Acknowledged, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
-    LoadSettings, ProviderInfo, SizeInfo,
+    Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, InferenceServiceError,
+    LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude,
 };
 
 /// The slots of a session, and buffers for reading them.
@@ -70,6 +72,59 @@ fn describe(error: &dyn Error) -> String {
 }
 
 /// The path through which the child opens the file that `fd` refers to.
+fn calibration_failed(error: impl Error) -> InferenceServiceError {
+    InferenceServiceError::CalibrationFailed {
+        description: describe(&error),
+    }
+}
+
+/// A sealed memfd that contains `bytes`, which ONNX Runtime can open through
+/// `/proc/self/fd`.
+fn memfd_with(name: &str, bytes: &[u8]) -> std::io::Result<OwnedFd> {
+    let fd = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(bytes)?;
+    Ok(file.into())
+}
+
+/// The configuration for a model at `model_path`, from the settings of a
+/// `Load` or `Calibrate` call.
+fn config_from(
+    settings: &LoadSettings,
+    model_path: PathBuf,
+    focal_length: FocalLengthPolicy,
+) -> Result<DepthPro2Config, InferenceServiceError> {
+    let execution_provider = settings
+        .execution_provider
+        .parse::<ExecutionProviderPreference>()
+        .map_err(|_| InferenceServiceError::UnknownExecutionProvider {
+            execution_provider: settings.execution_provider.clone(),
+        })?;
+    Ok(DepthPro2Config {
+        model_path,
+        ort_dylib_path: settings.ort_dylib.as_ref().map(PathBuf::from),
+        focal_length,
+        intra_threads: settings.intra_threads.map(|threads| threads as usize),
+        execution_provider,
+        provider_libraries: settings
+            .provider_libraries
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        compiled_model_dir: settings.compiled_model_dir.as_ref().map(PathBuf::from),
+        gpu_address: settings
+            .gpu_address
+            .as_deref()
+            .and_then(|address| address.parse().ok()),
+        excluded_providers: settings
+            .excluded_providers
+            .iter()
+            .copied()
+            .map(ExecutionProvider::from)
+            .collect(),
+    })
+}
+
 fn fd_path(fd: &OwnedFd) -> PathBuf {
     Path::new("/proc/self/fd").join(fd.as_raw_fd().to_string())
 }
@@ -101,7 +156,7 @@ const fn size(dimensions: Dimensions) -> SizeInfo {
 )]
 #[interface(
     interface = "uk.org.orangesquash.dp2.Inference",
-    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo]
+    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude]
 )]
 impl InferenceInterface {
     async fn load(
@@ -113,38 +168,10 @@ impl InferenceInterface {
         if fds.len() != expected {
             return Err(wrong_descriptors(expected, fds.len()));
         }
-        let execution_provider = settings
-            .execution_provider
-            .parse::<ExecutionProviderPreference>()
-            .map_err(|_| InferenceServiceError::UnknownExecutionProvider {
-                execution_provider: settings.execution_provider.clone(),
-            })?;
         let focal_length = fds.get(1).map_or_else(FocalLengthPolicy::default, |fd| {
             FocalLengthPolicy::EstimateWithModel(fd_path(fd))
         });
-        let config = DepthPro2Config {
-            model_path: fd_path(&fds[0]),
-            ort_dylib_path: settings.ort_dylib.map(PathBuf::from),
-            focal_length,
-            intra_threads: settings.intra_threads.map(|threads| threads as usize),
-            execution_provider,
-            provider_libraries: settings
-                .provider_libraries
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
-            compiled_model_dir: settings.compiled_model_dir.map(PathBuf::from),
-            gpu_address: settings
-                .gpu_address
-                .as_deref()
-                .and_then(|address| address.parse().ok()),
-            excluded_providers: settings
-                .excluded_providers
-                .iter()
-                .copied()
-                .map(ExecutionProvider::from)
-                .collect(),
-        };
+        let config = config_from(&settings, fd_path(&fds[0]), focal_length)?;
         let session =
             DepthSession::load(&config).map_err(|err| InferenceServiceError::LoadFailed {
                 description: describe(&err),
@@ -275,6 +302,65 @@ impl InferenceInterface {
                 description: describe(&err),
             })?;
         Ok(FocalReply { focal_length_px })
+    }
+
+    async fn calibrate(
+        &mut self,
+        settings: LoadSettings,
+        frames: u32,
+        focal_length_px: Option<f32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<CalibrateReply, InferenceServiceError> {
+        let [model_fd, frames_fd] =
+            <[OwnedFd; 2]>::try_from(fds).map_err(|fds| wrong_descriptors(2, fds.len()))?;
+        let model = Model::load(&fd_path(&model_fd)).map_err(calibration_failed)?;
+        let floats: Vec<String> = model
+            .intermediate_tensors()
+            .map_err(calibration_failed)?
+            .into_iter()
+            .filter(|tensor| tensor.element_type == "FLOAT")
+            .map(|tensor| tensor.name)
+            .collect();
+        let names: Vec<&str> = floats.iter().map(String::as_str).collect();
+        let exposed = model.exposing(&names).map_err(calibration_failed)?;
+        let exposed_fd =
+            memfd_with("dp2-exposed-model", &exposed.encode()).map_err(calibration_failed)?;
+
+        let config = DepthPro2Config {
+            execution_provider: ExecutionProviderPreference::Cpu,
+            ..config_from(
+                &settings,
+                fd_path(&exposed_fd),
+                FocalLengthPolicy::default(),
+            )?
+        };
+        let mut session = DepthSession::load(&config).map_err(calibration_failed)?;
+        let dims = session.graph_spec().input_dimensions;
+        let frame_len = 3 * dims.pixel_count();
+        let mut pixels = vec![0.0; frame_len * frames as usize];
+        slot::read(frames_fd.as_fd(), &mut pixels, &mut Vec::new()).map_err(calibration_failed)?;
+
+        let mut magnitudes = BTreeMap::new();
+        for frame in pixels.chunks_exact(frame_len) {
+            let view = ArrayView4::from_shape(
+                (1, 3, dims.height() as usize, dims.width() as usize),
+                frame,
+            )
+            .map_err(calibration_failed)?;
+            session
+                .calibrate(&view, focal_length_px, &mut magnitudes)
+                .map_err(calibration_failed)?;
+        }
+        info!(tensors = magnitudes.len(), frames, "calibrated a model");
+        Ok(CalibrateReply {
+            magnitudes: magnitudes
+                .into_iter()
+                .map(|(tensor, magnitude)| TensorMagnitude {
+                    tensor,
+                    magnitude: (!magnitude.is_nan()).then_some(f64::from(magnitude)),
+                })
+                .collect(),
+        })
     }
 
     async fn reset(&mut self, session: String) -> Result<Acknowledged, InferenceServiceError> {

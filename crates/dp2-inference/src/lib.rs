@@ -17,11 +17,12 @@ mod outcomes;
 pub use backoff::Backoff;
 pub use deadline::Deadline;
 pub use interface::{
-    Acknowledged, FocalInfo, FocalReply, INTERFACE_NAME, InferReply, InferenceServiceError,
-    LoadReply, LoadSettings, ProviderInfo, SizeInfo,
+    Acknowledged, CalibrateReply, FocalInfo, FocalReply, INTERFACE_NAME, InferReply,
+    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{
-    ChildEstimatorLoader, InferenceError, RemoteSession, SupervisedSession, serve_child,
+    ChildEstimatorLoader, InferenceError, RemoteSession, SupervisedSession, VariantWorker,
+    serve_child,
 };
 pub use outcomes::{FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes};

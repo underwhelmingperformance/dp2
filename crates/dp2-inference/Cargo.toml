@@ -29,6 +29,7 @@ zlink.workspace = true
 command-fds.workspace = true
 dp2-depth.workspace = true
 dp2-gpu.workspace = true
+dp2-graph.workspace = true
 futures-util.workspace = true
 listenfd.workspace = true
 ndarray.workspace = true

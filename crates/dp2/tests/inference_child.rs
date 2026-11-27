@@ -23,10 +23,13 @@ use dp2_core::{
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, TensorSession,
+    RawDepth, RestartObserver, TensorSession, frame_to_nchw_f32,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
-use dp2_inference::{Backoff, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession};
+use dp2_graph::Model;
+use dp2_inference::{
+    Backoff, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession, VariantWorker,
+};
 use ndarray::Array4;
 use pretty_assertions::assert_eq;
 
@@ -264,6 +267,23 @@ fn a_hung_child_is_killed_at_the_deadline() -> Result<(), Box<dyn std::error::Er
             Outcome::Depth,
             false
         )
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::Error>> {
+    let config = child_config()?;
+    let model = Model::load(&config.model_path)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), Dimensions::new(640, 480)?)?;
+    let mut worker = VariantWorker::start(&dp2_executable())?;
+
+    let magnitudes = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
+
+    assert_eq!(
+        model.single_precision_nodes(&magnitudes)?,
+        ["node_MatMul_250", "node_Softmax_251"]
     );
     Ok(())
 }
