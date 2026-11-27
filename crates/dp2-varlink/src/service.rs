@@ -38,7 +38,7 @@ use crate::{
     ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
     PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
     SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
-    work::{self, DeferredDrop, WorkQueue},
+    work::{self, DeferredDrop, WorkLifetime, WorkQueue},
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -242,7 +242,9 @@ fn preview_stream(
     let lease = (more && request.stage == PreviewStage::Input).then(|| {
         let controller = controller.clone();
         let background = background.clone();
-        sources.submit(move || Ok(DeferredDrop::new(controller.lease_input()?, background)))
+        sources.submit(WorkLifetime::Request, move || {
+            Ok(DeferredDrop::new(controller.lease_input()?, background))
+        })
     });
     Box::pin(
         stream::once(async move {
@@ -361,7 +363,7 @@ impl Dp2Interface {
         effect: EffectSettings,
     ) -> impl Stream<Item = Result<Reply<EffectReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.models.submit(move || {
+        deferred_reply(self.models.submit(WorkLifetime::Mutation, move || {
             let config = EffectConfig::try_from(effect)?;
             let applied = controller.set_effect(config)?;
             Ok(EffectReply {
@@ -385,7 +387,7 @@ impl Dp2Interface {
         name: Option<String>,
     ) -> impl Stream<Item = Result<Reply<SourceReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.sources.submit(move || {
+        deferred_reply(self.sources.submit(WorkLifetime::Mutation, move || {
             let name = name.map(SourceName::try_from).transpose()?;
             let info = controller.switch_source(&SourceTarget::from(name))?;
             Ok(SourceReply {
@@ -403,7 +405,7 @@ impl Dp2Interface {
         select: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<SourceReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.sources.submit(move || {
+        deferred_reply(self.sources.submit(WorkLifetime::Mutation, move || {
             let device = controller.import_video(Path::new(&path), select.unwrap_or(true))?;
             Ok(SourceReply {
                 name: device.name.into(),
@@ -419,7 +421,7 @@ impl Dp2Interface {
         name: String,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.sources.submit(move || {
+        deferred_reply(self.sources.submit(WorkLifetime::Mutation, move || {
             controller.remove_video(&SourceName::try_from(name)?)?;
             Ok(AckReply { ok: true })
         }))
@@ -456,9 +458,9 @@ impl Dp2Interface {
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        let queued = self
-            .models
-            .submit(move || Ok(controller.select_model(&ModelId::new(id))?));
+        let queued = self.models.submit(WorkLifetime::Mutation, move || {
+            Ok(controller.select_model(&ModelId::new(id))?)
+        });
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -470,9 +472,9 @@ impl Dp2Interface {
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        let queued = self
-            .models
-            .submit(move || Ok(controller.download_model(&ModelId::new(id))?));
+        let queued = self.models.submit(WorkLifetime::Mutation, move || {
+            Ok(controller.download_model(&ModelId::new(id))?)
+        });
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -483,7 +485,9 @@ impl Dp2Interface {
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        let queued = self.models.submit(move || Ok(controller.refresh_models()?));
+        let queued = self.models.submit(WorkLifetime::Mutation, move || {
+            Ok(controller.refresh_models()?)
+        });
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -533,7 +537,7 @@ impl Dp2Interface {
         allowed: bool,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.models.submit(move || {
+        deferred_reply(self.models.submit(WorkLifetime::Mutation, move || {
             controller.set_downloads_allowed(allowed)?;
             Ok(AckReply { ok: true })
         }))
@@ -546,7 +550,7 @@ impl Dp2Interface {
         id: String,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.models.submit(move || {
+        deferred_reply(self.models.submit(WorkLifetime::Mutation, move || {
             controller.remove_model(&ModelId::new(id))?;
             Ok(AckReply { ok: true })
         }))
@@ -559,7 +563,7 @@ impl Dp2Interface {
         id: u64,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.models.submit(move || {
+        deferred_reply(self.models.submit(WorkLifetime::Mutation, move || {
             controller.cancel_model_job(JobId::from(id))?;
             Ok(AckReply { ok: true })
         }))
@@ -608,7 +612,7 @@ impl Dp2Interface {
         _more: bool,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.sources.submit(move || {
+        deferred_reply(self.sources.submit(WorkLifetime::Mutation, move || {
             controller.stop();
             Ok(AckReply { ok: true })
         }))
@@ -620,7 +624,7 @@ impl Dp2Interface {
         _more: bool,
     ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(self.sources.submit(move || {
+        deferred_reply(self.sources.submit(WorkLifetime::Mutation, move || {
             controller.start()?;
             Ok(AckReply { ok: true })
         }))
@@ -1432,6 +1436,62 @@ mod tests {
         let (server, client) = tokio::join!(server, client);
         server?;
         client?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_queued_preview_skips_opening_the_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .build()?;
+        controller.switch_source(&SourceTarget::named("cam0").expect("camera name"))?;
+        controller.stop();
+        let (opened, camera_opened) = tokio::sync::oneshot::channel();
+        factory.on_next_open(move || {
+            let _ = opened.send(());
+        });
+        let (sources, worker) = WorkQueue::new();
+        let background = TaskTracker::new();
+        let replies = preview_stream(
+            controller,
+            PreviewRequest {
+                stage: PreviewStage::Input,
+                width: PreviewWidth::DEFAULT,
+            },
+            true,
+            &sources,
+            background.clone(),
+        );
+        drop(replies);
+        let (selected, selection_applied) = tokio::sync::oneshot::channel();
+        drop(sources.submit(WorkLifetime::Mutation, move || {
+            let _ = selected.send(());
+            Ok(())
+        }));
+        drop(sources);
+
+        tokio::time::timeout(Duration::from_secs(5), worker.run(&SourceStop::new())).await?;
+        background.close();
+        tokio::time::timeout(Duration::from_secs(5), background.wait()).await?;
+
+        let mut camera_opened = camera_opened;
+        assert_eq!(
+            (camera_opened.try_recv(), selection_applied.await),
+            (
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                Ok(())
+            )
+        );
         Ok(())
     }
 
