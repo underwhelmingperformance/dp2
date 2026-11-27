@@ -5,7 +5,7 @@
 use std::{
     future::Future,
     os::{
-        fd::OwnedFd,
+        fd::{AsFd, OwnedFd},
         unix::{fs::FileTypeExt, net::UnixListener as StdUnixListener},
     },
     path::Path,
@@ -20,6 +20,7 @@ use futures_util::{
     Stream, StreamExt, future,
     stream::{self, FuturesUnordered},
 };
+use tokio::{io::Interest, net::UnixStream as TokioUnixStream};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
 use zlink::{
@@ -935,6 +936,20 @@ async fn serve_client(
     interface: Dp2Interface,
     close: &SourceStop,
 ) {
+    // A separate readiness registration leaves zlink's socket readiness intact.
+    let peer = connection
+        .read()
+        .read_half()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| TokioUnixStream::from_std(fd.into()));
+    let peer = match peer {
+        Ok(peer) => peer,
+        Err(err) => {
+            debug!(error = %err, "could not monitor Varlink connection");
+            return;
+        }
+    };
     let service = ClientService {
         service: Dp2Service(interface),
         shutdown: close.clone(),
@@ -942,8 +957,31 @@ async fn serve_client(
     // A zlink server awaits each socket write before serving another
     // connection.
     let client = Server::new(NoMoreConnections::default(), service).with_connections([connection]);
-    if let Err(err) = client.run_until(close.requested()).await {
-        debug!(error = %err, "Varlink connection ended");
+    tokio::select! {
+        biased;
+        result = peer_disconnected(&peer) => {
+            if let Err(err) = result {
+                debug!(error = %err, "could not monitor Varlink connection");
+            }
+        }
+        result = client.run_until(close.requested()) => {
+            if let Err(err) = result {
+                debug!(error = %err, "Varlink connection ended");
+            }
+        }
+    }
+}
+
+async fn peer_disconnected(peer: &TokioUnixStream) -> std::io::Result<()> {
+    loop {
+        if peer.ready(Interest::WRITABLE).await?.is_write_closed() {
+            return Ok(());
+        }
+        // Ignore ordinary writability on this registration. A close event
+        // stays ready even if it arrives while writability is being cleared.
+        let _: std::io::Result<()> = peer.try_io(Interest::WRITABLE, || {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
     }
 }
 
@@ -1345,6 +1383,55 @@ mod tests {
                 Some(None)
             )
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnecting_a_quiet_input_preview_closes_the_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-robust.sock");
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_empty("cam0", "Front Camera");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .build()?;
+        controller.switch_source(&SourceTarget::named("cam0").expect("camera name"))?;
+        controller.stop();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async {
+            let _ = stopped.await;
+        });
+
+        let client = async {
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                let mut preview = Dp2VarlinkClient::connect(&socket).await?;
+                {
+                    let replies = preview.watch_preview(PreviewStage::Input, None).await?;
+                    tokio::pin!(replies);
+                    assert_eq!(
+                        (replies.next().await.transpose()?, factory.open_sources()),
+                        (Some(None), 1)
+                    );
+                }
+                drop(preview);
+                tokio::task::spawn_blocking(move || factory.wait_for_open_sources(0)).await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await;
+            let _ = shutdown.send(());
+            result?
+        };
+        let (server, client) = tokio::join!(server, client);
+        server?;
+        client?;
         Ok(())
     }
 
