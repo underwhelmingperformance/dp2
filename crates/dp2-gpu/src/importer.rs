@@ -97,6 +97,58 @@ impl GpuImporter {
         };
         pass.run(frame.source(), len).map(Some)
     }
+
+    /// Converts `frame`, whose format and size use `len` bytes, on the GPU.
+    /// Returns `None` when the GPU is unavailable or fails, and imports on the
+    /// CPU from the first failure onwards.
+    fn convert(&self, frame: &CapturedFrame<'_>, len: usize) -> Option<VideoFrame> {
+        match self.import_on_gpu(frame, len) {
+            Ok(converted) => converted.map(|converted| {
+                VideoFrame::on_device(Arc::new(converted), frame.timestamp_ns(), frame.sequence())
+            }),
+            Err(err) => {
+                warn!(error = %err, "importing camera frames on the CPU, because the GPU failed");
+                *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = PassState::Failed;
+                None
+            }
+        }
+    }
+
+    /// Uploads `decoded`, a frame that the CPU decoded into packed RGBA, to
+    /// the GPU. Returns `decoded` itself when the GPU cannot take it.
+    fn upload(&self, decoded: VideoFrame) -> VideoFrame {
+        let uploaded = decoded.data().ok().and_then(|rgba| {
+            let packed = CapturedFrame::new(
+                decoded.dimensions(),
+                CaptureFormat::Rgba,
+                rgba,
+                0,
+                decoded.timestamp_ns(),
+                decoded.sequence(),
+            );
+            self.convert(&packed, rgba.len())
+        });
+        uploaded.unwrap_or(decoded)
+    }
+}
+
+/// Imports `frame`, whose format and size use `len` bytes, on the CPU, mapping
+/// it first when it is a DMA-BUF.
+fn import_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<VideoFrame, ImportError> {
+    let CapturedPixels::DmaBuf(plane) = frame.source() else {
+        return CpuImporter.import(frame);
+    };
+    let mapped = MappedDmaBuf::new(plane.fd(), plane.offset() + len)
+        .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
+    let bytes = &mapped.bytes()[plane.offset()..];
+    CpuImporter.import(&CapturedFrame::new(
+        frame.dimensions(),
+        frame.format(),
+        bytes,
+        frame.stride(),
+        frame.timestamp_ns(),
+        frame.sequence(),
+    ))
 }
 
 impl FrameImporter for GpuImporter {
@@ -118,34 +170,14 @@ impl FrameImporter for GpuImporter {
                 });
             }
         }
-        match self.import_on_gpu(frame, len) {
-            Ok(Some(converted)) => {
-                return Ok(VideoFrame::on_device(
-                    Arc::new(converted),
-                    frame.timestamp_ns(),
-                    frame.sequence(),
-                ));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(error = %err, "importing camera frames on the CPU, because the GPU failed");
-                *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = PassState::Failed;
-            }
+        if frame.format() == CaptureFormat::Mjpeg {
+            let decoded = import_on_cpu(frame, len)?;
+            return Ok(self.upload(decoded));
         }
-        let CapturedPixels::DmaBuf(plane) = frame.source() else {
-            return CpuImporter.import(frame);
-        };
-        let mapped = MappedDmaBuf::new(plane.fd(), plane.offset() + len)
-            .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
-        let bytes = &mapped.bytes()[plane.offset()..];
-        CpuImporter.import(&CapturedFrame::new(
-            frame.dimensions(),
-            frame.format(),
-            bytes,
-            frame.stride(),
-            frame.timestamp_ns(),
-            frame.sequence(),
-        ))
+        match self.convert(frame, len) {
+            Some(converted) => Ok(converted),
+            None => import_on_cpu(frame, len),
+        }
     }
 
     fn accepts_dma_buf(&self) -> bool {
@@ -173,6 +205,8 @@ struct ConvertPass {
     frames: FramePool,
     context: Arc<GpuContext>,
     format: CaptureFormat,
+    /// The shader's code for the format.
+    format_code: u32,
     dimensions: Dimensions,
     stride: usize,
     chroma_stride: usize,
@@ -186,6 +220,8 @@ impl ConvertPass {
         frame: &CapturedFrame<'_>,
         len: usize,
     ) -> Result<Self, GpuError> {
+        let format_code =
+            format_code(frame.format()).ok_or(GpuError::UnsupportedCapture(frame.format()))?;
         let upload = HostBuffer::new(
             context,
             len.next_multiple_of(4).max(4),
@@ -220,6 +256,7 @@ impl ConvertPass {
             frames,
             context: Arc::clone(context),
             format: frame.format(),
+            format_code,
             dimensions,
             stride: frame.row_stride(),
             chroma_stride: frame.chroma_stride(),
@@ -273,7 +310,7 @@ impl ConvertPass {
             self.dimensions.width(),
             self.dimensions.height(),
             u32::try_from(self.stride).unwrap_or(u32::MAX),
-            format_code(self.format),
+            self.format_code,
             u32::try_from(offset).unwrap_or(u32::MAX),
             u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
         ];
@@ -388,17 +425,19 @@ fn record_ownership(
     }
 }
 
-/// The shader's code for `format`.
-const fn format_code(format: CaptureFormat) -> u32 {
+/// The shader's code for `format`, or `None` when the shader cannot convert
+/// it.
+const fn format_code(format: CaptureFormat) -> Option<u32> {
     match format {
-        CaptureFormat::Rgba => 0,
-        CaptureFormat::Rgbx => 1,
-        CaptureFormat::Bgra => 2,
-        CaptureFormat::Bgrx => 3,
-        CaptureFormat::Rgb => 4,
-        CaptureFormat::Bgr => 5,
-        CaptureFormat::Yuy2 => 6,
-        CaptureFormat::I420 => 7,
-        CaptureFormat::Nv12 => 8,
+        CaptureFormat::Rgba => Some(0),
+        CaptureFormat::Rgbx => Some(1),
+        CaptureFormat::Bgra => Some(2),
+        CaptureFormat::Bgrx => Some(3),
+        CaptureFormat::Rgb => Some(4),
+        CaptureFormat::Bgr => Some(5),
+        CaptureFormat::Yuy2 => Some(6),
+        CaptureFormat::I420 => Some(7),
+        CaptureFormat::Nv12 => Some(8),
+        CaptureFormat::Mjpeg => None,
     }
 }

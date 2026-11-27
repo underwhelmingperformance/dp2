@@ -31,5 +31,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 dp2-depth.workspace = true
+jpeg-encoder.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true

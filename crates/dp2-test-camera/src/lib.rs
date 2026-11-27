@@ -16,7 +16,7 @@ mod linux;
 mod stub;
 
 pub use bars::ColourBars;
-pub use config::CameraConfig;
+pub use config::{CameraConfig, CameraFormat};
 pub use error::CameraError;
 #[cfg(target_os = "linux")]
 pub use linux::run;

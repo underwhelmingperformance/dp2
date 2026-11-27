@@ -51,6 +51,7 @@ headers = "0.4.2"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+jpeg-encoder = "0.7.1"
 listenfd = "1.0.2"
 naga = { version = "30.0.2", default-features = false, features = ["spv-out", "wgsl-in"] }
 ndarray = "0.17.2"
@@ -114,6 +115,7 @@ zlink = { version = "0.9.1", default-features = false, features = [
   "tokio",
   "tracing",
 ] }
+zune-jpeg = "0.5.15"
 
 
 [workspace.lints.rust]

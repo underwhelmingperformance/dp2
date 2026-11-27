@@ -16,11 +16,12 @@ use crate::{CameraConfig, CameraError};
 /// ```
 /// use std::num::NonZeroU32;
 ///
-/// use dp2_test_camera::{CameraConfig, CameraError, ColourBars, run};
+/// use dp2_test_camera::{CameraConfig, CameraError, CameraFormat, ColourBars, run};
 ///
 /// let config = CameraConfig {
 ///     node_name: "dp2-test-camera".to_owned(),
 ///     bars: ColourBars::new(320, 180),
+///     format: CameraFormat::Bgra,
 ///     frames_per_second: NonZeroU32::MIN,
 /// };
 /// assert!(matches!(

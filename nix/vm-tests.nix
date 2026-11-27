@@ -1201,6 +1201,14 @@
           serviceConfig.ExecStart = lib.getExe config.packages.dp2-test-camera;
         };
 
+        systemd.user.services.dp2-test-camera-mjpeg = {
+          description = "PipeWire camera that sends Motion JPEG";
+          wantedBy = ["default.target"];
+          after = ["pipewire.service"];
+          wants = ["pipewire.service"];
+          serviceConfig.ExecStart = "${lib.getExe config.packages.dp2-test-camera} --node-name dp2-test-camera-mjpeg --format mjpeg";
+        };
+
         services.dp2 = {
           enable = true;
           package = config.packages.dp2;
@@ -1259,6 +1267,33 @@
             journal = as_alice("journalctl --user -u dp2.service -o cat")
             assert "imported a camera DMA-BUF" in journal, journal
             assert "importing camera frames on the CPU" not in journal, journal
+
+        with subtest("a camera that sends only Motion JPEG is decoded"):
+            dp2_await("sources", 'any(s["name"] == "dp2-test-camera-mjpeg" for s in sources)')
+            as_alice("dp2 set-source dp2-test-camera-mjpeg")
+            dp2_await("status", 'status["input_format"] == "mjpeg"')
+            start = dp2_await("status")["frames_processed"]
+            dp2_await("status", f'status["frames_processed"] >= {start + 10}')
+            preview = dp2_await("preview", "--stage", "input", "--max-width", "160")
+            assert (preview["width"], preview["height"]) == (160, 90), preview
+
+            # JPEG compression changes the bars' colours slightly.
+            rgba = base64.b64decode(preview["rgba_base64"])
+            row = 45 * 160 * 4
+            bars = [tuple(rgba[row + x * 4:row + x * 4 + 3]) for x in range(10, 160, 20)]
+            expected = [
+                (255, 255, 255),
+                (255, 255, 0),
+                (0, 255, 255),
+                (0, 255, 0),
+                (255, 0, 255),
+                (255, 0, 0),
+                (0, 0, 255),
+                (0, 0, 0),
+            ]
+            assert all(
+                abs(a - b) <= 12 for bar, colour in zip(bars, expected) for a, b in zip(bar, colour)
+            ), bars
       '';
     };
   in {

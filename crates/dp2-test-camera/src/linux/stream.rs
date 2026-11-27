@@ -23,8 +23,11 @@ use pipewire::{
 };
 use tracing::{info, warn};
 
-use super::{pods, udmabuf::Udmabuf};
-use crate::{CameraConfig, CameraError, ColourBars};
+use super::{
+    pods::{self, Frame},
+    udmabuf::Udmabuf,
+};
+use crate::{CameraConfig, CameraError};
 
 /// The DMA-BUFs behind the stream's buffers, by the address of PipeWire's
 /// `pw_buffer`.
@@ -42,11 +45,12 @@ type Buffers = Rc<RefCell<HashMap<usize, Udmabuf>>>;
 /// ```no_run
 /// use std::num::NonZeroU32;
 ///
-/// use dp2_test_camera::{CameraConfig, ColourBars, run};
+/// use dp2_test_camera::{CameraConfig, CameraFormat, ColourBars, run};
 ///
 /// run(&CameraConfig {
 ///     node_name: "dp2-test-camera".to_owned(),
 ///     bars: ColourBars::new(320, 180),
+///     format: CameraFormat::Bgra,
 ///     frames_per_second: NonZeroU32::new(30).expect("30 is not zero"),
 /// })?;
 /// # Ok::<(), dp2_test_camera::CameraError>(())
@@ -69,6 +73,8 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
     let stream = StreamRc::new(core, &config.node_name, props)?;
 
     let bars = config.bars;
+    let frame = Rc::new(Frame::new(config)?);
+    let buffer_params = pods::buffers(config, &frame)?;
     let buffers: Buffers = Rc::default();
     let _listener = stream
         .add_local_listener_with_user_data(())
@@ -82,22 +88,18 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
             if id != ParamType::Format.as_raw() || param.is_none() {
                 return;
             }
-            match pods::buffers(bars) {
-                Ok(bytes) => {
-                    let Some(pod) = Pod::from_bytes(&bytes) else {
-                        return;
-                    };
-                    if let Err(err) = stream.update_params(&mut [pod]) {
-                        warn!(error = %err, "could not send the buffer params");
-                    }
-                }
-                Err(err) => warn!(error = %err, "could not build the buffer params"),
+            let Some(pod) = Pod::from_bytes(&buffer_params) else {
+                return;
+            };
+            if let Err(err) = stream.update_params(&mut [pod]) {
+                warn!(error = %err, "could not send the buffer params");
             }
         })
         .add_buffer({
             let buffers = Rc::clone(&buffers);
             let device = Rc::clone(&device);
-            move |_, (), buffer| add_buffer(buffer, &device, bars, &buffers)
+            let frame = Rc::clone(&frame);
+            move |_, (), buffer| add_buffer(buffer, &device, &frame, &buffers)
         })
         .remove_buffer({
             let buffers = Rc::clone(&buffers);
@@ -105,7 +107,10 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
                 buffers.borrow_mut().remove(&(buffer as usize));
             }
         })
-        .process(move |stream, ()| queue_frame(stream, bars))
+        .process({
+            let frame = Rc::clone(&frame);
+            move |stream, ()| queue_frame(stream, &frame)
+        })
         .register()?;
 
     let format = pods::format(config)?;
@@ -136,22 +141,17 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
     Ok(())
 }
 
-/// Creates a DMA-BUF for PipeWire's `buffer`, fills it with the bars, and
+/// Creates a DMA-BUF for PipeWire's `buffer`, writes `frame` into it, and
 /// makes it the buffer's only data plane.
-fn add_buffer(
-    buffer: *mut pw::sys::pw_buffer,
-    device: &OwnedFd,
-    bars: ColourBars,
-    buffers: &Buffers,
-) {
-    let mut udmabuf = match Udmabuf::new(device.as_fd(), bars.len()) {
+fn add_buffer(buffer: *mut pw::sys::pw_buffer, device: &OwnedFd, frame: &Frame, buffers: &Buffers) {
+    let mut udmabuf = match Udmabuf::new(device.as_fd(), frame.bytes.len()) {
         Ok(udmabuf) => udmabuf,
         Err(err) => {
             warn!(error = %err, "could not create a udmabuf for a buffer");
             return;
         }
     };
-    bars.fill_bgra(udmabuf.bytes_mut());
+    udmabuf.bytes_mut()[..frame.bytes.len()].copy_from_slice(&frame.bytes);
     let Ok(maxsize) = u32::try_from(udmabuf.len()) else {
         return;
     };
@@ -175,7 +175,7 @@ fn add_buffer(
 
 /// Queues the next buffer with a whole frame in it. The bars never change,
 /// so the frame is already there.
-fn queue_frame(stream: &pw::stream::Stream, bars: ColourBars) {
+fn queue_frame(stream: &pw::stream::Stream, frame: &Frame) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
@@ -184,6 +184,6 @@ fn queue_frame(stream: &pw::stream::Stream, bars: ColourBars) {
     };
     let chunk = data.chunk_mut();
     *chunk.offset_mut() = 0;
-    *chunk.size_mut() = u32::try_from(bars.len()).unwrap_or(0);
-    *chunk.stride_mut() = i32::try_from(bars.stride()).unwrap_or(0);
+    *chunk.size_mut() = u32::try_from(frame.bytes.len()).unwrap_or(0);
+    *chunk.stride_mut() = i32::try_from(frame.stride).unwrap_or(0);
 }

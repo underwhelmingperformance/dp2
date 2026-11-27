@@ -5,12 +5,18 @@
 use std::os::fd::BorrowedFd;
 
 use derive_more::Display;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zune_jpeg::{
+    JpegDecoder,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+};
 
 use crate::{Dimensions, ErrorCause, FrameError, PixelFormat, VideoFrame};
 
 /// The pixel layouts that a capture stream delivers.
-#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CaptureFormat {
     /// 4 bytes per pixel: red, green, blue, alpha.
     #[display("RGBA")]
@@ -42,6 +48,9 @@ pub enum CaptureFormat {
     /// interleaved blue and red chroma.
     #[display("NV12")]
     Nv12,
+    /// Motion JPEG: each buffer contains one JPEG image.
+    #[display("MJPG")]
+    Mjpeg,
 }
 
 /// A linear DMA-BUF that contains a captured frame.
@@ -456,18 +465,20 @@ impl<'a> CapturedFrame<'a> {
             CaptureFormat::Rgb | CaptureFormat::Bgr => 3,
             CaptureFormat::Yuy2 => 2,
             CaptureFormat::I420 | CaptureFormat::Nv12 => 1,
+            CaptureFormat::Mjpeg => 0,
         };
         (self.dimensions.width() as usize).saturating_mul(bytes_per_pixel)
     }
 
     /// The number of bytes that the frame's format and size use, from the
-    /// start of the buffer, after checking that the buffer has them.
+    /// start of the buffer, after checking that the buffer has them. A JPEG
+    /// uses the whole buffer.
     ///
     /// # Errors
     ///
     /// Returns [`ImportError::StrideTooSmall`] if the rows are shorter than
     /// a row of pixels, and [`ImportError::BufferTooSmall`] if the buffer is
-    /// shorter than the rows of the frame.
+    /// shorter than the rows of the frame or is an empty JPEG.
     ///
     /// # Examples
     ///
@@ -480,6 +491,16 @@ impl<'a> CapturedFrame<'a> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn used_len(&self) -> Result<usize, ImportError> {
+        if self.format == CaptureFormat::Mjpeg {
+            if self.source.len() == 0 {
+                return Err(ImportError::BufferTooSmall {
+                    format: self.format,
+                    actual: 0,
+                    required: 1,
+                });
+            }
+            return Ok(self.source.len());
+        }
         let height = self.dimensions.height() as usize;
         let row = self.row_stride();
         if row < self.min_stride() {
@@ -575,6 +596,25 @@ pub enum ImportError {
     #[error("could not read the DMA-BUF")]
     DmaBuf(#[source] ErrorCause),
 
+    /// A JPEG frame could not be decoded.
+    #[error("could not decode the JPEG frame")]
+    Jpeg(#[source] ErrorCause),
+
+    /// A JPEG frame's size differs from the negotiated size.
+    #[error(
+        "the JPEG frame is {}x{} pixels, and the stream negotiated {}x{}",
+        actual.0,
+        actual.1,
+        expected.width(),
+        expected.height()
+    )]
+    JpegSize {
+        /// The negotiated size.
+        expected: Dimensions,
+        /// The JPEG's width and height in pixels.
+        actual: (usize, usize),
+    },
+
     /// The imported pixels do not form a valid frame.
     #[error("the imported pixels do not form a valid frame")]
     Frame(#[from] FrameError),
@@ -600,8 +640,9 @@ pub trait FrameImporter: Send + Sync {
 }
 
 /// Imports captured buffers into host memory. The RGB layouts keep their
-/// stride, `RGBx` and `BGRx` become `Rgba8` and `Bgra8`, and the YUV layouts
-/// become packed `Rgba8` with BT.601 limited-range conversion.
+/// stride, `RGBx` and `BGRx` become `Rgba8` and `Bgra8`, the YUV layouts
+/// become packed `Rgba8` with BT.601 limited-range conversion, and JPEG
+/// frames are decoded into packed `Rgba8`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CpuImporter;
 
@@ -615,6 +656,7 @@ impl FrameImporter for CpuImporter {
             CaptureFormat::Yuy2 => decode_yuy2(frame),
             CaptureFormat::I420 => decode_i420(frame),
             CaptureFormat::Nv12 => decode_nv12(frame),
+            CaptureFormat::Mjpeg => decode_mjpeg(frame),
         }
     }
 }
@@ -692,6 +734,23 @@ fn decode_nv12(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
     }
+    packed_rgba(frame, rgba)
+}
+
+fn decode_mjpeg(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+    let expected = frame.dimensions();
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(frame.pixels()?), options);
+    decoder
+        .decode_headers()
+        .map_err(|err| ImportError::Jpeg(ErrorCause::new(err)))?;
+    let actual = decoder.dimensions().unwrap_or_default();
+    if actual != (expected.width() as usize, expected.height() as usize) {
+        return Err(ImportError::JpegSize { expected, actual });
+    }
+    let rgba = decoder
+        .decode()
+        .map_err(|err| ImportError::Jpeg(ErrorCause::new(err)))?;
     packed_rgba(frame, rgba)
 }
 
@@ -898,6 +957,7 @@ mod tests {
     #[case::rgb(CaptureFormat::Rgb, 6, 5)]
     #[case::yuy2(CaptureFormat::Yuy2, 4, 3)]
     #[case::nv12(CaptureFormat::Nv12, 4, 3)]
+    #[case::mjpeg(CaptureFormat::Mjpeg, 1, 0)]
     fn short_buffers_are_rejected(
         #[case] format: CaptureFormat,
         #[case] required: usize,
@@ -911,6 +971,105 @@ mod tests {
             Err(ImportError::BufferTooSmall { format: rejected, actual: got, required: needed })
                 if rejected == format && got == actual && needed == required
         );
+        Ok(())
+    }
+
+    /// A JPEG of `width` by `height` pixels in one colour, encoded at the
+    /// highest quality with the chroma subsampling of `sampling`.
+    fn jpeg(
+        width: u16,
+        height: u16,
+        colour: [u8; 3],
+        sampling: jpeg_encoder::SamplingFactor,
+    ) -> Result<Vec<u8>, jpeg_encoder::EncodingError> {
+        let pixels = colour.repeat(usize::from(width) * usize::from(height));
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 100);
+        encoder.set_sampling_factor(sampling);
+        encoder.encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)?;
+        Ok(jpeg)
+    }
+
+    #[rstest]
+    #[case::subsampled_422(jpeg_encoder::SamplingFactor::R_4_2_2)]
+    #[case::subsampled_420(jpeg_encoder::SamplingFactor::R_4_2_0)]
+    fn mjpeg_frames_decode_into_packed_rgba(
+        #[case] sampling: jpeg_encoder::SamplingFactor,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let colour = [200, 60, 30];
+        let jpeg = jpeg(32, 16, colour, sampling)?;
+        let captured = CapturedFrame::new(
+            Dimensions::new(32, 16)?,
+            CaptureFormat::Mjpeg,
+            &jpeg,
+            0,
+            10,
+            3,
+        );
+
+        let frame = CpuImporter.import(&captured)?;
+        let largest_error = frame
+            .data()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                colour
+                    .iter()
+                    .chain(&[255])
+                    .zip(pixel)
+                    .map(|(expected, actual)| expected.abs_diff(*actual))
+            })
+            .max();
+
+        assert_eq!(
+            (
+                frame.dimensions(),
+                frame.format(),
+                frame.timestamp_ns(),
+                frame.sequence(),
+                largest_error.is_some_and(|error| error <= 3)
+            ),
+            (Dimensions::new(32, 16)?, PixelFormat::Rgba8, 10, 3, true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mjpeg_frames_of_another_size_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let jpeg = jpeg(16, 16, [0, 0, 0], jpeg_encoder::SamplingFactor::R_4_2_0)?;
+        let captured = CapturedFrame::new(
+            Dimensions::new(32, 16)?,
+            CaptureFormat::Mjpeg,
+            &jpeg,
+            0,
+            0,
+            1,
+        );
+
+        assert_eq!(
+            CpuImporter.import(&captured),
+            Err(ImportError::JpegSize {
+                expected: Dimensions::new(32, 16)?,
+                actual: (16, 16),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_mjpeg_frames_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let corrupt = [0xff, 0xd8, 0xff, 0x00, 0x12, 0x34];
+        let captured = CapturedFrame::new(
+            Dimensions::new(16, 16)?,
+            CaptureFormat::Mjpeg,
+            &corrupt,
+            0,
+            0,
+            1,
+        );
+
+        assert_matches!(CpuImporter.import(&captured), Err(ImportError::Jpeg(_)));
         Ok(())
     }
 }

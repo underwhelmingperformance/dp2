@@ -7,7 +7,7 @@
 use std::num::NonZeroU32;
 
 use clap::Parser;
-use dp2_test_camera::{CameraConfig, CameraError, ColourBars, run};
+use dp2_test_camera::{CameraConfig, CameraError, CameraFormat, ColourBars, run};
 
 #[derive(Debug, Parser)]
 #[command(about)]
@@ -24,6 +24,9 @@ struct Args {
     /// The number of frames each second.
     #[arg(long, default_value = "30")]
     frames_per_second: NonZeroU32,
+    /// How the camera sends its frames.
+    #[arg(long, value_enum, default_value_t = CameraFormat::Bgra)]
+    format: CameraFormat,
 }
 
 fn main() -> Result<(), CameraError> {
@@ -37,6 +40,7 @@ fn main() -> Result<(), CameraError> {
     run(&CameraConfig {
         node_name: args.node_name,
         bars: ColourBars::new(args.width.get(), args.height.get()),
+        format: args.format,
         frames_per_second: args.frames_per_second,
     })
 }

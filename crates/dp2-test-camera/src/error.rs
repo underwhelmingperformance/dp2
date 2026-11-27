@@ -16,6 +16,9 @@ pub enum CameraError {
         /// The frame's height in pixels.
         height: u32,
     },
+    /// A frame could not be encoded as a JPEG.
+    #[error("could not encode a frame as a JPEG")]
+    Jpeg(#[from] jpeg_encoder::EncodingError),
     /// PipeWire returned an error.
     #[cfg(target_os = "linux")]
     #[error(transparent)]

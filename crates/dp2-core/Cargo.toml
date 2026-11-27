@@ -28,11 +28,13 @@ derive_more.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }
 futures-executor.workspace = true
+jpeg-encoder.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
 serde_json.workspace = true

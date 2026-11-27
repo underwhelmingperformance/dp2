@@ -38,6 +38,30 @@ fn summary(
     ))
 }
 
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn mjpeg_frames_are_decoded_and_uploaded() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(48, 32)?;
+    let pixels = bytes(48 * 32 * 3);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(
+        &pixels,
+        48,
+        32,
+        jpeg_encoder::ColorType::Rgb,
+    )?;
+    let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 11, 12);
+    let expected = CpuImporter.import(&captured)?;
+
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)));
+    let actual = importer.import(&captured)?;
+
+    let mut expected_summary = summary(&expected)?;
+    expected_summary.0 = true;
+    assert_eq!(summary(&actual)?, expected_summary);
+    Ok(())
+}
+
 #[rstest]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn gpu_imports_match_cpu_imports(
