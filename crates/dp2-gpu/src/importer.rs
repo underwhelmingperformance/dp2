@@ -17,7 +17,7 @@ use std::{
 
 use ash::vk;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause,
+    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause, FrameImport,
     FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
 };
 use tracing::{debug, info, warn};
@@ -303,6 +303,37 @@ impl FrameImporter for GpuImporter {
             Some(converted) => Ok(converted),
             None => import_on_cpu(frame, len),
         }
+    }
+
+    fn prepare_import(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
+    ) -> Result<FrameImport, ImportError> {
+        if frame.format() != CaptureFormat::Mjpeg {
+            return self.import(frame).map(FrameImport::Ready);
+        }
+
+        let len = frame.used_len()?;
+        check_dma_buf(frame, len)?;
+        if let Some(converted) = self.decode_in_hardware(frame, len) {
+            return Ok(FrameImport::Ready(converted));
+        }
+
+        let bytes = with_bytes(frame, len, <[u8]>::to_vec)?;
+        let (dimensions, timestamp, sequence) =
+            (frame.dimensions(), frame.timestamp_ns(), frame.sequence());
+        Ok(FrameImport::Deferred(Box::new(move || {
+            let captured = CapturedFrame::new(
+                dimensions,
+                CaptureFormat::Mjpeg,
+                &bytes,
+                0,
+                timestamp,
+                sequence,
+            );
+            let decoded = CpuImporter.import(&captured)?;
+            Ok(self.upload(decoded))
+        })))
     }
 
     fn accepts_dma_buf(&self) -> bool {

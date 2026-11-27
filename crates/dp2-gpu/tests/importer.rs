@@ -12,7 +12,8 @@ use std::{
 };
 
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImporter, PixelFormat, VideoFrame,
+    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImport, FrameImporter, PixelFormat,
+    VideoFrame,
 };
 #[cfg(target_os = "linux")]
 use dp2_core::{
@@ -48,6 +49,33 @@ fn summary(
         frame.sequence(),
         frame.to_rgb8()?,
     ))
+}
+
+#[test]
+fn software_jpeg_import_owns_the_compressed_image() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(48, 32)?;
+    let importer = Arc::new(GpuImporter::new(Arc::new(LazyGpuContext::new(
+        GpuPolicy::Off,
+    ))));
+    let (prepared, expected) = {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(
+            &bytes(48 * 32 * 3),
+            48,
+            32,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
+        let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 11, 12);
+        (
+            importer.prepare_import(&captured)?,
+            CpuImporter.import(&captured)?,
+        )
+    };
+    let FrameImport::Deferred(_) = &prepared else {
+        panic!("software JPEG decoding must be deferred");
+    };
+    assert_eq!(prepared.finish()?, expected);
+    Ok(())
 }
 
 #[test]

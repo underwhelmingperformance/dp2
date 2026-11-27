@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::os::fd::BorrowedFd;
+use std::{os::fd::BorrowedFd, sync::Arc};
 
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
@@ -620,9 +620,41 @@ pub enum ImportError {
     Frame(#[from] FrameError),
 }
 
-/// Turns captured buffers into frames that `dp2` owns. The capture stream
-/// calls it while it still owns the buffer, and returns the buffer to the
-/// camera when the call returns.
+/// A frame that the capture stream can deliver after returning the buffer
+/// to the camera.
+pub enum FrameImport {
+    /// A frame that the importer has finished.
+    Ready(VideoFrame),
+    /// An import that owns the data required to finish.
+    Deferred(Box<dyn FnOnce() -> Result<VideoFrame, ImportError> + Send>),
+}
+
+impl FrameImport {
+    /// Returns the frame, completing any deferred import on this thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the deferred import fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, FrameImport, PixelFormat, VideoFrame};
+    ///
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgba8, 0, 1, vec![0; 4])?;
+    /// let import = FrameImport::Deferred(Box::new(move || Ok(frame)));
+    /// assert_eq!(import.finish()?.data()?, &[0; 4]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn finish(self) -> Result<VideoFrame, ImportError> {
+        match self {
+            Self::Ready(frame) => Ok(frame),
+            Self::Deferred(import) => import(),
+        }
+    }
+}
+
+/// Turns captured buffers into frames that `dp2` owns.
 pub trait FrameImporter: Send + Sync {
     /// Imports `frame`.
     ///
@@ -631,6 +663,39 @@ pub trait FrameImporter: Send + Sync {
     /// Returns [`ImportError`] if the buffer is too short for its format and
     /// size, or is a DMA-BUF that the importer cannot read.
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError>;
+
+    /// Imports `frame` or prepares an owned import for the receiving thread.
+    /// The capture stream can return the buffer when this call completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the importer cannot read the buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImporter};
+    ///
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(1, 1)?,
+    ///     CaptureFormat::Rgba,
+    ///     &[0; 4],
+    ///     0,
+    ///     0,
+    ///     1,
+    /// );
+    /// let prepared = Arc::new(CpuImporter).prepare_import(&frame)?;
+    /// assert_eq!(prepared.finish()?.data()?, &[0; 4]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn prepare_import(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
+    ) -> Result<FrameImport, ImportError> {
+        self.import(frame).map(FrameImport::Ready)
+    }
 
     /// Whether the importer reads DMA-BUFs. A capture stream asks the camera
     /// for DMA-BUFs only when this is true.
