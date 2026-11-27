@@ -31,6 +31,9 @@ gstreamer-video.workspace = true
 pipewire.workspace = true
 self_cell.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+dp2-gpu.workspace = true
+
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }

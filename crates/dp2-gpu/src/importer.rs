@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    os::fd::AsFd,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -17,9 +18,9 @@ use std::{
 
 use ash::vk;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DecodedJpeg, Dimensions, ErrorCause,
-    FrameImport, FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
-    YuvMatrix, YuvRange,
+    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DecodedJpeg, Dimensions,
+    DmaBufPlane, ErrorCause, FrameImport, FrameImporter, HardwareDecodeError, HardwareJpegDecoder,
+    ImportError, VideoFrame, YuvMatrix, YuvRange,
 };
 use tracing::{debug, info, warn};
 
@@ -376,6 +377,34 @@ fn import_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<VideoFrame, Im
     })?
 }
 
+fn prepare_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<FrameImport, ImportError> {
+    let CapturedPixels::DmaBuf(plane) = frame.source() else {
+        return import_on_cpu(frame, len).map(FrameImport::Ready);
+    };
+    let fd = plane
+        .fd()
+        .try_clone_to_owned()
+        .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
+    let (dimensions, format, stride) = (frame.dimensions(), frame.format(), frame.stride());
+    let (timestamp, sequence) = (frame.timestamp_ns(), frame.sequence());
+    let (matrix, range) = (frame.yuv_matrix(), frame.yuv_range());
+    let offset = plane.offset();
+
+    Ok(FrameImport::Pending(Box::new(move || {
+        let captured = CapturedFrame::from_dma_buf(
+            dimensions,
+            format,
+            DmaBufPlane::new(fd.as_fd(), offset, len),
+            stride,
+            timestamp,
+            sequence,
+        )
+        .with_yuv_matrix(matrix)
+        .with_yuv_range(range);
+        import_on_cpu(&captured, len).map(FrameImport::Ready)
+    })))
+}
+
 impl FrameImporter for GpuImporter {
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
         let len = frame.used_len()?;
@@ -408,7 +437,7 @@ impl FrameImporter for GpuImporter {
             return self.prepare_jpeg(frame, len);
         }
         let Some(pending) = self.submit(frame, len, frame.into()) else {
-            return import_on_cpu(frame, len).map(FrameImport::Ready);
+            return prepare_on_cpu(frame, len);
         };
         Ok(FrameImport::Pending(Box::new(move || {
             self.finish(pending).map(FrameImport::Ready)

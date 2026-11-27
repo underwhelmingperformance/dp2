@@ -11,9 +11,10 @@
 
 use std::{sync::Arc, time::Duration};
 
+use assert_matches::assert_matches;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, Dimensions, DmaBufPlane, FrameImporter, OutputKind, OutputMemory,
-    OutputMemoryAllocator, PixelFormat, VideoFrame, YuvMatrix, YuvRange,
+    CaptureFormat, CapturedFrame, Dimensions, DmaBufPlane, FrameImport, FrameImporter, OutputKind,
+    OutputMemory, OutputMemoryAllocator, PixelFormat, VideoFrame, YuvMatrix, YuvRange,
 };
 use dp2_gpu::{
     ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
@@ -44,10 +45,12 @@ fn dma_buf_export_uses_the_negotiated_yuv_encoding_on_cpu_fallback(
     ))));
     let expected = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 11, 12, pixels.to_vec())?;
 
+    let pending = Arc::clone(&importer).prepare_import(&captured)?;
+    assert_matches!(&pending, FrameImport::Pending(_));
     assert_eq!(
         [
             importer.import(&captured)?,
-            importer.prepare_import(&captured)?.finish()?,
+            pending.wait_for_device()?.finish()?
         ],
         [expected.clone(), expected]
     );
