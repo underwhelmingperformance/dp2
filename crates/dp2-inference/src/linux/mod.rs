@@ -18,4 +18,4 @@ pub use loader::ChildEstimatorLoader;
 pub use remote::RemoteSession;
 pub use supervised::SupervisedSession;
 pub use validation::validate_variant;
-pub use worker::VariantWorker;
+pub use worker::{Calibration, VariantWorker};

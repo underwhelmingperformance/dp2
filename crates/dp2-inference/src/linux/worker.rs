@@ -20,6 +20,16 @@ use super::{
     slot,
 };
 
+/// The result of [`VariantWorker::calibrate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Calibration {
+    /// Each float tensor's largest magnitude, which is not a number when a
+    /// value was not a number.
+    pub magnitudes: BTreeMap<String, f32>,
+    /// The nodes that a half-precision variant must keep in single precision.
+    pub single_precision: Vec<String>,
+}
+
 /// A `dp2 infer` child that prepares variants of models, as
 /// `docs/model-variants.md` describes. It is not the child that runs the
 /// model, so a crash during this work leaves depth running.
@@ -100,8 +110,8 @@ impl VariantWorker {
 
     /// Runs the model that `config` describes on the CPU over `frames`, each
     /// a preprocessed 1x3xHxW tensor at the model's input size, with every
-    /// float tensor exposed. Returns each tensor's largest magnitude, which is
-    /// not a number when a value was not a number.
+    /// float tensor exposed. Returns each tensor's largest magnitude and the
+    /// nodes that a half-precision variant must keep in single precision.
     ///
     /// # Errors
     ///
@@ -120,12 +130,12 @@ impl VariantWorker {
     ///
     /// let mut worker = VariantWorker::start(Path::new("/proc/self/exe"))?;
     /// let frame = Array4::<f32>::zeros((1, 3, 480, 640));
-    /// let magnitudes = worker.calibrate(
+    /// let calibration = worker.calibrate(
     ///     &DepthPro2Config::new("model.onnx"),
     ///     &[frame.view()],
     ///     Some(500.0),
     /// )?;
-    /// println!("{} tensors", magnitudes.len());
+    /// println!("{:?}", calibration.single_precision);
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn calibrate(
@@ -133,7 +143,7 @@ impl VariantWorker {
         config: &DepthPro2Config,
         frames: &[ArrayView4<'_, f32>],
         focal_length_px: Option<f32>,
-    ) -> Result<BTreeMap<String, f32>, InferenceError> {
+    ) -> Result<Calibration, InferenceError> {
         let values: Vec<f32> = frames
             .iter()
             .flat_map(|frame| frame.iter().copied())
@@ -156,12 +166,15 @@ impl VariantWorker {
         )]
         let magnitudes = reply
             .magnitudes
-            .into_iter()
+            .iter()
             .map(|entry| {
                 let magnitude = entry.magnitude.map_or(f32::NAN, |value| value as f32);
-                (entry.tensor, magnitude)
+                (entry.tensor.clone(), magnitude)
             })
             .collect();
-        Ok(magnitudes)
+        Ok(Calibration {
+            magnitudes,
+            single_precision: reply.single_precision,
+        })
     }
 }
