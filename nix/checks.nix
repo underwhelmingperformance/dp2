@@ -86,6 +86,35 @@
         cargoTestExtraArgs = "-- --ignored --skip a_migraphx_";
         env = modelTestEnv;
       });
+    pipewireIntegration = craneLib.mkCargoDerivation (args
+      // {
+        pname = "dp2-pipewire-integration";
+        doCheck = true;
+        buildPhaseCargoCommand = ''
+          cargoWithProfile test --locked -p dp2-pipewire -p dp2 \
+            --test connection --test pipewire_integration --no-run
+        '';
+        checkPhaseCargoCommand = ''
+          timeout 300 cargo test --locked -p dp2-pipewire -p dp2 \
+            --test connection --test pipewire_integration -- --ignored
+        '';
+        nativeCheckInputs = [
+          pkgs.cacert
+          pkgs.pipewire
+          pkgs.wireplumber
+          pkgs.systemd
+        ];
+        env =
+          modelTestEnv
+          // {
+            DP2_TEST_VIDEO = config.dp2.testVideo;
+            GST_PLUGIN_SYSTEM_PATH_1_0 = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" [
+              pkgs.gst_all_1.gstreamer
+              pkgs.gst_all_1.gst-plugins-base
+              pkgs.gst_all_1.gst-plugins-good
+            ];
+          };
+      });
   in {
     checks =
       {
@@ -172,6 +201,7 @@
         gpu-passes = gpuPasses;
         depth-model = depthModel;
         inference-child = inferenceChild;
+        pipewire-integration = pipewireIntegration;
         settings-widgets = settingsWidgets;
       };
   };

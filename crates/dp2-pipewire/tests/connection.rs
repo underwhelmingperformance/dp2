@@ -7,11 +7,10 @@
 //! `cargo test -p dp2-pipewire --test connection -- --ignored`.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
-    io::{BufRead, BufReader},
-    os::{fd::OwnedFd, unix::net::UnixListener},
     path::Path,
-    process::{Child, Command, Stdio},
     sync::mpsc,
     thread::{self, JoinHandle},
     time::Duration,
@@ -27,112 +26,9 @@ use dp2_pipewire::{
     PlaybackCallback, PlaybackEvent, VideoPlayer,
 };
 use pretty_assertions::assert_eq;
+use support::start_pipewire;
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
-
-/// Turns off WirePlumber's device monitors, so the tests see only the nodes
-/// that they create, and WirePlumber does not spend its start-up probing the
-/// host's sound cards, cameras and Bluetooth adapters.
-const WIREPLUMBER_CONFIG: &str = "wireplumber.profiles = {
-  main = {
-    monitor.alsa = disabled
-    monitor.alsa-midi = disabled
-    monitor.bluez = disabled
-    monitor.bluez-midi = disabled
-    monitor.v4l2 = disabled
-    monitor.libcamera = disabled
-  }
-}
-";
-
-/// Kills the child process when dropped.
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A PipeWire daemon and WirePlumber that keep their socket, configuration and
-/// state in one temporary directory, so they share nothing with the user's
-/// session.
-struct IsolatedPipeWire {
-    _wireplumber: ChildGuard,
-    _pipewire: ChildGuard,
-    remote: String,
-}
-
-fn isolated(command: &str, dir: &Path) -> Command {
-    let mut command = Command::new(command);
-    command
-        .env("XDG_RUNTIME_DIR", dir)
-        .env("PIPEWIRE_RUNTIME_DIR", dir)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-/// Starts PipeWire on a socket that the test binds first. PipeWire adopts an
-/// inherited socket that is bound to its socket path, and clients can connect
-/// before the daemon is ready, so nothing waits for the socket to appear.
-fn start_pipewire(runtime_dir: &Path) -> Result<IsolatedPipeWire, Box<dyn std::error::Error>> {
-    let socket = runtime_dir.join(REMOTE_NAME);
-    let listener = UnixListener::bind(&socket)?;
-    listener.set_nonblocking(true)?;
-    // Activated services find their sockets from descriptor 3 on.
-    let pipewire = ChildGuard(
-        isolated("sh", runtime_dir)
-            .args(["-c", "exec pipewire 3<&0 0</dev/null"])
-            .env("PIPEWIRE_CORE", REMOTE_NAME)
-            .env("LISTEN_FDS", "1")
-            .stdin(OwnedFd::from(listener))
-            .spawn()?,
-    );
-    let config = runtime_dir.join("config/wireplumber/wireplumber.conf.d");
-    std::fs::create_dir_all(&config)?;
-    std::fs::write(config.join("90-dp2-tests.conf"), WIREPLUMBER_CONFIG)?;
-    let wireplumber = ChildGuard(
-        isolated("wireplumber", runtime_dir)
-            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
-            .spawn()?,
-    );
-    wait_for_wireplumber(runtime_dir)?;
-    Ok(IsolatedPipeWire {
-        _wireplumber: wireplumber,
-        _pipewire: pipewire,
-        remote: socket.to_string_lossy().into_owned(),
-    })
-}
-
-/// Waits until WirePlumber has created its `default` metadata, which it does
-/// once it manages the graph. Until then, nothing links a capture stream to
-/// its camera.
-fn wait_for_wireplumber(runtime_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut monitor = ChildGuard(
-        isolated("pw-metadata", runtime_dir)
-            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
-            .args(["--monitor", "--name", "default"])
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    let stdout = monitor.0.stdout.take().ok_or("pw-metadata has no output")?;
-    let (found_tx, found_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let found = BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line.starts_with("Found \"default\" metadata"));
-        let _ = found_tx.send(found);
-    });
-    match found_rx.recv() {
-        Ok(true) => Ok(()),
-        _ => Err("WirePlumber did not create its default metadata".into()),
-    }
-}
 
 /// Waits for changes until `condition` returns true.
 fn wait_until(changes: &ChangeSubscription, condition: impl Fn() -> bool) {
@@ -243,10 +139,10 @@ fn frame(dimensions: Dimensions) -> Result<VideoFrame, Box<dyn std::error::Error
 fn cameras_follow_the_graph_and_leave_out_the_connections_own_nodes()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime_dir = tempfile::tempdir()?;
-    let pipewire = start_pipewire(runtime_dir.path())?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
     let dimensions = Dimensions::new(64, 48)?;
-    let watcher = PipeWireConnection::connect(Some(&pipewire.remote))?;
-    let publisher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let watcher = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let publisher = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
     let changes = watcher.subscribe();
 
     let camera = publisher.open_output(PipeWireSinkConfig::new(
@@ -268,10 +164,10 @@ fn cameras_follow_the_graph_and_leave_out_the_connections_own_nodes()
 fn a_capture_receives_frames_and_fails_when_its_camera_goes()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime_dir = tempfile::tempdir()?;
-    let pipewire = start_pipewire(runtime_dir.path())?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
     let dimensions = Dimensions::new(64, 48)?;
-    let consumer = PipeWireConnection::connect(Some(&pipewire.remote))?;
-    let producer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let consumer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let producer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
     let changes = consumer.subscribe();
 
     let camera = start_camera(&producer, dimensions)?;
@@ -315,9 +211,9 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
 fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime_dir = tempfile::tempdir()?;
-    let pipewire = start_pipewire(runtime_dir.path())?;
-    let consumer = PipeWireConnection::connect(Some(&pipewire.remote))?;
-    let producer = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
+    let consumer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let producer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
     let changes = consumer.subscribe();
     let _camera = producer.open_output(PipeWireSinkConfig::new(
         "test-camera",
@@ -346,10 +242,10 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
 #[ignore = "requires pipewire and wireplumber"]
 fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_dir = tempfile::tempdir()?;
-    let pipewire = start_pipewire(runtime_dir.path())?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
     let dimensions = Dimensions::new(64, 48)?;
-    let publisher = PipeWireConnection::connect(Some(&pipewire.remote))?;
-    let watcher = PipeWireConnection::connect(Some(&pipewire.remote))?;
+    let publisher = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let watcher = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
     let changes = watcher.subscribe();
     let config = || PipeWireSinkConfig::new("dp2-video-clip", "clip.webm", dimensions);
 
