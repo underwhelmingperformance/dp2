@@ -13,7 +13,7 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-use dp2_core::ModelId;
+use dp2_core::{ExecutionProvider, ModelId};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tokio::io::AsyncWrite;
@@ -572,19 +572,22 @@ async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
         &id,
         VariantKind::HalfPrecision,
         &["node_MatMul_250".to_owned()],
+        ExecutionProvider::Migraphx,
     )?;
-    let found = cache.variant(&id, VariantKind::HalfPrecision);
+    let found = cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx);
+    let elsewhere = cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::WebGpu);
     source.set(Remote::serving(b"model-v2-upgraded", "c2"));
     cache.refresh_model(&id, &no_progress).await?;
 
     assert_eq!(
         (
             found,
-            cache.variant(&id, VariantKind::HalfPrecision),
+            elsewhere,
+            cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx),
             installed.exists(),
             staging.exists()
         ),
-        (Some(installed.clone()), None, false, false)
+        (Some(installed.clone()), None, None, false, false)
     );
     Ok(())
 }
@@ -600,7 +603,12 @@ async fn removing_a_model_removes_its_variants() -> Result<(), Box<dyn std::erro
         .variant_staging_path(&id, VariantKind::HalfPrecision)
         .ok_or("the cache knows the model")?;
     fs::write(&staging, b"variant")?;
-    let installed = cache.install_variant(&id, VariantKind::HalfPrecision, &[])?;
+    let installed = cache.install_variant(
+        &id,
+        VariantKind::HalfPrecision,
+        &[],
+        ExecutionProvider::Migraphx,
+    )?;
     let existed = installed.exists();
 
     cache.remove_model(&id)?;
@@ -608,7 +616,7 @@ async fn removing_a_model_removes_its_variants() -> Result<(), Box<dyn std::erro
     assert_eq!(
         (
             existed,
-            cache.variant(&id, VariantKind::HalfPrecision),
+            cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx),
             installed.exists()
         ),
         (true, None, false)
