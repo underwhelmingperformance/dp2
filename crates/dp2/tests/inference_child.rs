@@ -18,12 +18,13 @@ use std::{
     time::Duration,
 };
 
+use assert_matches::assert_matches;
 use dp2_core::{
     DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, TensorSession, frame_to_nchw_f32,
+    RawDepth, RestartObserver, TensorSession, VariantCheck, frame_to_nchw_f32,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
@@ -284,6 +285,41 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
     assert_eq!(
         model.single_precision_nodes(&magnitudes)?,
         ["node_MatMul_250", "node_Softmax_251"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_calibrated_half_precision_variant_passes_its_check_on_the_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = child_config()?;
+    let model = Model::load(&config.model_path)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), Dimensions::new(640, 480)?)?;
+    let mut worker = VariantWorker::start(&dp2_executable())?;
+    let magnitudes = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
+    let dir = tempfile::tempdir()?;
+    let variant = dir.path().join("variant.onnx");
+
+    worker.convert(
+        &config.model_path,
+        std::fs::File::create(&variant)?,
+        &model.single_precision_nodes(&magnitudes)?,
+    )?;
+    let reference =
+        RemoteSession::start(&dp2_executable(), &config)?.try_infer(&pixels.view(), Some(500.0))?;
+    let converted = RemoteSession::start(
+        &dp2_executable(),
+        &DepthPro2Config {
+            model_path: variant,
+            ..config.clone()
+        },
+    )?
+    .try_infer(&pixels.view(), Some(500.0))?;
+
+    assert_matches!(
+        VariantCheck::compare(&reference.values_meters, &converted.values_meters),
+        VariantCheck::Passed { .. }
     );
     Ok(())
 }

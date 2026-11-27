@@ -72,6 +72,12 @@ fn describe(error: &dyn Error) -> String {
 }
 
 /// The path through which the child opens the file that `fd` refers to.
+fn conversion_failed(error: impl Error) -> InferenceServiceError {
+    InferenceServiceError::ConversionFailed {
+        description: describe(&error),
+    }
+}
+
 fn calibration_failed(error: impl Error) -> InferenceServiceError {
     InferenceServiceError::CalibrationFailed {
         description: describe(&error),
@@ -361,6 +367,27 @@ impl InferenceInterface {
                 })
                 .collect(),
         })
+    }
+
+    async fn convert(
+        &mut self,
+        single_precision: Vec<String>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<Acknowledged, InferenceServiceError> {
+        let [model_fd, output_fd] =
+            <[OwnedFd; 2]>::try_from(fds).map_err(|fds| wrong_descriptors(2, fds.len()))?;
+        let kept: Vec<&str> = single_precision.iter().map(String::as_str).collect();
+        let converted = Model::load(&fd_path(&model_fd))
+            .and_then(|model| model.to_float16(&kept))
+            .map_err(conversion_failed)?;
+        std::fs::File::from(output_fd)
+            .write_all(&converted.encode())
+            .map_err(conversion_failed)?;
+        info!(
+            single_precision = kept.len(),
+            "converted a model to half precision"
+        );
+        Ok(Acknowledged { ok: true })
     }
 
     async fn reset(&mut self, session: String) -> Result<Acknowledged, InferenceServiceError> {

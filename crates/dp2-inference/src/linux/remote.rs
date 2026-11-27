@@ -53,6 +53,11 @@ pub(super) trait InferenceProxy {
         &mut self,
         session: &str,
     ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+    async fn convert(
+        &mut self,
+        single_precision: &[String],
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
     async fn calibrate(
         &mut self,
         settings: &LoadSettings,
