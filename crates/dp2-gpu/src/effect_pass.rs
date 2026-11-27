@@ -204,6 +204,7 @@ impl PixelEffectPass {
                 actual: depth.len(),
             });
         }
+        self.submission.wait_for_previous()?;
         let source = match input {
             PassInput::Host(frame) => {
                 self.pixels.write(0, frame.bytes());
@@ -217,9 +218,10 @@ impl PixelEffectPass {
         self.settings.write(0, settings);
         let output = self.frames.take()?;
         let device = self.context.device();
-        // SAFETY: the previous submission has finished, the source is the
-        // pass's own buffer or a frame that outlives this call, and the
-        // output buffer lives until the returned frame drops.
+        // SAFETY: the previous submission has finished. The source is the
+        // pass's own buffer or a frame that the caller keeps until the
+        // returned frame's submission finishes, and the output buffer lives
+        // until the returned frame drops.
         unsafe {
             self.descriptors.set_storage(device, 0, source);
             self.descriptors.set_storage(device, 3, output.buffer());
@@ -235,13 +237,16 @@ impl PixelEffectPass {
             output: output.buffer(),
             groups: self.groups,
         };
-        self.submission.record_and_run(|device, command_buffer| {
-            recording.record(device, command_buffer);
-        })?;
-        Ok(GpuFrame::new(
+        let fence = self
+            .submission
+            .record_and_submit(|device, command_buffer| {
+                recording.record(device, command_buffer);
+            })?;
+        Ok(GpuFrame::submitted(
             output,
             self.layout == FrameLayout::Bgra8,
             self.dimensions,
+            fence,
         ))
     }
 
@@ -393,7 +398,7 @@ impl FogPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &DepthFogConfig::default())?
-    ///         .bytes()
+    ///         .bytes()?
     ///         .len(),
     ///     4
     /// );
@@ -484,7 +489,7 @@ impl ColourPopPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &ColourPopConfig::default())?
-    ///         .bytes()
+    ///         .bytes()?
     ///         .len(),
     ///     4
     /// );
@@ -577,7 +582,7 @@ impl BackgroundReplacePass {
     /// let mut pass = BackgroundReplacePass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = BackgroundReplaceConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes()?.len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run<'f>(
@@ -676,7 +681,7 @@ impl SplitViewPass {
     /// let config = SplitViewConfig {
     ///     colormap: Colormap::Turbo,
     /// };
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes()?.len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run<'f>(
@@ -762,7 +767,7 @@ impl RelightPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &DepthRelightConfig::default())?
-    ///         .bytes()
+    ///         .bytes()?
     ///         .len(),
     ///     4
     /// );
@@ -857,7 +862,7 @@ impl ContoursPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &DepthContoursConfig::default())?
-    ///         .bytes()
+    ///         .bytes()?
     ///         .len(),
     ///     4
     /// );
@@ -950,7 +955,7 @@ impl AnaglyphPass {
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// assert_eq!(
     ///     pass.run(&frame, &[2.0], &Anaglyph3dConfig::default())?
-    ///         .bytes()
+    ///         .bytes()?
     ///         .len(),
     ///     4
     /// );
@@ -1046,7 +1051,7 @@ impl BackgroundBlurPass {
     /// let mut pass = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = BackgroundBlurConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes()?.len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run<'f>(
@@ -1133,7 +1138,7 @@ impl DepthOfFieldPass {
     /// let mut pass = DepthOfFieldPass::new(&context, FrameLayout::Rgba8, size)?;
     /// let frame = Frame::new(FrameLayout::Rgba8, size, &[10, 20, 30, 255])?;
     /// let config = DepthOfFieldConfig::default();
-    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes().len(), 4);
+    /// assert_eq!(pass.run(&frame, &[2.0], &config)?.bytes()?.len(), 4);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run<'f>(

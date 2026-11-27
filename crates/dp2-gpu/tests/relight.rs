@@ -75,7 +75,7 @@ fn the_gpu_relighting_matches_the_cpu_effect(
     let mut pass = RelightPass::new(&context, layout, dimensions)?;
     let actual = pass
         .run(Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
-        .bytes()
+        .bytes()?
         .to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected

@@ -136,7 +136,7 @@ fn the_gpu_background_blur_matches_the_cpu_effect(
     let mut pass = BackgroundBlurPass::new(&context, layout, dimensions)?;
     let actual = pass
         .run(Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
-        .bytes()
+        .bytes()?
         .to_vec();
 
     assert_eq!(
@@ -177,7 +177,7 @@ fn the_gpu_depth_of_field_matches_the_cpu_effect(
     let mut pass = DepthOfFieldPass::new(&context, layout, dimensions)?;
     let actual = pass
         .run(Frame::new(layout, dimensions, &pixels)?, &depths, &config)?
-        .bytes()
+        .bytes()?
         .to_vec();
 
     assert_eq!(

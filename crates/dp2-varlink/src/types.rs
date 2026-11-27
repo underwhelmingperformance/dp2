@@ -629,7 +629,9 @@ pub struct StatusSnapshot {
     /// from the submission of the map's frame to the submission of the most
     /// recent frame.
     pub depth_age_ms: Option<f64>,
-    /// Most recent effect duration in milliseconds.
+    /// Most recent effect duration in milliseconds on the frame thread. For an
+    /// effect on the GPU, this is the time to record and submit the GPU work,
+    /// which finishes later.
     pub last_effect_ms: Option<f64>,
     /// Most recent focal length in pixels.
     pub last_focal_length_px: Option<f64>,

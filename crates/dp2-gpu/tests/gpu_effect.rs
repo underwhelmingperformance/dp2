@@ -218,6 +218,40 @@ fn outputs_keep_their_pixels_while_later_frames_are_processed()
 
 #[test]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn outputs_keep_their_imported_inputs_until_the_gpu_has_read_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, depths) = scene(45, 30);
+    let inverted: Vec<u8> = pixels.iter().map(|byte| byte ^ 0xff).collect();
+    let first = CapturedFrame::new(dimensions, CaptureFormat::Rgba, &pixels, 0, 0, 1);
+    let second = CapturedFrame::new(dimensions, CaptureFormat::Rgba, &inverted, 0, 0, 2);
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+    let expected = effect_for(&built_in)?.apply(&CpuImporter.import(&first)?, Some(&depth))?;
+
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let importer = GpuImporter::new(Arc::clone(&context));
+    let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
+    let first_input = importer.import(&first)?;
+    let first_buffer = format!("{:?}", first_input.device());
+    let output = wrapped.apply(&first_input, Some(&depth))?;
+    drop(first_input);
+    // The importer reuses a buffer once no frame refers to it.
+    let second_input = importer.import(&second)?;
+    let second_buffer = format!("{:?}", second_input.device());
+
+    assert_eq!(
+        (
+            second_buffer == first_buffer,
+            mismatches(expected.data()?, output.data()?)
+        ),
+        (false, Vec::new())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn frames_that_the_gpu_does_not_read_use_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let dimensions = Dimensions::new(6, 4)?;
     let pixels: Vec<u8> = (0..6 * 4 * 3)

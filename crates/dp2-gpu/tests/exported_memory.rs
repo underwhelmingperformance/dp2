@@ -50,7 +50,7 @@ fn dma_buf_export_receives_a_gpu_frame_on_the_device() -> Result<(), Box<dyn std
         .device()
         .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
         .ok_or("the frame is not on the GPU")?
-        .bytes()
+        .bytes()?
         .to_vec();
     let context = lazy.get().ok_or("no GPU")?;
     let memory = ExportedMemory::new(context, expected.len())?;
