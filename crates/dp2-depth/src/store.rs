@@ -1346,7 +1346,14 @@ impl<S: ModelSource> ModelCache<S> {
                     actual: received,
                 });
             }
+            // tokio finishes a file write on a blocking thread after
+            // `write_all` returns. Flushing waits for it, so a download that
+            // is cancelled while it waits for the network closes the file,
+            // and releases its lock, with every received byte on disk.
             file.write_all(&chunk)
+                .await
+                .map_err(|err| classify_io_error(&partial_path, err))?;
+            file.flush()
                 .await
                 .map_err(|err| classify_io_error(&partial_path, err))?;
             hasher.update(&chunk);
