@@ -5,7 +5,7 @@
 use std::{
     fs::File,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream as StdUnixStream,
     },
     path::Path,
@@ -152,7 +152,6 @@ pub struct RemoteSession {
     input: OwnedFd,
     output: OwnedFd,
     focal_input: Option<OwnedFd>,
-    bytes: Vec<u8>,
 }
 
 impl RemoteSession {
@@ -240,7 +239,6 @@ impl RemoteSession {
             input,
             output,
             focal_input,
-            bytes: Vec::new(),
         })
     }
 }
@@ -301,7 +299,7 @@ impl RemoteSession {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, InferenceError> {
-        slot::write(self.input.as_fd(), &values(pixels))?;
+        write_pixels(self.input.as_fd(), pixels)?;
         let limit = self.deadline.limit();
         let started = Instant::now();
         let connection = &mut self.connection;
@@ -317,7 +315,7 @@ impl RemoteSession {
         let reply = reply??;
         self.deadline.record(started.elapsed());
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
-        slot::read(self.output.as_fd(), &mut values_meters, &mut self.bytes)?;
+        slot::read(self.output.as_fd(), &mut values_meters)?;
         Ok(RawDepth {
             values_meters,
             focal_length_px: reply.focal_length_px,
@@ -410,11 +408,13 @@ fn depth_error(error: impl Into<InferenceError>) -> DepthError {
     DepthError::Inference(ErrorCause::new(error.into()))
 }
 
-/// The values of `pixels` in row-major order.
-fn values(pixels: &ArrayView4<'_, f32>) -> Vec<f32> {
-    pixels
-        .as_slice()
-        .map_or_else(|| pixels.iter().copied().collect(), <[f32]>::to_vec)
+/// Writes the values of `pixels` in row-major order to the slot `fd`,
+/// straight from the array when it is laid out that way.
+fn write_pixels(fd: BorrowedFd<'_>, pixels: &ArrayView4<'_, f32>) -> rustix::io::Result<()> {
+    match pixels.as_slice() {
+        Some(values) => slot::write(fd, values),
+        None => slot::write(fd, &pixels.iter().copied().collect::<Vec<_>>()),
+    }
 }
 
 impl TensorSession for RemoteSession {
@@ -445,7 +445,7 @@ impl TensorSession for RemoteSession {
         let Some(focal_input) = &self.focal_input else {
             return Ok(None);
         };
-        slot::write(focal_input.as_fd(), &values(pixels)).map_err(depth_error)?;
+        write_pixels(focal_input.as_fd(), pixels).map_err(depth_error)?;
         let reply = self
             .runtime
             .block_on(self.connection.estimate_focal_length(SESSION))

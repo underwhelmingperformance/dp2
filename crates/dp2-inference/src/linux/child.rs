@@ -36,7 +36,6 @@ struct Slots {
     focal_input: Option<OwnedFd>,
     pixels: Vec<f32>,
     focal_pixels: Vec<f32>,
-    bytes: Vec<u8>,
 }
 
 struct ChildSession {
@@ -228,7 +227,6 @@ impl InferenceInterface {
             focal_input: fds.next(),
             pixels: Vec::new(),
             focal_pixels: Vec::new(),
-            bytes: Vec::new(),
         });
         Ok(Acknowledged { ok: true })
     }
@@ -248,8 +246,7 @@ impl InferenceInterface {
         let dims = child.session.graph_spec().input_dimensions;
         let (width, height) = (dims.width() as usize, dims.height() as usize);
         slots.pixels.resize(3 * width * height, 0.0);
-        slot::read(slots.input.as_fd(), &mut slots.pixels, &mut slots.bytes)
-            .map_err(slot_failed)?;
+        slot::read(slots.input.as_fd(), &mut slots.pixels).map_err(slot_failed)?;
         let pixels =
             ArrayView4::from_shape((1, 3, height, width), &slots.pixels).map_err(|err| {
                 InferenceServiceError::InferFailed {
@@ -289,12 +286,7 @@ impl InferenceInterface {
         };
         let (width, height) = (dims.width() as usize, dims.height() as usize);
         slots.focal_pixels.resize(3 * width * height, 0.0);
-        slot::read(
-            focal_input.as_fd(),
-            &mut slots.focal_pixels,
-            &mut slots.bytes,
-        )
-        .map_err(slot_failed)?;
+        slot::read(focal_input.as_fd(), &mut slots.focal_pixels).map_err(slot_failed)?;
         let pixels =
             ArrayView4::from_shape((1, 3, height, width), &slots.focal_pixels).map_err(|err| {
                 InferenceServiceError::InferFailed {
@@ -344,7 +336,7 @@ impl InferenceInterface {
         let dims = session.graph_spec().input_dimensions;
         let frame_len = 3 * dims.pixel_count();
         let mut pixels = vec![0.0; frame_len * frames as usize];
-        slot::read(frames_fd.as_fd(), &mut pixels, &mut Vec::new()).map_err(calibration_failed)?;
+        slot::read(frames_fd.as_fd(), &mut pixels).map_err(calibration_failed)?;
 
         let mut magnitudes = BTreeMap::new();
         for frame in pixels.chunks_exact(frame_len) {
