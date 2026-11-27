@@ -252,6 +252,42 @@ fn outputs_keep_their_imported_inputs_until_the_gpu_has_read_them()
 
 #[test]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn each_new_depth_map_reaches_the_gpu() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, depths) = scene(45, 30);
+    // Fog depends on depth relative to the scene, and scaling every depth
+    // leaves it unchanged, so the second map reverses the depths.
+    let reversed: Vec<f32> = depths.iter().rev().copied().collect();
+    let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, pixels)?;
+    let near = DepthMap::new(dimensions, depths, 500.0)?;
+    let far = DepthMap::new(dimensions, reversed, 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+    let cpu = effect_for(&built_in)?;
+    let expected = [
+        cpu.apply(&frame, Some(&near))?,
+        cpu.apply(&frame, Some(&far))?,
+        cpu.apply(&frame, Some(&near))?,
+    ];
+
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
+    let actual = [
+        wrapped.apply(&frame, Some(&near))?,
+        wrapped.apply(&frame, Some(&far))?,
+        wrapped.apply(&frame, Some(&near))?,
+    ];
+
+    let differences = expected
+        .iter()
+        .zip(&actual)
+        .map(|(cpu, gpu)| Ok(mismatches(cpu.data()?, gpu.data()?)))
+        .collect::<Result<Vec<_>, dp2_core::FrameError>>()?;
+    assert_eq!(differences, vec![Vec::new(), Vec::new(), Vec::new()]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn frames_that_the_gpu_does_not_read_use_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let dimensions = Dimensions::new(6, 4)?;
     let pixels: Vec<u8> = (0..6 * 4 * 3)

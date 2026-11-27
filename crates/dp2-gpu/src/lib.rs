@@ -9,6 +9,7 @@
 mod box_blur;
 mod context;
 mod depth_bounds;
+mod depth_input;
 mod depth_map;
 mod dma_buf;
 mod effect_pass;
@@ -32,6 +33,7 @@ mod subject_depth;
 mod work;
 
 pub use context::GpuContext;
+pub use depth_input::DepthInput;
 pub use depth_map::DepthMapPass;
 pub use effect_pass::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,

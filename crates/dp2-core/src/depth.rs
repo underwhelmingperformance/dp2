@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{DepthError, Dimensions};
@@ -104,7 +106,7 @@ impl DepthRange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthMap {
     dimensions: Dimensions,
-    values_meters: Vec<f32>,
+    values_meters: Arc<[f32]>,
     focal_length_px: f32,
 }
 
@@ -148,7 +150,7 @@ impl DepthMap {
 
         Ok(Self {
             dimensions,
-            values_meters,
+            values_meters: values_meters.into(),
             focal_length_px,
         })
     }
@@ -187,6 +189,28 @@ impl DepthMap {
         &self.values_meters
     }
 
+    /// Whether `other` is a clone of this map, so the two share their values.
+    /// A map with equal values that was created separately does not share
+    /// them. A GPU pass keeps a clone of the map that it uploaded, and uploads
+    /// a map only when it does not share that clone's values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DepthMap, Dimensions};
+    ///
+    /// let dims = Dimensions::new(2, 1)?;
+    /// let depth = DepthMap::new(dims, vec![1.5, 3.0], 500.0)?;
+    /// let equal = DepthMap::new(dims, vec![1.5, 3.0], 500.0)?;
+    /// assert!(depth.shares_values_with(&depth.clone()));
+    /// assert!(!depth.shares_values_with(&equal));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn shares_values_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values_meters, &other.values_meters)
+    }
+
     /// Returns the horizontal focal length in pixels associated with this depth
     /// map.
     ///
@@ -223,7 +247,7 @@ impl DepthMap {
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
 
-        for &d in &self.values_meters {
+        for &d in self.values_meters.iter() {
             if d.is_finite() && d > 0.0 {
                 min_v = min_v.min(d);
                 max_v = max_v.max(d);
@@ -296,6 +320,23 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn only_clones_share_their_values() -> Result<(), Box<dyn std::error::Error>> {
+        let dimensions = Dimensions::new(2, 1)?;
+        let map = DepthMap::new(dimensions, vec![1.0, 2.0], 500.0)?;
+        let equal = DepthMap::new(dimensions, vec![1.0, 2.0], 500.0)?;
+
+        assert_eq!(
+            (
+                map.shares_values_with(&map.clone()),
+                map.shares_values_with(&equal),
+                map == equal
+            ),
+            (true, false, true)
+        );
+        Ok(())
+    }
 
     #[test]
     fn deserialising_checks_the_range() -> Result<(), serde_json::Error> {

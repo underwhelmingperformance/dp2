@@ -17,9 +17,10 @@ use dp2_core::{
 };
 
 use crate::{
-    FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose, PassInput,
+    DepthInput, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose, PassInput,
     box_blur::BoxBlur,
     depth_bounds::DepthBounds,
+    depth_input::UploadedDepth,
     depth_map::stop_bytes,
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
@@ -102,6 +103,7 @@ struct PixelEffectPass {
     blurs: Vec<BoxBlur>,
     pixels: HostBuffer,
     depth: HostBuffer,
+    uploaded: UploadedDepth,
     settings: HostBuffer,
     frames: FramePool,
     context: Arc<GpuContext>,
@@ -169,6 +171,7 @@ impl PixelEffectPass {
             blurs,
             pixels,
             depth,
+            uploaded: UploadedDepth::default(),
             settings,
             frames,
             context: Arc::clone(context),
@@ -183,9 +186,10 @@ impl PixelEffectPass {
     fn run(
         &mut self,
         input: PassInput<'_>,
-        depth: &[f32],
+        depth: DepthInput<'_>,
         settings: &[u8],
     ) -> Result<GpuFrame, GpuError> {
+        let depth_len = depth.values().len();
         if input.layout() != self.layout {
             return Err(GpuError::WrongLayout {
                 expected: self.layout,
@@ -198,10 +202,10 @@ impl PixelEffectPass {
                 actual: input.dimensions(),
             });
         }
-        if depth.len() != self.dimensions.pixel_count() {
+        if depth_len != self.dimensions.pixel_count() {
             return Err(GpuError::WrongDepthLength {
                 expected: self.dimensions.pixel_count(),
-                actual: depth.len(),
+                actual: depth_len,
             });
         }
         self.submission.wait_for_previous()?;
@@ -213,8 +217,7 @@ impl PixelEffectPass {
             PassInput::Gpu(frame) if frame.is_on(&self.context) => frame.buffer(),
             PassInput::Gpu(_) => return Err(GpuError::OtherDevice),
         };
-        let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
-        self.depth.write(0, &depth_bytes);
+        self.uploaded.write(&mut self.depth, depth);
         self.settings.write(0, settings);
         let output = self.frames.take()?;
         let device = self.context.device();
@@ -407,7 +410,7 @@ impl FogPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &DepthFogConfig,
     ) -> Result<GpuFrame, GpuError> {
         let [red, green, blue] = config.tint.rgb().map(f32::from);
@@ -418,7 +421,7 @@ impl FogPass {
         for value in [red, green, blue, 0.0] {
             settings.extend_from_slice(&value.to_le_bytes());
         }
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -498,7 +501,7 @@ impl ColourPopPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &ColourPopConfig,
     ) -> Result<GpuFrame, GpuError> {
         let style: u32 = match config.style {
@@ -511,7 +514,7 @@ impl ColourPopPass {
         settings.extend_from_slice(&style.to_le_bytes());
         settings.extend_from_slice(&u32::from(config.threshold_meters.is_some()).to_le_bytes());
         settings.extend_from_slice(&config.threshold_meters.unwrap_or_default().to_le_bytes());
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -588,7 +591,7 @@ impl BackgroundReplacePass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &BackgroundReplaceConfig,
     ) -> Result<GpuFrame, GpuError> {
         let (gradient, solid) = match config.backdrop {
@@ -610,7 +613,7 @@ impl BackgroundReplacePass {
         for value in solid.map(f32::from).into_iter().chain([0.0]) {
             settings.extend_from_slice(&value.to_le_bytes());
         }
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -687,7 +690,7 @@ impl SplitViewPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &SplitViewConfig,
     ) -> Result<GpuFrame, GpuError> {
         let stop_count = u32::try_from(config.colormap.stops().len()).unwrap_or(u32::MAX);
@@ -699,7 +702,7 @@ impl SplitViewPass {
         ];
         let mut settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         settings.extend(stop_bytes(config.colormap));
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -776,7 +779,7 @@ impl RelightPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &DepthRelightConfig,
     ) -> Result<GpuFrame, GpuError> {
         let preset: u32 = match config.preset {
@@ -793,7 +796,7 @@ impl RelightPass {
             preset,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -871,7 +874,7 @@ impl ContoursPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &DepthContoursConfig,
     ) -> Result<GpuFrame, GpuError> {
         let style: u32 = match config.style {
@@ -886,7 +889,7 @@ impl ContoursPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -964,7 +967,7 @@ impl AnaglyphPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &Anaglyph3dConfig,
     ) -> Result<GpuFrame, GpuError> {
         let width = self.inner.dimensions.width();
@@ -975,7 +978,7 @@ impl AnaglyphPass {
         let max_shift = width as f32 * config.strength.max_shift_fraction();
         let words = [self.inner.bgra(), width, max_shift.to_bits(), 0];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -1057,7 +1060,7 @@ impl BackgroundBlurPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &BackgroundBlurConfig,
     ) -> Result<GpuFrame, GpuError> {
         self.inner.set_blur_radius(0, radius(config.blur_radius));
@@ -1068,7 +1071,7 @@ impl BackgroundBlurPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
 
@@ -1144,7 +1147,7 @@ impl DepthOfFieldPass {
     pub fn run<'f>(
         &mut self,
         input: impl Into<PassInput<'f>>,
-        depth: &[f32],
+        depth: impl Into<DepthInput<'f>>,
         config: &DepthOfFieldConfig,
     ) -> Result<GpuFrame, GpuError> {
         self.inner
@@ -1157,6 +1160,6 @@ impl DepthOfFieldPass {
             0,
         ];
         let settings: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.inner.run(input.into(), depth, &settings)
+        self.inner.run(input.into(), depth.into(), &settings)
     }
 }
