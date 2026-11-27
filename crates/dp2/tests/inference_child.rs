@@ -85,3 +85,22 @@ fn the_child_gives_the_same_depth_as_the_daemon() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_session_can_be_dropped_inside_an_async_task() -> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(model)
+    };
+    let session =
+        RemoteSession::start(PathBuf::from(env!("CARGO_BIN_EXE_dp2")).as_path(), &config)?;
+
+    // The daemon replaces a model's estimator inside an async task, which
+    // drops the old session there.
+    tokio::runtime::Runtime::new()?.block_on(async move { drop(session) });
+    Ok(())
+}

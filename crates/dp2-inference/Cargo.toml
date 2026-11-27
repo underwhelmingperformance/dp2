@@ -28,6 +28,7 @@ zlink.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 command-fds.workspace = true
 dp2-depth.workspace = true
+dp2-gpu.workspace = true
 listenfd.workspace = true
 ndarray.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
