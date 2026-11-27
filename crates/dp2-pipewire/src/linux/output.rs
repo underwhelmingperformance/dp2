@@ -74,6 +74,8 @@ struct Allocated {
     buffers: OutputBuffers<Box<dyn OutputMemory>, WriteFence>,
     waiter: Option<Waiter>,
     started: Instant,
+    /// Whether the stream has reported its first device write.
+    wrote_on_device: bool,
 }
 
 impl Drop for Allocated {
@@ -90,11 +92,16 @@ impl Drop for Allocated {
 struct Waiter {
     writes: Option<Sender<Arc<dyn PendingWrite>>>,
     thread: Option<JoinHandle<()>>,
+    /// Tells the thread to give up on a write that does not finish, so the
+    /// stream can close on a hung GPU.
+    stop: Arc<AtomicBool>,
 }
 
 impl Waiter {
     fn spawn(ready: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
         let (writes, pending) = crossbeam_channel::unbounded::<Arc<dyn PendingWrite>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("dp2-output-wait".into())
             .spawn(move || {
@@ -102,6 +109,7 @@ impl Waiter {
                     loop {
                         match write.wait(STALL) {
                             Ok(true) | Err(_) => break,
+                            Ok(false) if thread_stop.load(Ordering::Acquire) => return,
                             Ok(false) => warn!("a GPU write into an output buffer is late"),
                         }
                     }
@@ -112,6 +120,7 @@ impl Waiter {
             Ok(thread) => Some(Self {
                 writes: Some(writes),
                 thread: Some(thread),
+                stop,
             }),
             Err(err) => {
                 warn!(error = %err, "could not start the output stream's waiter");
@@ -130,6 +139,7 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         self.writes = None;
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -278,6 +288,7 @@ pub(super) fn open(
         buffers: OutputBuffers::new(),
         waiter: Waiter::spawn(ready),
         started: Instant::now(),
+        wrote_on_device: false,
     });
     let owns_buffers = allocated.is_some();
     let state = Rc::new(RefCell::new(OutputState {
@@ -515,6 +526,7 @@ fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buff
         data.maxsize = maxsize;
         data.data = std::ptr::null_mut();
     }
+    debug!(kind = ?memory.kind(), size = memory.len(), "allocated an output buffer");
     allocated.buffers.add(buffer as usize, memory);
 }
 
@@ -558,6 +570,10 @@ fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) 
             None
         });
     if let Some(write) = device_write {
+        if !allocated.wrote_on_device {
+            allocated.wrote_on_device = true;
+            debug!("the virtual camera receives frames from the GPU without a CPU copy");
+        }
         let write: Arc<dyn PendingWrite> = Arc::from(write);
         // SAFETY: the buffer is dequeued and belongs to this stream.
         unsafe { set_chunk(raw, stride, size, false) };
