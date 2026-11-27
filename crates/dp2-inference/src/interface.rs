@@ -190,6 +190,11 @@ pub enum InferenceServiceError {
         /// ONNX Runtime's or dp2's description of the failure.
         description: String,
     },
+    /// The model could not be converted.
+    ConversionFailed {
+        /// dp2-graph's or the operating system's description of the failure.
+        description: String,
+    },
     /// The model could not be calibrated.
     CalibrationFailed {
         /// ONNX Runtime's, dp2-graph's or dp2's description of the failure.
@@ -226,6 +231,9 @@ impl std::fmt::Display for InferenceServiceError {
             }
             Self::InferFailed { description } => {
                 write!(f, "the model could not run: {description}")
+            }
+            Self::ConversionFailed { description } => {
+                write!(f, "could not convert the model: {description}")
             }
             Self::CalibrationFailed { description } => {
                 write!(f, "could not calibrate the model: {description}")

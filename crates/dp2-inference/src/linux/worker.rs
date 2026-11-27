@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
+    io::{Seek, SeekFrom},
     os::fd::{AsFd, OwnedFd},
     path::Path,
 };
@@ -53,6 +54,48 @@ impl VariantWorker {
             runtime,
             _child: child,
         })
+    }
+
+    /// Converts the model at `model` to half precision and writes the
+    /// converted model to `output` from its start. The nodes in
+    /// `single_precision` stay in single precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError::Service`] when the child cannot convert the
+    /// model, and another variant when a file cannot be used or the child
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, path::Path};
+    ///
+    /// use dp2_inference::VariantWorker;
+    ///
+    /// let mut worker = VariantWorker::start(Path::new("/proc/self/exe"))?;
+    /// let output = File::create("variant.onnx")?;
+    /// worker.convert(
+    ///     Path::new("model.onnx"),
+    ///     output,
+    ///     &["node_MatMul_250".to_owned()],
+    /// )?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn convert(
+        &mut self,
+        model: &Path,
+        mut output: File,
+        single_precision: &[String],
+    ) -> Result<(), InferenceError> {
+        output.seek(SeekFrom::Start(0))?;
+        output.set_len(0)?;
+        let fds: Vec<OwnedFd> = vec![File::open(model)?.into(), output.into()];
+        let connection = &mut self.connection;
+        self.runtime
+            .block_on(connection.convert(single_precision, fds))
+            .ok_or(InferenceError::Stopped)???;
+        Ok(())
     }
 
     /// Runs the model that `config` describes on the CPU over `frames`, each
