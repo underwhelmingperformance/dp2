@@ -14,6 +14,12 @@ pub enum VideoDecodeError {
     /// The media framework could not be set up.
     #[error("could not set up video playback")]
     Setup(#[source] ErrorCause),
+    /// The file is not in a supported video container.
+    #[error("unsupported video container in '{}'", path.display())]
+    UnsupportedContainer {
+        /// The video file.
+        path: PathBuf,
+    },
     /// The file could not be opened or decoded.
     #[error("could not play '{}'", path.display())]
     Play {
