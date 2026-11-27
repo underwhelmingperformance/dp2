@@ -192,17 +192,18 @@ Under systemd, the daemon asks the user's service manager to put each child in a
 transient scope unit, such as `dp2-infer-1234.scope`, with `StartTransientUnit`
 on D-Bus. The scope uses a dedicated child slice beneath the daemon's service
 slice. The daemon passes the child's pidfd (`PIDFDs`), `OOMPolicy=continue`,
-`MemoryMax=` and `CollectMode=inactive-or-failed`. `dp2 run --child-memory-max`
-and `services.dp2.childMemoryMax` accept a positive size such as `8G` or
-`infinity`. This is the arrangement that systemd recommends for a manager that
-starts its own processes ([CGROUP_DELEGATION][delegation]): a scope manages
-processes that something else starts, and the process that started them remains
-their parent and collects their exit status ([systemd.scope][scope]). The child
-therefore appears in `systemctl --user status`, its log lines and core dumps are
-attributed to its scope, and an administrator can set resource limits for it.
-GNOME starts applications in transient `app-*.scope` units the same way. The
-daemon never writes to the cgroup file system, and its own unit needs no
-delegation.
+`MemoryMax=` and `CollectMode=inactive-or-failed`. Each inference or variant
+worker has a 15 GiB limit by default. `dp2 run --child-memory-max` and
+`services.dp2.childMemoryMax` accept a positive size such as `8G` or `infinity`.
+
+systemd recommends scopes for a manager that starts its own processes
+([CGROUP_DELEGATION][delegation]). A scope manages processes that something else
+starts, and the process that started them remains their parent and collects
+their exit status ([systemd.scope][scope]). The child therefore appears in
+`systemctl --user status`, its log lines and core dumps are attributed to its
+scope, and an administrator can set resource limits for it. GNOME starts
+applications in transient `app-*.scope` units the same way. The daemon never
+writes to the cgroup file system, and its own unit needs no delegation.
 
 The child waits for its first `Load` call before doing any work, so the daemon
 creates the scope before it sends that call. Outside systemd, as with `dp2 run`
