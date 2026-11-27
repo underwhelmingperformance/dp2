@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -16,8 +16,8 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded};
 use dp2_core::{
-    ChangeSubscription, CpuImporter, FrameImporter, SinkInfo, SourceInfo, SourceKind, SourceName,
-    SourceTarget, VideoDeviceDescriptor, VideoFrame,
+    ChangeSubscription, CpuImporter, FrameImporter, OutputMemoryAllocator, SinkInfo, SourceInfo,
+    SourceKind, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -76,6 +76,10 @@ enum Command {
     Close {
         id: StreamId,
         done: Sender<()>,
+    },
+    /// A device write into one of an output's buffers has finished.
+    OutputReady {
+        id: StreamId,
     },
     Quit,
 }
@@ -158,9 +162,38 @@ impl PipeWireConnection {
         remote_name: Option<&str>,
         importer: Arc<dyn FrameImporter>,
     ) -> Result<Self, PipeWireError> {
+        Self::connect_with_outputs(remote_name, importer, None)
+    }
+
+    /// Connects like [`PipeWireConnection::connect_with`], with virtual
+    /// cameras that allocate their buffers through `allocator`, so a device
+    /// can write frames into the memory that a consumer maps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipeWireError`] if the thread cannot start or the connection
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::CpuImporter;
+    /// use dp2_pipewire::PipeWireConnection;
+    ///
+    /// let _connection = PipeWireConnection::connect_with_outputs(None, Arc::new(CpuImporter), None)?;
+    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// ```
+    pub fn connect_with_outputs(
+        remote_name: Option<&str>,
+        importer: Arc<dyn FrameImporter>,
+        allocator: Option<Arc<dyn OutputMemoryAllocator>>,
+    ) -> Result<Self, PipeWireError> {
         let remote_name = remote_name.map(ToOwned::to_owned);
         let sources = Arc::new(SourceList::default());
         let (commands, commands_rx) = pw::channel::channel::<Command>();
+        let thread_commands = commands.clone();
         let (ready_tx, ready_rx) = bounded::<Result<(), PipeWireError>>(1);
 
         let thread_sources = Arc::clone(&sources);
@@ -169,9 +202,9 @@ impl PipeWireConnection {
             .spawn(move || {
                 if let Err(err) = run(
                     remote_name.as_deref(),
-                    importer,
+                    (importer, allocator),
                     &thread_sources,
-                    commands_rx,
+                    (thread_commands, commands_rx),
                     &ready_tx,
                 ) {
                     let _ = ready_tx.send(Err(err));
@@ -440,6 +473,10 @@ struct Video {
 struct Streams {
     core: pw::core::CoreRc,
     importer: Arc<dyn FrameImporter>,
+    allocator: Option<Arc<dyn OutputMemoryAllocator>>,
+    /// Sends commands to this thread, as an output's waiter does when a
+    /// device write has finished.
+    commands: pw::channel::Sender<Command>,
     sources: Arc<SourceList>,
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
@@ -496,7 +533,13 @@ impl Streams {
         let name = self.unique_video_name(&config.node_name);
         config.node_name = name.to_string();
         self.sources.exclude(&config.node_name);
-        let output = match output::open(&self.core, &config, Arc::new(AtomicBool::new(true))) {
+        let output = match output::open(
+            &self.core,
+            &config,
+            Arc::new(AtomicBool::new(true)),
+            None,
+            Arc::new(|| {}),
+        ) {
             Ok(output) => output,
             Err(err) => {
                 self.sources.include(&config.node_name);
@@ -587,11 +630,19 @@ impl Streams {
                 reply,
             } => {
                 self.sources.exclude(&config.node_name);
-                let opened = output::open(&self.core, &config, alive).map(|output| {
-                    let id = self.next_id();
-                    self.outputs.insert(id, output);
-                    id
+                let id = self.next_id();
+                let commands = Mutex::new(self.commands.clone());
+                let ready = Arc::new(move || {
+                    let commands = commands.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = commands.send(Command::OutputReady { id });
                 });
+                let opened =
+                    output::open(&self.core, &config, alive, self.allocator.clone(), ready).map(
+                        |output| {
+                            self.outputs.insert(id, output);
+                            id
+                        },
+                    );
                 if opened.is_err() {
                     self.sources.include(&config.node_name);
                 }
@@ -622,6 +673,11 @@ impl Streams {
                 }
                 let _ = done.send(());
             }
+            Command::OutputReady { id } => {
+                if let Some(output) = self.outputs.get(&id) {
+                    output.complete_writes();
+                }
+            }
             Command::Quit => {
                 self.captures.clear();
                 self.outputs.clear();
@@ -636,9 +692,12 @@ impl Streams {
 
 fn run(
     remote_name: Option<&str>,
-    importer: Arc<dyn FrameImporter>,
+    (importer, allocator): (
+        Arc<dyn FrameImporter>,
+        Option<Arc<dyn OutputMemoryAllocator>>,
+    ),
     sources: &Arc<SourceList>,
-    commands: pw::channel::Receiver<Command>,
+    (sender, commands): (pw::channel::Sender<Command>, pw::channel::Receiver<Command>),
     ready: &Sender<Result<(), PipeWireError>>,
 ) -> Result<(), PipeWireError> {
     pw::init();
@@ -656,6 +715,8 @@ fn run(
     let streams = Rc::new(RefCell::new(Streams {
         core: core.clone(),
         importer,
+        allocator,
+        commands: sender,
         sources: Arc::clone(sources),
         next_id: 0,
         captures: HashMap::new(),

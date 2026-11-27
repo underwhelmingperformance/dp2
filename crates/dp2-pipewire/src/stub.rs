@@ -5,8 +5,9 @@
 use std::{path::Path, sync::Arc};
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, FrameImporter, FrameRate, SinkError, SinkInfo, SourceError,
-    SourceInfo, SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    ChangeNotifier, ChangeSubscription, FrameImporter, FrameRate, OutputMemoryAllocator, SinkError,
+    SinkInfo, SourceError, SourceInfo, SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame,
+    VideoSink, VideoSource,
 };
 
 use crate::{
@@ -61,6 +62,32 @@ impl PipeWireConnection {
     pub fn connect_with(
         _remote_name: Option<&str>,
         _importer: Arc<dyn FrameImporter>,
+    ) -> Result<Self, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Returns [`PipeWireError::UnsupportedPlatform`] on non-Linux targets.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`] when compiled for
+    /// a non-Linux operating system.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::CpuImporter;
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireError};
+    ///
+    /// let result = PipeWireConnection::connect_with_outputs(None, Arc::new(CpuImporter), None);
+    /// assert!(matches!(result, Err(PipeWireError::UnsupportedPlatform)));
+    /// ```
+    pub fn connect_with_outputs(
+        _remote_name: Option<&str>,
+        _importer: Arc<dyn FrameImporter>,
+        _allocator: Option<Arc<dyn OutputMemoryAllocator>>,
     ) -> Result<Self, PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }

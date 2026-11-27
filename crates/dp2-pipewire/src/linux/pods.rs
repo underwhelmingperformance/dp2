@@ -124,6 +124,7 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
 pub(super) fn build_buffers_pod(
     dimensions: Dimensions,
     format: PixelFormat,
+    dma_buf: bool,
 ) -> Result<Vec<u8>, PipeWireError> {
     let too_large = |_| PipeWireError::FrameTooLarge {
         width: dimensions.width(),
@@ -134,9 +135,11 @@ pub(super) fn build_buffers_pod(
     let size = i32::try_from((dimensions.height() as usize) * usize::try_from(stride).unwrap_or(0))
         .map_err(too_large)?;
 
-    let data_types =
-        i32::try_from((1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd))
-            .unwrap_or(1);
+    let mut data_types = (1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd);
+    if dma_buf {
+        data_types |= 1u32 << spa::sys::SPA_DATA_DmaBuf;
+    }
+    let data_types = i32::try_from(data_types).unwrap_or(1);
 
     let obj = Object {
         type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
