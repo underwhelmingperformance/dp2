@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use crate::{EndOfStream, SourceName, SourceStop, VideoSource};
+use crate::{EndOfStream, OutputDevice, SourceName, SourceStop, VideoSource};
 
 /// Identifies one opening of a source. Every open reserves a new generation,
 /// and an opened source keeps running while its generation is the slot's
@@ -345,13 +345,16 @@ impl SourceSlot {
 
     /// Turns the camera on if its input is open for a preview, and returns
     /// whether it did. The pipeline keeps reading the same source.
-    pub(crate) fn resume_camera(&self) -> bool {
+    pub(crate) fn resume_camera(&self, output: Option<&dyn OutputDevice>) -> bool {
         let mut state = self.lock();
         let Activity::Running { camera, .. } = &mut state.activity else {
             return false;
         };
         if *camera == Camera::On {
             return false;
+        }
+        if let Some(output) = output {
+            output.enable();
         }
         *camera = Camera::On;
         self.changed.notify_all();
@@ -423,10 +426,17 @@ impl SourceSlot {
     /// Starts a stopped camera. `opened` is a source that the caller opened
     /// for the selected name, and the pipeline switches to it. Returns
     /// whether the camera was stopped.
-    pub(crate) fn start(&self, opened: Option<(Box<dyn VideoSource>, SourceGeneration)>) -> bool {
+    pub(crate) fn start(
+        &self,
+        opened: Option<(Box<dyn VideoSource>, SourceGeneration)>,
+        output: Option<&dyn OutputDevice>,
+    ) -> bool {
         let mut state = self.lock();
         if matches!(state.activity, Activity::Running { .. } | Activity::Exited) {
             return false;
+        }
+        if let Some(output) = output {
+            output.enable();
         }
         let queued = opened
             .filter(|(_, generation)| *generation > self.generation())
@@ -749,7 +759,7 @@ mod tests {
         let _ = slot.lease();
         let _ = slot.stop();
 
-        let resumed = slot.resume_camera();
+        let resumed = slot.resume_camera(None);
 
         assert_eq!(
             (resumed, slot.is_stopped(), step_with_source(&slot)),

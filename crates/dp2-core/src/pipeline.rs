@@ -259,7 +259,9 @@ struct ControllerInner {
     status: RwLock<PipelineStatus>,
     observer: Option<Arc<dyn StateObserver>>,
     source_factory: Option<Arc<dyn SourceFactory>>,
-    output_device: Option<Arc<dyn OutputDevice>>,
+    // Start must wait for Stop to disable the device. Closing the device can
+    // wait for the backend, so Stop drops the source lock before disabling it.
+    output_device: Mutex<Option<Arc<dyn OutputDevice>>>,
     model_control: Option<Arc<dyn ModelControl>>,
     source: SourceSlot,
     input_preview: PreviewSlot,
@@ -546,7 +548,7 @@ impl PipelineBuilder {
                 status: RwLock::new(status),
                 observer: self.observer,
                 source_factory: self.source_factory,
-                output_device: self.output_device,
+                output_device: Mutex::new(self.output_device),
                 model_control: self.model_control,
                 source,
                 input_preview: PreviewSlot::default(),
@@ -1587,19 +1589,23 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn stop(&self) {
-        let (stopped, queued) = self.inner.source.stop();
-        drop(queued);
-        if !stopped {
-            return;
-        }
-        if let Some(device) = self.output_device() {
-            device.disable();
-        }
-        self.inner.output_preview.clear();
-        let input_open = self.inner.source.is_input_open();
-        if !input_open {
-            self.inner.input_preview.clear();
-        }
+        let input_open = {
+            let device = lock(&self.inner.output_device);
+            let (stopped, queued) = self.inner.source.stop();
+            drop(queued);
+            if !stopped {
+                return;
+            }
+            if let Some(device) = device.as_deref() {
+                device.disable();
+            }
+            self.inner.output_preview.clear();
+            let input_open = self.inner.source.is_input_open();
+            if !input_open {
+                self.inner.input_preview.clear();
+            }
+            input_open
+        };
         self.update_status(|status| {
             status.current_fps = None;
             status.depth_fps = None;
@@ -1749,10 +1755,11 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(&self) -> Result<(), SourceError> {
-        if self.inner.source.resume_camera() {
-            if let Some(device) = self.output_device() {
-                device.enable();
-            }
+        let resumed = {
+            let device = lock(&self.inner.output_device);
+            self.inner.source.resume_camera(device.as_deref())
+        };
+        if resumed {
             self.publish_state();
             info!("started the camera with the input that a preview kept open");
             return Ok(());
@@ -1771,11 +1778,12 @@ impl PipelineController {
             .as_ref()
             .map(|(source, _)| source.info().ok_or(SourceError::MissingMetadata))
             .transpose()?;
-        if !self.inner.source.start(opened) {
+        let started = {
+            let device = lock(&self.inner.output_device);
+            self.inner.source.start(opened, device.as_deref())
+        };
+        if !started {
             return Ok(());
-        }
-        if let Some(device) = self.output_device() {
-            device.enable();
         }
         if let Some(info) = info {
             self.show_source(&info);
@@ -1806,10 +1814,6 @@ impl PipelineController {
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.inner.source.is_stopped()
-    }
-
-    fn output_device(&self) -> Option<Arc<dyn OutputDevice>> {
-        self.inner.output_device.clone()
     }
 
     /// Requests that the pipeline stop cleanly after the current frame.

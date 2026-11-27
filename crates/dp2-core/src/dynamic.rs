@@ -366,6 +366,7 @@ mod tests {
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
+            mpsc,
         },
         time::Duration,
     };
@@ -645,6 +646,13 @@ mod tests {
     }
 
     fn stoppable_pipeline(frames: usize) -> Result<Stoppable, Box<dyn std::error::Error>> {
+        stoppable_pipeline_with_device(frames, std::convert::identity)
+    }
+
+    fn stoppable_pipeline_with_device(
+        frames: usize,
+        wrap: impl FnOnce(Arc<dyn OutputDevice>) -> Arc<dyn OutputDevice>,
+    ) -> Result<Stoppable, Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 1)?;
         let factory = Arc::new(FakeSourceFactory::new());
         for name in ["cam0", "cam1"] {
@@ -671,7 +679,7 @@ mod tests {
             info,
         )
         .sources(factory.clone())
-        .output_device(sink.device())
+        .output_device(wrap(sink.device()))
         .build()?;
         Ok(Stoppable {
             controller,
@@ -681,15 +689,46 @@ mod tests {
         })
     }
 
+    type EnableHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+    struct DeviceWithEnableHook {
+        device: Arc<dyn OutputDevice>,
+        before_enable: Arc<EnableHook>,
+    }
+
+    impl OutputDevice for DeviceWithEnableHook {
+        fn enable(&self) {
+            let hook = self
+                .before_enable
+                .lock()
+                .expect("enable hook lock poisoned")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.device.enable();
+        }
+
+        fn disable(&self) {
+            self.device.disable();
+        }
+    }
+
     #[test]
     fn stopping_releases_the_source_and_device_and_starting_reopens_them()
     -> Result<(), Box<dyn std::error::Error>> {
+        let before_enable = Arc::new(EnableHook::default());
         let Stoppable {
             controller,
             factory,
             opens,
             sink,
-        } = stoppable_pipeline(4)?;
+        } = stoppable_pipeline_with_device(4, |device| {
+            Arc::new(DeviceWithEnableHook {
+                device,
+                before_enable: Arc::clone(&before_enable),
+            })
+        })?;
         controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
@@ -705,8 +744,24 @@ mod tests {
             controller.status().state,
             controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
         );
-        let worker = std::thread::spawn(move || (pipeline.step(), pipeline));
+        let (step_finished, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outcome = pipeline.step();
+            let _ = step_finished.send(());
+            (outcome, pipeline)
+        });
         factory.wait_for_open_sources(0);
+        let stopped_generation = controller.current_source_generation();
+        let restart = controller.clone();
+        *before_enable.lock().expect("enable hook lock poisoned") = Some(Box::new(move || {
+            // The worker cannot finish its step until the replacement is
+            // queued. Wait only if Start has already made it current.
+            if restart.current_source_generation() != stopped_generation {
+                finished
+                    .recv()
+                    .expect("the restarted pipeline finished its step");
+            }
+        }));
         controller.start()?;
         let (outcome, pipeline) = worker.join().expect("pipeline thread panicked");
         let (_source, sink, _estimator) = pipeline.into_parts();
