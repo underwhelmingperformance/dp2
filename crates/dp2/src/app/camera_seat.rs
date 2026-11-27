@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::future::Future;
+
 use dp2_core::{CameraDiscoveryIssue, PipelineController, SourceKind, VideoDeviceDescriptor};
 use futures_util::StreamExt;
 use tracing::debug;
@@ -10,8 +12,22 @@ use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, Proxy, message
 const LOGIN: &str = "org.freedesktop.login1";
 
 pub(super) async fn monitor(controller: PipelineController) {
-    if let Err(err) = watch(&controller).await {
-        debug!(error = %err, "could not monitor the local camera seat");
+    monitor_until_shutdown(&controller, watch(&controller)).await;
+}
+
+async fn monitor_until_shutdown(
+    controller: &PipelineController,
+    watcher: impl Future<Output = zbus::Result<()>>,
+) {
+    let shutdown = controller.shutdown_signal();
+    tokio::select! {
+        biased;
+        () = shutdown.requested() => {}
+        result = watcher => {
+            if let Err(err) = result {
+                debug!(error = %err, "could not monitor the local camera seat");
+            }
+        }
     }
     controller.set_camera_discovery_issue(None);
 }
@@ -79,11 +95,47 @@ fn discovery_issue(
 
 #[cfg(test)]
 mod tests {
-    use dp2_core::SourceName;
+    use std::{task::Poll, time::Duration};
+
+    use dp2_core::{EffectConfig, EffectRegistry, SinkInfo, SourceName};
+    use futures_util::poll;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+    use tokio::sync::oneshot;
 
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_drops_a_pending_seat_query_and_clears_the_discovery_issue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        controller.set_camera_discovery_issue(Some(CameraDiscoveryIssue::NoActiveSeat));
+        let (query, pending) = oneshot::channel::<()>();
+        let monitor = monitor_until_shutdown(&controller, async {
+            let _ = pending.await;
+            Ok(())
+        });
+        tokio::pin!(monitor);
+        assert_eq!(poll!(&mut monitor), Poll::Pending);
+
+        controller.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), monitor).await?;
+        assert_eq!(
+            (
+                query.is_closed(),
+                controller.status().camera_discovery_issue
+            ),
+            (true, None)
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::inactive(Some(false), vec![], Some(CameraDiscoveryIssue::NoActiveSeat))]

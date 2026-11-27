@@ -472,6 +472,27 @@ struct Video {
     _playback: Playback,
 }
 
+enum Closing {
+    Output(Output, Option<Sender<()>>),
+    Video(Video),
+    Playback(Playback),
+}
+
+impl Closing {
+    fn finish(self) {
+        match self {
+            Self::Output(output, done) => {
+                drop(output);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
+            Self::Video(video) => drop(video),
+            Self::Playback(playback) => drop(playback),
+        }
+    }
+}
+
 /// The streams on the PipeWire thread.
 struct Streams {
     core: pw::core::CoreRc,
@@ -485,11 +506,9 @@ struct Streams {
     captures: HashMap<StreamId, Capture>,
     outputs: HashMap<StreamId, Output>,
     videos: BTreeMap<SourceName, Video>,
-    /// Removed videos, which `drive` drops once the command handler has
-    /// returned. The command channel stays locked while it delivers a
-    /// command, and stopping a playback waits for a player thread that may be
-    /// blocked sending a frame to the channel.
-    stopping: Vec<Video>,
+    /// The command channel stays locked while it delivers a command. A
+    /// playback thread or a GPU fence waiter can need that lock to exit.
+    closing: Vec<Closing>,
 }
 
 impl Streams {
@@ -549,6 +568,7 @@ impl Streams {
             Ok(output) => output,
             Err(err) => {
                 self.sources.include(&config.node_name);
+                self.closing.push(Closing::Playback(playback));
                 return Err(err);
             }
         };
@@ -576,7 +596,7 @@ impl Streams {
         let Some(video) = self.videos.remove(name) else {
             return Err(PipeWireError::UnknownVideo(name.clone()));
         };
-        self.stopping.push(video);
+        self.closing.push(Closing::Video(video));
         self.sources.include(name.as_str());
         self.sources.remove_video(name);
         Ok(())
@@ -677,8 +697,10 @@ impl Streams {
                 self.captures.remove(&id);
                 if let Some(output) = self.outputs.remove(&id) {
                     self.sources.include(output.node_name());
+                    self.closing.push(Closing::Output(output, Some(done)));
+                } else {
+                    let _ = done.send(());
                 }
-                let _ = done.send(());
             }
             Command::OutputReady { id } => {
                 if let Some(output) = self.outputs.get(&id) {
@@ -687,9 +709,16 @@ impl Streams {
             }
             Command::Quit => {
                 self.captures.clear();
-                self.outputs.clear();
-                let videos = std::mem::take(&mut self.videos);
-                self.stopping.extend(videos.into_values());
+                self.closing.extend(
+                    self.outputs
+                        .drain()
+                        .map(|(_, output)| Closing::Output(output, None)),
+                );
+                self.closing.extend(
+                    std::mem::take(&mut self.videos)
+                        .into_values()
+                        .map(Closing::Video),
+                );
                 return false;
             }
         }
@@ -729,7 +758,7 @@ fn run(
         captures: HashMap::new(),
         outputs: HashMap::new(),
         videos: BTreeMap::new(),
-        stopping: Vec::new(),
+        closing: Vec::new(),
     }));
 
     let _registry_listener = follow_registry(&registry, sources, &streams);
@@ -809,8 +838,7 @@ fn follow_registry(
         .register()
 }
 
-/// Runs the loop until `running` becomes false. After each iteration, it
-/// removes the videos that ended and stops the playback of removed videos.
+/// Closes streams and stops playback outside the command handler.
 fn drive(
     mainloop: &pw::main_loop::MainLoopRc,
     streams: &Rc<RefCell<Streams>>,
@@ -818,11 +846,13 @@ fn drive(
 ) {
     while running.get() {
         mainloop.loop_().iterate(Timeout::Infinite);
-        let stopping = {
+        let closing = {
             let mut streams = streams.borrow_mut();
             streams.remove_ended_videos();
-            std::mem::take(&mut streams.stopping)
+            std::mem::take(&mut streams.closing)
         };
-        drop(stopping);
+        for close in closing {
+            close.finish();
+        }
     }
 }

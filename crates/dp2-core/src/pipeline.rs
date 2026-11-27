@@ -22,8 +22,8 @@ use crate::{
     FrameError, FrameRate, InputFrames, JobHandle, JobId, ModelControl, ModelControlError,
     ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame,
     PreviewStage, PreviewWidth, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName,
-    SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
-    downsample_preview,
+    SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -292,6 +292,7 @@ pub struct PipelineBuilder {
     model_control: Option<Arc<dyn ModelControl>>,
     observer: Option<Arc<dyn StateObserver>>,
     end_of_stream: EndOfStream,
+    shutdown: SourceStop,
 }
 
 impl PipelineBuilder {
@@ -448,6 +449,33 @@ impl PipelineBuilder {
         self
     }
 
+    /// Uses a shared stop signal for daemon shutdown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo, SourceStop};
+    ///
+    /// let stop = SourceStop::new();
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .with_shutdown(stop.clone())
+    /// .build()?;
+    /// controller.request_shutdown();
+    /// assert!(stop.is_requested());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn with_shutdown(mut self, shutdown: SourceStop) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
     /// Builds the controller and validates the initial effect.
     ///
     /// # Errors
@@ -503,7 +531,7 @@ impl PipelineBuilder {
         } else {
             DepthSupply::Fixed
         };
-        let source = SourceSlot::default();
+        let source = SourceSlot::with_shutdown(self.shutdown);
         source.set_end_of_stream(self.end_of_stream);
         let output = OutputState {
             requested: initial,
@@ -567,6 +595,7 @@ impl PipelineController {
             model_control: None,
             observer: None,
             end_of_stream: EndOfStream::Exit,
+            shutdown: SourceStop::new(),
         }
     }
 
@@ -1806,6 +1835,29 @@ impl PipelineController {
         self.inner.source.request_shutdown();
     }
 
+    /// The stop signal shared by the daemon and pipeline.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// assert!(!controller.shutdown_signal().is_requested());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn shutdown_signal(&self) -> SourceStop {
+        self.inner.source.shutdown.clone()
+    }
+
     /// Returns `true` once [`PipelineController::request_shutdown`] has been
     /// called.
     ///
@@ -2408,6 +2460,9 @@ where
         let Some(frame) = self.source.next_frame()? else {
             return Ok(StepOutcome::EndOfStream);
         };
+        if self.controller.is_shutdown_requested() {
+            return Ok(StepOutcome::Shutdown);
+        }
         self.controller
             .source_delivered(self.source.frame_rate(), self.source.capture_format());
         let frame = Arc::new(frame);

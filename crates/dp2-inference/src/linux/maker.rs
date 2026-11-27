@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use dp2_core::{DepthError, ErrorCause, VideoFrame};
+use dp2_core::{DepthError, ErrorCause, SourceStop, VideoFrame};
 use dp2_depth::{
     CheckEnvironment, DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference,
     GraphFocal, TensorSession, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
@@ -96,6 +96,23 @@ impl ChildVariantMaker {
     ) -> Self {
         self.inference.memory_max = inference_max;
         self.worker.memory_max = worker_max;
+        self
+    }
+
+    /// Cancels child calls and stops the child when the daemon shuts down.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceStop;
+    /// use dp2_inference::ChildVariantMaker;
+    ///
+    /// let _worker = ChildVariantMaker::new("/proc/self/exe").with_shutdown(SourceStop::new());
+    /// ```
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: SourceStop) -> Self {
+        self.inference.shutdown = shutdown.clone();
+        self.worker.shutdown = shutdown;
         self
     }
 }

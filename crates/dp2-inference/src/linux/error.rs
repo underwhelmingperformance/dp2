@@ -33,6 +33,9 @@ pub enum InferenceError {
     /// The inference process failed, and the next one has not started yet.
     #[error("the inference process is restarting")]
     Restarting,
+    /// Shutdown cancelled the child call.
+    #[error("shutdown cancelled the inference call")]
+    Cancelled,
     /// The runtime that drives the connection has shut down.
     #[error("the connection to the inference process has shut down")]
     Stopped,

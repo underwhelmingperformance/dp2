@@ -128,11 +128,43 @@
       '';
     };
 
+    startupGate = pkgs.writeShellScript "dp2-lifecycle-startup" ''
+      if [ -p "$XDG_RUNTIME_DIR/dp2-lifecycle-release" ]; then
+        echo entered > "$XDG_RUNTIME_DIR/dp2-lifecycle-entered"
+        read -r release < "$XDG_RUNTIME_DIR/dp2-lifecycle-release"
+      fi
+      exec "$@"
+    '';
+
+    blockingOrt = pkgs.runCommandCC "dp2-lifecycle-ort" {} ''
+      mkdir -p "$out"
+      cat > wait.c <<'EOF'
+      #include <stdio.h>
+      #include <unistd.h>
+
+      __attribute__((constructor))
+      static void wait_in_load(void) {
+          FILE *entered = fopen("/run/user/1000/dp2-lifecycle-load", "w");
+          if (entered == NULL)
+              _exit(1);
+          fprintf(entered, "%ld\n", (long)getpid());
+          fclose(entered);
+          for (;;)
+              pause();
+      }
+      EOF
+      "$CC" -shared -fPIC wait.c -o "$out/libonnxruntime.so"
+    '';
+
     vmPipelineTest = pkgs.testers.runNixOSTest {
       name = "dp2-pipewire-pipeline";
       globalTimeout = 600;
 
-      nodes.machine = {pkgs, ...}: {
+      nodes.machine = {
+        lib,
+        pkgs,
+        ...
+      }: {
         imports = [self.nixosModules.default];
 
         virtualisation = {
@@ -162,6 +194,20 @@
           executionProvider = "cpu";
           extraArgs = ["--no-auto-download"];
         };
+
+        systemd.user.services.dp2.serviceConfig.ExecStart = lib.mkForce (lib.escapeShellArgs [
+          (toString startupGate)
+          (lib.getExe config.packages.dp2)
+          "run"
+          "--idle"
+          "--model-dir"
+          (toString modelDir)
+          "--no-auto-download"
+          "--execution-provider"
+          "cpu"
+          "--child-memory-max"
+          "2G"
+        ]);
 
         environment.systemPackages = [
           dp2Await
@@ -197,6 +243,24 @@
             )
             assert len(scopes) == 1, scopes
             return scopes[0]["unit"]
+
+        def check_shutdown_during_load(child):
+            daemon = int(as_alice("systemctl --user show -p MainPID --value dp2.service"))
+            scope = f"dp2-infer-{child}.scope"
+            as_alice(f"systemctl --user is-active {scope}")
+            assert as_alice(f"systemctl --user show -p MemoryMax --value {scope}").strip() == str(2 * 1024**3)
+            child_slice = as_alice(f"systemctl --user show -p Slice --value {scope}").strip()
+
+            as_alice("systemctl --user kill --kill-whom=main --signal=SIGTERM dp2.service")
+            machine.succeed(f"timeout 5 dp2-await exit {daemon}")
+            assert as_alice("systemctl --user show -p Result --value dp2.service").strip() == "success"
+            machine.succeed(f"test ! -e /proc/{child}")
+            as_alice(f"! systemctl --user is-active {scope} {child_slice}")
+            assert not json.loads(
+                as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
+            )
+            log = as_alice("journalctl --user -u dp2.service -o cat")
+            assert "the daemon exceeded its shutdown deadline" not in log, log
 
         def watch_dp2(name, *args):
             path = f"/run/user/1000/dp2-watch-{name}"
@@ -399,6 +463,46 @@
             machine.succeed(f"dp2-await exit {pid}")
             sock_state = as_alice("systemctl --user is-active dp2.socket").strip()
             assert sock_state == "active"
+            as_alice("timeout 5 dp2-await node dp2-depth --absent")
+            as_alice("timeout 5 dp2-await node dp2-video-flower --absent")
+
+        with subtest("the service reports readiness when it can answer Varlink"):
+            as_alice('mkfifo "$XDG_RUNTIME_DIR/dp2-lifecycle-entered" "$XDG_RUNTIME_DIR/dp2-lifecycle-release"')
+            as_alice("systemctl --user start --no-block dp2.service")
+            as_alice('timeout 10 cat "$XDG_RUNTIME_DIR/dp2-lifecycle-entered"')
+            state = as_alice("systemctl --user show -p ActiveState --value dp2.service").strip()
+            assert state == "activating", state
+
+            as_alice('echo release > "$XDG_RUNTIME_DIR/dp2-lifecycle-release"')
+            as_alice("timeout 10 systemctl --user start dp2.service")
+            assert as_alice("systemctl --user is-active dp2.service").strip() == "active"
+            json.loads(as_alice("timeout 5 dp2 status"))
+            as_alice('rm "$XDG_RUNTIME_DIR/dp2-lifecycle-entered" "$XDG_RUNTIME_DIR/dp2-lifecycle-release"')
+            as_alice("systemctl --user stop dp2.service")
+
+        with subtest("SIGTERM stops the service during model load and reaps the inference child"):
+            as_alice('mkfifo "$XDG_RUNTIME_DIR/dp2-lifecycle-load"')
+            as_alice("systemctl --user set-environment ORT_DYLIB_PATH=${blockingOrt}/libonnxruntime.so")
+            as_alice("timeout 10 systemctl --user start dp2.service")
+            child = int(as_alice('timeout 30 cat "$XDG_RUNTIME_DIR/dp2-lifecycle-load"'))
+            check_shutdown_during_load(child)
+
+        with subtest("SIGTERM stops the replacement after an out-of-memory kill"):
+            ort = "/run/user/1000/dp2-lifecycle-ort.so"
+            as_alice(f"ln -s ${pkgs.onnxruntime}/lib/libonnxruntime.so {ort}")
+            as_alice(f"systemctl --user set-environment ORT_DYLIB_PATH={ort}")
+            as_alice("timeout 10 systemctl --user start dp2.service")
+            as_alice("dp2 import-video ${testVideo}")
+            dp2_await("status", 'status["frames_processed"] > 0')
+            scope = inference_scope()
+            group = as_alice(f"systemctl --user show -p ControlGroup --value {scope}").strip()
+            memory_max = shlex.quote(f"/sys/fs/cgroup{group}/memory.max")
+            as_alice(f"ln -sfn ${blockingOrt}/libonnxruntime.so {ort}")
+            machine.succeed(f"echo {1024**2} > {memory_max}")
+
+            child = int(as_alice('timeout 30 cat "$XDG_RUNTIME_DIR/dp2-lifecycle-load"'))
+            assert scope != f"dp2-infer-{child}.scope"
+            check_shutdown_during_load(child)
       '';
     };
 

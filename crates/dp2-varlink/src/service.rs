@@ -14,7 +14,7 @@ use std::{
 
 use dp2_core::{
     EffectConfig, JobHandle, JobId, ModelId, ModelJob, PipelineController, PreviewStage,
-    PreviewWidth, SourceName, SourceTarget,
+    PreviewWidth, SourceName, SourceStop, SourceTarget,
 };
 use futures_util::{
     Stream, StreamExt, future,
@@ -641,7 +641,10 @@ impl Dp2Interface {
 )]
 struct Dp2Service(Dp2Interface);
 
-struct ClientService(Dp2Service);
+struct ClientService {
+    service: Dp2Service,
+    shutdown: SourceStop,
+}
 
 impl Service<UnixStream> for ClientService {
     type MethodCall<'de> = <Dp2Service as Service<UnixStream>>::MethodCall<'de>;
@@ -663,11 +666,15 @@ impl Service<UnixStream> for ClientService {
         Self::ReplyError<'ser>,
         Self::Upgrade,
     > {
-        let (reply, fds) = self.0.handle(call, connection, fds).await;
+        let (reply, fds) = self.service.handle(call, connection, fds).await;
         match reply {
             // zlink only suppresses single replies to oneway calls.
             MethodReply::Multi(mut replies) if call.oneway() => {
-                let _ = replies.next().await;
+                tokio::select! {
+                    biased;
+                    () = self.shutdown.requested() => {}
+                    _ = replies.next() => {}
+                }
                 (MethodReply::Single(None), Vec::new())
             }
             reply => (reply, fds),
@@ -851,40 +858,65 @@ where
         models,
     };
 
-    tokio::select! {
-        res = serve_clients(listener, interface) => res,
-        () = source_worker.run() => Ok(()),
-        () = model_worker.run() => Ok(()),
-        () = shutdown => {
-            debug!("stopping Varlink server");
-            Ok(())
-        }
-    }
+    let close = SourceStop::new();
+    let (result, (), ()) = tokio::join!(
+        biased;
+        serve_clients(listener, interface, shutdown, &close),
+        source_worker.run(&close),
+        model_worker.run(&close),
+    );
+    debug!("stopped Varlink server");
+    result
 }
 
-async fn serve_clients(
+async fn serve_clients<F>(
     mut listener: Listener,
     interface: Dp2Interface,
-) -> Result<(), VarlinkError> {
+    shutdown: F,
+    close: &SourceStop,
+) -> Result<(), VarlinkError>
+where
+    F: Future<Output = ()>,
+{
     let mut clients = FuturesUnordered::new();
-    loop {
+    tokio::pin!(shutdown);
+    let result = loop {
         tokio::select! {
-            result = listener.accept() => {
-                let Some(connection) = result? else {
-                    return Ok(());
-                };
-                let service = ClientService(Dp2Service(interface.clone()));
-                // A zlink server awaits each socket write before serving another connection.
-                let client = Server::new(NoMoreConnections::default(), service)
-                    .with_connections([connection]);
-                clients.push(client.run());
-            }
-            Some(result) = clients.next() => {
-                if let Err(err) = result {
-                    debug!(error = %err, "Varlink connection ended");
+            biased;
+            () = &mut shutdown => break Ok(()),
+            Some(()) = clients.next() => {}
+            accepted = listener.accept() => match accepted {
+                Ok(Some(connection)) => {
+                    clients.push(serve_client(connection, interface.clone(), close));
                 }
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err.into()),
             }
         }
+    };
+    drop(listener);
+    close.request();
+    if result.is_err() {
+        interface.controller.request_shutdown();
+    }
+    while clients.next().await.is_some() {}
+    result
+}
+
+async fn serve_client(
+    connection: Connection<UnixStream>,
+    interface: Dp2Interface,
+    close: &SourceStop,
+) {
+    let service = ClientService {
+        service: Dp2Service(interface),
+        shutdown: close.clone(),
+    };
+    // A zlink server awaits each socket write before serving another
+    // connection.
+    let client = Server::new(NoMoreConnections::default(), service).with_connections([connection]);
+    if let Err(err) = client.run_until(close.requested()).await {
+        debug!(error = %err, "Varlink connection ended");
     }
 }
 
@@ -1047,6 +1079,76 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::deferred_reply(false)]
+    #[case::oneway(true)]
+    #[tokio::test]
+    async fn shutdown_closes_client_connections_before_waiting_for_control_work(
+        #[case] oneway: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::oneshot,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-lifecycle-merge.sock");
+        let (release, gate) = mpsc::channel();
+        let factory = Arc::new(GatedImport {
+            sources: FakeSourceFactory::new(),
+            started: tokio::sync::Notify::new(),
+            release: Mutex::new(gate),
+        });
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .build()?;
+        let (shutdown, stopped) = oneshot::channel();
+        let (finished, mut drained) = oneshot::channel();
+        let server = async {
+            let result = serve_on_socket(&socket, controller, async {
+                let _ = stopped.await;
+            })
+            .await;
+            let _ = finished.send(());
+            result
+        };
+        let client = async {
+            let mut importing = tokio::net::UnixStream::connect(&socket).await?;
+            let mut call = serde_json::to_vec(&serde_json::json!({
+                "method": "uk.org.orangesquash.dp2.ImportVideo",
+                "parameters": { "path": "/tmp/clip.webm" },
+                "oneway": oneway,
+            }))?;
+            call.push(0);
+            importing.write_all(&call).await?;
+            factory.started.notified().await;
+            shutdown.send(()).expect("server is waiting for shutdown");
+            let mut reply = Vec::new();
+            importing.read_to_end(&mut reply).await?;
+            assert_eq!(
+                (reply, drained.try_recv()),
+                (vec![], Err(oneshot::error::TryRecvError::Empty))
+            );
+            release.send(())?;
+            drained.await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+
+        let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        server?;
+        client
+    }
+
     #[tokio::test]
     async fn watch_status_sends_the_current_status_and_then_each_change_once()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1144,7 +1246,7 @@ mod tests {
         };
 
         let (sources, worker) = WorkQueue::new();
-        let worker = tokio::spawn(worker.run());
+        let worker = tokio::spawn(async move { worker.run(&SourceStop::new()).await });
         let mut output = preview_stream(
             controller.clone(),
             request(PreviewStage::Output),

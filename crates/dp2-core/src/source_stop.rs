@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
 };
+
+use tokio_util::sync::CancellationToken;
 
 type Wake = Box<dyn Fn() + Send>;
 
@@ -23,8 +25,29 @@ pub struct SourceStop {
 
 #[derive(Default)]
 struct StopInner {
-    requested: AtomicBool,
-    wakes: Mutex<Vec<Wake>>,
+    requested: CancellationToken,
+    wakes: Mutex<WakeList>,
+}
+
+#[derive(Default)]
+struct WakeList {
+    next: u64,
+    callbacks: BTreeMap<u64, Wake>,
+}
+
+/// A stop callback which is removed when this registration is dropped.
+#[must_use = "the registration keeps the callback active"]
+pub struct StopRegistration {
+    stop: SourceStop,
+    id: Option<u64>,
+}
+
+impl Drop for StopRegistration {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.stop.wakes().callbacks.remove(&id);
+        }
+    }
 }
 
 impl std::fmt::Debug for SourceStop {
@@ -50,7 +73,7 @@ impl SourceStop {
         Self::default()
     }
 
-    fn wakes(&self) -> MutexGuard<'_, Vec<Wake>> {
+    fn wakes(&self) -> MutexGuard<'_, WakeList> {
         self.inner
             .wakes
             .lock()
@@ -70,7 +93,22 @@ impl SourceStop {
     /// ```
     #[must_use]
     pub fn is_requested(&self) -> bool {
-        self.inner.requested.load(Ordering::Acquire)
+        self.inner.requested.is_cancelled()
+    }
+
+    /// Waits until a stop is requested.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceStop;
+    ///
+    /// let stop = SourceStop::new();
+    /// stop.request();
+    /// futures_executor::block_on(stop.requested());
+    /// ```
+    pub async fn requested(&self) {
+        self.inner.requested.cancelled().await;
     }
 
     /// Requests the stop and runs every registered callback once. Later
@@ -102,12 +140,13 @@ impl SourceStop {
         // flag and runs itself.
         let wakes = {
             let mut wakes = self.wakes();
-            if self.inner.requested.swap(true, Ordering::AcqRel) {
+            if self.is_requested() {
                 return;
             }
-            std::mem::take(&mut *wakes)
+            self.inner.requested.cancel();
+            std::mem::take(&mut wakes.callbacks)
         };
-        for wake in wakes {
+        for wake in wakes.into_values() {
             wake();
         }
     }
@@ -133,14 +172,42 @@ impl SourceStop {
     /// assert!(woken.load(Ordering::Acquire));
     /// ```
     pub fn on_request(&self, wake: impl Fn() + Send + 'static) {
+        self.add_callback(Box::new(wake));
+    }
+
+    /// Runs `wake` on a stop request while the registration exists. If the
+    /// request has already arrived, runs `wake` immediately. Dropping the
+    /// registration can race with a request that has already begun.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceStop;
+    ///
+    /// let stop = SourceStop::new();
+    /// let registration = stop.register(|| panic!("callback was removed"));
+    /// drop(registration);
+    /// stop.request();
+    /// ```
+    pub fn register(&self, wake: impl Fn() + Send + 'static) -> StopRegistration {
+        StopRegistration {
+            stop: self.clone(),
+            id: self.add_callback(Box::new(wake)),
+        }
+    }
+
+    fn add_callback(&self, wake: Wake) -> Option<u64> {
         {
             let mut wakes = self.wakes();
             if !self.is_requested() {
-                wakes.push(Box::new(wake));
-                return;
+                let id = wakes.next;
+                wakes.next += 1;
+                wakes.callbacks.insert(id, wake);
+                return Some(id);
             }
         }
         wake();
+        None
     }
 }
 

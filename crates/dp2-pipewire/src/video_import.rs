@@ -11,6 +11,9 @@ use crate::PipeWireError;
 /// Why a video file could not be played.
 #[derive(Debug, thiserror::Error)]
 pub enum VideoDecodeError {
+    /// The daemon stopped before the video was ready.
+    #[error("shutdown cancelled the video import")]
+    Cancelled,
     /// The media framework could not be set up.
     #[error("could not set up video playback")]
     Setup(#[source] ErrorCause),

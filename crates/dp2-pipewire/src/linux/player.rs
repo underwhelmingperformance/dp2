@@ -8,9 +8,10 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-use dp2_core::{Dimensions, ErrorCause, FrameRate, PixelFormat, VideoFrame};
+use dp2_core::{Dimensions, ErrorCause, FrameRate, PixelFormat, SourceStop, VideoFrame};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
@@ -39,6 +40,29 @@ impl VideoPlayer for GstVideoPlayer {
         dimensions: Dimensions,
         on_event: PlaybackCallback,
     ) -> Result<Playback, PipeWireError> {
+        CancellablePlayer(SourceStop::new()).play(path, dimensions, on_event)
+    }
+}
+
+impl GstVideoPlayer {
+    pub(crate) fn cancellable(shutdown: SourceStop) -> impl VideoPlayer {
+        CancellablePlayer(shutdown)
+    }
+}
+
+struct CancellablePlayer(SourceStop);
+
+impl VideoPlayer for CancellablePlayer {
+    fn play(
+        &self,
+        path: &Path,
+        dimensions: Dimensions,
+        on_event: PlaybackCallback,
+    ) -> Result<Playback, PipeWireError> {
+        let shutdown = &self.0;
+        if shutdown.is_requested() {
+            return Err(VideoDecodeError::Cancelled.into());
+        }
         gst::init().map_err(setup)?;
         let play_error = |source: ErrorCause| VideoDecodeError::Play {
             path: path.to_path_buf(),
@@ -89,17 +113,17 @@ impl VideoPlayer for GstVideoPlayer {
             pipeline: pipeline.clone(),
             bus_thread: None,
         };
-        let prerolled = pipeline.set_state(gst::State::Paused).is_ok()
-            && pipeline.state(gst::ClockTime::from_seconds(30)).0.is_ok();
+        let prerolled = wait_for_preroll(&pipeline, &bus, path, shutdown);
+        if shutdown.is_requested() {
+            return Err(VideoDecodeError::Cancelled.into());
+        }
         if container_accepted.get() != Some(&true) {
             return Err(VideoDecodeError::UnsupportedContainer {
                 path: path.to_path_buf(),
             }
             .into());
         }
-        if !prerolled {
-            return Err(play_error(bus_error(&bus)).into());
-        }
+        prerolled?;
         let frame_rate = sink
             .static_pad("sink")
             .and_then(|pad| pad.current_caps())
@@ -118,6 +142,10 @@ impl VideoPlayer for GstVideoPlayer {
             return Err(play_error(bus_error(&bus)).into());
         }
 
+        if shutdown.is_requested() {
+            return Err(VideoDecodeError::Cancelled.into());
+        }
+
         let bus_thread = thread::Builder::new()
             .name("dp2-video".into())
             .spawn({
@@ -129,6 +157,59 @@ impl VideoPlayer for GstVideoPlayer {
         Ok(Playback::new(frame_rate, stop))
     }
 }
+
+fn wait_for_preroll(
+    pipeline: &gst::Pipeline,
+    bus: &gst::Bus,
+    path: &Path,
+    shutdown: &SourceStop,
+) -> Result<(), VideoDecodeError> {
+    let wake = bus.clone();
+    let _registration = shutdown.register(move || {
+        let message = gst::message::Application::new(gst::Structure::new_empty(STOP_MESSAGE));
+        let _ = wake.post(message);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let play_error = |source| VideoDecodeError::Play {
+        path: path.to_path_buf(),
+        source,
+    };
+    pipeline
+        .set_state(gst::State::Paused)
+        .map_err(|_| play_error(bus_error(bus)))?;
+    loop {
+        if shutdown.is_requested() {
+            return Err(VideoDecodeError::Cancelled);
+        }
+        match pipeline.state(gst::ClockTime::ZERO).0 {
+            Ok(gst::StateChangeSuccess::Success | gst::StateChangeSuccess::NoPreroll) => {
+                return Ok(());
+            }
+            Err(_) => return Err(play_error(bus_error(bus))),
+            Ok(gst::StateChangeSuccess::Async) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = gst::ClockTime::try_from(remaining).unwrap_or(gst::ClockTime::MAX);
+        let Some(message) = bus.timed_pop_filtered(
+            timeout,
+            &[
+                gst::MessageType::AsyncDone,
+                gst::MessageType::Error,
+                gst::MessageType::Application,
+            ],
+        ) else {
+            return Err(play_error(ErrorCause::new(PrerollTimeout)));
+        };
+        if let gst::MessageView::Error(error) = message.view() {
+            return Err(play_error(gstreamer_error(error)));
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the video did not become ready within 30 seconds")]
+struct PrerollTimeout;
 
 fn file_pipeline(
     uri: &str,
@@ -276,15 +357,19 @@ fn setup(error: impl std::error::Error + Send + Sync + 'static) -> VideoDecodeEr
 fn bus_error(bus: &gst::Bus) -> ErrorCause {
     bus.pop_filtered(&[gst::MessageType::Error])
         .and_then(|message| match message.view() {
-            gst::MessageView::Error(error) => Some(ErrorCause::new(GstreamerError {
-                message: error
-                    .debug()
-                    .map_or_else(|| error.error().to_string(), |debug| debug.to_string()),
-                source: error.error(),
-            })),
+            gst::MessageView::Error(error) => Some(gstreamer_error(error)),
             _ => None,
         })
         .unwrap_or_else(|| ErrorCause::new(NoErrorReported))
+}
+
+fn gstreamer_error(error: &gst::message::Error) -> ErrorCause {
+    ErrorCause::new(GstreamerError {
+        message: error
+            .debug()
+            .map_or_else(|| error.error().to_string(), |debug| debug.to_string()),
+        source: error.error(),
+    })
 }
 
 /// Seeks `pipeline` back to the start of the file. After a segment seek, the

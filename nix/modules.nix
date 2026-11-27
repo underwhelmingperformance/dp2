@@ -218,7 +218,7 @@ in {
           wants = ["pipewire.service"];
           serviceConfig =
             {
-              Type = "simple";
+              Type = "notify";
               ExecStart = "${lib.getExe cfg.package} ${execArgs}";
               Restart = "on-failure";
               RestartSec = "2s";
@@ -282,7 +282,7 @@ in {
           };
           Service =
             {
-              Type = "simple";
+              Type = "notify";
               ExecStart = "${lib.getExe cfg.package} ${execArgs}";
               Restart = "on-failure";
               RestartSec = "2s";

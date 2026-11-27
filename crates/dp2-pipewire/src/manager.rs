@@ -47,6 +47,24 @@ impl PipeWireSourceManager {
         }
     }
 
+    /// Cancels video imports when shutdown is requested.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{Dimensions, SourceStop};
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let _manager = PipeWireSourceManager::new(connection, Dimensions::new(640, 480)?)
+    ///     .with_shutdown(SourceStop::new());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_shutdown(self, shutdown: SourceStop) -> Self {
+        self.with_player(Arc::new(GstVideoPlayer::cancellable(shutdown)))
+    }
+
     /// Replaces the [`VideoPlayer`] that plays imported video files.
     ///
     /// # Examples

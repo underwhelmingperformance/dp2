@@ -6,6 +6,7 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::OnceLock,
+    thread,
     time::Duration,
 };
 
@@ -115,8 +116,26 @@ impl Scope {
             .is_some_and(|kills| kills > 0)
     }
 
-    pub(super) async fn stop(&self) {
-        stop_slice(&self.slice).await;
+    pub(super) fn stop(self) {
+        // Sessions can be dropped inside Tokio, which cannot run a nested
+        // runtime.
+        let cleanup = thread::Builder::new().name("dp2-infer-slice".into()).spawn(
+            move || -> std::io::Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(stop_slice(&self.slice));
+                Ok(())
+            },
+        );
+        match cleanup {
+            Ok(cleanup) => match cleanup.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(%error, "could not run inference slice cleanup"),
+                Err(_) => warn!("the inference slice cleanup thread panicked"),
+            },
+            Err(error) => warn!(%error, "could not start inference slice cleanup"),
+        }
     }
 }
 
@@ -138,7 +157,13 @@ pub(super) async fn place(pid: u32, memory_max: ChildMemoryMax) -> Option<Scope>
     let name = format!("dp2-infer-{pid}.scope");
     let parent = service.slice_prefix;
     let slice = format!("{parent}-dp2_infer_{pid}.slice");
-    match start_scope(&name, pid, &service, &slice, memory_max).await {
+    let started = tokio::time::timeout(
+        START_TIMEOUT,
+        start_scope(&name, pid, &service, &slice, memory_max),
+    )
+    .await
+    .unwrap_or(Err(ScopeError::Timeout));
+    match started {
         Ok(()) => {
             info!(unit = %name, %memory_max, "started a scope for the inference process");
             // systemd can remove the scope before the daemon sees the socket
@@ -151,6 +176,7 @@ pub(super) async fn place(pid: u32, memory_max: ChildMemoryMax) -> Option<Scope>
         }
         Err(err) => {
             warn!(unit = %name, error = %err, "could not start a scope for the inference process");
+            stop_slice(&slice).await;
             None
         }
     }
@@ -159,14 +185,15 @@ pub(super) async fn place(pid: u32, memory_max: ChildMemoryMax) -> Option<Scope>
 async fn stop_slice(slice: &str) {
     let stop = async {
         let connection = Connection::session().await?;
-        ManagerProxy::new(&connection)
-            .await?
-            .stop_unit(slice, "replace")
-            .await
+        let manager = ManagerProxy::new(&connection).await?;
+        manager.subscribe().await?;
+        let removed = manager.receive_job_removed().await?;
+        let job = manager.stop_unit(slice, "replace").await?;
+        wait_for_job(removed, &job).await
     };
 
     match tokio::time::timeout(START_TIMEOUT, stop).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(err)) => debug!(unit = %slice, error = %err, "could not stop the inference slice"),
         Err(err) => warn!(unit = %slice, error = %err, "could not stop the inference slice"),
     }
@@ -197,16 +224,13 @@ async fn start_scope(
     let properties = [
         ("Description", Variant::from("dp2 inference process")),
         ("Slice", Variant::from(slice)),
+        ("BindsTo", Variant::from(vec![service.unit])),
         ("PIDFDs", Variant::from(vec![zbus::Fd::from(&pidfd)])),
         ("OOMPolicy", Variant::from("continue")),
         ("CollectMode", Variant::from("inactive-or-failed")),
         ("MemoryMax", Variant::from(memory_max.systemd_value())),
     ];
-    let started = start_unit(&manager, name, &properties).await;
-    if started.is_err() {
-        stop_slice(slice).await;
-    }
-    started
+    start_unit(&manager, name, &properties).await
 }
 
 async fn start_unit(
@@ -214,27 +238,29 @@ async fn start_unit(
     name: &str,
     properties: &[(&str, Variant<'_>)],
 ) -> Result<(), ScopeError> {
-    let mut removed = manager.receive_job_removed().await?;
+    let removed = manager.receive_job_removed().await?;
     let job = manager
         .start_transient_unit(name, "fail", properties, &[])
         .await?;
+    wait_for_job(removed, &job).await
+}
 
-    let finished = async {
-        while let Some(signal) = removed.next().await {
-            let args = signal.args()?;
-            if args.job == job {
-                return Ok(args.result);
+async fn wait_for_job(
+    mut removed: JobRemovedStream,
+    job: &OwnedObjectPath,
+) -> Result<(), ScopeError> {
+    while let Some(signal) = removed.next().await {
+        let args = signal.args()?;
+        if &args.job == job {
+            if args.result == "done" {
+                return Ok(());
             }
+            return Err(ScopeError::JobFailed {
+                result: args.result,
+            });
         }
-        Err(ScopeError::Timeout)
-    };
-    let result = tokio::time::timeout(START_TIMEOUT, finished)
-        .await
-        .map_err(|_| ScopeError::Timeout)??;
-    if result != "done" {
-        return Err(ScopeError::JobFailed { result });
     }
-    Ok(())
+    Err(ScopeError::Timeout)
 }
 
 #[cfg(test)]

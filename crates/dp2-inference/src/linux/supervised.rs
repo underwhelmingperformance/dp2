@@ -147,6 +147,7 @@ impl SupervisedSession {
     /// The running session, starting a new child first when the previous
     /// one failed and the backoff allows it.
     fn session(&mut self) -> Result<&mut RemoteSession, InferenceError> {
+        self.settings.check_shutdown()?;
         if self.session.is_none() {
             if !self.backoff.may_retry(self.clock.now()) {
                 return Err(if self.last_failure_was_oom {
@@ -157,12 +158,14 @@ impl SupervisedSession {
             }
             match RemoteSession::start_with(&self.settings, &self.config) {
                 Ok(session) => {
+                    self.settings.check_shutdown()?;
                     info!("started the inference process again");
                     self.execution_provider = session.execution_provider();
                     self.restarts.restarted(self.execution_provider);
                     self.session = Some(session);
                 }
                 Err(err) => {
+                    self.settings.check_shutdown()?;
                     warn!(error = %err, "could not restart the inference process");
                     self.failed(&err);
                     return Err(err);
@@ -176,6 +179,9 @@ impl SupervisedSession {
     /// dropped, which stops the child, and the backoff decides when a new
     /// one starts.
     fn settle<T>(&mut self, result: Result<T, InferenceError>) -> Result<T, InferenceError> {
+        if self.settings.shutdown.is_requested() {
+            return Err(InferenceError::Cancelled);
+        }
         match &result {
             Ok(_) | Err(InferenceError::Service(_)) => {
                 self.backoff.succeeded();

@@ -14,12 +14,15 @@ use std::{
 };
 
 use command_fds::{CommandFdExt, FdMapping};
-use dp2_core::{DepthError, Dimensions, ErrorCause, ExecutionProvider};
+use dp2_core::{
+    DepthError, Dimensions, ErrorCause, ExecutionProvider, SourceStop, StopRegistration,
+};
 use dp2_depth::{
     DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, SharedTensor,
     TensorSession,
 };
 use ndarray::ArrayView4;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tracing::warn;
 use zlink::{Connection, proxy, tokio::unix::Stream};
 
@@ -81,50 +84,86 @@ const SESSION: &str = "depth";
 /// The runtime that drives a [`RemoteSession`]'s connection. The daemon can
 /// drop a session inside an async task, where dropping a Tokio runtime
 /// panics, so this shuts the runtime down in the background instead.
-pub(super) struct ConnectionRuntime(Option<tokio::runtime::Runtime>);
+pub(super) struct ConnectionRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+    shutdown: SourceStop,
+}
 
 impl ConnectionRuntime {
-    fn new() -> std::io::Result<Self> {
+    fn new(shutdown: SourceStop) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Self(Some(runtime)))
+        Ok(Self {
+            runtime: Some(runtime),
+            shutdown,
+        })
     }
 
-    /// Runs `future` to completion, or returns `None` once the runtime has
-    /// shut down.
-    pub(super) fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
-        self.0.as_ref().map(|runtime| runtime.block_on(future))
+    pub(super) fn block_on<F: Future>(&self, future: F) -> Result<F::Output, InferenceError> {
+        self.complete(async {
+            tokio::select! {
+                biased;
+                () = self.shutdown.requested() => Err(InferenceError::Cancelled),
+                output = future => Ok(output),
+            }
+        })?
+    }
+
+    fn complete<F: Future>(&self, future: F) -> Result<F::Output, InferenceError> {
+        let runtime = self.runtime.as_ref().ok_or(InferenceError::Stopped)?;
+        Ok(runtime.block_on(future))
     }
 }
 
 impl Drop for ConnectionRuntime {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
+        if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
     }
 }
 
-/// The child process of a [`RemoteSession`]. Dropping it kills the child and
-/// reaps it on a thread of its own, because the daemon can drop a session
-/// inside an async task, where waiting for the child would block other tasks.
+/// Owns the process until it has been killed and reaped.
 pub(super) struct ChildProcess {
-    child: Option<Child>,
+    child: Child,
+    _shutdown: StopRegistration,
     scope: Option<scope::Scope>,
 }
 
 impl ChildProcess {
-    pub(super) fn id(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+    fn new(mut child: Child, shutdown: &SourceStop) -> Result<Self, InferenceError> {
+        let pidfd = i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or(InferenceError::Stopped)
+            .and_then(|pid| Ok(pidfd_open(pid, PidfdFlags::empty())?));
+        let pidfd = match pidfd {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        let registration = shutdown.register(move || {
+            let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        });
+        Ok(Self {
+            child,
+            _shutdown: registration,
+            scope: None,
+        })
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Kills the child, which stays unreaped until the drop, so its process
     /// ID cannot be reused in the meantime.
     fn kill(&mut self) {
-        if let Some(child) = &mut self.child
-            && let Err(err) = child.kill()
-        {
+        if let Err(err) = self.child.kill() {
             warn!(error = %err, "could not kill the inference process");
         }
     }
@@ -149,36 +188,24 @@ impl ChildProcess {
 
     pub(super) fn reply<T>(
         &self,
-        reply: Option<zlink::Result<Result<T, InferenceServiceError>>>,
+        reply: Result<zlink::Result<Result<T, InferenceServiceError>>, InferenceError>,
     ) -> Result<T, InferenceError> {
         match reply {
-            Some(Ok(reply)) => Ok(reply?),
-            Some(Err(error)) => Err(self.failure(error.into())),
-            None => Err(self.failure(InferenceError::Stopped)),
+            Ok(Ok(reply)) => Ok(reply?),
+            Ok(Err(error)) => Err(self.failure(error.into())),
+            Err(error) => Err(error),
         }
     }
 }
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let scope = self.scope.take();
-        let reaper = std::thread::Builder::new()
-            .name("dp2-infer-reaper".into())
-            .spawn(move || {
-                let _ = child.kill();
-                if let Some(scope) = scope {
-                    match ConnectionRuntime::new() {
-                        Ok(runtime) => { runtime.block_on(scope.stop()); }
-                        Err(err) => warn!(error = %err, "could not start a runtime to stop the inference slice"),
-                    }
-                }
-                let _ = child.wait();
-            });
-        if let Err(err) = reaper {
-            warn!(error = %err, "could not start a thread to stop the inference process");
+        self.kill();
+        if let Some(scope) = self.scope.take() {
+            scope.stop();
+        }
+        if let Err(err) = self.child.wait() {
+            warn!(error = %err, "could not reap the inference process");
         }
     }
 }
@@ -275,15 +302,13 @@ impl RemoteSession {
             fds.push(File::open(path)?.into());
         }
         let settings = load_settings(config, fds.len() == 2);
-        let loaded = runtime
-            .block_on(async {
-                tokio::time::timeout(Deadline::FIRST, connection.load(&settings, fds)).await
-            })
-            .ok_or_else(|| child.failure(InferenceError::Stopped))?;
+        let loaded = runtime.block_on(async {
+            tokio::time::timeout(Deadline::FIRST, connection.load(&settings, fds)).await
+        })?;
         let Ok(loaded) = loaded else {
             return Err(child.hung(Deadline::FIRST));
         };
-        let loaded = child.reply(Some(loaded))?;
+        let loaded = child.reply(Ok(loaded))?;
 
         let input_dimensions = Dimensions::new(loaded.input.width, loaded.input.height)?;
         let focal_model_input = loaded
@@ -353,7 +378,7 @@ impl RemoteSession {
     /// ```
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        Some(self.child.id())
     }
 
     /// Runs the model on `pixels`, as [`TensorSession::infer`] does, and
@@ -494,14 +519,11 @@ impl RemoteSession {
         let request = self
             .connection
             .infer(SESSION, focal_length_px, device_input);
-        let reply = self
-            .runtime
-            .block_on(Self::infer_reply(
-                &mut self.child,
-                &mut self.deadline,
-                request,
-            ))
-            .ok_or_else(|| self.child.failure(InferenceError::Stopped))??;
+        let reply = self.runtime.block_on(Self::infer_reply(
+            &mut self.child,
+            &mut self.deadline,
+            request,
+        ))??;
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
         slot::read(self.output.as_fd(), &mut values_meters)?;
         Ok((
@@ -523,7 +545,7 @@ impl RemoteSession {
         let reply = tokio::time::timeout(limit, request)
             .await
             .map_err(|_| child.hung(limit))?;
-        let reply = child.reply(Some(reply))?;
+        let reply = child.reply(Ok(reply))?;
         deadline.record(started.elapsed());
         Ok(reply)
     }
@@ -566,6 +588,7 @@ pub(super) fn load_settings(config: &DepthPro2Config, focal_model: bool) -> Load
 pub(super) struct ChildSettings {
     executable: PathBuf,
     pub(super) memory_max: ChildMemoryMax,
+    pub(super) shutdown: SourceStop,
 }
 
 impl ChildSettings {
@@ -573,7 +596,15 @@ impl ChildSettings {
         Self {
             executable: executable.into(),
             memory_max,
+            shutdown: SourceStop::new(),
         }
+    }
+
+    pub(super) fn check_shutdown(&self) -> Result<(), InferenceError> {
+        if self.shutdown.is_requested() {
+            return Err(InferenceError::Cancelled);
+        }
+        Ok(())
     }
 }
 
@@ -582,6 +613,7 @@ impl ChildSettings {
 pub(super) fn spawn_child(
     settings: &ChildSettings,
 ) -> Result<(ChildProcess, ConnectionRuntime, Connection<Stream>), InferenceError> {
+    settings.check_shutdown()?;
     let (ours, theirs) = StdUnixStream::pair()?;
     let mut command = Command::new(&settings.executable);
     command
@@ -589,34 +621,29 @@ pub(super) fn spawn_child(
         .env("LISTEN_FDS", "1")
         .env("LISTEN_FDNAMES", "varlink")
         .env_remove("LISTEN_PID")
+        .env_remove("NOTIFY_SOCKET")
         .fd_mappings(vec![FdMapping {
             parent_fd: theirs.into(),
             child_fd: 3,
         }])
         .map_err(|_| InferenceError::NoSocket)?;
-    let mut child = ChildProcess {
-        child: Some(command.spawn()?),
-        scope: None,
-    };
+    settings.check_shutdown()?;
+    let mut child = ChildProcess::new(command.spawn()?, &settings.shutdown)?;
     // The command keeps the child's end open until it drops. Closing it here
     // lets this process see the connection close when the child exits.
     drop(command);
 
-    let runtime = ConnectionRuntime::new()?;
-    // The child does nothing until its first call, so it is in its scope
-    // before it loads a model.
-    if let Some(pid) = child.id() {
-        child.scope = runtime
-            .block_on(scope::place(pid, settings.memory_max))
-            .flatten();
-    }
+    let runtime = ConnectionRuntime::new(settings.shutdown.clone())?;
+    settings.check_shutdown()?;
+    // Finish placement even if the stop callback kills the child midway.
+    // Dropping the D-Bus reply would lose the slice that systemd may have
+    // created.
+    child.scope = runtime.complete(scope::place(child.id(), settings.memory_max))?;
     ours.set_nonblocking(true)?;
-    let connection = runtime
-        .block_on(async {
-            let stream = tokio::net::UnixStream::from_std(ours)?;
-            Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
-        })
-        .ok_or(InferenceError::Stopped)??;
+    let connection = runtime.block_on(async {
+        let stream = tokio::net::UnixStream::from_std(ours)?;
+        Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
+    })??;
     Ok((child, runtime, connection))
 }
 
@@ -677,7 +704,9 @@ impl TensorSession for RemoteSession {
 
     fn reset(&mut self) {
         let reply = self.runtime.block_on(self.connection.reset(SESSION));
-        if let Err(error) = self.child.reply(reply) {
+        if let Err(error) = self.child.reply(reply)
+            && !matches!(error, InferenceError::Cancelled)
+        {
             warn!(%error, "the inference process could not reset");
         }
     }
@@ -702,22 +731,28 @@ impl RemoteSession {
 
 #[cfg(test)]
 mod tests {
-    use std::{future, pin::pin, time::Duration};
+    use std::{future, pin::pin, process::Command, time::Duration};
 
     use assert_matches::assert_matches;
-    use dp2_core::ExecutionProvider;
+    use dp2_core::{ExecutionProvider, SourceStop};
     use futures_util::poll;
     use pretty_assertions::assert_eq;
     use tokio::{sync::oneshot, time};
 
     use super::{ChildProcess, Deadline, InferReply, InferenceError, RemoteSession};
 
+    /// A child process that does nothing until the test kills it.
+    fn idle_child() -> ChildProcess {
+        let child = Command::new("sleep")
+            .arg("3600")
+            .spawn()
+            .expect("sleep starts");
+        ChildProcess::new(child, &SourceStop::new()).expect("the child gets a pidfd")
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_migraphx_first_call_that_never_replies_times_out() {
-        let mut child = ChildProcess {
-            child: None,
-            scope: None,
-        };
+        let mut child = idle_child();
         let mut deadline = Deadline::for_provider(ExecutionProvider::Migraphx);
         let hung = RemoteSession::infer_reply(&mut child, &mut deadline, future::pending()).await;
 
@@ -728,10 +763,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_migraphx_first_reply_does_not_extend_the_steady_deadline() {
-        let mut child = ChildProcess {
-            child: None,
-            scope: None,
-        };
+        let mut child = idle_child();
         let mut deadline = Deadline::for_provider(ExecutionProvider::Migraphx);
         {
             let (finish, reply) = oneshot::channel();

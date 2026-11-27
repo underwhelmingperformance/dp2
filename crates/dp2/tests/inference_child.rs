@@ -11,17 +11,21 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    env,
-    os::fd::AsFd,
+    env, fs,
+    os::{
+        fd::AsFd,
+        unix::fs::{PermissionsExt, symlink},
+    },
     path::PathBuf,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::Duration,
 };
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
+    DepthError, DepthEstimator, Dimensions, PixelFormat, SourceStop, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
@@ -36,6 +40,7 @@ use dp2_inference::{
 };
 use ndarray::{Array4, ArrayView4};
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 
 /// The `dp2` binary that this test builds, which the sessions start as
 /// `dp2 infer`.
@@ -397,5 +402,89 @@ fn a_half_precision_variant_that_is_slower_on_the_cpu_is_rejected()
         outcome,
         VariantOutcome::Rejected(VariantCheck::TooSlow { .. })
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::variant(3)]
+#[case::original_for_comparison(4)]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn shutdown_reaps_the_children_used_to_compare_variant_speed(
+    #[case] stop_child: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = child_config()?;
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("entered");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    symlink(dp2_executable(), dir.path().join("dp2"))?;
+    let executable = dir.path().join("infer");
+    let path = env::var_os("PATH").ok_or("PATH is unset")?;
+    let sh = env::split_paths(&path)
+        .map(|dir| dir.join("sh"))
+        .find(|path| path.is_file())
+        .ok_or("could not find sh")?;
+    fs::write(
+        &executable,
+        format!(
+            r#"#!{}
+dir=${{0%/*}}
+echo "$$" >> "$dir/children"
+if [ "$(wc -l < "$dir/children")" -eq {stop_child} ]; then
+    echo "$$" > "$dir/entered"
+    kill -STOP "$$"
+fi
+exec "$dir/dp2" "$@"
+"#,
+            sh.display(),
+        ),
+    )?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+    let shutdown = SourceStop::new();
+    let maker = ChildVariantMaker::new(executable).with_shutdown(shutdown.clone());
+    let output = dir.path().join("variant.onnx");
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = maker.make(
+            &config,
+            VariantKind::HalfPrecision,
+            &[Arc::new(synthetic_frame())],
+            &output,
+        );
+        let _ = done_tx.send(result);
+    });
+
+    let entered = Command::new("timeout")
+        .args(["90", "cat"])
+        .arg(&fifo)
+        .output();
+    shutdown.request();
+    let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+    if outcome.is_err()
+        && let Ok(entered) = &entered
+        && let Ok(pid) = std::str::from_utf8(&entered.stdout)
+        && let Ok(pid) = pid.trim().parse::<u32>()
+    {
+        Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()?;
+    }
+    worker.join().expect("variant job thread panicked");
+
+    assert!(
+        entered?.status.success(),
+        "the child did not reach the gate"
+    );
+    assert_matches!(
+        outcome?,
+        Err(DepthError::Inference(cause))
+            if matches!(cause.downcast_ref(), Some(InferenceError::Cancelled))
+    );
+    let children = fs::read_to_string(dir.path().join("children"))?;
+    let reaped: Vec<bool> = children
+        .lines()
+        .map(|pid| !PathBuf::from("/proc").join(pid).exists())
+        .collect();
+    assert_eq!(reaped, vec![true; stop_child]);
     Ok(())
 }

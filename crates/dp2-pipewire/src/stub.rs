@@ -297,6 +297,12 @@ impl VideoSink for PipeWireVideoSink {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GstVideoPlayer;
 
+impl GstVideoPlayer {
+    pub(crate) fn cancellable(_shutdown: dp2_core::SourceStop) -> Self {
+        Self
+    }
+}
+
 impl VideoPlayer for GstVideoPlayer {
     fn play(
         &self,
