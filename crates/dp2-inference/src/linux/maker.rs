@@ -145,7 +145,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut original =
-            RemoteSession::start(&self.executable, &original_config).map_err(inference)?;
+            RemoteSession::start_with(&self.settings, &original_config).map_err(inference)?;
         for frame in &views {
             original
                 .try_infer(frame, focal_length_px)
