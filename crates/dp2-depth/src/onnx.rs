@@ -1130,9 +1130,9 @@ fn cpu_provider() -> ort::ep::ExecutionProviderDispatch {
     ort::ep::CPU::default().with_arena_allocator(true).build()
 }
 
-/// Adds the execution providers for `provider`, which the user named, to
-/// `builder`. The provider comes from a plugin when one offers a device for
-/// it, and otherwise from ONNX Runtime's built-in providers.
+/// Adds the execution providers for `provider`, which the user chose
+/// explicitly, to `builder`. The provider comes from a plugin when one offers a
+/// device for it, and otherwise from ONNX Runtime's built-in providers.
 fn configure_named_provider(
     mut builder: ort::session::builder::SessionBuilder,
     env: &Environment,
@@ -1236,9 +1236,9 @@ fn commit(
         })
 }
 
-/// Creates the session for `model_path`. A provider that the user named must
-/// create it. With `Auto`, a candidate that cannot create the session gives
-/// way to the next, ending with the CPU.
+/// Creates the session for `model_path`. A provider that the user chose
+/// explicitly must create it. With `Auto`, a candidate that cannot create the
+/// session gives way to the next, ending with the CPU.
 fn build_session(
     env: &Environment,
     model_path: &Path,

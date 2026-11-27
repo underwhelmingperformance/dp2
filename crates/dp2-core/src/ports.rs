@@ -12,9 +12,9 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActiveModel, ChangeSubscription, DepthError, DepthMap, ErrorCause, FrameRate, JobEnd,
-    JobHandle, JobId, ModelControlError, ModelsSnapshot, SinkError, SourceError, SourceStop,
-    VideoFrame,
+    ActiveModel, ChangeSubscription, DepthError, DepthMap, ErrorCause, ExecutionProvider,
+    FrameRate, JobEnd, JobHandle, JobId, ModelControlError, ModelsSnapshot, SinkError, SourceError,
+    SourceStop, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -583,6 +583,11 @@ pub trait EstimatorSink: Send + Sync {
     /// Queues `estimator` for activation and records `model` as the active
     /// model.
     fn install_estimator(&self, model: ActiveModel, estimator: Box<dyn DepthEstimator>);
+
+    /// Records that the active model `model` now runs on `provider`, as when
+    /// its inference process falls back to another execution provider. A
+    /// model that is no longer active stays unchanged.
+    fn set_execution_provider(&self, model: &ModelId, provider: ExecutionProvider);
 }
 
 /// Monotonic clock abstraction for deterministic latency measurement in unit

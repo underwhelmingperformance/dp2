@@ -50,11 +50,12 @@ learning, and IPC adapters through dependency-injection traits:
   is 0.5 s at first, doubles with each failure in a row up to 30 s, and resets
   after a frame succeeds. Under the `auto` provider preference, a child that
   crashes or hangs while it loads a model is started once more with the CPU
-  provider. When the daemon runs as a systemd user service, it puts each child
-  in a transient scope unit, `dp2-infer-<pid>.scope`, in the daemon's slice and
-  with `OOMPolicy=continue`, so an out-of-memory kill stops only the child.
-  Outside systemd, as with `dp2 run` in a terminal, the child stays in the
-  daemon's cgroup.
+  provider. After three failures in a row under `auto`, later children use the
+  CPU provider, and the status reports it. When the daemon runs as a systemd
+  user service, it puts each child in a transient scope unit,
+  `dp2-infer-<pid>.scope`, in the daemon's slice and with `OOMPolicy=continue`,
+  so an out-of-memory kill stops only the child. Outside systemd, as with
+  `dp2 run` in a terminal, the child stays in the daemon's cgroup.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the
