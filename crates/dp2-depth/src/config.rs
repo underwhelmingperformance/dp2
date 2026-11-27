@@ -4,6 +4,8 @@
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
+use dp2_core::PciAddress;
+
 /// Hardware execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProviderPreference {
@@ -157,6 +159,9 @@ pub struct DepthPro2Config {
     /// A directory where execution providers keep the models that they
     /// compile, so a model compiles once rather than at every load.
     pub compiled_model_dir: Option<PathBuf>,
+    /// The PCI address of the GPU that should run the model, which is the
+    /// GPU that dp2-gpu opened. `None` asks dp2-gpu when the session loads.
+    pub gpu_address: Option<PciAddress>,
 }
 
 impl DepthPro2Config {
@@ -188,6 +193,7 @@ impl DepthPro2Config {
             execution_provider: ExecutionProviderPreference::Auto,
             provider_libraries: Vec::new(),
             compiled_model_dir: None,
+            gpu_address: None,
         }
     }
 }

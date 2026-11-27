@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use dp2_core::ExecutionProvider;
+use serde::{Deserialize, Serialize};
+use zlink::introspect;
+
+/// The name of the Varlink interface that the child serves. Its version is
+/// part of the name, so a daemon and a child from different builds fail at
+/// the first call.
+pub const INTERFACE_NAME: &str = "uk.org.orangesquash.dp2.Inference";
+
+/// How the child loads a model. `Load` passes the model, and the focal
+/// length model when `focal_model` is true, as file descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub struct LoadSettings {
+    /// The name by which later calls refer to the session.
+    pub session: String,
+    /// The execution provider preference, as `--execution-provider` takes it.
+    pub execution_provider: String,
+    /// Execution provider plugin libraries to register.
+    pub provider_libraries: Vec<String>,
+    /// The ONNX Runtime library to load, or `None` for the default.
+    pub ort_dylib: Option<String>,
+    /// Where execution providers keep the models that they compile.
+    pub compiled_model_dir: Option<String>,
+    /// The number of threads for ONNX Runtime's operators.
+    pub intra_threads: Option<u32>,
+    /// Whether `Load` also passes a focal length model.
+    pub focal_model: bool,
+    /// The PCI address of the daemon's GPU, in the form `dddd:bb:dd.f`, so the
+    /// child runs the model on the same GPU.
+    pub gpu_address: Option<String>,
+}
+
+/// How a graph handles the camera's focal length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+pub enum FocalInfo {
+    /// The graph takes the focal length as an input.
+    Input,
+    /// The graph estimates the focal length and returns it.
+    Output,
+    /// The graph neither takes nor returns a focal length.
+    Absent,
+}
+
+/// A size in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub struct SizeInfo {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+}
+
+/// An ONNX Runtime execution provider, as the child reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderInfo {
+    /// The CPU provider.
+    Cpu,
+    /// NVIDIA CUDA.
+    Cuda,
+    /// AMD `MIGraphX`.
+    Migraphx,
+    /// Intel `OpenVINO`.
+    Openvino,
+    /// The cross-vendor WebGPU provider.
+    Webgpu,
+    /// Apple `CoreML`.
+    Coreml,
+}
+
+impl From<ExecutionProvider> for ProviderInfo {
+    fn from(provider: ExecutionProvider) -> Self {
+        match provider {
+            ExecutionProvider::Cpu => Self::Cpu,
+            ExecutionProvider::Cuda => Self::Cuda,
+            ExecutionProvider::Migraphx => Self::Migraphx,
+            ExecutionProvider::OpenVino => Self::Openvino,
+            ExecutionProvider::WebGpu => Self::Webgpu,
+            ExecutionProvider::CoreMl => Self::Coreml,
+        }
+    }
+}
+
+impl From<ProviderInfo> for ExecutionProvider {
+    fn from(provider: ProviderInfo) -> Self {
+        match provider {
+            ProviderInfo::Cpu => Self::Cpu,
+            ProviderInfo::Cuda => Self::Cuda,
+            ProviderInfo::Migraphx => Self::Migraphx,
+            ProviderInfo::Openvino => Self::OpenVino,
+            ProviderInfo::Webgpu => Self::WebGpu,
+            ProviderInfo::Coreml => Self::CoreMl,
+        }
+    }
+}
+
+/// What the child loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct LoadReply {
+    /// The model's input size.
+    pub input: SizeInfo,
+    /// How the graph handles the focal length.
+    pub focal: FocalInfo,
+    /// The focal length model's input size, when one is loaded.
+    pub focal_model_input: Option<SizeInfo>,
+    /// The execution provider that runs the model.
+    pub execution_provider: ProviderInfo,
+}
+
+/// The result of `Infer`. The depth is in the output slot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct InferReply {
+    /// The focal length in pixels at the model's input size, when the graph
+    /// estimates it.
+    pub focal_length_px: Option<f32>,
+}
+
+/// The result of `EstimateFocalLength`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct FocalReply {
+    /// The focal length in pixels at the focal length model's input size, or
+    /// `None` when no focal length model is loaded.
+    pub focal_length_px: Option<f32>,
+}
+
+/// The reply to a call that returns nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct Acknowledged {
+    /// Always `true`.
+    pub ok: bool,
+}
+
+/// The errors that the child returns.
+#[derive(Debug, Clone, PartialEq, Eq, zlink::ReplyError, introspect::ReplyError)]
+#[zlink(interface = "uk.org.orangesquash.dp2.Inference")]
+pub enum InferenceServiceError {
+    /// No session has this name.
+    UnknownSession {
+        /// The name that the call gave.
+        session: String,
+    },
+    /// The call passed the wrong number of file descriptors.
+    WrongDescriptors {
+        /// The number that the call needs.
+        expected: u32,
+        /// The number that the call passed.
+        received: u32,
+    },
+    /// `Infer` or `EstimateFocalLength` came before `Bind`.
+    NotBound {
+        /// The session.
+        session: String,
+    },
+    /// The execution provider preference is not one that dp2 knows.
+    UnknownExecutionProvider {
+        /// The preference that `Load` gave.
+        execution_provider: String,
+    },
+    /// The model could not be loaded.
+    LoadFailed {
+        /// ONNX Runtime's or dp2's description of the failure.
+        description: String,
+    },
+    /// The model could not run.
+    InferFailed {
+        /// ONNX Runtime's or dp2's description of the failure.
+        description: String,
+    },
+    /// A slot could not be read or written.
+    SlotFailed {
+        /// The operating system's description of the failure.
+        description: String,
+    },
+}
+
+impl std::fmt::Display for InferenceServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSession { session } => {
+                write!(f, "no inference session is named {session:?}")
+            }
+            Self::WrongDescriptors { expected, received } => {
+                write!(
+                    f,
+                    "the call needs {expected} file descriptors and passed {received}"
+                )
+            }
+            Self::NotBound { session } => write!(f, "the session {session:?} has no slots yet"),
+            Self::UnknownExecutionProvider { execution_provider } => {
+                write!(
+                    f,
+                    "{execution_provider:?} is not an execution provider that dp2 knows"
+                )
+            }
+            Self::LoadFailed { description } => {
+                write!(f, "could not load the model: {description}")
+            }
+            Self::InferFailed { description } => {
+                write!(f, "the model could not run: {description}")
+            }
+            Self::SlotFailed { description } => write!(f, "could not use a slot: {description}"),
+        }
+    }
+}
+
+impl std::error::Error for InferenceServiceError {}

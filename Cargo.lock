@@ -387,6 +387,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "command-fds"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b60b5124979fccd9addd89d8b97a1d6eebb4950694520c75ddd722535ea443f"
+dependencies = [
+ "nix",
+ "thiserror",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -560,6 +570,7 @@ dependencies = [
  "dp2-core",
  "dp2-depth",
  "dp2-gpu",
+ "dp2-inference",
  "dp2-pipewire",
  "dp2-varlink",
  "half",
@@ -650,6 +661,23 @@ dependencies = [
  "protox",
  "rstest",
  "thiserror",
+]
+
+[[package]]
+name = "dp2-inference"
+version = "0.1.0"
+dependencies = [
+ "command-fds",
+ "dp2-core",
+ "dp2-depth",
+ "listenfd",
+ "ndarray",
+ "rustix",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zlink",
 ]
 
 [[package]]
@@ -2088,6 +2116,18 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "rawpointer",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]

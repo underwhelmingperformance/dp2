@@ -41,6 +41,10 @@ pub enum Command {
     /// Start the PipeWire capture, Depth Pro 2 inference, and virtual camera
     /// daemon.
     Run(Box<RunArgs>),
+    /// Serve the depth model to the daemon that started this process, on the
+    /// socket that it passed in `LISTEN_FDS`. Only the daemon runs this.
+    #[command(hide = true)]
+    Infer,
     /// Query status from a running daemon over Varlink.
     Status(SocketArgs),
     /// List registered effects on a running daemon over Varlink.
@@ -435,6 +439,7 @@ impl RunArgs {
             execution_provider: self.execution_provider,
             provider_libraries: self.provider_libraries.clone(),
             compiled_model_dir: self.compiled_model_dir.clone(),
+            gpu_address: None,
         }
     }
 

@@ -1204,9 +1204,11 @@ fn build_session(
             source: err.into(),
         })?;
 
-    let vulkan = LazyGpuContext::shared()
-        .get()
-        .and_then(|context| context.pci_address());
+    let vulkan = config.gpu_address.or_else(|| {
+        LazyGpuContext::shared()
+            .get()
+            .and_then(|context| context.pci_address())
+    });
     let (mut builder, active_provider) = configure_execution_providers(
         builder,
         env,

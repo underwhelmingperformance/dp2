@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::InferenceServiceError;
+
+/// Why the child process or the connection to it failed.
+#[derive(Debug, thiserror::Error)]
+pub enum InferenceError {
+    /// The child process could not be started, or a slot could not be
+    /// created.
+    #[error("an I/O operation failed")]
+    Io(#[from] std::io::Error),
+    /// A system call failed.
+    #[error("a system call failed")]
+    System(#[from] rustix::io::Errno),
+    /// The Varlink connection failed.
+    #[error("the connection to the inference process failed")]
+    Varlink(#[from] zlink::Error),
+    /// The child returned an error.
+    #[error(transparent)]
+    Service(#[from] InferenceServiceError),
+    /// The daemon did not pass the child a connected Unix socket.
+    #[error("the inference process was not given a connected Unix socket")]
+    NoSocket,
+    /// The child replied with a size that is not a valid frame size.
+    #[error("the inference process reported an invalid size")]
+    InvalidSize(#[from] dp2_core::FrameError),
+}

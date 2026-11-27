@@ -34,6 +34,13 @@ learning, and IPC adapters through dependency-injection traits:
   it off. dp2 turns off what the API controls, and a package must start dp2 with
   `ORT_DISABLE_TELEMETRY=1`, which ONNX Runtime reads at initialisation. The Nix
   package's wrapper sets it.
+- `crates/dp2-inference`: the inference process. `dp2 infer` serves the
+  `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
+  daemon passes to it, with `Load`, `Bind`, `Infer`, `EstimateFocalLength`,
+  `Reset` and `Unload`. `RemoteSession` starts the child, loads a model in it,
+  and runs it through `dp2-depth`'s `TensorSession`. The tensors travel through
+  sealed memfds, and the `inference-child` check compares the child's depth with
+  the depth that the same model gives in-process.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the

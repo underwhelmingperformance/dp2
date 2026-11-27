@@ -103,8 +103,26 @@ pub async fn run_command<W: Write>(
 ) -> Result<(), AppError> {
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
+        Command::Infer => run_inference_child().await,
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
+}
+
+/// Serves the depth model to the daemon that started this process. The
+/// child builds its own runtime, so it runs on a blocking thread.
+#[cfg(target_os = "linux")]
+async fn run_inference_child() -> Result<(), AppError> {
+    // The daemon tells the child which GPU it uses, so the child never opens
+    // Vulkan itself.
+    LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
+    tokio::task::spawn_blocking(dp2_inference::serve_child).await??;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unused_async, reason = "matches the Linux version's signature")]
+async fn run_inference_child() -> Result<(), AppError> {
+    Err(AppError::InferenceUnsupported)
 }
 
 /// Reads the saved settings and returns the download policy to start with and
@@ -212,6 +230,7 @@ async fn connect_client(
 fn command_socket(command: &Command) -> Option<&Path> {
     match command {
         Command::Run(args) => args.varlink_socket.as_deref(),
+        Command::Infer => None,
         Command::Status(args)
         | Command::ListEffects(args)
         | Command::GetEffect(args)
@@ -244,7 +263,7 @@ async fn run_control_command<W: Write>(
 ) -> Result<(), AppError> {
     let mut client = connect_client(command_socket(&command), xdg_runtime_dir).await?;
     match command {
-        Command::Run(_) => unreachable!("handled by run_command"),
+        Command::Run(_) | Command::Infer => unreachable!("handled by run_command"),
         Command::Status(_) => write_json_line(writer, &client.get_status().await?),
         Command::ListEffects(_) => write_json_line(writer, &client.list_effects().await?),
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
