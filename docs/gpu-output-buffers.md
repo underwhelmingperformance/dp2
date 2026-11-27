@@ -17,11 +17,10 @@ submission to finish: `Submission::run` waits on its fence before it returns.
 The virtual camera's stream then copies the finished frame into a buffer that
 PipeWire allocated, in its `process` callback on the PipeWire thread.
 
-The frame path's design removes that copy for the memory variant. dp2 connects
-the stream with `ALLOC_BUFFERS`, allocates each buffer as a memfd, imports the
-memfd's mapping into Vulkan with `VK_EXT_external_memory_host`, and the effect
-writes the frame straight into the memory that the consumer reads. Two problems
-follow:
+The frame path's design removes that copy. dp2 connects the stream with
+`ALLOC_BUFFERS`, allocates each buffer as Vulkan memory exported as a linear
+DMA-BUF, and the GPU writes the frame straight into the memory that the consumer
+maps. Two problems follow:
 
 - PipeWire decides when a buffer stops existing. It calls `remove_buffer` on the
   PipeWire thread when the format changes, when the last consumer leaves, and
@@ -37,18 +36,27 @@ The rules below decide who owns each object until the GPU has finished with it.
 
 ### Output buffers
 
-One `OutputBuffer` exists for each PipeWire buffer. It contains:
-
-- the memfd, sized to the frame and rounded up to the device's
-  `minImportedHostPointerAlignment`, and sealed against growing and shrinking;
-- the memfd's mapping;
-- the `VkDeviceMemory` imported from that mapping and the `VkBuffer` bound to
-  it.
+One `OutputBuffer` exists for each PipeWire buffer. It contains a `VkBuffer`,
+the host-visible `VkDeviceMemory` bound to it, and that memory exported as a
+DMA-BUF with `VK_EXT_external_memory_dma_buf`. The buffer is linear, so the
+stream offers it with `DRM_FORMAT_MOD_LINEAR`, and a consumer can import it or
+map it.
 
 The stream creates an `OutputBuffer` in `add_buffer` and fills the buffer's data
-with the memfd, as PipeWire's `video-src-alloc` example does. `OutputBuffer` is
-reference-counted. When the last reference drops, it destroys the Vulkan objects
-first, then unmaps the memory, then closes the memfd.
+with the DMA-BUF, as PipeWire's `video-src-alloc` example does with a memfd.
+`OutputBuffer` is reference-counted. When the last reference drops, it closes
+the DMA-BUF and destroys the Vulkan objects.
+
+A consumer that accepts only memory negotiates `SPA_DATA_MemFd`. The stream then
+allocates memfds, and the frame thread copies each finished frame into the
+memfd's mapping on the CPU, as before this design.
+
+dp2 first imported a memfd's mapping into Vulkan with
+`VK_EXT_external_memory_host`, so the same memfd could serve every consumer.
+RADV rejects such an import with `VK_ERROR_INVALID_EXTERNAL_HANDLE`: amdgpu
+imports host memory through userptr, which as far as dp2 can tell accepts only
+anonymous memory, and a memfd's pages are shared memory. lavapipe accepts the
+import.
 
 Two places keep references:
 
@@ -119,10 +127,9 @@ when no buffer is free.
 - **A fence does not signal.** The stream keeps a timer on its loop for the
   oldest frame in flight. After one second it logs the stall and stops leasing
   buffers until the frame completes.
-- **The driver cannot import the memory.** When
-  `vkGetMemoryHostPointerPropertiesEXT` offers no memory type for the mapping,
-  the stream keeps today's path and copies each finished `GpuFrame` into the
-  memfd.
+- **The device cannot export the memory.** When the device lacks
+  `VK_EXT_external_memory_dma_buf` or `VK_KHR_external_fence_fd`, the stream
+  offers memfds only and copies each finished frame into them.
 
 ### Shutdown
 
@@ -143,15 +150,15 @@ that a consumer has.
 
 ## Consequences
 
-- The memory variant writes each frame once, from the GPU into the memory that
-  the consumer maps.
+- A consumer that accepts DMA-BUFs receives each frame from one GPU write into
+  the memory that it maps.
 - The frame thread no longer waits for the effect's submission, so effect time
   and inference time overlap.
 - `dp2-pipewire`'s output stream gains a buffer table, `add_buffer` and
   `remove_buffer` handlers, and `sync_file` sources on its loop. It needs
   `unsafe` code to fill the raw buffer data, like the capture stream's DMA-BUF
   access.
-- `dp2-gpu` gains host-memory import, fence export and the slot ring.
+- `dp2-gpu` gains DMA-BUF export, fence export and the slot ring.
 
 ## Testing
 
@@ -160,8 +167,9 @@ that a consumer has.
   frame is in flight, a buffer removed and replaced before completion, an empty
   ring, an already signalled fence, a failed fence and shutdown with frames in
   flight.
-- The `gpu-passes` check imports a memfd mapping on lavapipe under the
-  validation layers and compares an effect's output in it with the CPU effect.
+- The `gpu-passes` check exports a DMA-BUF on lavapipe under the validation
+  layers, writes a frame into it, and compares the DMA-BUF's contents with the
+  frame.
 - The NixOS VM test's memory-only consumer reads the output and compares it with
   the CPU effects.
 - bonington covers RADV, real fence timing and consumers such as OBS and GNOME
@@ -170,12 +178,15 @@ that a consumer has.
 ## Unverified
 
 - Whether lavapipe's fences export a pending `sync_file`. lavapipe in Mesa
-  26.1.8 has `VK_EXT_external_memory_host` and `VK_KHR_external_fence_fd`, but
-  it exports `-1` for semaphores. The design handles `-1`, but the VM test would
-  then not cover a pending fence.
+  26.1.8 has `VK_KHR_external_fence_fd`, but it exports `-1` for semaphores. The
+  design handles `-1`, but the VM test would then not cover a pending fence.
+- Whether lavapipe exports host-visible memory as a DMA-BUF that a consumer can
+  map, so the VM test can cover the DMA-BUF path.
+- Which consumers, such as OBS, browsers and GNOME Snapshot, accept a linear
+  DMA-BUF from a virtual camera, and which fall back to memfds.
 - Whether PipeWire can call `remove_buffer` for a buffer that dp2 has dequeued
   and not yet queued.
 - Whether drivers other than amdgpu signal a lost device's fences, with or
   without an error.
-- Whether every consumer maps a memfd buffer whose size is rounded up beyond the
+- Whether every consumer maps a DMA-BUF whose size is rounded up beyond the
   frame, with the frame size in the chunk.
