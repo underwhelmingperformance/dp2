@@ -16,7 +16,8 @@ use std::{
 use command_fds::{CommandFdExt, FdMapping};
 use dp2_core::{DepthError, Dimensions, ErrorCause, ExecutionProvider};
 use dp2_depth::{
-    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, TensorSession,
+    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, SharedTensor,
+    TensorSession,
 };
 use ndarray::ArrayView4;
 use tracing::warn;
@@ -25,7 +26,7 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 use super::{InferenceError, scope, slot};
 use crate::{
     Acknowledged, CalibrateReply, Deadline, FocalInfo, FocalReply, InferReply,
-    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo,
+    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, TensorBinding,
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
@@ -40,10 +41,16 @@ pub(super) trait InferenceProxy {
         session: &str,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+    async fn bind_tensor(
+        &mut self,
+        session: &str,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<TensorBinding, InferenceServiceError>>;
     async fn infer(
         &mut self,
         session: &str,
         focal_length_px: Option<f32>,
+        device_input: bool,
     ) -> zlink::Result<Result<InferReply, InferenceServiceError>>;
     async fn estimate_focal_length(
         &mut self,
@@ -137,9 +144,41 @@ impl Drop for ChildProcess {
     }
 }
 
+/// Whether the child reads the input tensor from a DMA-BUF that it imported
+/// into its GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceInput {
+    /// The child reads the input slot, because its provider cannot import
+    /// the tensor or an import failed.
+    Declined,
+    /// The child's provider can import the tensor, and no DMA-BUF is bound.
+    Unbound,
+    /// The child imported the DMA-BUF with this identity.
+    Bound(BufferIdentity),
+}
+
+/// The device and inode of a DMA-BUF. The kernel gives each DMA-BUF a new
+/// inode number, so a new buffer never has the identity of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl BufferIdentity {
+    fn of(fd: BorrowedFd<'_>) -> rustix::io::Result<Self> {
+        let stat = rustix::fs::fstat(fd)?;
+        Ok(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        })
+    }
+}
+
 /// A Depth Pro 2 model that runs in a child process. The child serves the
 /// inference interface on one end of a socket pair, and the tensors travel
-/// through sealed memfds that both processes read and write.
+/// through sealed memfds that both processes read and write. A child on
+/// `MIGraphX` can instead read the input tensor from the daemon's DMA-BUF.
 pub struct RemoteSession {
     // The connection drops before the runtime that drives it.
     connection: Connection<Stream>,
@@ -152,6 +191,7 @@ pub struct RemoteSession {
     input: OwnedFd,
     output: OwnedFd,
     focal_input: Option<OwnedFd>,
+    device_input: DeviceInput,
 }
 
 impl RemoteSession {
@@ -216,6 +256,7 @@ impl RemoteSession {
         runtime
             .block_on(connection.bind(SESSION, bound))
             .ok_or(InferenceError::Stopped)???;
+        let execution_provider = loaded.execution_provider.into();
 
         Ok(Self {
             connection,
@@ -234,11 +275,16 @@ impl RemoteSession {
                 state_specs: Vec::new(),
                 depth_output_name: String::new(),
             },
-            execution_provider: loaded.execution_provider.into(),
+            execution_provider,
             focal_model_input,
             input,
             output,
             focal_input,
+            device_input: if execution_provider == ExecutionProvider::Migraphx {
+                DeviceInput::Unbound
+            } else {
+                DeviceInput::Declined
+            },
         })
     }
 }
@@ -300,13 +346,109 @@ impl RemoteSession {
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, InferenceError> {
         write_pixels(self.input.as_fd(), pixels)?;
+        self.run(focal_length_px, false)
+    }
+
+    /// Runs the model as [`RemoteSession::try_infer`] does. When the child
+    /// can import `shared`, it reads the input tensor from that DMA-BUF and
+    /// `pixels` stays in this process. The child imports a DMA-BUF once and
+    /// imports again when `shared` refers to a different one.
+    ///
+    /// When the import or a run on the imported tensor fails, the session
+    /// runs the frame again from `pixels` and reads the input slot from then
+    /// on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`RemoteSession::try_infer`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    ///
+    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_inference::RemoteSession;
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = RemoteSession::start(
+    ///     Path::new("/proc/self/exe"),
+    ///     &DepthPro2Config::new("model.onnx"),
+    /// )?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let _depth = session.try_infer_shared(&pixels.view(), None, None)?;
+    /// # Ok::<(), dp2_inference::InferenceError>(())
+    /// ```
+    pub fn try_infer_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, InferenceError> {
+        let Some(shared) = shared else {
+            return self.try_infer(pixels, focal_length_px);
+        };
+        if !self.bind_shared(shared)? {
+            return self.try_infer(pixels, focal_length_px);
+        }
+        match self.run(focal_length_px, true) {
+            Err(InferenceError::Service(err)) => {
+                warn!(error = %err, "reading the input tensor from its slot, because the run on the imported tensor failed");
+                self.device_input = DeviceInput::Declined;
+                self.try_infer(pixels, focal_length_px)
+            }
+            result => result,
+        }
+    }
+}
+
+impl RemoteSession {
+    /// Makes sure that the child has imported `shared`, and returns whether
+    /// it has. A child that cannot import it is not asked again.
+    fn bind_shared(&mut self, shared: SharedTensor<'_>) -> Result<bool, InferenceError> {
+        let identity = match self.device_input {
+            DeviceInput::Declined => return Ok(false),
+            DeviceInput::Bound(bound) => {
+                let identity = BufferIdentity::of(shared.dma_buf())?;
+                if identity == bound {
+                    return Ok(true);
+                }
+                identity
+            }
+            DeviceInput::Unbound => BufferIdentity::of(shared.dma_buf())?,
+        };
+        let fds = vec![shared.dma_buf().try_clone_to_owned()?];
+        let binding = self
+            .runtime
+            .block_on(self.connection.bind_tensor(SESSION, fds))
+            .ok_or(InferenceError::Stopped)???;
+        self.device_input = if binding.imported {
+            DeviceInput::Bound(identity)
+        } else {
+            DeviceInput::Declined
+        };
+        Ok(binding.imported)
+    }
+
+    /// Asks the child to run the model on the input slot, or on the imported
+    /// tensor when `device_input` is true, and reads the depth from the
+    /// output slot.
+    fn run(
+        &mut self,
+        focal_length_px: Option<f32>,
+        device_input: bool,
+    ) -> Result<RawDepth, InferenceError> {
         let limit = self.deadline.limit();
         let started = Instant::now();
         let connection = &mut self.connection;
         let reply = self
             .runtime
             .block_on(async move {
-                tokio::time::timeout(limit, connection.infer(SESSION, focal_length_px)).await
+                tokio::time::timeout(
+                    limit,
+                    connection.infer(SESSION, focal_length_px, device_input),
+                )
+                .await
             })
             .ok_or(InferenceError::Stopped)?;
         let Ok(reply) = reply else {
@@ -436,6 +578,20 @@ impl TensorSession for RemoteSession {
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
         self.try_infer(pixels, focal_length_px).map_err(depth_error)
+    }
+
+    fn reads_shared_tensors(&self) -> bool {
+        self.device_input != DeviceInput::Declined
+    }
+
+    fn infer_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        self.try_infer_shared(pixels, shared, focal_length_px)
+            .map_err(depth_error)
     }
 
     fn estimate_focal_length(

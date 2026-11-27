@@ -13,20 +13,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dp2_core::{Dimensions, ExecutionProvider};
+use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
 };
 use dp2_graph::Model;
 use ndarray::ArrayView4;
 use rustix::net::{AddressFamily, SocketType};
-use tracing::info;
+use tracing::{info, warn};
 use zlink::{Connection, Server, Service, interface};
 
-use super::{InferenceError, slot};
+use super::{InferenceError, hip::ImportedTensor, slot};
 use crate::{
     Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, InferenceServiceError,
-    LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude,
+    LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorBinding, TensorMagnitude,
 };
 
 /// The slots of a session, and buffers for reading them.
@@ -41,6 +41,10 @@ struct Slots {
 struct ChildSession {
     session: DepthSession,
     slots: Option<Slots>,
+    /// The GPU that the daemon runs on, which a HIP import must match.
+    gpu_address: Option<PciAddress>,
+    /// The daemon's input tensor in HIP's memory, after `BindTensor`.
+    imported: Option<ImportedTensor>,
 }
 
 #[derive(Default)]
@@ -177,6 +181,7 @@ impl InferenceInterface {
             FocalLengthPolicy::EstimateWithModel(fd_path(fd))
         });
         let config = config_from(&settings, fd_path(&fds[0]), focal_length)?;
+        let gpu_address = config.gpu_address;
         let session =
             DepthSession::load(&config).map_err(|err| InferenceServiceError::LoadFailed {
                 description: describe(&err),
@@ -198,9 +203,39 @@ impl InferenceInterface {
             ChildSession {
                 session,
                 slots: None,
+                gpu_address,
+                imported: None,
             },
         );
         Ok(reply)
+    }
+
+    /// Imports the daemon's input tensor, a DMA-BUF, so `Infer` reads it on
+    /// the GPU. Only a session on the `MIGraphX` plugin's device imports it;
+    /// every other session replies that it did not.
+    async fn bind_tensor(
+        &mut self,
+        session: String,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<TensorBinding, InferenceServiceError> {
+        let child = self.session(&session)?;
+        let [dma_buf] =
+            <[OwnedFd; 1]>::try_from(fds).map_err(|fds| wrong_descriptors(1, fds.len()))?;
+        child.imported = None;
+        if child.session.execution_provider() != ExecutionProvider::Migraphx {
+            return Ok(TensorBinding { imported: false });
+        }
+        match ImportedTensor::import(dma_buf.as_fd(), child.gpu_address) {
+            Ok(imported) => {
+                info!(session, "imported the input tensor into HIP");
+                child.imported = Some(imported);
+                Ok(TensorBinding { imported: true })
+            }
+            Err(err) => {
+                warn!(session, error = %err, "reading the input tensor from its slot, because HIP could not import it");
+                Ok(TensorBinding { imported: false })
+            }
+        }
     }
 
     async fn bind(
@@ -231,10 +266,13 @@ impl InferenceInterface {
         Ok(Acknowledged { ok: true })
     }
 
+    /// Runs the model on the input slot, or on the imported tensor when
+    /// `device_input` is true, and writes the depth to the output slot.
     async fn infer(
         &mut self,
         session: String,
         focal_length_px: Option<f32>,
+        device_input: bool,
     ) -> Result<InferReply, InferenceServiceError> {
         let child = self.session(&session)?;
         let slots = child
@@ -245,20 +283,31 @@ impl InferenceInterface {
             })?;
         let dims = child.session.graph_spec().input_dimensions;
         let (width, height) = (dims.width() as usize, dims.height() as usize);
-        slots.pixels.resize(3 * width * height, 0.0);
-        slot::read(slots.input.as_fd(), &mut slots.pixels).map_err(slot_failed)?;
-        let pixels =
-            ArrayView4::from_shape((1, 3, height, width), &slots.pixels).map_err(|err| {
-                InferenceServiceError::InferFailed {
-                    description: err.to_string(),
-                }
-            })?;
-        let depth = child
-            .session
-            .infer(&pixels, focal_length_px)
-            .map_err(|err| InferenceServiceError::InferFailed {
-                description: describe(&err),
-            })?;
+        let depth = if device_input {
+            let tensor = child
+                .imported
+                .as_ref()
+                .and_then(|imported| imported.device_tensor(3 * width * height))
+                .ok_or_else(|| InferenceServiceError::NoImportedTensor {
+                    session: session.clone(),
+                })?;
+            child
+                .session
+                .infer_in_device_memory(&tensor, focal_length_px)
+        } else {
+            slots.pixels.resize(3 * width * height, 0.0);
+            slot::read(slots.input.as_fd(), &mut slots.pixels).map_err(slot_failed)?;
+            let pixels =
+                ArrayView4::from_shape((1, 3, height, width), &slots.pixels).map_err(|err| {
+                    InferenceServiceError::InferFailed {
+                        description: err.to_string(),
+                    }
+                })?;
+            child.session.infer(&pixels, focal_length_px)
+        }
+        .map_err(|err| InferenceServiceError::InferFailed {
+            description: describe(&err),
+        })?;
         slot::write(slots.output.as_fd(), &depth.values_meters).map_err(slot_failed)?;
         Ok(InferReply {
             focal_length_px: depth.focal_length_px,

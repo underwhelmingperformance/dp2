@@ -4,6 +4,7 @@
 
 mod child;
 mod error;
+mod hip;
 mod loader;
 mod maker;
 mod remote;

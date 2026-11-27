@@ -10,7 +10,7 @@ use std::{
 use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider};
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, GraphSpec, RawDepth, RestartObserver,
-    TensorSession,
+    SharedTensor, TensorSession,
 };
 use ndarray::ArrayView4;
 use tracing::{info, warn};
@@ -227,6 +227,28 @@ impl TensorSession for SupervisedSession {
     ) -> Result<RawDepth, DepthError> {
         let result = match self.session() {
             Ok(session) => session.try_infer(pixels, focal_length_px),
+            Err(err) => return Err(depth_error(err)),
+        };
+        self.settle(result).map_err(depth_error)
+    }
+
+    /// Asks the current child. Between children, a session on `MIGraphX`
+    /// reads shared tensors, as the next child will until an import fails.
+    fn reads_shared_tensors(&self) -> bool {
+        self.session.as_ref().map_or(
+            self.execution_provider == ExecutionProvider::Migraphx,
+            RemoteSession::reads_shared_tensors,
+        )
+    }
+
+    fn infer_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        let result = match self.session() {
+            Ok(session) => session.try_infer_shared(pixels, shared, focal_length_px),
             Err(err) => return Err(depth_error(err)),
         };
         self.settle(result).map_err(depth_error)
