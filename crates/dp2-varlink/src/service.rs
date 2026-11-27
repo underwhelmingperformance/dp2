@@ -20,6 +20,7 @@ use futures_util::{
     Stream, StreamExt, future,
     stream::{self, FuturesUnordered},
 };
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
 use zlink::{
     Call, Connection, Listener as _, Reply, Server, Service, interface,
@@ -137,9 +138,13 @@ fn status_stream(
 /// Builds the reply stream for `WatchModels`. It sends the current models and
 /// jobs, and with `more` it sends them again after every change. Changes that
 /// arrive while a reply is being sent are combined into the next reply.
-fn models_stream(controller: PipelineController, more: bool) -> Replies<ModelsStateReply> {
+fn models_stream(
+    controller: PipelineController,
+    more: bool,
+    background: TaskTracker,
+) -> Replies<ModelsStateReply> {
     let changes = controller.subscribe_models();
-    snapshots(changes, more, move || {
+    snapshots(changes, more, background, move || {
         Ok(ModelsStateReply::from(controller.models_snapshot()))
     })
 }
@@ -147,19 +152,20 @@ fn models_stream(controller: PipelineController, more: bool) -> Replies<ModelsSt
 fn snapshots<T: Send + 'static>(
     changes: dp2_core::ChangeSubscription,
     more: bool,
+    background: TaskTracker,
     read: impl Fn() -> Result<T, Dp2ServiceError> + Clone + Send + 'static,
 ) -> Replies<T> {
     Box::pin(stream::unfold(
-        Some((changes, read, false)),
+        Some((changes, read, background, false)),
         move |state| async move {
-            let (mut changes, read, wait) = state?;
+            let (mut changes, read, background, wait) = state?;
             if wait {
                 changes.changed().await;
             }
-            let reply = work::read(read.clone())
+            let reply = work::read(background.clone(), read.clone())
                 .await
                 .map(|snapshot| Reply::new(Some(snapshot)).set_continues(Some(more)));
-            let next = (more && reply.is_ok()).then_some((changes, read, true));
+            let next = (more && reply.is_ok()).then_some((changes, read, background, true));
             Some((reply, next))
         },
     ))
@@ -179,9 +185,15 @@ fn sources_reply(controller: &PipelineController) -> Result<SourcesReply, Dp2Ser
 /// Builds the reply stream for `WatchSources`. It sends the current sources,
 /// and with `more` it sends them again whenever a source appears or
 /// disappears.
-fn sources_stream(controller: PipelineController, more: bool) -> Replies<SourcesReply> {
+fn sources_stream(
+    controller: PipelineController,
+    more: bool,
+    background: TaskTracker,
+) -> Replies<SourcesReply> {
     let changes = controller.subscribe_sources();
-    snapshots(changes, more, move || sources_reply(&controller))
+    snapshots(changes, more, background, move || {
+        sources_reply(&controller)
+    })
 }
 
 /// Which preview a client asked for, and how wide.
@@ -223,11 +235,13 @@ fn preview_stream(
     request: PreviewRequest,
     more: bool,
     sources: &WorkQueue,
+    background: TaskTracker,
 ) -> Replies<PreviewReply> {
     let changes = controller.subscribe_preview(request.stage);
     let lease = (more && request.stage == PreviewStage::Input).then(|| {
         let controller = controller.clone();
-        sources.submit(move || Ok(DeferredDrop::new(controller.lease_input()?)))
+        let background = background.clone();
+        sources.submit(move || Ok(DeferredDrop::new(controller.lease_input()?, background)))
     });
     Box::pin(
         stream::once(async move {
@@ -241,7 +255,9 @@ fn preview_stream(
             } else {
                 None
             };
-            let replies = snapshots(changes, more, move || preview_reply(&controller, request));
+            let replies = snapshots(changes, more, background, move || {
+                preview_reply(&controller, request)
+            });
             Box::pin(replies.map(move |reply| {
                 let _lease = &lease;
                 reply
@@ -263,6 +279,7 @@ struct Dp2Interface {
     controller: PipelineController,
     sources: WorkQueue,
     models: WorkQueue,
+    background: TaskTracker,
 }
 
 #[expect(
@@ -329,7 +346,7 @@ impl Dp2Interface {
         _more: bool,
     ) -> impl Stream<Item = Result<Reply<EffectReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(work::read(move || {
+        deferred_reply(work::read(self.background.clone(), move || {
             Ok(EffectReply {
                 effect: EffectSettings::from(&controller.active_effect()),
             })
@@ -357,7 +374,7 @@ impl Dp2Interface {
         &self,
         _more: bool,
     ) -> impl Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Unpin {
-        sources_stream(self.controller.clone(), false)
+        sources_stream(self.controller.clone(), false, self.background.clone())
     }
 
     #[zlink(more)]
@@ -414,7 +431,7 @@ impl Dp2Interface {
         id: Option<String>,
     ) -> impl Stream<Item = Result<Reply<ModelsReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(work::read(move || {
+        deferred_reply(work::read(self.background.clone(), move || {
             let snapshot = controller.models_snapshot();
             let mut models = snapshot.models;
             if let Some(id) = id {
@@ -477,7 +494,9 @@ impl Dp2Interface {
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        let watched = work::read(move || Ok(controller.watch_model_job(JobId::from(id))?));
+        let watched = work::read(self.background.clone(), move || {
+            Ok(controller.watch_model_job(JobId::from(id))?)
+        });
         job_stream(watched, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -489,7 +508,7 @@ impl Dp2Interface {
         model: Option<String>,
     ) -> impl Stream<Item = Result<Reply<JobsReply>, Dp2ServiceError>> + Unpin {
         let controller = self.controller.clone();
-        deferred_reply(work::read(move || {
+        deferred_reply(work::read(self.background.clone(), move || {
             let jobs = controller
                 .models_snapshot()
                 .jobs
@@ -557,6 +576,7 @@ impl Dp2Interface {
             preview_request(stage, max_width),
             false,
             &self.sources,
+            self.background.clone(),
         )
     }
 
@@ -572,6 +592,7 @@ impl Dp2Interface {
             preview_request(stage, max_width),
             more,
             &self.sources,
+            self.background.clone(),
         )
     }
 
@@ -615,7 +636,7 @@ impl Dp2Interface {
         &self,
         more: bool,
     ) -> impl Stream<Item = Result<Reply<ModelsStateReply>, Dp2ServiceError>> + Unpin {
-        models_stream(self.controller.clone(), more)
+        models_stream(self.controller.clone(), more, self.background.clone())
     }
 
     #[zlink(more)]
@@ -628,7 +649,7 @@ impl Dp2Interface {
         &self,
         more: bool,
     ) -> impl Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Unpin {
-        sources_stream(self.controller.clone(), more)
+        sources_stream(self.controller.clone(), more, self.background.clone())
     }
 }
 
@@ -852,10 +873,12 @@ where
 {
     let (sources, source_worker) = WorkQueue::new();
     let (models, model_worker) = WorkQueue::new();
+    let background = TaskTracker::new();
     let interface = Dp2Interface {
         controller,
         sources,
         models,
+        background: background.clone(),
     };
 
     let close = SourceStop::new();
@@ -865,6 +888,10 @@ where
         source_worker.run(&close),
         model_worker.run(&close),
     );
+    // A source operation can still start a blocking task to drop an unclaimed
+    // lease.
+    background.close();
+    background.wait().await;
     debug!("stopped Varlink server");
     result
 }
@@ -969,9 +996,13 @@ mod tests {
     };
 
     use dp2_core::{
-        CameraDiscoveryIssue, ChangeSubscription, EffectRegistry, SinkInfo, SourceError,
-        SourceFactory, SourceName, SourceStop, SourceTarget, VideoDeviceDescriptor, VideoSource,
-        testing::{FakeModelControl, FakeSourceFactory},
+        CameraDiscoveryIssue, ChangeSubscription, DeviceFrame, Dimensions, EffectRegistry,
+        ErrorCause, Pipeline, PixelFormat, SinkInfo, SourceError, SourceFactory, SourceName,
+        SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+        testing::{
+            FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
+            SpyVideoSink,
+        },
     };
     use futures_util::FutureExt;
     use pretty_assertions::assert_eq;
@@ -1150,6 +1181,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_waits_for_readback_after_closing_the_preview_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::oneshot,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-lifecycle-merge.sock");
+        let (release, gate) = mpsc::channel();
+        let readback = Arc::new(GatedReadback {
+            started: tokio::sync::Notify::new(),
+            release: Mutex::new(gate),
+        });
+        let source = FakeVideoSource::from_frames(
+            "in",
+            "Input",
+            vec![VideoFrame::on_device(readback.clone(), 0, 0)],
+        );
+        let sink = SpyVideoSink::new("out", "Output");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )?;
+        Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller.clone(),
+        )
+        .step()?;
+        let shutdown = controller.shutdown_signal();
+        let (finished, mut drained) = oneshot::channel();
+        let server = async {
+            let result = serve_on_socket(&socket, controller, shutdown.requested()).await;
+            let _ = finished.send(());
+            result
+        };
+        let client = async {
+            let mut watch = tokio::net::UnixStream::connect(&socket).await?;
+            watch
+                .write_all(b"{\"method\":\"uk.org.orangesquash.dp2.WatchPreview\",\"more\":true}\0")
+                .await?;
+            readback.started.notified().await;
+            Dp2VarlinkClient::connect(&socket).await?.shutdown().await?;
+            let mut reply = Vec::new();
+            watch.read_to_end(&mut reply).await?;
+            assert_eq!(
+                (reply, drained.try_recv()),
+                (vec![], Err(oneshot::error::TryRecvError::Empty))
+            );
+            release.send(())?;
+            drained.await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        server?;
+        client
+    }
+
+    #[derive(Debug)]
+    struct GatedReadback {
+        started: tokio::sync::Notify,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl DeviceFrame for GatedReadback {
+        fn dimensions(&self) -> Dimensions {
+            Dimensions::new(1, 1).expect("one pixel")
+        }
+
+        fn format(&self) -> PixelFormat {
+            PixelFormat::Rgb8
+        }
+
+        fn download(&self) -> Result<Vec<u8>, ErrorCause> {
+            self.started.notify_one();
+            self.release
+                .lock()
+                .expect("readback gate")
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(ErrorCause::new)?;
+            Ok(vec![0; 3])
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
     async fn watch_status_sends_the_current_status_and_then_each_change_once()
     -> Result<(), Box<dyn std::error::Error>> {
         let controller = PipelineController::new(
@@ -1247,11 +1374,13 @@ mod tests {
 
         let (sources, worker) = WorkQueue::new();
         let worker = tokio::spawn(async move { worker.run(&SourceStop::new()).await });
+        let background = TaskTracker::new();
         let mut output = preview_stream(
             controller.clone(),
             request(PreviewStage::Output),
             true,
             &sources,
+            background.clone(),
         );
         let output_first = output.next().await;
         let open_for_output = factory.open_sources();
@@ -1260,13 +1389,15 @@ mod tests {
             request(PreviewStage::Input),
             true,
             &sources,
+            background.clone(),
         );
         let input_first = output_first.and(input.next().await);
         let open_for_input = factory.open_sources();
         drop(input);
         drop(sources);
         worker.await?;
-        factory.wait_for_open_sources(0);
+        background.close();
+        tokio::time::timeout(Duration::from_secs(5), background.wait()).await?;
 
         let frame = |reply: Option<Result<Reply<PreviewReply>, Dp2ServiceError>>| {
             reply
@@ -1301,7 +1432,7 @@ mod tests {
         )
         .sources(factory.clone())
         .build()?;
-        let mut replies = sources_stream(controller.clone(), true);
+        let mut replies = sources_stream(controller.clone(), true, TaskTracker::new());
 
         let names = |reply: Option<Result<Reply<SourcesReply>, Dp2ServiceError>>| {
             reply
@@ -1344,7 +1475,7 @@ mod tests {
         )
         .models(control)
         .build()?;
-        let mut replies = models_stream(controller.clone(), true);
+        let mut replies = models_stream(controller.clone(), true, TaskTracker::new());
 
         let state = |reply: Option<ReplyItem<ModelsStateReply>>| {
             reply.and_then(Result::ok).and_then(Reply::into_parameters)
