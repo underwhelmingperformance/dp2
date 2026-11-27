@@ -1053,7 +1053,8 @@ fn with_plugin_device(
 
 /// What `Auto` tries in turn until a session is created: a plugin's GPU
 /// device, each built-in GPU provider that ONNX Runtime reports as available,
-/// and the CPU. `OpenVINO` counts as available on machines where it can only
+/// and the CPU. `auto_candidates` leaves out the excluded providers, but never
+/// the CPU. `OpenVINO` counts as available on machines where it can only
 /// use the CPU.
 enum AutoCandidate<'e> {
     Plugin(Device<'e>),
@@ -1061,10 +1062,11 @@ enum AutoCandidate<'e> {
     Cpu,
 }
 
-fn auto_candidates(
-    env: &Environment,
+fn auto_candidates<'e>(
+    env: &'e Environment,
     vulkan: Option<PciAddress>,
-) -> Vec<(ExecutionProvider, AutoCandidate<'_>)> {
+    excluded: &[ExecutionProvider],
+) -> Vec<(ExecutionProvider, AutoCandidate<'e>)> {
     use ort::ep::{self, ExecutionProvider as _};
 
     let built_in = [
@@ -1103,6 +1105,7 @@ fn auto_candidates(
                 .filter(|(_, available, _)| *available)
                 .map(|(provider, _, dispatch)| (provider, AutoCandidate::BuiltIn(dispatch))),
         )
+        .filter(|(provider, _)| !excluded.contains(provider))
         .chain([(ExecutionProvider::Cpu, AutoCandidate::Cpu)])
         .collect()
 }
@@ -1262,7 +1265,8 @@ fn build_session(
         return Ok((commit(builder, model_path)?, provider));
     }
 
-    let created = first_success(auto_candidates(env, vulkan), |provider, candidate| {
+    let candidates = auto_candidates(env, vulkan, &config.excluded_providers);
+    let created = first_success(candidates, |provider, candidate| {
         let builder = configure_auto_candidate(
             session_builder(env, config)?,
             provider,

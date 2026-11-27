@@ -8,6 +8,8 @@ mod app;
 mod cli;
 mod error;
 mod observability;
+#[cfg(target_os = "linux")]
+mod outcomes;
 mod settings;
 
 pub use app::{entry, run_command, run_pipeline_with_varlink};

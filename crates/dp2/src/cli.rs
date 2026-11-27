@@ -440,6 +440,7 @@ impl RunArgs {
             provider_libraries: self.provider_libraries.clone(),
             compiled_model_dir: self.compiled_model_dir.clone(),
             gpu_address: None,
+            excluded_providers: Vec::new(),
         }
     }
 
