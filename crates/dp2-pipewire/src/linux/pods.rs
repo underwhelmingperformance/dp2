@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use dp2_core::{CaptureFormat, Dimensions, FrameRate, PixelFormat, YuvMatrix};
+use dp2_core::{CaptureFormat, Dimensions, FrameRate, PixelFormat, YuvMatrix, YuvRange};
 use pipewire::spa;
 use spa::{
     param::{
@@ -114,6 +114,7 @@ pub(super) struct CaptureVideo {
     /// The nominal frame rate, or `None` for a variable rate.
     pub(super) rate: Option<FrameRate>,
     pub(super) yuv_matrix: YuvMatrix,
+    pub(super) yuv_range: YuvRange,
 }
 
 /// Reads the negotiated format `bytes`. Returns `None` for a format that the
@@ -158,11 +159,18 @@ pub(super) fn parse_capture_format(bytes: &[u8]) -> Option<CaptureVideo> {
         }
         _ => YuvMatrix::Bt601,
     };
+    let yuv_range = match id(spa::sys::SPA_FORMAT_VIDEO_colorRange) {
+        Some(spa::sys::SPA_VIDEO_COLOR_RANGE_0_255) if format != CaptureFormat::Mjpeg => {
+            YuvRange::Full
+        }
+        _ => YuvRange::Limited,
+    };
     Some(CaptureVideo {
         format,
         dimensions: Dimensions::new(size.width, size.height).ok()?,
         rate,
         yuv_matrix,
+        yuv_range,
     })
 }
 
@@ -420,14 +428,33 @@ mod tests {
         MediaSubtype::Raw,
         Some(VideoFormat::YUY2),
         CaptureFormat::Yuy2,
-        YuvMatrix::Bt709
+        YuvMatrix::Bt709,
+        None,
+        YuvRange::Limited
     )]
-    #[case::mjpeg(MediaSubtype::Mjpg, None, CaptureFormat::Mjpeg, YuvMatrix::Bt601)]
+    #[case::full_range(
+        MediaSubtype::Raw,
+        Some(VideoFormat::NV12),
+        CaptureFormat::Nv12,
+        YuvMatrix::Bt709,
+        Some(spa::sys::SPA_VIDEO_COLOR_RANGE_0_255),
+        YuvRange::Full
+    )]
+    #[case::mjpeg(
+        MediaSubtype::Mjpg,
+        None,
+        CaptureFormat::Mjpeg,
+        YuvMatrix::Bt601,
+        Some(spa::sys::SPA_VIDEO_COLOR_RANGE_0_255),
+        YuvRange::Limited
+    )]
     fn negotiated_capture_formats_are_read(
         #[case] subtype: MediaSubtype,
         #[case] video_format: Option<VideoFormat>,
         #[case] expected: CaptureFormat,
         #[case] yuv_matrix: YuvMatrix,
+        #[case] color_range: Option<u32>,
+        #[case] yuv_range: YuvRange,
         #[values(false, true)] fixated_choices: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut properties = vec![
@@ -461,6 +488,12 @@ mod tests {
                 Value::Id(spa::utils::Id(video_format.as_raw())),
             ));
         }
+        if let Some(color_range) = color_range {
+            properties.push(Property::new(
+                spa::sys::SPA_FORMAT_VIDEO_colorRange,
+                Value::Id(spa::utils::Id(color_range)),
+            ));
+        }
         if fixated_choices {
             for property in &mut properties {
                 property.value = fixated(property.value.clone());
@@ -479,6 +512,7 @@ mod tests {
                 dimensions: Dimensions::new(1280, 720)?,
                 rate: FrameRate::new(30, 1),
                 yuv_matrix,
+                yuv_range,
             })
         );
         Ok(())

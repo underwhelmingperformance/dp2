@@ -12,14 +12,47 @@
 use std::{sync::Arc, time::Duration};
 
 use dp2_core::{
-    CaptureFormat, CapturedFrame, Dimensions, FrameImporter, OutputKind, OutputMemory,
-    OutputMemoryAllocator, PixelFormat, VideoFrame,
+    CaptureFormat, CapturedFrame, Dimensions, DmaBufPlane, FrameImporter, OutputKind, OutputMemory,
+    OutputMemoryAllocator, PixelFormat, VideoFrame, YuvMatrix, YuvRange,
 };
 use dp2_gpu::{
     ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
     LazyGpuContext,
 };
 use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+#[rstest]
+#[case::limited(YuvRange::Limited, [159, 88, 20, 255, 182, 111, 43, 255])]
+#[case::full(YuvRange::Full, [154, 91, 31, 255, 174, 111, 51, 255])]
+#[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
+fn dma_buf_export_uses_the_negotiated_yuv_encoding_on_cpu_fallback(
+    #[case] range: YuvRange,
+    #[case] pixels: [u8; 8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = GpuContext::new()?;
+    let memory = ExportedMemory::new(&context, 4)?;
+    let work = memory.fill(u32::from_le_bytes([100, 91, 120, 162]))?;
+    assert!(work.wait(Duration::from_secs(5))?);
+    let dimensions = Dimensions::new(2, 1)?;
+    let plane = DmaBufPlane::new(memory.dma_buf(), 0, 4);
+    let captured = CapturedFrame::from_dma_buf(dimensions, CaptureFormat::Yuy2, plane, 4, 11, 12)
+        .with_yuv_matrix(YuvMatrix::Bt709)
+        .with_yuv_range(range);
+    let importer = Arc::new(GpuImporter::new(Arc::new(LazyGpuContext::new(
+        GpuPolicy::Off,
+    ))));
+    let expected = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 11, 12, pixels.to_vec())?;
+
+    assert_eq!(
+        [
+            importer.import(&captured)?,
+            importer.prepare_import(&captured)?.finish()?,
+        ],
+        [expected.clone(), expected]
+    );
+    Ok(())
+}
 
 #[test]
 #[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
