@@ -94,7 +94,7 @@ pub struct PipelineStatus {
     /// Total frames read and not published, because no effect could produce
     /// output, processing failed, or the camera stopped meanwhile.
     pub frames_dropped: u64,
-    /// Smoothed output frame rate in frames per second.
+    /// Smoothed output frame rate, measured between published frames.
     pub current_fps: Option<f64>,
     /// Smoothed rate at which the depth estimator finishes depth maps, in
     /// maps per second. The estimator runs at its own rate, so it can be
@@ -2022,15 +2022,17 @@ impl PipelineController {
                 .status
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed =
-                status.frame_dimensions != Some(dimensions) || status.frame_error.is_some();
+            let changed = metrics.interval.is_none()
+                || status.frame_dimensions != Some(dimensions)
+                || status.frame_error.is_some();
             status.frame_error = None;
             status.frames_processed += 1;
-            if let Some(sample_fps) = metrics.fps {
-                status.current_fps = Some(match status.current_fps {
-                    Some(prev) => prev * 0.65 + sample_fps * 0.35,
-                    None => sample_fps,
-                });
+            if let Some(interval) = metrics.interval.filter(|interval| !interval.is_zero()) {
+                let seconds = interval.as_secs_f64();
+                let smoothed = status
+                    .current_fps
+                    .map_or(seconds, |previous| 0.65 / previous + 0.35 * seconds);
+                status.current_fps = Some(smoothed.recip());
             }
             if let Some(sample) = metrics.depth.and_then(|depth| depth.rate) {
                 status.depth_fps = Some(match status.depth_fps {
@@ -2225,7 +2227,7 @@ struct DepthMetrics {
 /// What the pipeline measured while it processed a frame.
 #[derive(Debug, Clone, Copy)]
 struct FrameMetrics {
-    fps: Option<f64>,
+    interval: Option<Duration>,
     effect_ms: f64,
     depth: Option<DepthMetrics>,
 }
@@ -2446,21 +2448,10 @@ where
         let now = self.clock.now();
         let effect_ms = now.saturating_sub(t0).as_secs_f64() * 1_000.0;
 
-        let fps = match self.last_frame {
-            Some(prev) if prev.epoch == epoch => {
-                let dt = now.saturating_sub(prev.published_at).as_secs_f64();
-                (dt > 0.0).then_some(1.0 / dt)
-            }
-            _ => {
-                let inference_ms = depth_metrics.map_or(0.0, |depth| depth.inference_ms);
-                let total_ms = inference_ms + effect_ms;
-                (total_ms > 0.0).then_some(1_000.0 / total_ms)
-            }
-        };
-        self.last_frame = Some(FrameTiming {
-            epoch,
-            published_at: now,
-        });
+        let interval = self
+            .last_frame
+            .filter(|previous| previous.epoch == epoch)
+            .map(|previous| now.saturating_sub(previous.published_at));
 
         if self.controller.is_stopped() {
             debug!("the camera stopped while the frame was processed; dropping it");
@@ -2468,11 +2459,15 @@ where
             return Ok(StepOutcome::Dropped);
         }
         self.sink.publish_frame(&output)?;
+        self.last_frame = Some(FrameTiming {
+            epoch,
+            published_at: now,
+        });
         self.controller.record_frame(
             output,
             now,
             FrameMetrics {
-                fps,
+                interval,
                 effect_ms,
                 depth: depth_metrics,
             },
@@ -2735,6 +2730,43 @@ mod tests {
         )?)
     }
 
+    #[test]
+    fn output_rate_uses_the_intervals_between_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (1..=3)
+            .map(|sequence| test_frame(sequence, [10, 20, 30]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let clock = FakeClock::with_step(Duration::from_millis(5));
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )?;
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            clock.clone(),
+            controller.clone(),
+        );
+
+        let mut rates = Vec::new();
+        for delay_ms in [0, 90, 0] {
+            clock.advance(Duration::from_millis(delay_ms));
+            assert_eq!(pipeline.step()?, StepOutcome::Processed);
+            rates.push(
+                controller
+                    .status()
+                    .current_fps
+                    .map(|fps| (fps * 100.0).round() / 100.0),
+            );
+        }
+
+        assert_eq!(rates, vec![None, Some(10.0), Some(14.6)]);
+        Ok(())
+    }
+
     /// A greyscale depth map over 1 m to 4 m.
     fn grey_depth_map(invert: bool) -> EffectConfig {
         EffectConfig::DepthMap(DepthMapConfig {
@@ -2813,7 +2845,7 @@ mod tests {
                 active_model: None,
                 frames_processed: 3,
                 frames_dropped: 0,
-                current_fps: Some(82.5),
+                current_fps: Some(1_000.0 / 13.5),
                 depth_fps: None,
                 input_frame_rate: None,
                 input_format: None,

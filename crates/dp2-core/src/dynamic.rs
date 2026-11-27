@@ -488,10 +488,13 @@ mod tests {
         controller.switch_source(&SourceTarget::named("cam1")?)?;
         clock.advance(Duration::from_secs(10));
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
+        let first = controller.status().current_fps;
 
-        // Each passthrough frame reads the clock twice, 5 ms apart, so the
-        // first frame of a measurement reports 1000 / 5 = 200 FPS.
-        assert_eq!(controller.status().current_fps, Some(200.0));
+        assert_eq!(pipeline.step()?, StepOutcome::Processed);
+        assert_eq!(
+            (first, controller.status().current_fps),
+            (None, Some(100.0))
+        );
         Ok(())
     }
 
