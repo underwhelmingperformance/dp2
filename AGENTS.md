@@ -8,11 +8,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 ## Project
 
-`dp2` reads video frames from an existing PipeWire video device on Linux, runs
-Depth Pro 2 depth estimation on each frame, applies a runtime-swappable frame
-effect (initially a depth-map visualiser), and exposes the processed feed as a
-new PipeWire virtual camera device. A Varlink IPC service controls the active
-effect and pipeline state at runtime.
+`dp2` reads video frames from an existing PipeWire video device on Linux. It
+runs Depth Pro 2 depth estimation and applies an effect to each frame. The
+processed feed appears as a new virtual camera in PipeWire. The daemon uses
+Varlink to control the active effect and pipeline state at runtime. The initial
+effect is a depth-map visualiser.
 
 Use British English for project-owned prose.
 
@@ -84,9 +84,9 @@ Use British English for project-owned prose.
   (`src/generated/wire.ts`, not committed) from the service's interface
   description. `just ts-generate` writes them, and `ts-check` and `ts-test` run
   it first. Brands for identifier fields come from a table in the generator.
-- `dp2-test-hub` is a stand-in for the Hugging Face Hub that serves local model
-  files over HTTP. `dp2-depth` uses it in tests, and the GNOME VM tests run its
-  binary.
+- `dp2-test-hub` mimics the Hugging Face Hub by serving local model files over
+  HTTP. The `dp2-depth` tests use the crate directly. The VM tests for GNOME run
+  its binary.
 - `dp2-test-camera` is a PipeWire camera for the DMA-BUF capture VM test. It
   allocates its buffers as memfds, turns them into DMA-BUFs with `/dev/udmabuf`,
   and shows colour bars, as raw BGRA or, with `--format mjpeg`, as JPEG images.
@@ -134,7 +134,7 @@ Use British English for project-owned prose.
 
 - Unit tests use deterministic fakes and spies with zero side effects.
 - Use `pretty_assertions::assert_eq!`, `rstest`, and `assert_matches!`, and
-  assert on whole values rather than individual fields.
+  assert on whole values.
 - Never call `unwrap()` in tests; use `?` or `expect()` with a useful message.
 - Integration tests run inside the Linux VM against an isolated PipeWire daemon,
   a video-backed PipeWire source device, a real Depth Pro 2 ONNX model, and the

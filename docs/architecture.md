@@ -27,11 +27,11 @@ learning, and IPC adapters through dependency-injection traits:
   estimation. It also contains the model cache, which downloads from Hugging
   Face with `reqwest` and verifies each file's SHA-256, and `ModelManager`,
   which runs model downloads and loads as background jobs. When a plugin offers
-  several GPU devices, dp2 chooses the one at the same PCI address as the Vulkan
-  device that dp2-gpu opened, so preprocessing and inference use the same GPU.
-  Microsoft's builds of ONNX Runtime 1.29 and later send telemetry by default,
-  and they start it when the library initialises, before any API call can turn
-  it off. dp2 turns off what the API controls, and a package must start dp2 with
+  several GPU devices, dp2 chooses the device with the same PCI address as the
+  Vulkan device. Preprocessing and inference then use the same GPU. Microsoft's
+  builds of ONNX Runtime 1.29 and later send telemetry by default, and they
+  start it when the library initialises, before any API call can turn it off.
+  dp2 turns off what the API controls, and a package must start dp2 with
   `ORT_DISABLE_TELEMETRY=1`, which ONNX Runtime reads at initialisation. The Nix
   package's wrapper sets it.
 - `crates/dp2-inference`: the inference process. `dp2 infer` serves the
@@ -323,6 +323,6 @@ dp2 run \
   --model-dir "${HOME}/.local/share/dp2/models"
 ```
 
-Without `--source`, the daemon opens the default camera, and if there is none it
-waits for a client to select a camera or import a video over Varlink. Use
-`--idle` to start without opening any camera.
+Without `--source`, the daemon opens the default camera if one is available.
+Otherwise, the daemon waits for a client to select a camera or import a video
+over Varlink. Use `--idle` to start without opening any camera.
