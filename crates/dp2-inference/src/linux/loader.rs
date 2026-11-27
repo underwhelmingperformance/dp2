@@ -6,7 +6,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use dp2_core::{DepthError, ErrorCause, SystemClock};
 use dp2_depth::{
-    DepthPro2Config, EstimatorLoader, LoadedEstimator, OnnxDepthPro2Estimator, TensorSession,
+    DepthPro2Config, EstimatorLoader, LoadedEstimator, OnnxDepthPro2Estimator, RestartObserver,
+    TensorSession,
 };
 use dp2_gpu::LazyGpuContext;
 
@@ -39,7 +40,11 @@ impl ChildEstimatorLoader {
 }
 
 impl EstimatorLoader for ChildEstimatorLoader {
-    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
+    fn load(
+        &self,
+        config: &DepthPro2Config,
+        restarts: Arc<dyn RestartObserver>,
+    ) -> Result<LoadedEstimator, DepthError> {
         let config = DepthPro2Config {
             gpu_address: config.gpu_address.or_else(|| {
                 LazyGpuContext::shared()
@@ -48,12 +53,16 @@ impl EstimatorLoader for ChildEstimatorLoader {
             }),
             ..config.clone()
         };
-        let session =
-            SupervisedSession::start(&self.executable, &config, Arc::new(SystemClock::default()))
-                .map_err(|err| DepthError::LoadFailed {
-                path: config.model_path.clone(),
-                source: ErrorCause::new(err),
-            })?;
+        let session = SupervisedSession::start(
+            &self.executable,
+            &config,
+            Arc::new(SystemClock::default()),
+            restarts,
+        )
+        .map_err(|err| DepthError::LoadFailed {
+            path: config.model_path.clone(),
+            source: ErrorCause::new(err),
+        })?;
         let execution_provider = session.execution_provider();
         Ok(LoadedEstimator {
             estimator: Box::new(OnnxDepthPro2Estimator::with_session(

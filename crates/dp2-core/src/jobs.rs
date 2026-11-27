@@ -68,6 +68,8 @@ pub enum JobKind {
     /// Check every cached model against its remote source and download newer
     /// versions.
     RefreshModels,
+    /// Start the process that runs the installed model again after it failed.
+    RestartModel,
 }
 
 /// What a [`ModelJob`] does, and to which model.
@@ -82,6 +84,9 @@ pub enum JobTarget {
     /// Check every cached model against its remote source and download newer
     /// versions.
     RefreshModels,
+    /// Start the process that runs the installed model again after it failed.
+    /// The process restarts itself, and the job reports the restart.
+    RestartModel(ModelId),
 }
 
 impl JobTarget {
@@ -101,6 +106,7 @@ impl JobTarget {
             Self::SelectModel(_) => JobKind::SelectModel,
             Self::DownloadModel(_) => JobKind::DownloadModel,
             Self::RefreshModels => JobKind::RefreshModels,
+            Self::RestartModel(_) => JobKind::RestartModel,
         }
     }
 
@@ -118,7 +124,9 @@ impl JobTarget {
     #[must_use]
     pub const fn model(&self) -> Option<&ModelId> {
         match self {
-            Self::SelectModel(model) | Self::DownloadModel(model) => Some(model),
+            Self::SelectModel(model) | Self::DownloadModel(model) | Self::RestartModel(model) => {
+                Some(model)
+            }
             Self::RefreshModels => None,
         }
     }

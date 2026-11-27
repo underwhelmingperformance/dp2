@@ -10,14 +10,20 @@
 
 #![cfg(target_os = "linux")]
 
-use std::{env, path::PathBuf, process::Command, sync::Arc, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use dp2_core::{
     DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, TensorSession,
+    RawDepth, RestartObserver, TensorSession,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_inference::{Backoff, InferenceError, RemoteSession, SupervisedSession};
@@ -111,6 +117,40 @@ fn a_session_can_be_dropped_inside_an_async_task() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// A [`RestartObserver`] that records what the session reported.
+#[derive(Default)]
+struct SpyRestarts(Mutex<Vec<&'static str>>);
+
+impl SpyRestarts {
+    fn record(&self, event: &'static str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl RestartObserver for SpyRestarts {
+    fn restarting(&self) {
+        self.record("restarting");
+    }
+
+    fn restarted(&self) {
+        self.record("restarted");
+    }
+
+    fn closed(&self) {
+        self.record("closed");
+    }
+}
+
 /// What a call to a supervised session gave.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -138,7 +178,13 @@ impl From<Result<RawDepth, DepthError>> for Outcome {
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std::error::Error>> {
     let clock = Arc::new(FakeClock::with_step(Duration::ZERO));
-    let mut session = SupervisedSession::start(&dp2_executable(), &child_config()?, clock.clone())?;
+    let restarts = Arc::new(SpyRestarts::default());
+    let mut session = SupervisedSession::start(
+        &dp2_executable(),
+        &child_config()?,
+        clock.clone(),
+        restarts.clone(),
+    )?;
     let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
     // Depth Pro 2 Small takes the focal length as an input.
     let focal_length_px = Some(500.0);
@@ -156,12 +202,19 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
     let second = session.pid().ok_or("the second child has no process ID")?;
 
     assert_eq!(
-        (killed.success(), outcomes, restarted, first == second),
+        (
+            killed.success(),
+            outcomes,
+            restarted,
+            first == second,
+            restarts.events()
+        ),
         (
             true,
             [Outcome::Failed, Outcome::Restarting],
             Outcome::Depth,
-            false
+            false,
+            vec!["restarting", "restarted"]
         )
     );
     Ok(())
@@ -171,7 +224,12 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn a_hung_child_is_killed_at_the_deadline() -> Result<(), Box<dyn std::error::Error>> {
     let clock = Arc::new(FakeClock::with_step(Duration::ZERO));
-    let mut session = SupervisedSession::start(&dp2_executable(), &child_config()?, clock.clone())?;
+    let mut session = SupervisedSession::start(
+        &dp2_executable(),
+        &child_config()?,
+        clock.clone(),
+        Arc::new(SpyRestarts::default()),
+    )?;
     let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
     let focal_length_px = Some(500.0);
     let first = session.pid().ok_or("the first child has no process ID")?;

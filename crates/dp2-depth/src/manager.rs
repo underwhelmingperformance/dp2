@@ -26,12 +26,31 @@ use crate::{
 /// Dependency-injection port for turning a model file into a depth estimator.
 pub trait EstimatorLoader: Send + Sync + 'static {
     /// Loads the model described by `config`. This may take seconds, so the
-    /// manager calls it on a blocking thread.
+    /// manager calls it on a blocking thread. An estimator that runs its model
+    /// in another process reports restarts of that process to `restarts`.
     ///
     /// # Errors
     ///
     /// Returns [`DepthError`] if the model cannot be loaded.
-    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError>;
+    fn load(
+        &self,
+        config: &DepthPro2Config,
+        restarts: Arc<dyn RestartObserver>,
+    ) -> Result<LoadedEstimator, DepthError>;
+}
+
+/// Receives the restarts of the process that runs a loaded model, so the
+/// manager can report each restart as a model job.
+pub trait RestartObserver: Send + Sync {
+    /// The process failed, and the estimator will start a new one.
+    fn restarting(&self);
+
+    /// A new process has loaded the model.
+    fn restarted(&self);
+
+    /// The estimator closed while it was restarting, because another model or
+    /// another version replaced it.
+    fn closed(&self);
 }
 
 /// A loaded depth estimator and the execution provider that its session
@@ -48,7 +67,11 @@ pub struct LoadedEstimator {
 pub struct OnnxEstimatorLoader;
 
 impl EstimatorLoader for OnnxEstimatorLoader {
-    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
+    fn load(
+        &self,
+        config: &DepthPro2Config,
+        _restarts: Arc<dyn RestartObserver>,
+    ) -> Result<LoadedEstimator, DepthError> {
         let estimator = OnnxDepthPro2Estimator::from_config(config)?;
         Ok(LoadedEstimator {
             execution_provider: estimator.active_execution_provider(),
@@ -206,7 +229,8 @@ impl State {
                 JobTarget::SelectModel(model) if cancel.reason().is_none() => Some((job.id, model)),
                 JobTarget::SelectModel(_)
                 | JobTarget::DownloadModel(_)
-                | JobTarget::RefreshModels => None,
+                | JobTarget::RefreshModels
+                | JobTarget::RestartModel(_) => None,
             })
     }
 
@@ -236,7 +260,7 @@ impl State {
         let (model, outcome) = match &job.target {
             JobTarget::SelectModel(model) => (model, ModelOutcome::Selection(end.clone())),
             JobTarget::DownloadModel(model) => (model, ModelOutcome::Download(end.clone())),
-            JobTarget::RefreshModels => return,
+            JobTarget::RefreshModels | JobTarget::RestartModel(_) => return,
         };
         if let Some(record) = self.models.get_mut(model) {
             record.last_job = Some(ModelJobOutcome {
@@ -272,8 +296,66 @@ struct Inner<S> {
     cache: Option<ModelCache<S>>,
     settings: Arc<dyn SettingsStore>,
     loader: Arc<dyn EstimatorLoader>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     changes: ChangeNotifier,
+}
+
+/// The [`RestartObserver`] of one loaded model, which reports its restarts as
+/// [`JobTarget::RestartModel`] jobs.
+struct ModelRestarts {
+    model: ModelId,
+    state: Arc<Mutex<State>>,
+    changes: ChangeNotifier,
+}
+
+impl ModelRestarts {
+    /// The unfinished restart job of this model.
+    fn job(&self, state: &State) -> Option<JobId> {
+        let target = JobTarget::RestartModel(self.model.clone());
+        state
+            .board
+            .jobs()
+            .into_iter()
+            .find(|job| job.target == target)
+            .map(|job| job.id)
+    }
+
+    /// Finishes this model's restart job, if it has one.
+    fn finish(&self, end: JobEnd) {
+        let mut state = lock(&self.state);
+        let Some(id) = self.job(&state) else {
+            return;
+        };
+        state.board.finish(id, end);
+        drop(state);
+        self.changes.notify();
+    }
+}
+
+impl RestartObserver for ModelRestarts {
+    fn restarting(&self) {
+        let mut state = lock(&self.state);
+        if self.job(&state).is_some() {
+            return;
+        }
+        let handle = state
+            .board
+            .create(JobTarget::RestartModel(self.model.clone()), Arc::default());
+        state.board.start(handle.job.id);
+        drop(state);
+        self.changes.notify();
+        info!(job = %handle.job.id, model = %self.model, "restarting the inference process");
+    }
+
+    fn restarted(&self) {
+        self.finish(JobEnd::Done);
+    }
+
+    fn closed(&self) {
+        self.finish(JobEnd::Canceled {
+            reason: "the model was replaced".into(),
+        });
+    }
 }
 
 /// The manager's state, locked for a change. Dropping the guard notifies the
@@ -393,12 +475,12 @@ impl<S: ModelSource> ModelManager<S> {
             cache,
             settings,
             loader,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 board: JobBoard::new(),
                 installed: None,
                 models,
                 downloads,
-            }),
+            })),
             changes: ChangeNotifier::new(),
         });
         let task = ModelManagerTask {
@@ -628,6 +710,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
                     JobTarget::SelectModel(model) | JobTarget::DownloadModel(model) => {
                         !state.is_local(model)
                     }
+                    JobTarget::RestartModel(_) => false,
                 })
                 .map(|job| job.id)
                 .collect();
@@ -809,9 +892,18 @@ impl<S> Inner<S> {
     /// Loads a model on a blocking thread. The load cannot be interrupted, so
     /// a job that is cancelled during the load ends after it, and the next
     /// job never loads a model at the same time.
-    async fn load(&self, config: DepthPro2Config) -> Result<LoadedEstimator, LoadError> {
+    async fn load(
+        &self,
+        model: &ModelId,
+        config: DepthPro2Config,
+    ) -> Result<LoadedEstimator, LoadError> {
         let loader = Arc::clone(&self.loader);
-        Ok(tokio::task::spawn_blocking(move || loader.load(&config)).await??)
+        let restarts = Arc::new(ModelRestarts {
+            model: model.clone(),
+            state: Arc::clone(&self.state),
+            changes: self.changes.clone(),
+        });
+        Ok(tokio::task::spawn_blocking(move || loader.load(&config, restarts)).await??)
     }
 }
 
@@ -832,6 +924,9 @@ impl<S: ModelSource> Inner<S> {
                 }
             }
             JobTarget::RefreshModels => self.refresh(id, &cancel, sink).await,
+            // A restart job starts running when the manager creates it, so it
+            // never reaches the queue.
+            JobTarget::RestartModel(_) => return,
         };
         self.finish(id, end);
     }
@@ -917,9 +1012,12 @@ impl<S: ModelSource> Inner<S> {
             });
         }
 
-        let loaded = self.load(config).await.map_err(|err| JobEnd::Failed {
-            message: err.to_string(),
-        })?;
+        let loaded = self
+            .load(model, config)
+            .await
+            .map_err(|err| JobEnd::Failed {
+                message: err.to_string(),
+            })?;
         // Install under the state lock, so a request that arrives at the same
         // time sees either the previous model or this one as installed.
         let mut state = self.change();
@@ -993,7 +1091,7 @@ impl<S: ModelSource> Inner<S> {
         if lock(&self.state).installed.as_ref() != Some(id) {
             return None;
         }
-        match self.load(self.catalog.config_for(path)).await {
+        match self.load(id, self.catalog.config_for(path)).await {
             Ok(loaded) => {
                 let state = lock(&self.state);
                 if state.installed.as_ref() == Some(id) {

@@ -203,6 +203,14 @@ returns the unfinished refresh job if there is one. The previous model keeps
 producing depth until the new one has loaded. Refreshing the active model loads
 the new version and switches to it in the same way.
 
+The daemon also reports a restart of the inference process as a job, of kind
+`restart_model`, which `ListModels` and `WatchModels` include. The job starts
+running when the process fails and finishes as `done` when a new process has
+loaded the model. If another model replaces the restarting one first, the job
+finishes as `canceled`. The process restarts itself, so a client cannot start
+such a job. `CancelJob` on one has no effect, and the job keeps running until
+the restart ends.
+
 `ListModels` lists every known model, including the ones that are not
 downloaded, and reports whether the daemon may download models in `downloads`:
 

@@ -19,7 +19,9 @@ use futures_util::FutureExt;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use super::{CacheFiles, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask};
+use super::{
+    CacheFiles, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, RestartObserver,
+};
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
@@ -27,6 +29,7 @@ use crate::{
 
 struct FakeLoader {
     loaded: Mutex<Vec<PathBuf>>,
+    restarts: Mutex<Vec<Arc<dyn RestartObserver>>>,
     fail: bool,
     execution_provider: ExecutionProvider,
 }
@@ -35,14 +38,34 @@ impl Default for FakeLoader {
     fn default() -> Self {
         Self {
             loaded: Mutex::default(),
+            restarts: Mutex::default(),
             fail: false,
             execution_provider: ExecutionProvider::Cpu,
         }
     }
 }
 
+impl FakeLoader {
+    /// The restart observer of the most recent load.
+    fn last_restarts(&self) -> Option<Arc<dyn RestartObserver>> {
+        self.restarts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last()
+            .cloned()
+    }
+}
+
 impl EstimatorLoader for FakeLoader {
-    fn load(&self, config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
+    fn load(
+        &self,
+        config: &DepthPro2Config,
+        restarts: Arc<dyn RestartObserver>,
+    ) -> Result<LoadedEstimator, DepthError> {
+        self.restarts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(restarts);
         if self.fail {
             return Err(DepthError::Inference(dp2_core::ErrorCause::new(
                 std::io::Error::other("corrupt ONNX graph"),
@@ -97,7 +120,11 @@ struct GatedLoader {
 }
 
 impl EstimatorLoader for GatedLoader {
-    fn load(&self, _config: &DepthPro2Config) -> Result<LoadedEstimator, DepthError> {
+    fn load(
+        &self,
+        _config: &DepthPro2Config,
+        _restarts: Arc<dyn RestartObserver>,
+    ) -> Result<LoadedEstimator, DepthError> {
         let _ = self.started.send(());
         let _ = self
             .release
@@ -1189,6 +1216,51 @@ async fn the_installed_model_reports_the_loaders_execution_provider()
             id: ModelId::new("s"),
             execution_provider: ExecutionProvider::Migraphx,
         }]
+    );
+    Ok(())
+}
+
+/// How a restart of the installed model's process ends: the new process
+/// loads the model, or another model replaces the estimator first.
+#[rstest]
+#[case::the_new_process_loads_the_model(true, JobEnd::Done)]
+#[case::another_model_replaces_it(false, canceled("the model was replaced"))]
+#[tokio::test]
+async fn a_restart_of_the_installed_model_is_a_job(
+    #[case] restarted: bool,
+    #[case] end: JobEnd,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut h = harness(dir.path(), &source, &["s"], true);
+    h.manager.select_model(&ModelId::new("s"))?;
+    h.task.run_pending(h.sink.as_ref()).await;
+    let restarts = h.loader.last_restarts().ok_or("the loader saw no load")?;
+
+    restarts.restarting();
+    restarts.restarting();
+    let running = h.manager.snapshot().jobs;
+    let job = running.first().ok_or("no restart job is running")?.clone();
+    let JobHandle { updates, .. } = h.manager.watch_job(job.id)?;
+    if restarted {
+        restarts.restarted();
+    } else {
+        restarts.closed();
+    }
+    let states = collect(updates).await;
+
+    assert_eq!(
+        (running, states.last().cloned(), h.manager.snapshot().jobs),
+        (
+            vec![ModelJob {
+                id: job.id,
+                target: JobTarget::RestartModel(ModelId::new("s")),
+                phase: JobPhase::Running { progress: None },
+                refresh_results: Vec::new(),
+            }],
+            Some(finished(&job, end)),
+            Vec::new(),
+        )
     );
     Ok(())
 }
