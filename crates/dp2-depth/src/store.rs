@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dp2_core::{ModelId, ModelTier};
+use dp2_core::{ExecutionProvider, ModelId, ModelTier};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -485,6 +485,9 @@ struct CachedVariant {
     /// The [`CONVERSION_VERSION`] that made the variant.
     conversion: u32,
     single_precision: Vec<String>,
+    /// The execution providers on which the variant passed its check.
+    #[serde(default)]
+    passed_on: Vec<ExecutionProvider>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -739,7 +742,7 @@ impl<S> ModelCache<S> {
     /// ```
     /// use std::{path::Path, sync::Arc};
     ///
-    /// use dp2_core::ModelId;
+    /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
     ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
     /// };
@@ -769,7 +772,8 @@ impl<S> ModelCache<S> {
     /// Moves the variant of `kind` that was written to
     /// [`ModelCache::variant_staging_path`] into place, and records it for
     /// the model's current file with the nodes that it keeps in
-    /// `single_precision`. Returns the variant's path.
+    /// `single_precision` and the provider on which it passed its check.
+    /// Returns the variant's path.
     ///
     /// # Errors
     ///
@@ -783,7 +787,7 @@ impl<S> ModelCache<S> {
     /// ```no_run
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::ModelId;
+    /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
     ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
     /// };
@@ -798,6 +802,7 @@ impl<S> ModelCache<S> {
     ///     &ModelId::new("s"),
     ///     VariantKind::HalfPrecision,
     ///     &["node_MatMul_250".to_owned()],
+    ///     ExecutionProvider::Migraphx,
     /// )?;
     /// println!("{}", path.display());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -807,6 +812,7 @@ impl<S> ModelCache<S> {
         id: &ModelId,
         kind: VariantKind,
         single_precision: &[String],
+        passed_on: ExecutionProvider,
     ) -> Result<PathBuf, ModelStoreError> {
         let filename = self
             .variant_filename(id, kind)
@@ -826,6 +832,7 @@ impl<S> ModelCache<S> {
             source_sha256,
             conversion: CONVERSION_VERSION,
             single_precision: single_precision.to_vec(),
+            passed_on: vec![passed_on],
         };
         self.update_manifest(|manifest| {
             let variants = manifest.variants.entry(id.clone()).or_default();
@@ -837,15 +844,16 @@ impl<S> ModelCache<S> {
         Ok(target)
     }
 
-    /// The path of `id`'s variant of `kind`, when the cache has one that the
-    /// current conversion made from the model's current file.
+    /// The path of `id`'s variant of `kind` for `provider`, when the cache has
+    /// one that the current conversion made from the model's current file and
+    /// that passed its check on `provider`.
     ///
     /// # Examples
     ///
     /// ```
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::ModelId;
+    /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
     ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
     /// };
@@ -857,14 +865,24 @@ impl<S> ModelCache<S> {
     ///     HfModelSource::new()?,
     ///     Arc::new(OsStagingStorage),
     /// );
+    /// let model = ModelId::new("s");
     /// assert_eq!(
-    ///     cache.variant(&ModelId::new("s"), VariantKind::HalfPrecision),
+    ///     cache.variant(
+    ///         &model,
+    ///         VariantKind::HalfPrecision,
+    ///         ExecutionProvider::Migraphx
+    ///     ),
     ///     None
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn variant(&self, id: &ModelId, kind: VariantKind) -> Option<PathBuf> {
+    pub fn variant(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+    ) -> Option<PathBuf> {
         let manifest = self.load_manifest();
         let source = manifest.models.get(id)?;
         let variant = manifest
@@ -872,7 +890,10 @@ impl<S> ModelCache<S> {
             .get(id)?
             .iter()
             .find(|variant| variant.kind == kind)?;
-        if variant.source_sha256 != source.sha256 || variant.conversion != CONVERSION_VERSION {
+        if variant.source_sha256 != source.sha256
+            || variant.conversion != CONVERSION_VERSION
+            || !variant.passed_on.contains(&provider)
+        {
             return None;
         }
         let path = self.cache_dir.join(&variant.filename);
