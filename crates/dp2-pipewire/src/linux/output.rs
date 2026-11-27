@@ -251,7 +251,7 @@ impl Output {
             state.streaming
         };
         if streaming {
-            let _ = self.stream.trigger_process();
+            send_latest_frame(&self.stream, &self.state);
         }
     }
 }
@@ -299,7 +299,7 @@ pub(super) fn open(
         allocated,
     }));
 
-    let listener = stream
+    let mut listener = stream
         .add_local_listener_with_user_data(())
         .state_changed({
             let state = Rc::clone(&state);
@@ -321,13 +321,14 @@ pub(super) fn open(
                     allocated.buffers.remove(buffer as usize);
                 }
             }
-        })
-        .process({
+        });
+    if !owns_buffers {
+        listener = listener.process({
             let state = Rc::clone(&state);
             move |stream, ()| handle_process(stream, &state)
-        })
-        .register()
-        .map_err(PipeWireError::Stream)?;
+        });
+    }
+    let listener = listener.register().map_err(PipeWireError::Stream)?;
 
     let pod_bytes = build_sink_format_pod(config)?;
     let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
@@ -369,13 +370,18 @@ fn handle_state_changed(
             alive.store(false, Ordering::Release);
         }
         StreamState::Streaming => {
-            let has_frame = {
+            let (has_frame, owns_buffers) = {
                 let mut state = state.borrow_mut();
                 state.streaming = true;
-                state.latest_frame.is_some()
+                (state.latest_frame.is_some(), state.allocated.is_some())
             };
-            if has_frame {
+            if owns_buffers {
+                // The first explicit trigger disables PipeWire's implicit
+                // trigger on queueing. Set the mode before queueing a buffer.
                 let _ = stream.trigger_process();
+            }
+            if has_frame {
+                send_latest_frame(stream, state);
             }
             return;
         }
@@ -435,11 +441,15 @@ fn handle_param_changed(
     }
 }
 
-fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
+fn send_latest_frame(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
     if state.borrow().allocated.is_some() {
-        process_allocated(stream, state);
+        write_allocated_buffer(stream, state);
         return;
     }
+    let _ = stream.trigger_process();
+}
+
+fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
     let state = state.borrow();
     let Some(ref frame) = state.latest_frame else {
         return;
@@ -540,7 +550,7 @@ fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buff
     unsafe_code,
     reason = "the stream keeps raw buffers dequeued until their device writes finish"
 )]
-fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
+fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
     let mut state = state.borrow_mut();
     let Some(frame) = state.latest_frame.clone() else {
         return;
@@ -562,6 +572,8 @@ fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) 
             set_chunk(raw, 0, 0, true);
             stream.queue_raw_buffer(raw);
         }
+        drop(state);
+        let _ = stream.trigger_process();
         return;
     };
 
@@ -586,7 +598,7 @@ fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) 
             Box::new(()),
             now,
         );
-        if completions.is_empty()
+        if allocated.buffers.has_pending()
             && let Some(waiter) = &allocated.waiter
         {
             waiter.wait_for(write);
@@ -611,6 +623,8 @@ fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) 
         set_chunk(raw, stride, size, encoded.is_none());
         stream.queue_raw_buffer(raw);
     }
+    drop(state);
+    let _ = stream.trigger_process();
 }
 
 /// Queues the buffers whose device writes completed. A buffer whose write
@@ -634,6 +648,9 @@ fn queue_completed(stream: &pw::stream::Stream, completions: &[Completion]) {
         };
         // SAFETY: the stream dequeued the buffer and has not queued it since.
         unsafe { stream.queue_raw_buffer(raw) };
+        if stream.state() == StreamState::Streaming {
+            let _ = stream.trigger_process();
+        }
     }
 }
 

@@ -10,15 +10,21 @@
 mod support;
 
 use std::{
+    fs::File,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::FileExt,
+    },
     path::Path,
-    sync::mpsc,
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, Dimensions, FrameRate, PixelFormat, SourceError, SourceKind, SourceName,
+    ChangeSubscription, CpuImporter, Dimensions, ErrorCause, FrameRate, OutputKind, OutputMemory,
+    OutputMemoryAllocator, PendingWrite, PixelFormat, SourceError, SourceKind, SourceName,
     SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
@@ -26,7 +32,7 @@ use dp2_pipewire::{
     PlaybackCallback, PlaybackEvent, VideoPlayer,
 };
 use pretty_assertions::assert_eq;
-use support::start_pipewire;
+use support::{start_pipewire, wait_for_running_node};
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
 
@@ -202,6 +208,145 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
     assert_matches!(
         ended,
         Err(SourceError::Disconnected | SourceError::Backend(_))
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
+struct DeferredWrite {
+    waiting: mpsc::SyncSender<()>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl DeferredWrite {
+    fn finish(&self) {
+        let (finished, changed) = &*self.finished;
+        *finished.lock().expect("write state is available") = true;
+        changed.notify_all();
+    }
+}
+
+impl PendingWrite for DeferredWrite {
+    fn sync_file(&mut self) -> Result<Option<BorrowedFd<'_>>, ErrorCause> {
+        Ok(None)
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<bool, ErrorCause> {
+        let (finished, changed) = &*self.finished;
+        let finished = finished.lock().expect("write state is available");
+        if timeout.is_zero() || *finished {
+            return Ok(*finished);
+        }
+        let _ = self.waiting.try_send(());
+        let (finished, _) = changed
+            .wait_timeout_while(finished, timeout, |finished| !*finished)
+            .expect("write state is available");
+        Ok(*finished)
+    }
+}
+
+struct DeferredMemory {
+    file: File,
+    len: usize,
+    write: DeferredWrite,
+}
+
+impl OutputMemory for DeferredMemory {
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+
+    fn kind(&self) -> OutputKind {
+        OutputKind::MemFd
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn write_with(&self, _write: &mut dyn FnMut(&mut [u8])) {
+        panic!("the test submits a deferred write");
+    }
+
+    fn write_on_device(
+        &self,
+        _frame: &VideoFrame,
+        _format: PixelFormat,
+        _stride: usize,
+    ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+        Ok(Some(Box::new(self.write.clone())))
+    }
+}
+
+impl OutputMemoryAllocator for DeferredWrite {
+    fn allocate(&self, kind: OutputKind, _name: &str, len: usize) -> Option<Box<dyn OutputMemory>> {
+        if kind != OutputKind::MemFd {
+            return None;
+        }
+        let file = tempfile::tempfile().expect("create a file for the output buffer");
+        file.write_all_at(&vec![0x80; len], 0)
+            .expect("fill the output buffer");
+        Some(Box::new(DeferredMemory {
+            file,
+            len,
+            write: self.clone(),
+        }))
+    }
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn a_deferred_output_reaches_the_consumer_after_the_last_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const CAMERA: &str = "test-camera-output-gap";
+    const CAPTURE: &str = "test-capture-output-gap";
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path(), "pipewire-output-gap")?;
+    let remote = pipewire.remote.to_string_lossy();
+    let consumer = PipeWireConnection::connect(Some(&remote))?;
+    let (waiting, waiter_started) = mpsc::sync_channel(1);
+    let write = DeferredWrite {
+        waiting,
+        finished: Arc::default(),
+    };
+    let producer = PipeWireConnection::connect_with_outputs(
+        Some(&remote),
+        Arc::new(CpuImporter),
+        Some(Arc::new(write.clone())),
+    )?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let changes = consumer.subscribe();
+    let mut camera =
+        producer.open_output(PipeWireSinkConfig::new(CAMERA, "Test Camera", dimensions))?;
+    wait_until(&changes, || camera_names(&consumer) == [CAMERA]);
+
+    let stop = SourceStop::new();
+    let mut config = PipeWireSourceConfig::new(SourceTarget::named(CAMERA)?);
+    config.stream_name = CAPTURE.into();
+    let mut capture = consumer.open_capture(config)?.with_stop(stop.clone());
+    wait_for_running_node(&remote, CAMERA, TIMEOUT)?;
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = frame_tx.send(capture.next_frame());
+    });
+
+    camera.publish_frame(&frame(dimensions)?)?;
+    let waiting = waiter_started.recv_timeout(TIMEOUT);
+    write.finish();
+    let received = waiting.and_then(|()| frame_rx.recv_timeout(TIMEOUT));
+    stop.request();
+    worker.join().expect("capture worker returns");
+
+    waiting.expect("the output waiter observes the pending write");
+    let received = received
+        .expect("the consumer receives the completed write without another publication")
+        .expect("capture succeeds")
+        .expect("capture has a frame");
+    let expected = frame(dimensions)?;
+    assert_eq!(
+        (received.dimensions(), received.format(), received.data()?),
+        (expected.dimensions(), expected.format(), expected.data()?)
     );
     Ok(())
 }
