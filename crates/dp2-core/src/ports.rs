@@ -5,6 +5,7 @@
 use std::{
     borrow::Borrow,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -575,6 +576,14 @@ pub trait SettingsStore: Send + Sync {
     /// Returns the store's own error, as an [`ErrorCause`], if the settings
     /// cannot be saved.
     fn save(&self, settings: &UserSettings) -> Result<(), ErrorCause>;
+}
+
+/// Gives the model manager recent frames from the current input, which it
+/// calibrates and validates model variants on.
+pub trait InputFrames: Send + Sync {
+    /// The most recent frame from the open input, or `None` while no input is
+    /// open or none has delivered a frame.
+    fn latest_input(&self) -> Option<Arc<VideoFrame>>;
 }
 
 /// Receives a loaded depth estimator and makes it active before the next

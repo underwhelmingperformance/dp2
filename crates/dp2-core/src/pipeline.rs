@@ -19,10 +19,10 @@ use crate::{
     ActiveModel, AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, CompletedDepth,
     DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError,
     EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect, FrameError, FrameRate,
-    JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
-    OutputDevice, PipelineError, PreviewFrame, PreviewStage, PreviewWidth, SinkInfo, SourceError,
-    SourceFactory, SourceInfo, SourceName, SourceTarget, Submission, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource, downsample_preview,
+    InputFrames, JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId,
+    ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame, PreviewStage, PreviewWidth,
+    SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName, SourceTarget, Submission,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -2011,6 +2011,12 @@ impl EstimatorSink for PipelineController {
     }
 }
 
+impl InputFrames for PipelineController {
+    fn latest_input(&self) -> Option<Arc<VideoFrame>> {
+        self.inner.input_preview.latest()
+    }
+}
+
 /// Result of processing one step in [`Pipeline::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -2734,6 +2740,35 @@ mod tests {
             )?),
             inference: Some(Duration::from_millis(40)),
         })
+    }
+
+    #[test]
+    fn the_latest_input_frame_is_available_to_the_model_manager()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frame = test_frame(1, [1, 2, 3])?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", vec![frame.clone()]);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let before = controller.latest_input();
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            FakeDepthEstimator::constant(1.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller.clone(),
+        );
+
+        pipeline.step()?;
+
+        assert_eq!(
+            (before, controller.latest_input().as_deref()),
+            (None, Some(&frame))
+        );
+        Ok(())
     }
 
     #[test]
