@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{ErrorCause, FrameError, ImportError, SinkError, SourceError, SourceName};
+use dp2_core::{
+    ErrorCause, FrameError, ImportError, InvalidSourceName, SinkError, SourceError, SourceName,
+};
 use thiserror::Error;
 
 use crate::VideoDecodeError;
@@ -77,6 +79,10 @@ pub enum PipeWireError {
     /// example because it was unplugged.
     #[error("the camera was removed")]
     CameraRemoved,
+
+    /// A PipeWire stream or published video has an empty node name.
+    #[error(transparent)]
+    InvalidSourceName(#[from] InvalidSourceName),
 
     /// No published video has this node name.
     #[error("no published video is named '{0}'")]

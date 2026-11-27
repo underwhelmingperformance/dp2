@@ -121,13 +121,13 @@ fn camera_from_properties<'a>(
     if !media_class.starts_with("Video/Source") {
         return None;
     }
-    let name = property("node.name")?;
+    let name = property("node.name")?.parse::<SourceName>().ok()?;
     let description = property("node.description")
         .or_else(|| property("node.nick"))
-        .unwrap_or(name);
+        .unwrap_or(name.as_str());
     Some(VideoDeviceDescriptor {
-        name: SourceName::new(name),
         description: description.to_owned(),
+        name,
         kind: SourceKind::Camera,
     })
 }
@@ -142,7 +142,7 @@ mod tests {
 
     fn camera(name: &str, description: &str) -> VideoDeviceDescriptor {
         VideoDeviceDescriptor {
-            name: SourceName::new(name),
+            name: SourceName::new(name).expect("a test source has a name"),
             description: description.to_owned(),
             kind: SourceKind::Camera,
         }

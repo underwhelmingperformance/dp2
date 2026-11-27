@@ -33,8 +33,13 @@ impl PipeWireSourceConfig {
     /// use dp2_core::SourceTarget;
     /// use dp2_pipewire::PipeWireSourceConfig;
     ///
-    /// let cfg = PipeWireSourceConfig::new(SourceTarget::named("my-camera"));
-    /// assert_eq!(cfg.target, SourceTarget::named("my-camera"));
+    /// let cfg = PipeWireSourceConfig::new(
+    ///     SourceTarget::named("my-camera").expect("a test source has a name"),
+    /// );
+    /// assert_eq!(
+    ///     cfg.target,
+    ///     SourceTarget::named("my-camera").expect("a test source has a name")
+    /// );
     /// assert_eq!(cfg.queue_capacity, 2);
     /// ```
     #[must_use]

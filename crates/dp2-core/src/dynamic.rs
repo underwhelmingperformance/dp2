@@ -8,8 +8,8 @@ use tracing::{debug, info, warn};
 
 use crate::{
     CaptureFormat, DepthError, DepthEstimator, DepthMap, FrameRate, OutputDevice,
-    PipelineController, SinkError, SinkInfo, SourceError, SourceInfo, SourceName, VideoFrame,
-    VideoSink, VideoSource,
+    PipelineController, SinkError, SinkInfo, SourceError, SourceInfo, VideoFrame, VideoSink,
+    VideoSource,
     source_state::{SourceGeneration, SourceStep},
 };
 
@@ -57,15 +57,11 @@ impl DynamicVideoSource {
 }
 
 impl VideoSource for DynamicVideoSource {
-    fn info(&self) -> SourceInfo {
+    fn info(&self) -> Option<SourceInfo> {
         self.current
             .as_ref()
-            .map(|src| src.info())
+            .and_then(|src| src.info())
             .or_else(|| self.controller.status().source)
-            .unwrap_or_else(|| SourceInfo {
-                name: SourceName::new(String::new()),
-                description: "No video source".into(),
-            })
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
@@ -79,7 +75,9 @@ impl VideoSource for DynamicVideoSource {
                     continue;
                 }
                 SourceStep::Switch(replacement, generation) => {
-                    info!(source = %replacement.info().name, "activated switched video source");
+                    if let Some(info) = replacement.info() {
+                        info!(source = %info.name, "activated switched video source");
+                    }
                     self.current = Some(replacement);
                     self.generation = generation;
                     self.controller.request_depth_reset();
@@ -370,7 +368,7 @@ mod tests {
     use crate::{
         CameraState, Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig,
         EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline, PipelineBuilder, PixelFormat,
-        PreviewStage, PreviewWidth, SinkInfo, SourceTarget, StepOutcome,
+        PreviewStage, PreviewWidth, SinkInfo, SourceName, SourceTarget, StepOutcome,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -409,7 +407,7 @@ mod tests {
         .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
 
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         controller.select_model(&ModelId::new("s"))?;
 
         let mut pipeline = Pipeline::new(
@@ -427,7 +425,7 @@ mod tests {
         assert_eq!(preview1.dimensions, dims);
         assert_eq!(preview1.rgba, [255, 255, 255, 255].repeat(8));
 
-        controller.switch_source(&SourceTarget::named("cam1"))?;
+        controller.switch_source(&SourceTarget::named("cam1")?)?;
         controller.select_model(&ModelId::new("b"))?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
@@ -437,7 +435,7 @@ mod tests {
         assert_eq!(preview2.rgba, [0, 0, 0, 255].repeat(8));
         assert_eq!(
             controller.status().source.map(|source| source.name),
-            Some(SourceName::new("cam1"))
+            Some(SourceName::new("cam1")?)
         );
         assert_eq!(
             controller.status().active_model.map(|model| model.id),
@@ -483,11 +481,11 @@ mod tests {
             controller.clone(),
         );
 
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
-        controller.switch_source(&SourceTarget::named("cam1"))?;
+        controller.switch_source(&SourceTarget::named("cam1")?)?;
         clock.advance(Duration::from_secs(10));
         assert_eq!(pipeline.step()?, StepOutcome::Processed);
 
@@ -519,7 +517,7 @@ mod tests {
         .models(model_control.clone())
         .build()?;
         model_control.set_sink(Arc::new(controller.clone()));
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         Ok(controller)
     }
 
@@ -606,12 +604,12 @@ mod tests {
             FakeClock::with_step(Duration::from_millis(5)),
             controller.clone(),
         );
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let queued = controller.source_generation();
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let while_queued = controller.source_generation();
         pipeline.step()?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
 
         assert_eq!(
             (queued, while_queued, controller.source_generation()),
@@ -680,7 +678,7 @@ mod tests {
             opens,
             sink,
         } = stoppable_pipeline(4)?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             sink,
@@ -729,7 +727,7 @@ mod tests {
             opens,
             sink,
         } = stoppable_pipeline(4)?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             sink,
@@ -784,7 +782,7 @@ mod tests {
             opens,
             sink,
         } = stoppable_pipeline(4)?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             sink,
@@ -850,7 +848,7 @@ mod tests {
             controller, sink, ..
         } = stoppable_pipeline(1)?;
         controller.set_effect(grey_depth_map())?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             sink,
@@ -906,7 +904,7 @@ mod tests {
         } = stoppable_pipeline(1)?;
         controller.stop();
 
-        let chosen = controller.switch_source(&SourceTarget::named("cam1"))?;
+        let chosen = controller.switch_source(&SourceTarget::named("cam1")?)?;
         let while_stopped = (controller.source_generation(), factory.open_sources());
         controller.start()?;
 
@@ -918,10 +916,10 @@ mod tests {
                 controller.status().source.map(|source| source.name),
             ),
             (
-                SourceName::new("cam1"),
+                SourceName::new("cam1")?,
                 (1, 0),
                 (2, 1),
-                Some(SourceName::new("cam1"))
+                Some(SourceName::new("cam1")?)
             )
         );
         Ok(())
@@ -938,7 +936,7 @@ mod tests {
         let stopper = controller.clone();
         factory.on_next_open(move || stopper.stop());
 
-        let chosen = controller.switch_source(&SourceTarget::named("cam1"))?;
+        let chosen = controller.switch_source(&SourceTarget::named("cam1")?)?;
 
         assert_eq!(
             (
@@ -948,10 +946,10 @@ mod tests {
                 controller.status().source.map(|source| source.name),
             ),
             (
-                SourceName::new("cam1"),
+                SourceName::new("cam1")?,
                 CameraState::Stopped,
                 0,
-                Some(SourceName::new("cam1"))
+                Some(SourceName::new("cam1")?)
             )
         );
         Ok(())
@@ -966,13 +964,14 @@ mod tests {
             ..
         } = stoppable_pipeline(1)?;
         let newer = controller.clone();
+        let target = SourceTarget::named("cam1")?;
         factory.on_next_open(move || {
             newer
-                .switch_source(&SourceTarget::named("cam1"))
+                .switch_source(&target)
                 .expect("the newer switch succeeds");
         });
 
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let queued = match controller.next_source_step(false) {
             SourceStep::Switch(source, _) => Some(source),
             _ => None,
@@ -980,14 +979,16 @@ mod tests {
 
         assert_eq!(
             (
-                queued.as_ref().map(|source| source.info().name),
+                queued
+                    .as_ref()
+                    .and_then(|source| source.info().map(|info| info.name)),
                 factory.open_sources(),
                 controller.status().source.map(|source| source.name)
             ),
             (
-                Some(SourceName::new("cam1")),
+                Some(SourceName::new("cam1")?),
                 1,
-                Some(SourceName::new("cam1"))
+                Some(SourceName::new("cam1")?)
             )
         );
         Ok(())
@@ -1018,7 +1019,7 @@ mod tests {
         let worker = std::thread::spawn(move || pipeline.run());
 
         let failed = observer.wait_for(|status| status.source_error.is_some());
-        controller.switch_source(&SourceTarget::named("cam1"))?;
+        controller.switch_source(&SourceTarget::named("cam1")?)?;
         let recovered = observer.wait_for(|status| status.frames_processed == 2);
         controller.request_shutdown();
         let finished = worker.join().expect("pipeline thread panicked").map(|_| ());
@@ -1078,7 +1079,7 @@ mod tests {
     {
         let observer = Arc::new(SpyObserver::new());
         let (controller, factory) = reopening_pipeline(&observer)?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             SpyVideoSink::new("dp2", "Depth"),
@@ -1112,7 +1113,7 @@ mod tests {
             (
                 CameraState::WaitingForSource,
                 None,
-                Some(SourceName::new("cam0")),
+                Some(SourceName::new("cam0")?),
                 CameraState::Streaming,
                 Ok(())
             )
@@ -1125,7 +1126,7 @@ mod tests {
     {
         let observer = Arc::new(SpyObserver::new());
         let (controller, factory) = reopening_pipeline(&observer)?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
 
         let reopened = controller.reopen_lost_source()?;
 
@@ -1140,7 +1141,7 @@ mod tests {
             .end_of_stream(EndOfStream::WaitForSource)
             .observer(observer.clone())
             .build()?;
-        controller.switch_source(&SourceTarget::named("cam0"))?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
 
         let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),

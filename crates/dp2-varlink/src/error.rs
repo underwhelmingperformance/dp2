@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::{EffectError, ModelControlError, SourceError};
+use dp2_core::{EffectError, InvalidSourceName, ModelControlError, SourceError};
 use thiserror::Error;
 use zlink::introspect;
 
@@ -28,6 +28,9 @@ pub enum Dp2ServiceError {
         /// Explanation of the validation failure.
         message: String,
     },
+
+    /// The request supplied an empty source name.
+    InvalidSourceName,
 
     /// No video source has the requested name.
     SourceNotFound {
@@ -123,6 +126,7 @@ impl std::fmt::Display for Dp2ServiceError {
                 )
             }
             Self::InvalidParameter { message } => write!(f, "invalid parameter: {message}"),
+            Self::InvalidSourceName => write!(f, "{InvalidSourceName}"),
             Self::SourceNotFound { name } => write!(f, "no video source is named {name}"),
             Self::SourceFailed { message } => write!(f, "source error: {message}"),
             Self::ModelNotFound { id } => write!(f, "unknown model: {id}"),
@@ -161,6 +165,12 @@ impl std::fmt::Display for Dp2ServiceError {
 }
 
 impl std::error::Error for Dp2ServiceError {}
+
+impl From<InvalidSourceName> for Dp2ServiceError {
+    fn from(_: InvalidSourceName) -> Self {
+        Self::InvalidSourceName
+    }
+}
 
 impl From<SourceError> for Dp2ServiceError {
     fn from(err: SourceError) -> Self {
@@ -246,7 +256,7 @@ mod tests {
 
     #[rstest]
     #[case::unknown(
-        SourceError::UnknownSource(SourceName::new("cam9")),
+        SourceError::UnknownSource(SourceName::new("cam9").expect("a test source has a name")),
         Dp2ServiceError::SourceNotFound { name: "cam9".into() }
     )]
     #[case::no_default(

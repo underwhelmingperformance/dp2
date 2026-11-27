@@ -748,8 +748,12 @@ impl PipelineController {
     /// )
     /// .sources(factory)
     /// .build()?;
-    /// let info = controller.switch_source(&SourceTarget::named("cam1"))?;
-    /// assert_eq!(info.name, SourceName::new("cam1"));
+    /// let info = controller
+    ///     .switch_source(&SourceTarget::named("cam1").expect("a test source has a name"))?;
+    /// assert_eq!(
+    ///     info.name,
+    ///     SourceName::new("cam1").expect("a test source has a name")
+    /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn switch_source(&self, target: &SourceTarget) -> Result<SourceInfo, SourceError> {
@@ -772,7 +776,7 @@ impl PipelineController {
         }
 
         let (source, generation) = self.open_source(factory.as_ref(), target)?;
-        let info = source.info();
+        let info = source.info().ok_or(SourceError::MissingMetadata)?;
         match self
             .inner
             .source
@@ -918,7 +922,7 @@ impl PipelineController {
 
         let device = factory.import_video(path)?;
         if select {
-            let _ = self.switch_source(&SourceTarget::named(device.name.clone()))?;
+            let _ = self.switch_source(&SourceTarget::Named(device.name.clone()))?;
         }
         Ok(device)
     }
@@ -1580,7 +1584,7 @@ impl PipelineController {
         let factory = self.source_factory()?;
         let (source, generation) =
             self.open_source(factory.as_ref(), &SourceTarget::Named(name))?;
-        let info = source.info();
+        let info = source.info().ok_or(SourceError::MissingMetadata)?;
         if let Some(unused) = self.inner.source.preview(source, generation) {
             drop(unused);
             return Ok(lease);
@@ -1695,7 +1699,10 @@ impl PipelineController {
             }
             None => None,
         };
-        let info = opened.as_ref().map(|(source, _)| source.info());
+        let info = opened
+            .as_ref()
+            .map(|(source, _)| source.info().ok_or(SourceError::MissingMetadata))
+            .transpose()?;
         if !self.inner.source.start(opened) {
             return Ok(());
         }
@@ -3291,8 +3298,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case::unknown_name(
-        SourceTarget::named("missing"),
-        SourceError::UnknownSource(SourceName::new("missing"))
+        SourceTarget::named("missing").expect("a test source has a name"),
+        SourceError::UnknownSource(SourceName::new("missing").expect("a test source has a name"))
     )]
     #[case::no_default(SourceTarget::Default, SourceError::NoDefaultSource)]
     fn selecting_a_missing_source_while_stopped_names_the_problem(
