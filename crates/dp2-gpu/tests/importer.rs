@@ -13,7 +13,7 @@ use std::{
 
 use dp2_core::{
     CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImport, FrameImporter, PixelFormat,
-    VideoFrame,
+    VideoFrame, YuvMatrix,
 };
 #[cfg(target_os = "linux")]
 use dp2_core::{
@@ -392,6 +392,35 @@ fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error
             vec![true]
         ),
         "total difference {difference} over {channels} channels"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::bt601(YuvMatrix::Bt601, [152, 85, 23, 175, 108, 46])]
+#[case::bt709(YuvMatrix::Bt709, [159, 88, 20, 182, 111, 43])]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn the_gpu_importer_uses_the_matrix_of_each_frame(
+    #[case] matrix: YuvMatrix,
+    #[case] pixels: [u8; 6],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(2, 2)?;
+    let captured = CapturedFrame::new(
+        dimensions,
+        CaptureFormat::Nv12,
+        &[100, 120, 100, 120, 91, 162],
+        0,
+        11,
+        12,
+    );
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)));
+    importer.import(&captured)?;
+
+    let actual = importer.import(&captured.with_yuv_matrix(matrix))?;
+
+    assert_eq!(
+        summary(&actual)?,
+        (true, dimensions, 11, 12, pixels.repeat(2))
     );
     Ok(())
 }

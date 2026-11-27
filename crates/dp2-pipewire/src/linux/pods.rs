@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use dp2_core::{CaptureFormat, Dimensions, FrameRate, PixelFormat};
+use dp2_core::{CaptureFormat, Dimensions, FrameRate, PixelFormat, YuvMatrix};
 use pipewire::spa;
 use spa::{
     param::{
@@ -113,6 +113,7 @@ pub(super) struct CaptureVideo {
     pub(super) dimensions: Dimensions,
     /// The nominal frame rate, or `None` for a variable rate.
     pub(super) rate: Option<FrameRate>,
+    pub(super) yuv_matrix: YuvMatrix,
 }
 
 /// Reads the negotiated format `bytes`. Returns `None` for a format that the
@@ -151,10 +152,17 @@ pub(super) fn parse_capture_format(bytes: &[u8]) -> Option<CaptureVideo> {
         Some(Value::Fraction(rate)) => FrameRate::new(rate.num, rate.denom),
         _ => None,
     };
+    let yuv_matrix = match id(spa::sys::SPA_FORMAT_VIDEO_colorMatrix) {
+        Some(spa::sys::SPA_VIDEO_COLOR_MATRIX_BT709) if format != CaptureFormat::Mjpeg => {
+            YuvMatrix::Bt709
+        }
+        _ => YuvMatrix::Bt601,
+    };
     Some(CaptureVideo {
         format,
         dimensions: Dimensions::new(size.width, size.height).ok()?,
         rate,
+        yuv_matrix,
     })
 }
 
@@ -408,12 +416,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::raw(MediaSubtype::Raw, Some(VideoFormat::YUY2), CaptureFormat::Yuy2)]
-    #[case::mjpeg(MediaSubtype::Mjpg, None, CaptureFormat::Mjpeg)]
+    #[case::raw(
+        MediaSubtype::Raw,
+        Some(VideoFormat::YUY2),
+        CaptureFormat::Yuy2,
+        YuvMatrix::Bt709
+    )]
+    #[case::mjpeg(MediaSubtype::Mjpg, None, CaptureFormat::Mjpeg, YuvMatrix::Bt601)]
     fn negotiated_capture_formats_are_read(
         #[case] subtype: MediaSubtype,
         #[case] video_format: Option<VideoFormat>,
         #[case] expected: CaptureFormat,
+        #[case] yuv_matrix: YuvMatrix,
         #[values(false, true)] fixated_choices: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut properties = vec![
@@ -435,6 +449,10 @@ mod tests {
             Property::new(
                 spa::sys::SPA_FORMAT_VIDEO_framerate,
                 Value::Fraction(Fraction { num: 30, denom: 1 }),
+            ),
+            Property::new(
+                spa::sys::SPA_FORMAT_VIDEO_colorMatrix,
+                Value::Id(spa::utils::Id(spa::sys::SPA_VIDEO_COLOR_MATRIX_BT709)),
             ),
         ];
         if let Some(video_format) = video_format {
@@ -460,6 +478,7 @@ mod tests {
                 format: expected,
                 dimensions: Dimensions::new(1280, 720)?,
                 rate: FrameRate::new(30, 1),
+                yuv_matrix,
             })
         );
         Ok(())

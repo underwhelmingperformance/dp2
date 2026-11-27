@@ -397,6 +397,7 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let CaptureVideo {
         format: capture_format,
         dimensions,
+        yuv_matrix,
         ..
     } = format;
     let datas = buffer.datas_mut();
@@ -433,7 +434,8 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
             return;
         };
         CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence)
-    };
+    }
+    .with_yuv_matrix(yuv_matrix);
     let import = Arc::clone(&data.importer)
         .prepare_import(&captured)
         .map_err(PipeWireError::from);
