@@ -13,6 +13,7 @@ import { DaemonLink } from "./daemonLink.js";
 import type { DownloadFailure } from "./jobLedger.js";
 import { JobLedger } from "./jobLedger.js";
 import { Notifier } from "./notifications.js";
+import { type PerformanceAction, performanceWarning } from "./performance.js";
 import { DAEMON_UNIT } from "./presence.js";
 import { DepthCameraIndicator } from "./indicator.js";
 import { DepthCameraToggle } from "./quickSettings.js";
@@ -26,13 +27,7 @@ import {
 } from "./state.js";
 import { SystemdUnit } from "./systemdUnit.js";
 import { failureTitle, type UserAction } from "./text.js";
-import {
-  indicatorView,
-  menuBody,
-  type PerformanceAction,
-  performanceWarning,
-  toggleView,
-} from "./views.js";
+import { indicatorView, menuBody, toggleView } from "./views.js";
 
 /**
  * The extension's Quick Settings toggle and top-bar indicator, driven by the

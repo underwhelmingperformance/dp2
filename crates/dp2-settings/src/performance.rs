@@ -8,8 +8,8 @@ use dp2_varlink::{
 
 use crate::{ModelSize, ModelsView, SizeState};
 
-/// Depth estimation keeps up when it processes at least this share of the
-/// input's frames.
+/// Depth estimation keeps up when it finishes depth maps for at least this
+/// share of the frames that arrive.
 const KEEPS_UP: f64 = 0.6;
 
 /// Why depth estimation is slow.
@@ -55,9 +55,9 @@ pub struct PerformanceWarning {
     pub problem: PerformanceProblem,
     /// The execution provider that runs the model.
     pub provider: ExecutionProviderInfo,
-    /// The frames that depth estimation processes each second.
+    /// The depth maps that depth estimation finishes each second.
     pub processing_fps: f64,
-    /// The input's frames per second.
+    /// The frames that arrive from the input each second.
     pub input_fps: f64,
     /// Whether the input is a video file, as opposed to a camera.
     pub source_is_video: bool,
@@ -87,8 +87,11 @@ pub(crate) fn performance_warning(
         return None;
     }
     let accelerator = status.accelerator?;
-    let processing_fps = status.current_fps?;
-    let input_fps = status.input_fps?;
+    let processing_fps = status.depth_fps?;
+    // The output does not wait for depth, so it runs at the rate at which
+    // frames arrive. That rate can be far below the negotiated rate, as
+    // when a camera's privacy shutter is closed.
+    let input_fps = status.current_fps?;
 
     let problem = match accelerator.device {
         ComputeDeviceInfo::Cpu => PerformanceProblem::OnCpu,
@@ -147,7 +150,16 @@ mod tests {
     use super::*;
     use crate::testing::{catalogue, effects, status};
 
-    fn streaming(device: ComputeDeviceInfo, fps: f64) -> StatusSnapshot {
+    /// A streaming status in which frames arrive at 30 frames per second and
+    /// depth maps finish `depth_fps` times a second on `device`.
+    fn streaming(device: ComputeDeviceInfo, depth_fps: f64) -> StatusSnapshot {
+        arriving(device, 30.0, depth_fps)
+    }
+
+    /// A streaming status in which frames arrive at `frames_fps` from a
+    /// camera that negotiated 30 frames per second, and depth maps finish
+    /// `depth_fps` times a second on `device`.
+    fn arriving(device: ComputeDeviceInfo, frames_fps: f64, depth_fps: f64) -> StatusSnapshot {
         let mut status = status();
         status.state = CameraStateInfo::Streaming;
         status.active_effect.id = "background-blur".into();
@@ -159,9 +171,23 @@ mod tests {
             },
             device,
         });
-        status.current_fps = Some(fps);
+        status.current_fps = Some(frames_fps);
+        status.depth_fps = Some(depth_fps);
         status.input_fps = Some(30.0);
         status
+    }
+
+    #[test]
+    fn a_camera_that_slows_down_does_not_warn_while_depth_keeps_up() {
+        let models = ModelsView::new(&catalogue(&["s-stream4"]), Some("s-stream4"));
+        // A camera with its privacy shutter closed sends a placeholder at
+        // about a third of its negotiated rate.
+        let status = arriving(ComputeDeviceInfo::Gpu, 9.6, 9.6);
+
+        assert_eq!(
+            performance_warning(&status, &effects(), &models, false),
+            None
+        );
     }
 
     #[rstest]

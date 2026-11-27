@@ -5,12 +5,8 @@
 import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
 
 import type { EffectGroup } from "./generated/wire.js";
-import type {
-  PerformanceAction,
-  PerformanceWarning,
-  SetupDownload,
-  ToggleSubtitle,
-} from "./views.js";
+import type { PerformanceAction, PerformanceWarning } from "./performance.js";
+import type { SetupDownload, ToggleSubtitle } from "./views.js";
 
 /** A request that the user made from the menu. */
 export type UserAction =

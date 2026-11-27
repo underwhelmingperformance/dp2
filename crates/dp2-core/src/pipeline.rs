@@ -86,6 +86,10 @@ pub struct PipelineStatus {
     pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
+    /// Smoothed rate at which the depth estimator finishes depth maps, in
+    /// maps per second. The estimator runs at its own rate, so it can be
+    /// lower than the output frame rate.
+    pub depth_fps: Option<f64>,
     /// The nominal frame rate of the source, while frames arrive and once the
     /// source knows it.
     pub input_frame_rate: Option<FrameRate>,
@@ -472,6 +476,7 @@ impl PipelineBuilder {
             frames_processed: 0,
             frames_dropped: 0,
             current_fps: None,
+            depth_fps: None,
             input_frame_rate: None,
             input_format: None,
             last_inference_ms: None,
@@ -611,8 +616,9 @@ impl PipelineController {
         self.inner.source.end_of_stream()
     }
 
-    /// Returns the monotonic source generation counter. It changes each time
-    /// a newly opened source is queued and each time the camera stops.
+    /// Returns the source generation, which only increases. The controller
+    /// increases it when it queues an opened source and when the camera
+    /// stops.
     ///
     /// # Examples
     ///
@@ -1474,6 +1480,7 @@ impl PipelineController {
         }
         self.update_status(|status| {
             status.current_fps = None;
+            status.depth_fps = None;
             if !input_open {
                 status.clear_input();
             }
@@ -1866,7 +1873,10 @@ impl PipelineController {
     /// Records that the pipeline loop has ended.
     fn exited(&self) {
         self.inner.source.exit();
-        self.publish_state_with(|status| status.current_fps.take().is_some());
+        self.publish_state_with(|status| {
+            let had_depth_fps = status.depth_fps.take().is_some();
+            status.current_fps.take().is_some() || had_depth_fps
+        });
     }
 
     /// Records that the stream of frames reaching the pipeline has been
@@ -1876,7 +1886,8 @@ impl PipelineController {
         self.inner.frame_epoch.fetch_add(1, Ordering::AcqRel);
         self.update_status(|status| {
             let had_fps = status.current_fps.take().is_some();
-            status.clear_input() || had_fps
+            let had_depth_fps = status.depth_fps.take().is_some();
+            status.clear_input() || had_fps || had_depth_fps
         });
     }
 
@@ -1912,6 +1923,12 @@ impl PipelineController {
                 status.current_fps = Some(match status.current_fps {
                     Some(prev) => prev * 0.65 + sample_fps * 0.35,
                     None => sample_fps,
+                });
+            }
+            if let Some(sample) = metrics.depth.and_then(|depth| depth.rate) {
+                status.depth_fps = Some(match status.depth_fps {
+                    Some(prev) => prev * 0.65 + sample * 0.35,
+                    None => sample,
                 });
             }
             status.last_inference_ms = metrics.depth.map(|depth| depth.inference_ms);
@@ -2062,6 +2079,11 @@ pub struct Pipeline<S, K, D, C> {
     depth: Option<LatestDepth>,
     /// The frames that the estimator took and has not finished, oldest first.
     submitted: VecDeque<Submitted>,
+    /// When the pipeline accepted the previous depth map, by its clock.
+    last_depth_at: Option<Duration>,
+    /// Depth maps per second, measured between the two newest depth maps and
+    /// not yet reported in the status.
+    depth_rate: Option<f64>,
 }
 
 /// The number of unfinished submissions that the pipeline remembers. An
@@ -2088,6 +2110,9 @@ struct DepthMetrics {
     inference_ms: f64,
     age_ms: Option<f64>,
     focal_length_px: f32,
+    /// Depth maps per second, when a new depth map finished since the
+    /// previous frame.
+    rate: Option<f64>,
 }
 
 /// What the pipeline measured while it processed a frame.
@@ -2159,6 +2184,8 @@ where
             last_frame: None,
             depth: None,
             submitted: VecDeque::new(),
+            last_depth_at: None,
+            depth_rate: None,
         }
     }
 
@@ -2358,19 +2385,22 @@ where
             self.estimator.reset();
             self.depth = None;
             self.submitted.clear();
+            self.last_depth_at = None;
+            self.depth_rate = None;
         }
 
+        let t0 = self.clock.now();
         if let Some(done) = self.estimator.poll() {
             let submitted_at = self.take_submission(done.sequence);
-            if let Err(err) = self.accept_depth(done, Duration::ZERO, submitted_at) {
+            if let Err(err) = self.accept_depth(done, t0, Duration::ZERO, submitted_at) {
                 return Err(self.drop_frame(&err));
             }
         }
-        let t0 = self.clock.now();
         match self.estimator.submit(frame) {
             Submission::Completed(done) => {
-                let elapsed = self.clock.now().saturating_sub(t0);
-                if let Err(err) = self.accept_depth(done, elapsed, Some(t0)) {
+                let finished = self.clock.now();
+                let elapsed = finished.saturating_sub(t0);
+                if let Err(err) = self.accept_depth(done, finished, elapsed, Some(t0)) {
                     return Err(self.drop_frame(&err));
                 }
             }
@@ -2388,22 +2418,29 @@ where
                 .submitted_at
                 .map(|at| t0.saturating_sub(at).as_secs_f64() * 1_000.0),
             focal_length_px: latest.map.focal_length_px(),
+            rate: self.depth_rate.take(),
         };
         Ok((Arc::clone(&latest.map), metrics))
     }
 
     /// Keeps a finished depth map for this frame and later ones, or returns
-    /// the estimator's error. `elapsed` is the time that the pipeline's clock
-    /// measured when the estimator finished inside `submit`, and
-    /// `submitted_at` is when the pipeline submitted the map's frame.
+    /// the estimator's error. `now` is when the pipeline received the map,
+    /// `elapsed` is the time that the pipeline's clock measured when the
+    /// estimator finished inside `submit`, and `submitted_at` is when the
+    /// pipeline submitted the map's frame.
     fn accept_depth(
         &mut self,
         done: CompletedDepth,
+        now: Duration,
         elapsed: Duration,
         submitted_at: Option<Duration>,
     ) -> Result<(), DepthError> {
         let map = done.result?;
         let inference = done.inference.unwrap_or(elapsed);
+        if let Some(previous) = self.last_depth_at.replace(now) {
+            let interval = now.saturating_sub(previous).as_secs_f64();
+            self.depth_rate = (interval > 0.0).then(|| 1.0 / interval);
+        }
         self.depth = Some(LatestDepth {
             map: Arc::new(map),
             inference_ms: inference.as_secs_f64() * 1_000.0,
@@ -2669,6 +2706,7 @@ mod tests {
                 frames_processed: 3,
                 frames_dropped: 0,
                 current_fps: Some(82.5),
+                depth_fps: None,
                 input_frame_rate: None,
                 input_format: None,
                 last_inference_ms: Some(5.0),
@@ -2879,6 +2917,42 @@ mod tests {
         }
 
         assert_eq!(ages, [None, Some(40.0), Some(80.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_reports_how_often_depth_maps_finish() -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (1..=4)
+            .map(|sequence| test_frame(sequence, [1, 2, 3]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([
+                Submission::Taken,
+                Submission::Busy,
+                Submission::Taken,
+                Submission::Busy,
+            ]),
+            polls: VecDeque::from([None, Some(one_metre(1)?), None, Some(one_metre(3)?)]),
+            resets: 0,
+        };
+        let clock = FakeClock::with_step(Duration::ZERO);
+        let mut pipeline = Pipeline::new(source, sink, depth, clock.clone(), controller.clone());
+
+        let mut rates = Vec::new();
+        for _ in 0..4 {
+            pipeline.step()?;
+            rates.push(controller.status().depth_fps);
+            clock.advance(Duration::from_millis(40));
+        }
+
+        assert_eq!(rates, [None, None, None, Some(12.5)]);
         Ok(())
     }
 

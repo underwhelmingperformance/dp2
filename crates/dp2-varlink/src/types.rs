@@ -620,6 +620,10 @@ pub struct StatusSnapshot {
     pub frames_dropped: u64,
     /// Smoothed output frame rate in frames per second.
     pub current_fps: Option<f64>,
+    /// Smoothed rate at which the depth estimator finishes depth maps, in
+    /// maps per second. The estimator runs at its own rate, so it can be
+    /// lower than the output frame rate.
+    pub depth_fps: Option<f64>,
     /// The source's nominal frame rate in frames per second, while frames
     /// arrive and once the source knows it.
     pub input_fps: Option<f64>,
@@ -671,6 +675,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             frames_processed: value.frames_processed,
             frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
+            depth_fps: value.depth_fps,
             input_fps: value.input_frame_rate.map(FrameRate::per_second),
             input_format: value.input_format.map(InputFormatInfo::from),
             last_inference_ms: value.last_inference_ms,
