@@ -808,6 +808,28 @@ impl FakeSourceFactory {
         self.register_frames(name, description, Vec::new());
     }
 
+    /// Removes the source called `name`, as when a camera is unplugged.
+    /// Sources that are already open keep their frames.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SourceFactory, testing::FakeSourceFactory};
+    ///
+    /// let factory = FakeSourceFactory::new();
+    /// factory.register_empty("cam0", "Camera");
+    /// factory.unregister("cam0");
+    /// assert!(factory.list_sources()?.is_empty());
+    /// # Ok::<(), dp2_core::SourceError>(())
+    /// ```
+    pub fn unregister(&self, name: impl Into<SourceName>) {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&name.into());
+        self.changes.notify();
+    }
+
     /// Returns how many opened sources have not been dropped yet.
     ///
     /// # Examples

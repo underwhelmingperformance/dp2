@@ -799,6 +799,56 @@ impl PipelineController {
         Ok(info)
     }
 
+    /// Opens the selected source again when it ended while the camera was on,
+    /// as when its camera was unplugged, and the factory lists it again.
+    /// Returns the source when it opened it, and `None` when no source was
+    /// lost or the lost source is still missing. The daemon calls this
+    /// whenever the list of sources changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if no [`SourceFactory`] is attached, the
+    /// sources cannot be listed, or the source fails to open.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, PipelineController, SinkInfo, testing::FakeSourceFactory,
+    /// };
+    ///
+    /// let factory = Arc::new(FakeSourceFactory::new());
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .sources(factory)
+    /// .build()?;
+    /// assert_eq!(controller.reopen_lost_source()?, None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn reopen_lost_source(&self) -> Result<Option<SourceInfo>, SourceError> {
+        let Some(name) = self.inner.source.lost() else {
+            return Ok(None);
+        };
+        let listed = self
+            .source_factory()?
+            .list_sources()?
+            .iter()
+            .any(|source| source.name == name);
+        if !listed {
+            return Ok(None);
+        }
+        info!(source = %name, "the lost video source is back, so it opens again");
+        self.switch_source(&SourceTarget::Named(name)).map(Some)
+    }
+
     fn source_factory(&self) -> Result<Arc<dyn SourceFactory>, SourceError> {
         self.inner
             .source_factory

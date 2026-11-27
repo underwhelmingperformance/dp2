@@ -1315,6 +1315,16 @@
             as_alice("systemctl --user kill --signal=USR1 dp2-test-camera.service")
             recovered = dp2_await("status", '(status["current_fps"] or 0) > 25')
             assert (recovered["state"], recovered["source_error"]) == ("streaming", None), recovered
+
+        with subtest("a camera that disappears opens again when it comes back"):
+            as_alice("systemctl --user stop dp2-test-camera.service")
+            dp2_await("status", 'status["state"] == "waiting_for_source"')
+            as_alice("systemctl --user start dp2-test-camera.service")
+            back = dp2_await(
+                "status",
+                'status["state"] == "streaming" and status["source_error"] is None',
+            )
+            assert back["source_name"] == "dp2-test-camera", back
       '';
     };
   in {

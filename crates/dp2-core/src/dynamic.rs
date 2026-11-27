@@ -1041,6 +1041,98 @@ mod tests {
         Ok(())
     }
 
+    /// A controller whose factory serves `cam0` with one frame, and which
+    /// waits for another source when one ends.
+    fn reopening_pipeline(
+        observer: &Arc<SpyObserver>,
+    ) -> Result<(PipelineController, Arc<FakeSourceFactory>), Box<dyn std::error::Error>> {
+        let factory = Arc::new(FakeSourceFactory::new());
+        factory.register_frames("cam0", "Camera 0", vec![one_frame(1)?]);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .end_of_stream(EndOfStream::WaitForSource)
+        .observer(observer.clone())
+        .build()?;
+        Ok((controller, factory))
+    }
+
+    fn one_frame(sequence: u64) -> Result<VideoFrame, crate::FrameError> {
+        VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Rgb8,
+            0,
+            sequence,
+            vec![0; 6],
+        )
+    }
+
+    #[test]
+    fn a_lost_camera_opens_again_when_it_is_listed_again() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let observer = Arc::new(SpyObserver::new());
+        let (controller, factory) = reopening_pipeline(&observer)?;
+        controller.switch_source(&SourceTarget::named("cam0"))?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        let worker = std::thread::spawn(move || pipeline.run());
+
+        // The camera's stream ends after its only frame, as when it is
+        // unplugged.
+        let lost = observer.wait_for(|status| {
+            status.frames_processed == 1 && status.state == CameraState::WaitingForSource
+        });
+        factory.unregister("cam0");
+        let while_absent = controller.reopen_lost_source()?;
+        factory.register_frames("cam0", "Camera 0", vec![one_frame(2)?]);
+        let reopened = controller.reopen_lost_source()?.map(|info| info.name);
+        let recovered = observer.wait_for(|status| status.frames_processed == 2);
+        controller.request_shutdown();
+        let finished = worker.join().expect("pipeline thread panicked").map(|_| ());
+
+        assert_eq!(
+            (
+                lost.state,
+                while_absent,
+                reopened,
+                recovered.state,
+                finished
+            ),
+            (
+                CameraState::WaitingForSource,
+                None,
+                Some(SourceName::new("cam0")),
+                CameraState::Streaming,
+                Ok(())
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_camera_that_is_still_opening_is_not_opened_again() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let observer = Arc::new(SpyObserver::new());
+        let (controller, factory) = reopening_pipeline(&observer)?;
+        controller.switch_source(&SourceTarget::named("cam0"))?;
+
+        let reopened = controller.reopen_lost_source()?;
+
+        assert_eq!((reopened, factory.open_sources()), (None, 1));
+        Ok(())
+    }
+
     #[test]
     fn idle_source_clears_frame_rate() -> Result<(), Box<dyn std::error::Error>> {
         let observer = Arc::new(SpyObserver::new());
