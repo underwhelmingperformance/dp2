@@ -7,6 +7,7 @@
   mkServiceArgs = {
     cfg,
     lib,
+    packages,
     pkgs,
   }: let
     modelDirArg =
@@ -14,12 +15,24 @@
       then ["--model-dir" (toString cfg.modelDir)]
       else ["--model-dir" "%h/.local/share/dp2/models"];
     providerArgs = ["--execution-provider" cfg.executionProvider];
+    inherit (cfg.executionProviders) migraphx webgpu;
+    migraphxPackage = packages.onnxruntime-migraphx.override {inherit (migraphx) gpuTarget;};
+    webgpuPackage = packages.onnxruntime-webgpu;
+    pluginArgs =
+      lib.optionals migraphx.enable [
+        "--provider-library"
+        "migraphx-ep=${migraphxPackage}/${migraphxPackage.pluginPath}"
+      ]
+      ++ lib.optionals webgpu.enable [
+        "--provider-library"
+        "${webgpuPackage}/${webgpuPackage.pluginPath}"
+      ];
     ortLibName =
       if pkgs.stdenv.hostPlatform.isDarwin
       then "libonnxruntime.dylib"
       else "libonnxruntime.so";
   in {
-    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ cfg.extraArgs);
+    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ cfg.extraArgs);
     ortEnv = lib.optional (cfg.onnxruntimePackage != null) "ORT_DYLIB_PATH=${cfg.onnxruntimePackage}/lib/${ortLibName}";
   };
 
@@ -29,6 +42,7 @@
     extPkg,
     settingsPkg,
     installGnomeDesc,
+    migraphxOptions ? {},
   }: {
     enable = lib.mkEnableOption "Depth Pro 2 PipeWire virtual camera user service";
 
@@ -83,6 +97,20 @@
       description = "ONNX Runtime execution provider preference. Defaults to auto (tries GPU providers before CPU).";
     };
 
+    executionProviders = {
+      migraphx =
+        {
+          enable = lib.mkEnableOption "the AMD MIGraphX execution provider plugin";
+          gpuTarget = lib.mkOption {
+            type = lib.types.enum ["gfx1151" "gfx1152"];
+            default = "gfx1152";
+            description = "AMD GPU target for the ROCm device libraries.";
+          };
+        }
+        // migraphxOptions;
+      webgpu.enable = lib.mkEnableOption "the WebGPU execution provider plugin";
+    };
+
     onnxruntimePackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
@@ -104,19 +132,34 @@ in {
       ...
     }: let
       cfg = config.services.dp2;
-      pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2;
-      extPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.gnome-shell-extension;
-      settingsPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2-settings;
-      inherit (mkServiceArgs {inherit cfg lib pkgs;}) execArgs ortEnv;
+      packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+      pkg = packages.dp2;
+      extPkg = packages.gnome-shell-extension;
+      settingsPkg = packages.dp2-settings;
+      inherit (mkServiceArgs {inherit cfg lib packages pkgs;}) execArgs ortEnv;
     in {
       options.services.dp2 = mkOptions {
         inherit lib pkg extPkg settingsPkg;
         installGnomeDesc = "Whether to install the dp2 GNOME Shell extension system-wide.";
+        migraphxOptions.users = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [];
+          description = "Accounts that need render group membership to use MIGraphX outside an active local session.";
+        };
       };
 
       config = lib.mkIf cfg.enable {
         services.pipewire.wireplumber.extraConfig."90-dp2-camera-seat" =
           lib.mkIf cfg.allowCamerasWithoutActiveSeat cameraSeatConfig;
+        users.groups.render = lib.mkIf cfg.executionProviders.migraphx.enable {};
+        users.users =
+          lib.mkIf cfg.executionProviders.migraphx.enable (lib.genAttrs
+            cfg.executionProviders.migraphx.users (_: {extraGroups = ["render"];}));
+        services.udev.packages = lib.mkIf cfg.executionProviders.migraphx.enable [
+          (pkgs.writeTextDir "lib/udev/rules.d/70-dp2-migraphx.rules" ''
+            KERNEL=="kfd", GROUP="render", MODE="0660", TAG+="uaccess"
+          '')
+        ];
 
         environment.systemPackages =
           [
@@ -160,10 +203,11 @@ in {
       ...
     }: let
       cfg = config.services.dp2;
-      pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2;
-      extPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.gnome-shell-extension;
-      settingsPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.dp2-settings;
-      inherit (mkServiceArgs {inherit cfg lib pkgs;}) execArgs ortEnv;
+      packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+      pkg = packages.dp2;
+      extPkg = packages.gnome-shell-extension;
+      settingsPkg = packages.dp2-settings;
+      inherit (mkServiceArgs {inherit cfg lib packages pkgs;}) execArgs ortEnv;
     in {
       options.services.dp2 = mkOptions {
         inherit lib pkg extPkg settingsPkg;

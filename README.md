@@ -259,6 +259,21 @@ the built-in providers. When you choose a provider with `--execution-provider`,
 `dp2` uses a plugin's device for that provider if one is registered, such as
 AMD's MIGraphX plugin, `libmigraphx-ep.so`.
 
+The NixOS and Home Manager modules can register the packaged plugins with
+`services.dp2.executionProviders.migraphx.enable` and
+`services.dp2.executionProviders.webgpu.enable`. Both options default to
+`false`. Set `services.dp2.executionProvider` to `migraphx` or `webgpu` to
+select a provider explicitly.
+
+The MIGraphX package supports AMD `gfx1152` and `gfx1151` on x86-64 Linux. Set
+`services.dp2.executionProviders.migraphx.gpuTarget` for the host GPU. On NixOS,
+add accounts that run the daemon outside an active local session to
+`services.dp2.executionProviders.migraphx.users`. The NixOS module grants those
+accounts membership in the `render` group. With Home Manager, the host must
+grant the user access to `/dev/kfd` and the GPU's render node. When registering
+a renamed MIGraphX library from the command line, pass
+`--provider-library migraphx-ep=/path/to/library.so`.
+
 MIGraphX compiles a model before its first frame, which takes a few minutes.
 `dp2` keeps the compiled program in `$XDG_CACHE_HOME/dp2/compiled`, or in the
 directory given by `--compiled-model-dir`, so later loads of the same model skip

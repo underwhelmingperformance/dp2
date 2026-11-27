@@ -214,16 +214,23 @@ _: {
   in {
     dp2.extensionSrc = extensionSrc;
 
-    packages = {
-      default = dp2Wrapped;
-      dp2 = dp2Wrapped;
-      dp2-unwrapped = dp2Unwrapped;
-      dp2-test-camera = dp2TestCamera;
-      dp2-test-hub = dp2TestHub;
-      dp2-settings = dp2Settings;
-      dp2-wire-ts = dp2WireTs;
-      gnome-shell-extension = gnomeShellExtension;
-    };
+    packages =
+      {
+        default = dp2Wrapped;
+        dp2 = dp2Wrapped;
+        dp2-unwrapped = dp2Unwrapped;
+        dp2-test-camera = dp2TestCamera;
+        dp2-test-hub = dp2TestHub;
+        dp2-settings = dp2Settings;
+        dp2-wire-ts = dp2WireTs;
+        gnome-shell-extension = gnomeShellExtension;
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        onnxruntime-webgpu = pkgs.callPackage ./onnxruntime-webgpu.nix {};
+      }
+      // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+        onnxruntime-migraphx = pkgs.callPackage ./onnxruntime-migraphx.nix {};
+      };
 
     apps.default = {
       type = "app";
