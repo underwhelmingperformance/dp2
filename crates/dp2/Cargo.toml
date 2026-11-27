@@ -39,6 +39,7 @@ dp2-inference.workspace = true
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }
+dp2-graph.workspace = true
 half.workspace = true
 ndarray.workspace = true
 ort.workspace = true

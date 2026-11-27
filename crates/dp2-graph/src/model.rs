@@ -88,10 +88,26 @@ impl Model {
     /// # Ok::<(), dp2_graph::GraphError>(())
     /// ```
     pub fn save(&self, path: &Path) -> Result<(), GraphError> {
-        fs::write(path, self.proto.encode_to_vec()).map_err(|source| GraphError::Io {
+        fs::write(path, self.encode()).map_err(|source| GraphError::Io {
             path: path.to_path_buf(),
             source,
         })
+    }
+
+    /// The model in ONNX's binary format, as [`Model::save`] writes it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_graph::Model;
+    ///
+    /// let model = Model::load("depthpro2-s.onnx".as_ref())?;
+    /// assert_eq!(model.encode(), std::fs::read("depthpro2-s.onnx")?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.proto.encode_to_vec()
     }
 
     /// Counts the nodes of each operator type in the main graph.

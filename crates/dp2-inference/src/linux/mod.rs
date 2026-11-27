@@ -9,9 +9,11 @@ mod remote;
 mod scope;
 mod slot;
 mod supervised;
+mod worker;
 
 pub use child::serve_child;
 pub use error::InferenceError;
 pub use loader::ChildEstimatorLoader;
 pub use remote::RemoteSession;
 pub use supervised::SupervisedSession;
+pub use worker::VariantWorker;

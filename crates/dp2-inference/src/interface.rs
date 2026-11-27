@@ -131,6 +131,22 @@ pub struct FocalReply {
     pub focal_length_px: Option<f32>,
 }
 
+/// The largest magnitude of one tensor while `Calibrate` ran the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
+pub struct TensorMagnitude {
+    /// The tensor's name in the graph.
+    pub tensor: String,
+    /// The largest magnitude, or `None` when a value was not a number.
+    pub magnitude: Option<f64>,
+}
+
+/// The result of `Calibrate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct CalibrateReply {
+    /// Each float tensor of the model and its largest magnitude.
+    pub magnitudes: Vec<TensorMagnitude>,
+}
+
 /// The reply to a call that returns nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct Acknowledged {
@@ -174,6 +190,11 @@ pub enum InferenceServiceError {
         /// ONNX Runtime's or dp2's description of the failure.
         description: String,
     },
+    /// The model could not be calibrated.
+    CalibrationFailed {
+        /// ONNX Runtime's, dp2-graph's or dp2's description of the failure.
+        description: String,
+    },
     /// A slot could not be read or written.
     SlotFailed {
         /// The operating system's description of the failure.
@@ -205,6 +226,9 @@ impl std::fmt::Display for InferenceServiceError {
             }
             Self::InferFailed { description } => {
                 write!(f, "the model could not run: {description}")
+            }
+            Self::CalibrationFailed { description } => {
+                write!(f, "could not calibrate the model: {description}")
             }
             Self::SlotFailed { description } => write!(f, "could not use a slot: {description}"),
         }

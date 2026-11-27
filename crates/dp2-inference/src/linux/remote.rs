@@ -24,12 +24,12 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 
 use super::{InferenceError, scope, slot};
 use crate::{
-    Acknowledged, Deadline, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
-    LoadSettings, ProviderInfo,
+    Acknowledged, CalibrateReply, Deadline, FocalInfo, FocalReply, InferReply,
+    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo,
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
-trait InferenceProxy {
+pub(super) trait InferenceProxy {
     async fn load(
         &mut self,
         settings: &LoadSettings,
@@ -53,6 +53,13 @@ trait InferenceProxy {
         &mut self,
         session: &str,
     ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+    async fn calibrate(
+        &mut self,
+        settings: &LoadSettings,
+        frames: u32,
+        focal_length_px: Option<f32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<CalibrateReply, InferenceServiceError>>;
 }
 
 /// The name of the session that a [`RemoteSession`] loads in its child,
@@ -62,7 +69,7 @@ const SESSION: &str = "depth";
 /// The runtime that drives a [`RemoteSession`]'s connection. The daemon can
 /// drop a session inside an async task, where dropping a Tokio runtime
 /// panics, so this shuts the runtime down in the background instead.
-struct ConnectionRuntime(Option<tokio::runtime::Runtime>);
+pub(super) struct ConnectionRuntime(Option<tokio::runtime::Runtime>);
 
 impl ConnectionRuntime {
     fn new() -> std::io::Result<Self> {
@@ -74,7 +81,7 @@ impl ConnectionRuntime {
 
     /// Runs `future` to completion, or returns `None` once the runtime has
     /// shut down.
-    fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
         self.0.as_ref().map(|runtime| runtime.block_on(future))
     }
 }
@@ -90,10 +97,10 @@ impl Drop for ConnectionRuntime {
 /// The child process of a [`RemoteSession`]. Dropping it kills the child and
 /// reaps it on a thread of its own, because the daemon can drop a session
 /// inside an async task, where waiting for the child would block other tasks.
-struct ChildProcess(Option<Child>);
+pub(super) struct ChildProcess(Option<Child>);
 
 impl ChildProcess {
-    fn id(&self) -> Option<u32> {
+    pub(super) fn id(&self) -> Option<u32> {
         self.0.as_ref().map(Child::id)
     }
 
@@ -168,37 +175,7 @@ impl RemoteSession {
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn start(executable: &Path, config: &DepthPro2Config) -> Result<Self, InferenceError> {
-        let (ours, theirs) = StdUnixStream::pair()?;
-        let mut command = Command::new(executable);
-        command
-            .arg("infer")
-            .env("LISTEN_FDS", "1")
-            .env("LISTEN_FDNAMES", "varlink")
-            .env_remove("LISTEN_PID")
-            .fd_mappings(vec![FdMapping {
-                parent_fd: theirs.into(),
-                child_fd: 3,
-            }])
-            .map_err(|_| InferenceError::NoSocket)?;
-        let mut child = ChildProcess(Some(command.spawn()?));
-        // The command keeps the child's end open until it drops. Closing it
-        // here lets this process see the connection close when the child
-        // exits.
-        drop(command);
-
-        let runtime = ConnectionRuntime::new()?;
-        // The child does nothing until its first call, so it is in its scope
-        // before it loads a model.
-        if let Some(pid) = child.id() {
-            runtime.block_on(scope::place(pid));
-        }
-        ours.set_nonblocking(true)?;
-        let mut connection = runtime
-            .block_on(async {
-                let stream = tokio::net::UnixStream::from_std(ours)?;
-                Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
-            })
-            .ok_or(InferenceError::Stopped)??;
+        let (mut child, runtime, mut connection) = spawn_child(executable)?;
 
         let mut fds: Vec<OwnedFd> = vec![File::open(&config.model_path)?.into()];
         if let FocalLengthPolicy::EstimateWithModel(path) = &config.focal_length {
@@ -355,7 +332,7 @@ impl RemoteSession {
 
 /// The settings of `Load` for `config`. `focal_model` is whether the call
 /// also passes a focal length model.
-fn load_settings(config: &DepthPro2Config, focal_model: bool) -> LoadSettings {
+pub(super) fn load_settings(config: &DepthPro2Config, focal_model: bool) -> LoadSettings {
     LoadSettings {
         session: SESSION.to_owned(),
         execution_provider: config.execution_provider.as_str().to_owned(),
@@ -384,6 +361,44 @@ fn load_settings(config: &DepthPro2Config, focal_model: bool) -> LoadSettings {
             .map(ProviderInfo::from)
             .collect(),
     }
+}
+
+/// Starts `executable infer` with one end of a socket pair as its Varlink
+/// socket, puts it in a scope of its own, and connects to it.
+pub(super) fn spawn_child(
+    executable: &Path,
+) -> Result<(ChildProcess, ConnectionRuntime, Connection<Stream>), InferenceError> {
+    let (ours, theirs) = StdUnixStream::pair()?;
+    let mut command = Command::new(executable);
+    command
+        .arg("infer")
+        .env("LISTEN_FDS", "1")
+        .env("LISTEN_FDNAMES", "varlink")
+        .env_remove("LISTEN_PID")
+        .fd_mappings(vec![FdMapping {
+            parent_fd: theirs.into(),
+            child_fd: 3,
+        }])
+        .map_err(|_| InferenceError::NoSocket)?;
+    let child = ChildProcess(Some(command.spawn()?));
+    // The command keeps the child's end open until it drops. Closing it here
+    // lets this process see the connection close when the child exits.
+    drop(command);
+
+    let runtime = ConnectionRuntime::new()?;
+    // The child does nothing until its first call, so it is in its scope
+    // before it loads a model.
+    if let Some(pid) = child.id() {
+        runtime.block_on(scope::place(pid));
+    }
+    ours.set_nonblocking(true)?;
+    let connection = runtime
+        .block_on(async {
+            let stream = tokio::net::UnixStream::from_std(ours)?;
+            Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
+        })
+        .ok_or(InferenceError::Stopped)??;
+    Ok((child, runtime, connection))
 }
 
 fn depth_error(error: impl Into<InferenceError>) -> DepthError {
