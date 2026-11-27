@@ -13,7 +13,8 @@ use ash::vk;
 use dp2_core::{Colormap, DepthMapConfig, Dimensions};
 
 use crate::{
-    FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
+    DepthInput, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
+    depth_input::UploadedDepth,
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
@@ -42,6 +43,7 @@ pub struct DepthMapPass {
     colour_pipeline: Pipeline,
     descriptors: DescriptorSet,
     depth: HostBuffer,
+    uploaded: UploadedDepth,
     bounds: HostBuffer,
     settings: HostBuffer,
     frames: FramePool,
@@ -121,6 +123,7 @@ impl DepthMapPass {
             colour_pipeline,
             descriptors,
             depth,
+            uploaded: UploadedDepth::default(),
             bounds,
             settings,
             frames,
@@ -133,7 +136,8 @@ impl DepthMapPass {
 
     /// Colours `depth`, a depth map in metres in row-major order, as
     /// `config` describes, and returns the frame on the GPU, with an opaque
-    /// alpha, in the pass's layout.
+    /// alpha, in the pass's layout. A [`DepthInput::Map`] that the pass
+    /// uploaded for the previous frame is not uploaded again.
     ///
     /// # Errors
     ///
@@ -153,18 +157,22 @@ impl DepthMapPass {
     /// assert_eq!(frame.bytes()?.len(), 8);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn run(&mut self, depth: &[f32], config: &DepthMapConfig) -> Result<GpuFrame, GpuError> {
+    pub fn run<'d>(
+        &mut self,
+        depth: impl Into<DepthInput<'d>>,
+        config: &DepthMapConfig,
+    ) -> Result<GpuFrame, GpuError> {
+        let depth = depth.into();
         let len = self.dimensions.pixel_count();
-        if depth.len() != len {
+        if depth.values().len() != len {
             return Err(GpuError::WrongDepthLength {
                 expected: len,
-                actual: depth.len(),
+                actual: depth.values().len(),
             });
         }
         self.submission.wait_for_previous()?;
         let bgra = self.layout == FrameLayout::Bgra8;
-        let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
-        self.depth.write(0, &depth_bytes);
+        self.uploaded.write(&mut self.depth, depth);
         self.settings.write(0, &settings(config, bgra));
         let output = self.frames.take()?;
         // SAFETY: the previous submission has finished, and the output

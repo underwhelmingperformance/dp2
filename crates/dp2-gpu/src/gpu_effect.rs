@@ -100,7 +100,7 @@ impl EffectPass {
         &mut self,
         built_in: &BuiltInEffect,
         input: PassInput<'_>,
-        depth: &[f32],
+        depth: &DepthMap,
     ) -> Result<GpuFrame, GpuError> {
         match (self, built_in) {
             (Self::DepthMap(pass), BuiltInEffect::DepthMap(config)) => pass.run(depth, config),
@@ -210,13 +210,9 @@ impl GpuEffect {
             .filter(|gpu| gpu.is_on(context));
         let Some(gpu) = on_device else {
             let frame = Frame::new(layout, dimensions, input.data()?)?;
-            return Ok(Some(pass.run(
-                built_in,
-                frame.into(),
-                depth.values_meters(),
-            )?));
+            return Ok(Some(pass.run(built_in, frame.into(), depth)?));
         };
-        let output = pass.run(built_in, PassInput::Gpu(gpu), depth.values_meters())?;
+        let output = pass.run(built_in, PassInput::Gpu(gpu), depth)?;
         output.keep_until_written(input.clone());
         Ok(Some(output))
     }

@@ -13,6 +13,7 @@
 )]
 
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +24,7 @@ use dp2_core::{
 };
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{
-    BackgroundBlurPass, DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor,
+    BackgroundBlurPass, DepthInput, DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor,
     SubjectDepthPass,
 };
 
@@ -116,13 +117,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu.as_secs_f64() * 1000.0
     );
 
+    time_background_blur(&context, input, &depths)
+}
+
+/// Times the background blur on a frame of `input` with `depths`, in total
+/// and on the frame thread.
+fn time_background_blur(
+    context: &Arc<GpuContext>,
+    input: Dimensions,
+    depths: &[f32],
+) -> Result<(), Box<dyn std::error::Error>> {
     let rgba: Vec<u8> = (0..=250).cycle().take(input.pixel_count() * 4).collect();
     let frame = Frame::new(FrameLayout::Rgba8, input, &rgba)?;
     let config = BackgroundBlurConfig::default();
-    let mut blur = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, input)?;
+    let mut blur = BackgroundBlurPass::new(context, FrameLayout::Rgba8, input)?;
     let gpu = mean(|| {
         // The sink downloads the output, which reads it.
-        std::hint::black_box(blur.run(frame, &depths, &config)?.bytes()?.to_vec());
+        std::hint::black_box(blur.run(frame, depths, &config)?.bytes()?.to_vec());
         Ok(())
     })?;
     let convert = mean(|| {
@@ -139,17 +150,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         convert.as_secs_f64() * 1000.0
     );
 
-    let mut submit = Duration::ZERO;
-    for _ in 0..RUNS {
-        thread::sleep(FRAME_INTERVAL);
-        let start = Instant::now();
-        std::hint::black_box(blur.run(frame, &depths, &config)?);
-        submit += start.elapsed();
+    // A depth map usually lasts several frames, because depth estimation is
+    // slower than the camera.
+    let depth_map = DepthMap::new(input, depths.to_vec(), 500.0)?;
+    for (label, depth) in [
+        ("new depth values each frame", DepthInput::from(depths)),
+        (
+            "the same depth map each frame",
+            DepthInput::from(&depth_map),
+        ),
+    ] {
+        let mut submit = Duration::ZERO;
+        for _ in 0..RUNS {
+            thread::sleep(FRAME_INTERVAL);
+            let start = Instant::now();
+            std::hint::black_box(blur.run(frame, depth, &config)?);
+            submit += start.elapsed();
+        }
+        println!(
+            "1280x720 background blur on the frame thread, one frame every {} ms, {label}: {:.2} ms",
+            FRAME_INTERVAL.as_millis(),
+            (submit / RUNS).as_secs_f64() * 1000.0
+        );
     }
-    println!(
-        "1280x720 background blur on the frame thread, one frame every {} ms: {:.2} ms",
-        FRAME_INTERVAL.as_millis(),
-        (submit / RUNS).as_secs_f64() * 1000.0
-    );
     Ok(())
 }
