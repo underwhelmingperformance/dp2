@@ -156,12 +156,18 @@
             nodes = pipewire_nodes()
             assert "dp2-depth" not in nodes, f"virtual camera exists before any frame: {nodes}"
 
+            detached = json.loads(as_alice("dp2 import-video --no-select ${testVideo}"))
+            assert detached["name"] == "dp2-video-flower", detached
+            dp2_await("sources", 'any(source["name"] == "dp2-video-flower" for source in sources)')
+            assert dp2_await("status")["source_name"] is None
+
+            as_alice("dp2 remove-video dp2-video-flower")
+            dp2_await("sources", 'all(source["name"] != "dp2-video-flower" for source in sources)')
+
             imported = json.loads(as_alice("dp2 import-video ${testVideo}"))
             assert imported["name"] == "dp2-video-flower", f"unexpected imported source: {imported}"
 
-            sources = json.loads(as_alice("dp2 list-sources"))
-            names = [s["name"] for s in sources]
-            assert "dp2-video-flower" in names, f"imported video missing from PipeWire sources: {sources}"
+            dp2_await("status", 'status["source_name"] == "dp2-video-flower"')
 
             preview = dp2_await("preview", "--max-width", "160")
             assert preview["width"] == 160

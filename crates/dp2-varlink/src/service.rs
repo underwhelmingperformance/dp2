@@ -4,20 +4,27 @@
 
 use std::{
     future::Future,
-    os::unix::{fs::FileTypeExt, net::UnixListener as StdUnixListener},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::FileTypeExt, net::UnixListener as StdUnixListener},
+    },
     path::Path,
     pin::Pin,
 };
 
 use dp2_core::{
-    EffectConfig, JobHandle, JobId, ModelControlError, ModelId, ModelJob, PipelineController,
-    PreviewStage, PreviewWidth, SourceName, SourceTarget,
+    EffectConfig, JobHandle, JobId, ModelId, ModelJob, PipelineController, PreviewStage,
+    PreviewWidth, SourceName, SourceTarget,
 };
-use futures_util::{Stream, StreamExt, future, stream};
+use futures_util::{
+    Stream, StreamExt, future,
+    stream::{self, FuturesUnordered},
+};
 use tracing::{debug, info};
 use zlink::{
-    Reply, Server, Service, interface,
-    tokio::unix::{Listener, bind},
+    Call, Connection, Listener as _, Reply, Server, Service, interface,
+    service::{HandleResult, MethodReply},
+    tokio::unix::{Listener, Stream as UnixStream, bind},
 };
 
 use crate::{
@@ -29,6 +36,7 @@ use crate::{
     ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo,
     PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
     StatusReply, StatusSnapshot, VarlinkError,
+    work::{self, DeferredDrop, WorkQueue},
 };
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
@@ -52,19 +60,38 @@ pub fn interface_description() -> &'static zlink::idl::Interface<'static> {
     <Dp2Interface as zlink::service::Interface<zlink::tokio::unix::Stream>>::DESCRIPTION
 }
 
-type JobItem = Result<Reply<JobReply>, Dp2ServiceError>;
+type ReplyItem<T> = Result<Reply<T>, Dp2ServiceError>;
+type Replies<T> = Pin<Box<dyn Stream<Item = ReplyItem<T>> + Send>>;
+
+fn deferred_reply<T: Send + 'static>(
+    result: impl Future<Output = Result<T, Dp2ServiceError>> + Send + 'static,
+) -> Replies<T> {
+    Box::pin(stream::once(async move {
+        result
+            .await
+            .map(|value| Reply::new(Some(value)).set_continues(Some(false)))
+    }))
+}
 
 /// Builds the reply stream for a model request. Without `follow` it sends the
 /// job's current state and ends. With `follow` it then sends each later state
 /// of the job and ends after the reply that reports the job as finished.
 fn job_stream(
-    handle: Result<JobHandle, ModelControlError>,
+    handle: impl Future<Output = Result<JobHandle, Dp2ServiceError>> + Send + 'static,
     follow: bool,
-) -> Pin<Box<dyn Stream<Item = JobItem> + Send>> {
-    let JobHandle { job, updates } = match handle {
-        Ok(queued) => queued,
-        Err(err) => return Box::pin(stream::once(future::ready(Err(err.into())))),
-    };
+) -> Replies<JobReply> {
+    Box::pin(
+        stream::once(async move {
+            match handle.await {
+                Ok(handle) => job_updates(handle, follow),
+                Err(err) => Box::pin(stream::once(future::ready(Err(err)))),
+            }
+        })
+        .flatten(),
+    )
+}
+
+fn job_updates(JobHandle { job, updates }: JobHandle, follow: bool) -> Replies<JobReply> {
     let follow = follow && !job.is_finished();
     let first = stream::once(future::ready(Ok(job_reply(&job, follow))));
     if !follow {
@@ -110,27 +137,32 @@ fn status_stream(
 /// Builds the reply stream for `WatchModels`. It sends the current models and
 /// jobs, and with `more` it sends them again after every change. Changes that
 /// arrive while a reply is being sent are combined into the next reply.
-fn models_stream(
-    controller: PipelineController,
-    more: bool,
-) -> Pin<Box<dyn Stream<Item = Reply<ModelsStateReply>> + Send>> {
+fn models_stream(controller: PipelineController, more: bool) -> Replies<ModelsStateReply> {
     let changes = controller.subscribe_models();
-    let reply = move |controller: &PipelineController| {
-        Reply::new(Some(ModelsStateReply::from(controller.models_snapshot())))
-            .set_continues(Some(more))
-    };
-    let first = stream::once(future::ready(reply(&controller)));
-    if !more {
-        return Box::pin(first);
-    }
-    let later = stream::unfold(
-        (controller, changes),
-        move |(controller, mut changes)| async move {
-            changes.changed().await;
-            Some((reply(&controller), (controller, changes)))
+    snapshots(changes, more, move || {
+        Ok(ModelsStateReply::from(controller.models_snapshot()))
+    })
+}
+
+fn snapshots<T: Send + 'static>(
+    changes: dp2_core::ChangeSubscription,
+    more: bool,
+    read: impl Fn() -> Result<T, Dp2ServiceError> + Clone + Send + 'static,
+) -> Replies<T> {
+    Box::pin(stream::unfold(
+        Some((changes, read, false)),
+        move |state| async move {
+            let (mut changes, read, wait) = state?;
+            if wait {
+                changes.changed().await;
+            }
+            let reply = work::read(read.clone())
+                .await
+                .map(|snapshot| Reply::new(Some(snapshot)).set_continues(Some(more)));
+            let next = (more && reply.is_ok()).then_some((changes, read, true));
+            Some((reply, next))
         },
-    );
-    Box::pin(first.chain(later))
+    ))
 }
 
 /// Lists the sources for `ListSources` and `WatchSources`.
@@ -147,26 +179,9 @@ fn sources_reply(controller: &PipelineController) -> Result<SourcesReply, Dp2Ser
 /// Builds the reply stream for `WatchSources`. It sends the current sources,
 /// and with `more` it sends them again whenever a source appears or
 /// disappears.
-fn sources_stream(
-    controller: PipelineController,
-    more: bool,
-) -> Pin<Box<dyn Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Send>> {
+fn sources_stream(controller: PipelineController, more: bool) -> Replies<SourcesReply> {
     let changes = controller.subscribe_sources();
-    let reply = move |controller: &PipelineController| {
-        sources_reply(controller).map(|sources| Reply::new(Some(sources)).set_continues(Some(more)))
-    };
-    let first = stream::once(future::ready(reply(&controller)));
-    if !more {
-        return Box::pin(first);
-    }
-    let later = stream::unfold(
-        (controller, changes),
-        move |(controller, mut changes)| async move {
-            changes.changed().await;
-            Some((reply(&controller), (controller, changes)))
-        },
-    );
-    Box::pin(first.chain(later))
+    snapshots(changes, more, move || sources_reply(&controller))
 }
 
 /// Which preview a client asked for, and how wide.
@@ -207,31 +222,33 @@ fn preview_stream(
     controller: PipelineController,
     request: PreviewRequest,
     more: bool,
-) -> Pin<Box<dyn Stream<Item = Result<Reply<PreviewReply>, Dp2ServiceError>> + Send>> {
-    let reply = move |controller: &PipelineController| {
-        preview_reply(controller, request)
-            .map(|preview| Reply::new(Some(preview)).set_continues(Some(more)))
-    };
-    if !more {
-        return Box::pin(stream::once(future::ready(reply(&controller))));
-    }
-    let lease = match request.stage {
-        PreviewStage::Input => match controller.lease_input() {
-            Ok(lease) => Some(lease),
-            Err(err) => return Box::pin(stream::once(future::ready(Err(err.into())))),
-        },
-        PreviewStage::Output => None,
-    };
+    sources: &WorkQueue,
+) -> Replies<PreviewReply> {
     let changes = controller.subscribe_preview(request.stage);
-    let first = stream::once(future::ready(reply(&controller)));
-    let later = stream::unfold(
-        (controller, changes, lease),
-        move |(controller, mut changes, lease)| async move {
-            changes.changed().await;
-            Some((reply(&controller), (controller, changes, lease)))
-        },
-    );
-    Box::pin(first.chain(later))
+    let lease = (more && request.stage == PreviewStage::Input).then(|| {
+        let controller = controller.clone();
+        sources.submit(move || Ok(DeferredDrop::new(controller.lease_input()?)))
+    });
+    Box::pin(
+        stream::once(async move {
+            let lease = if let Some(lease) = lease {
+                match lease.await {
+                    Ok(opened) => Some(opened),
+                    Err(err) => {
+                        return Box::pin(stream::once(future::ready(Err(err)))) as Replies<_>;
+                    }
+                }
+            } else {
+                None
+            };
+            let replies = snapshots(changes, more, move || preview_reply(&controller, request));
+            Box::pin(replies.map(move |reply| {
+                let _lease = &lease;
+                reply
+            }))
+        })
+        .flatten(),
+    )
 }
 
 fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
@@ -241,8 +258,11 @@ fn job_reply(job: &ModelJob, continues: bool) -> Reply<JobReply> {
     .set_continues(Some(continues))
 }
 
+#[derive(Clone)]
 struct Dp2Interface {
     controller: PipelineController,
+    sources: WorkQueue,
+    models: WorkQueue,
 }
 
 #[expect(
@@ -302,74 +322,111 @@ impl Dp2Interface {
         }
     }
 
-    async fn get_effect(&self) -> EffectReply {
-        EffectReply {
-            effect: EffectSettings::from(&self.controller.active_effect()),
-        }
+    #[zlink(more)]
+    async fn get_effect(
+        &self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<EffectReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(work::read(move || {
+            Ok(EffectReply {
+                effect: EffectSettings::from(&controller.active_effect()),
+            })
+        }))
     }
 
-    async fn set_effect(&mut self, effect: EffectSettings) -> Result<EffectReply, Dp2ServiceError> {
-        let config = EffectConfig::try_from(effect).map_err(Dp2ServiceError::from)?;
-        let applied = self
-            .controller
-            .set_effect(config)
-            .map_err(Dp2ServiceError::from)?;
-        Ok(EffectReply {
-            effect: EffectSettings::from(&applied),
-        })
+    #[zlink(more)]
+    async fn set_effect(
+        &mut self,
+        _more: bool,
+        effect: EffectSettings,
+    ) -> impl Stream<Item = Result<Reply<EffectReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.models.submit(move || {
+            let config = EffectConfig::try_from(effect)?;
+            let applied = controller.set_effect(config)?;
+            Ok(EffectReply {
+                effect: EffectSettings::from(&applied),
+            })
+        }))
     }
 
-    async fn list_sources(&self) -> Result<SourcesReply, Dp2ServiceError> {
-        sources_reply(&self.controller)
+    #[zlink(more)]
+    async fn list_sources(
+        &self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<SourcesReply>, Dp2ServiceError>> + Unpin {
+        sources_stream(self.controller.clone(), false)
     }
 
-    async fn set_source(&mut self, name: Option<String>) -> Result<SourceReply, Dp2ServiceError> {
-        let name = name.map(SourceName::try_from).transpose()?;
-        let info = self
-            .controller
-            .switch_source(&SourceTarget::from(name))
-            .map_err(Dp2ServiceError::from)?;
-        Ok(SourceReply {
-            name: info.name.into(),
-            description: info.description,
-        })
+    #[zlink(more)]
+    async fn set_source(
+        &mut self,
+        _more: bool,
+        name: Option<String>,
+    ) -> impl Stream<Item = Result<Reply<SourceReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.sources.submit(move || {
+            let name = name.map(SourceName::try_from).transpose()?;
+            let info = controller.switch_source(&SourceTarget::from(name))?;
+            Ok(SourceReply {
+                name: info.name.into(),
+                description: info.description,
+            })
+        }))
     }
 
+    #[zlink(more)]
     async fn import_video(
         &mut self,
+        _more: bool,
         path: String,
         select: Option<bool>,
-    ) -> Result<SourceReply, Dp2ServiceError> {
-        let device = self
-            .controller
-            .import_video(Path::new(&path), select.unwrap_or(true))
-            .map_err(Dp2ServiceError::from)?;
-        Ok(SourceReply {
-            name: device.name.into(),
-            description: device.description,
-        })
+    ) -> impl Stream<Item = Result<Reply<SourceReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.sources.submit(move || {
+            let device = controller.import_video(Path::new(&path), select.unwrap_or(true))?;
+            Ok(SourceReply {
+                name: device.name.into(),
+                description: device.description,
+            })
+        }))
     }
 
-    async fn remove_video(&mut self, name: String) -> Result<AckReply, Dp2ServiceError> {
-        self.controller
-            .remove_video(&SourceName::try_from(name)?)
-            .map_err(Dp2ServiceError::from)?;
-        Ok(AckReply { ok: true })
+    #[zlink(more)]
+    async fn remove_video(
+        &mut self,
+        _more: bool,
+        name: String,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.sources.submit(move || {
+            controller.remove_video(&SourceName::try_from(name)?)?;
+            Ok(AckReply { ok: true })
+        }))
     }
 
-    async fn list_models(&self, id: Option<String>) -> Result<ModelsReply, Dp2ServiceError> {
-        let snapshot = self.controller.models_snapshot();
-        let mut models = snapshot.models;
-        if let Some(id) = id {
-            models.retain(|model| model.id.as_str() == id);
-            if models.is_empty() {
-                return Err(Dp2ServiceError::ModelNotFound { id });
+    #[zlink(more)]
+    async fn list_models(
+        &self,
+        _more: bool,
+        id: Option<String>,
+    ) -> impl Stream<Item = Result<Reply<ModelsReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(work::read(move || {
+            let snapshot = controller.models_snapshot();
+            let mut models = snapshot.models;
+            if let Some(id) = id {
+                models.retain(|model| model.id.as_str() == id);
+                if models.is_empty() {
+                    return Err(Dp2ServiceError::ModelNotFound { id });
+                }
             }
-        }
-        Ok(ModelsReply {
-            models: models.into_iter().map(ModelInfo::from).collect(),
-            downloads: snapshot.downloads.into(),
-        })
+            Ok(ModelsReply {
+                models: models.into_iter().map(ModelInfo::from).collect(),
+                downloads: snapshot.downloads.into(),
+            })
+        }))
     }
 
     #[zlink(more)]
@@ -379,7 +436,10 @@ impl Dp2Interface {
         id: String,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let queued = self.controller.select_model(&ModelId::new(id));
+        let controller = self.controller.clone();
+        let queued = self
+            .models
+            .submit(move || Ok(controller.select_model(&ModelId::new(id))?));
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -390,7 +450,10 @@ impl Dp2Interface {
         id: String,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let queued = self.controller.download_model(&ModelId::new(id));
+        let controller = self.controller.clone();
+        let queued = self
+            .models
+            .submit(move || Ok(controller.download_model(&ModelId::new(id))?));
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -400,7 +463,8 @@ impl Dp2Interface {
         more: bool,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let queued = self.controller.refresh_models();
+        let controller = self.controller.clone();
+        let queued = self.models.submit(move || Ok(controller.refresh_models()?));
         job_stream(queued, more && notify_job_changes.unwrap_or(false))
     }
 
@@ -411,54 +475,88 @@ impl Dp2Interface {
         id: u64,
         notify_job_changes: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<JobReply>, Dp2ServiceError>> + Unpin {
-        let watched = self.controller.watch_model_job(JobId::from(id));
+        let controller = self.controller.clone();
+        let watched = work::read(move || Ok(controller.watch_model_job(JobId::from(id))?));
         job_stream(watched, more && notify_job_changes.unwrap_or(false))
     }
 
-    async fn list_jobs(&self, id: Option<u64>, model: Option<String>) -> JobsReply {
-        let jobs = self
-            .controller
-            .models_snapshot()
-            .jobs
-            .into_iter()
-            .filter(|job| id.is_none_or(|id| u64::from(job.id) == id))
-            .filter(|job| {
-                model
-                    .as_deref()
-                    .is_none_or(|model| job.target.model().is_some_and(|m| m.as_str() == model))
-            })
-            .map(ModelJobInfo::from)
-            .collect();
-        JobsReply { jobs }
+    #[zlink(more)]
+    async fn list_jobs(
+        &self,
+        _more: bool,
+        id: Option<u64>,
+        model: Option<String>,
+    ) -> impl Stream<Item = Result<Reply<JobsReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(work::read(move || {
+            let jobs = controller
+                .models_snapshot()
+                .jobs
+                .into_iter()
+                .filter(|job| id.is_none_or(|id| u64::from(job.id) == id))
+                .filter(|job| {
+                    model
+                        .as_deref()
+                        .is_none_or(|model| job.target.model().is_some_and(|m| m.as_str() == model))
+                })
+                .map(ModelJobInfo::from)
+                .collect();
+            Ok(JobsReply { jobs })
+        }))
     }
 
-    async fn set_downloads_allowed(&mut self, allowed: bool) -> Result<AckReply, Dp2ServiceError> {
-        self.controller
-            .set_downloads_allowed(allowed)
-            .map_err(Dp2ServiceError::from)?;
-        Ok(AckReply { ok: true })
+    #[zlink(more)]
+    async fn set_downloads_allowed(
+        &mut self,
+        _more: bool,
+        allowed: bool,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.models.submit(move || {
+            controller.set_downloads_allowed(allowed)?;
+            Ok(AckReply { ok: true })
+        }))
     }
 
-    async fn remove_model(&mut self, id: String) -> Result<AckReply, Dp2ServiceError> {
-        self.controller
-            .remove_model(&ModelId::new(id))
-            .map_err(Dp2ServiceError::from)?;
-        Ok(AckReply { ok: true })
+    #[zlink(more)]
+    async fn remove_model(
+        &mut self,
+        _more: bool,
+        id: String,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.models.submit(move || {
+            controller.remove_model(&ModelId::new(id))?;
+            Ok(AckReply { ok: true })
+        }))
     }
 
-    async fn cancel_job(&mut self, id: u64) -> Result<AckReply, Dp2ServiceError> {
-        self.controller
-            .cancel_model_job(JobId::from(id))
-            .map_err(Dp2ServiceError::from)?;
-        Ok(AckReply { ok: true })
+    #[zlink(more)]
+    async fn cancel_job(
+        &mut self,
+        _more: bool,
+        id: u64,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.models.submit(move || {
+            controller.cancel_model_job(JobId::from(id))?;
+            Ok(AckReply { ok: true })
+        }))
     }
 
+    #[zlink(more)]
     async fn get_preview(
         &self,
+        _more: bool,
         max_width: Option<u32>,
         stage: Option<PreviewStageInfo>,
-    ) -> Result<PreviewReply, Dp2ServiceError> {
-        preview_reply(&self.controller, preview_request(stage, max_width))
+    ) -> impl Stream<Item = Result<Reply<PreviewReply>, Dp2ServiceError>> + Unpin {
+        preview_stream(
+            self.controller.clone(),
+            preview_request(stage, max_width),
+            false,
+            &self.sources,
+        )
     }
 
     #[zlink(more)]
@@ -472,6 +570,7 @@ impl Dp2Interface {
             self.controller.clone(),
             preview_request(stage, max_width),
             more,
+            &self.sources,
         )
     }
 
@@ -480,14 +579,28 @@ impl Dp2Interface {
         AckReply { ok: true }
     }
 
-    async fn stop(&mut self) -> AckReply {
-        self.controller.stop();
-        AckReply { ok: true }
+    #[zlink(more)]
+    async fn stop(
+        &mut self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.sources.submit(move || {
+            controller.stop();
+            Ok(AckReply { ok: true })
+        }))
     }
 
-    async fn start(&mut self) -> Result<AckReply, Dp2ServiceError> {
-        self.controller.start().map_err(Dp2ServiceError::from)?;
-        Ok(AckReply { ok: true })
+    #[zlink(more)]
+    async fn start(
+        &mut self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<AckReply>, Dp2ServiceError>> + Unpin {
+        let controller = self.controller.clone();
+        deferred_reply(self.sources.submit(move || {
+            controller.start()?;
+            Ok(AckReply { ok: true })
+        }))
     }
 
     async fn shutdown(&mut self) -> AckReply {
@@ -500,7 +613,7 @@ impl Dp2Interface {
     async fn watch_models(
         &self,
         more: bool,
-    ) -> impl Stream<Item = Reply<ModelsStateReply>> + Unpin {
+    ) -> impl Stream<Item = Result<Reply<ModelsStateReply>, Dp2ServiceError>> + Unpin {
         models_stream(self.controller.clone(), more)
     }
 
@@ -526,6 +639,40 @@ impl Dp2Interface {
     url = "https://github.com/underwhelmingperformance/dp2"
 )]
 struct Dp2Service(Dp2Interface);
+
+struct ClientService(Dp2Service);
+
+impl Service<UnixStream> for ClientService {
+    type MethodCall<'de> = <Dp2Service as Service<UnixStream>>::MethodCall<'de>;
+    type ReplyParams<'ser> = <Dp2Service as Service<UnixStream>>::ReplyParams<'ser>;
+    type ReplyError<'ser> = <Dp2Service as Service<UnixStream>>::ReplyError<'ser>;
+    type ReplyStream = <Dp2Service as Service<UnixStream>>::ReplyStream;
+    type ReplyStreamParams = <Dp2Service as Service<UnixStream>>::ReplyStreamParams;
+    type ReplyStreamError = <Dp2Service as Service<UnixStream>>::ReplyStreamError;
+    type Upgrade = <Dp2Service as Service<UnixStream>>::Upgrade;
+
+    async fn handle<'ser>(
+        &'ser mut self,
+        call: &'ser Call<Self::MethodCall<'_>>,
+        connection: &mut Connection<UnixStream>,
+        fds: Vec<OwnedFd>,
+    ) -> HandleResult<
+        Self::ReplyParams<'ser>,
+        Self::ReplyStream,
+        Self::ReplyError<'ser>,
+        Self::Upgrade,
+    > {
+        let (reply, fds) = self.0.handle(call, connection, fds).await;
+        match reply {
+            // zlink only suppresses single replies to oneway calls.
+            MethodReply::Multi(mut replies) if call.oneway() => {
+                let _ = replies.next().await;
+                (MethodReply::Single(None), Vec::new())
+            }
+            reply => (reply, fds),
+        }
+    }
+}
 
 /// Serves `uk.org.orangesquash.dp2` on an already-bound Unix listener (for
 /// example one passed by systemd socket activation) until `shutdown` resolves.
@@ -695,15 +842,62 @@ async fn run_server<F>(
 where
     F: Future<Output = ()>,
 {
-    let service = Dp2Service(Dp2Interface { controller });
-    let server = Server::new(listener, service);
+    let (sources, source_worker) = WorkQueue::new();
+    let (models, model_worker) = WorkQueue::new();
+    let interface = Dp2Interface {
+        controller,
+        sources,
+        models,
+    };
 
     tokio::select! {
-        res = server.run() => res.map_err(VarlinkError::from),
+        res = serve_clients(listener, interface) => res,
+        () = source_worker.run() => Ok(()),
+        () = model_worker.run() => Ok(()),
         () = shutdown => {
             debug!("stopping Varlink server");
             Ok(())
         }
+    }
+}
+
+async fn serve_clients(
+    mut listener: Listener,
+    interface: Dp2Interface,
+) -> Result<(), VarlinkError> {
+    let mut clients = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let Some(connection) = result? else {
+                    return Ok(());
+                };
+                let service = ClientService(Dp2Service(interface.clone()));
+                // A zlink server awaits each socket write before serving another connection.
+                let client = Server::new(NoMoreConnections::default(), service)
+                    .with_connections([connection]);
+                clients.push(client.run());
+            }
+            Some(result) = clients.next() => {
+                if let Err(err) = result {
+                    debug!(error = %err, "Varlink connection ended");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NoMoreConnections(bool);
+
+impl zlink::Listener for NoMoreConnections {
+    type Socket = UnixStream;
+
+    async fn accept(&mut self) -> zlink::Result<Option<Connection<UnixStream>>> {
+        if std::mem::replace(&mut self.0, true) {
+            return future::pending().await;
+        }
+        Ok(None)
     }
 }
 
@@ -736,16 +930,121 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), std::io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
 
     use dp2_core::{
-        EffectRegistry, SinkInfo,
+        ChangeSubscription, EffectRegistry, SinkInfo, SourceError, SourceFactory, SourceName,
+        SourceStop, SourceTarget, VideoDeviceDescriptor, VideoSource,
         testing::{FakeModelControl, FakeSourceFactory},
     };
     use futures_util::FutureExt;
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::Dp2VarlinkClient;
+
+    struct GatedImport {
+        sources: FakeSourceFactory,
+        started: tokio::sync::Notify,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl SourceFactory for GatedImport {
+        fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
+            self.sources.list_sources()
+        }
+
+        fn subscribe(&self) -> ChangeSubscription {
+            self.sources.subscribe()
+        }
+
+        fn open_source(
+            &self,
+            target: &SourceTarget,
+            stop: SourceStop,
+        ) -> Result<Box<dyn VideoSource>, SourceError> {
+            self.sources.open_source(target, stop)
+        }
+
+        fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
+            self.started.notify_one();
+            self.release
+                .lock()
+                .expect("the import gate was poisoned")
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| SourceError::NoDefaultSource)?;
+            self.sources.import_video(path)
+        }
+
+        fn remove_video(&self, name: &SourceName) -> Result<(), SourceError> {
+            self.sources.remove_video(name)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_client_gets_status_while_an_import_is_preparing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink.sock");
+        let (release, gate) = mpsc::channel();
+        let factory = Arc::new(GatedImport {
+            sources: FakeSourceFactory::new(),
+            started: tokio::sync::Notify::new(),
+            release: Mutex::new(gate),
+        });
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory.clone())
+        .build()?;
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async move {
+            let _ = stopped.await;
+        });
+        let clients = async {
+            let importer = async {
+                Dp2VarlinkClient::connect(&socket)
+                    .await?
+                    .import_video("/tmp/varlink-clip.webm", true)
+                    .await
+            };
+            let observer = async {
+                let mut client = Dp2VarlinkClient::connect(&socket).await?;
+                factory.started.notified().await;
+                let before = client.get_status().await?;
+                release.send(())?;
+                Ok::<_, Box<dyn std::error::Error>>(before)
+            };
+            let result = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(importer, observer)
+            })
+            .await;
+            let _ = shutdown.send(());
+            result
+        };
+        let (server_result, results) = tokio::join!(server, clients);
+        server_result?;
+        let (imported, before) = results?;
+        assert_eq!(
+            (before?.source_name, imported?),
+            (
+                None,
+                SourceReply {
+                    name: "dp2-video-varlink-clip".into(),
+                    description: "Video: varlink-clip".into(),
+                }
+            )
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn watch_status_sends_the_current_status_and_then_each_change_once()
@@ -808,13 +1107,28 @@ mod tests {
             width: PreviewWidth::DEFAULT,
         };
 
-        let mut output = preview_stream(controller.clone(), request(PreviewStage::Output), true);
+        let (sources, worker) = WorkQueue::new();
+        let worker = tokio::spawn(worker.run());
+        let mut output = preview_stream(
+            controller.clone(),
+            request(PreviewStage::Output),
+            true,
+            &sources,
+        );
         let output_first = output.next().await;
         let open_for_output = factory.open_sources();
-        let mut input = preview_stream(controller.clone(), request(PreviewStage::Input), true);
+        let mut input = preview_stream(
+            controller.clone(),
+            request(PreviewStage::Input),
+            true,
+            &sources,
+        );
         let input_first = output_first.and(input.next().await);
         let open_for_input = factory.open_sources();
         drop(input);
+        drop(sources);
+        worker.await?;
+        factory.wait_for_open_sources(0);
 
         let frame = |reply: Option<Result<Reply<PreviewReply>, Dp2ServiceError>>| {
             reply
@@ -894,7 +1208,9 @@ mod tests {
         .build()?;
         let mut replies = models_stream(controller.clone(), true);
 
-        let state = |reply: Option<Reply<ModelsStateReply>>| reply.and_then(Reply::into_parameters);
+        let state = |reply: Option<ReplyItem<ModelsStateReply>>| {
+            reply.and_then(Result::ok).and_then(Reply::into_parameters)
+        };
         let initial = state(replies.next().await);
         let queued = controller.refresh_models()?.job.id;
         let after_queue = state(replies.next().await);

@@ -28,9 +28,11 @@ trait Dp2Proxy {
     #[zlink(more)]
     async fn watch_models(
         &mut self,
-    ) -> zlink::Result<impl futures_util::Stream<Item = zlink::Result<Result<ModelsStateReply, ()>>>>;
+    ) -> zlink::Result<
+        impl futures_util::Stream<Item = zlink::Result<Result<ModelsStateReply, Dp2ServiceError>>>,
+    >;
     async fn list_effects(&mut self) -> zlink::Result<Result<EffectsReply, ()>>;
-    async fn get_effect(&mut self) -> zlink::Result<Result<EffectReply, ()>>;
+    async fn get_effect(&mut self) -> zlink::Result<Result<EffectReply, Dp2ServiceError>>;
     async fn set_effect(
         &mut self,
         effect: &EffectSettings,
@@ -94,7 +96,7 @@ trait Dp2Proxy {
         &mut self,
         id: Option<u64>,
         model: Option<&str>,
-    ) -> zlink::Result<Result<JobsReply, ()>>;
+    ) -> zlink::Result<Result<JobsReply, Dp2ServiceError>>;
     async fn get_job(
         &mut self,
         id: u64,
@@ -134,7 +136,7 @@ trait Dp2Proxy {
         impl futures_util::Stream<Item = zlink::Result<Result<PreviewReply, Dp2ServiceError>>>,
     >;
     async fn reset_depth_state(&mut self) -> zlink::Result<Result<AckReply, ()>>;
-    async fn stop(&mut self) -> zlink::Result<Result<AckReply, ()>>;
+    async fn stop(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn start(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn shutdown(&mut self) -> zlink::Result<Result<AckReply, ()>>;
 }
@@ -261,9 +263,7 @@ impl Dp2VarlinkClient {
         VarlinkError,
     > {
         let replies = self.connection.watch_models().await?;
-        Ok(replies.map(|reply| -> Result<_, VarlinkError> {
-            reply?.map_err(|()| VarlinkError::EmptyErrorReply)
-        }))
+        Ok(replies.map(|reply| -> Result<_, VarlinkError> { Ok(reply??) }))
     }
 
     /// Lists all frame effects registered in the running daemon.
@@ -311,11 +311,7 @@ impl Dp2VarlinkClient {
     /// # }
     /// ```
     pub async fn get_effect(&mut self) -> Result<EffectSettings, VarlinkError> {
-        let reply = self
-            .connection
-            .get_effect()
-            .await?
-            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        let reply = self.connection.get_effect().await??;
         Ok(reply.effect)
     }
 
@@ -686,11 +682,7 @@ impl Dp2VarlinkClient {
     /// # }
     /// ```
     pub async fn list_jobs(&mut self) -> Result<Vec<ModelJobInfo>, VarlinkError> {
-        let reply = self
-            .connection
-            .list_jobs(None, None)
-            .await?
-            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        let reply = self.connection.list_jobs(None, None).await??;
         Ok(reply.jobs)
     }
 
@@ -941,11 +933,7 @@ impl Dp2VarlinkClient {
     /// # }
     /// ```
     pub async fn stop(&mut self) -> Result<(), VarlinkError> {
-        let _ = self
-            .connection
-            .stop()
-            .await?
-            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        let _ = self.connection.stop().await??;
         Ok(())
     }
 
@@ -1207,6 +1195,122 @@ mod tests {
                 after.map(|frame| frame.map(|frame| (frame.width, frame.height, frame.sequence)))
             ),
             (Some(None), Some(Some((2, 1, 7))))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_its_preview_does_not_block_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink.sock");
+        let sink = SpyVideoSink::new("dp2-depth", "Depth");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )?;
+        let frame = VideoFrame::packed(
+            Dimensions::new(640, 360)?,
+            PixelFormat::Rgba8,
+            0,
+            7,
+            vec![255; 640 * 360 * 4],
+        )?;
+        let mut pipeline = Pipeline::new(
+            FakeVideoSource::from_frames("cam0", "Camera", vec![frame]),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(std::time::Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+
+        let (shutdown, stopped) = oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async move {
+            let _ = stopped.await;
+        });
+        let clients = async {
+            let call = async {
+                let mut preview = tokio::net::UnixStream::connect(&socket).await?;
+                preview
+                    .write_all(concat!(
+                        r#"{"method":"uk.org.orangesquash.dp2.WatchPreview","more":true,"parameters":{"max_width":640}}"#,
+                        "\0"
+                    ).as_bytes())
+                    .await?;
+                let first_byte =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), preview.read_u8())
+                        .await
+                        .expect("the preview reply did not start")?;
+                let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    Dp2VarlinkClient::connect(&socket).await?.get_status().await
+                })
+                .await
+                .expect("the stalled preview blocked GetStatus")?;
+                drop(preview);
+                Ok::<_, VarlinkError>((first_byte, status.frames_processed))
+            };
+            let result = call.await;
+            let _ = shutdown.send(());
+            result
+        };
+        let (server_result, observed) = tokio::join!(server, clients);
+        server_result?;
+        assert_eq!(observed?, (b'{', 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_oneway_command_sends_no_reply_before_the_next_call()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink.sock");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let (shutdown, stopped) = oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async move {
+            let _ = stopped.await;
+        });
+        let client = async {
+            let call = async {
+                let mut connection = tokio::net::UnixStream::connect(&socket).await?;
+                connection
+                    .write_all(
+                        concat!(
+                            r#"{"method":"uk.org.orangesquash.dp2.Stop","oneway":true}"#,
+                            "\0",
+                            r#"{"method":"uk.org.orangesquash.dp2.GetStatus"}"#,
+                            "\0"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                let mut reply = Vec::new();
+                BufReader::new(connection).read_until(0, &mut reply).await?;
+                reply.pop();
+                let reply: zlink::Reply<StatusReply> = serde_json::from_slice(&reply)?;
+                Ok::<_, Box<dyn std::error::Error>>(reply.into_parameters())
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), call).await;
+            let _ = shutdown.send(());
+            result
+        };
+        let (server_result, reply) = tokio::join!(server, client);
+        server_result?;
+        assert_eq!(
+            reply??.map(|reply| (reply.status.sink_name, reply.status.state)),
+            Some(("dp2-depth".to_owned(), crate::CameraStateInfo::Stopped))
         );
         Ok(())
     }

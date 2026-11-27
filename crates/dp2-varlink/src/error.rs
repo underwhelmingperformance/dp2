@@ -11,6 +11,12 @@ use zlink::introspect;
 #[derive(Debug, Clone, PartialEq, Eq, zlink::ReplyError, introspect::ReplyError)]
 #[zlink(interface = "uk.org.orangesquash.dp2")]
 pub enum Dp2ServiceError {
+    /// The queue for this request is full.
+    ControlBusy,
+
+    /// The worker could not complete the request.
+    ControlWorkerStopped,
+
     /// Requested effect identifier is not registered with the running pipeline.
     UnknownEffect {
         /// Unrecognised effect identifier.
@@ -118,6 +124,8 @@ pub enum Dp2ServiceError {
 impl std::fmt::Display for Dp2ServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ControlBusy => f.write_str("the control queue is full"),
+            Self::ControlWorkerStopped => f.write_str("the control worker stopped"),
             Self::UnknownEffect { id } => write!(f, "unknown effect: {id}"),
             Self::ModelRequired { effect } => {
                 write!(

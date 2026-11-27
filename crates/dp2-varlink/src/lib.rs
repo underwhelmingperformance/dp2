@@ -9,6 +9,7 @@ mod client;
 mod error;
 mod service;
 mod types;
+mod work;
 
 pub use client::Dp2VarlinkClient;
 pub use error::{Dp2ServiceError, VarlinkError};
