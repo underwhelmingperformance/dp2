@@ -22,8 +22,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::{
-    CONVERSION_VERSION, CheckEnvironment, Commit, Download, ModelMetadata, ModelSource,
-    RemoteError, RemoteFile, RemoteRevision, Sha256Digest, VariantCheck, VariantKind,
+    CONVERSION_VERSION, CheckEnvironment, Commit, Download, ExecutionProviderPreference,
+    ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision, Sha256Digest,
+    VariantCheck, VariantKind,
 };
 
 /// A partial download is kept so the next attempt can resume it. One that
@@ -479,6 +480,8 @@ struct CacheManifest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct CachedRejection {
+    #[serde(default)]
+    measured_retry: bool,
     kind: VariantKind,
     source_sha256: Sha256Digest,
     conversion: u32,
@@ -837,6 +840,11 @@ impl<S> ModelCache<S> {
             .variant_filename(id, kind)
             .ok_or_else(|| ModelStoreError::UnknownModel(id.clone()))?;
         let staging = self.cache_dir.join(format!(".variant-{filename}.part"));
+        let filename = format!(
+            "{}.{}.onnx",
+            filename.trim_end_matches(".onnx"),
+            ExecutionProviderPreference::from(passed_on).as_str()
+        );
         let target = self.cache_dir.join(&filename);
         let source_sha256 = self
             .load_manifest()
@@ -855,7 +863,7 @@ impl<S> ModelCache<S> {
         };
         self.update_manifest(|manifest| {
             let variants = manifest.variants.entry(id.clone()).or_default();
-            variants.retain(|existing| existing.kind != kind);
+            variants.retain(|existing| existing.filename != variant.filename);
             variants.push(variant);
             true
         })?;
@@ -907,22 +915,18 @@ impl<S> ModelCache<S> {
     ) -> Option<PathBuf> {
         let manifest = self.load_manifest();
         let source = manifest.models.get(id)?;
-        let variant = manifest
-            .variants
-            .get(id)?
-            .iter()
-            .find(|variant| variant.kind == kind)?;
-        if variant.source_sha256 != source.sha256
-            || variant.conversion != CONVERSION_VERSION
-            || !variant
-                .passed_on
-                .iter()
-                .any(|(passed, checked)| *passed == provider && checked == environment)
-        {
-            return None;
-        }
-        let path = self.cache_dir.join(&variant.filename);
-        path.is_file().then_some(path)
+        manifest.variants.get(id)?.iter().rev().find_map(|variant| {
+            let path = self.cache_dir.join(&variant.filename);
+            (variant.kind == kind
+                && variant.source_sha256 == source.sha256
+                && variant.conversion == CONVERSION_VERSION
+                && variant
+                    .passed_on
+                    .iter()
+                    .any(|(passed, checked)| *passed == provider && checked == environment)
+                && path.is_file())
+            .then_some(path)
+        })
     }
 
     pub(crate) fn variant_rejection(
@@ -943,6 +947,8 @@ impl<S> ModelCache<S> {
                     && rejection.source_sha256 == source.sha256
                     && rejection.conversion == CONVERSION_VERSION
                     && rejection.provider == provider
+                    && (rejection.measured_retry
+                        || matches!(rejection.check, VariantCheck::TooSlow { .. }))
                     && &rejection.environment == environment)
                     .then_some(rejection.check)
             })
@@ -966,6 +972,7 @@ impl<S> ModelCache<S> {
             let rejections = manifest.variant_rejections.entry(id.clone()).or_default();
             rejections.retain(|rejection| rejection.kind != kind || rejection.provider != provider);
             rejections.push(CachedRejection {
+                measured_retry: true,
                 kind,
                 source_sha256,
                 conversion: CONVERSION_VERSION,

@@ -7,6 +7,7 @@ mod error;
 mod hip;
 mod loader;
 mod maker;
+mod measure;
 mod remote;
 mod scope;
 mod slot;

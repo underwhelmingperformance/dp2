@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, ptr::NonNull};
 
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
-    DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
+    ActivationProbe, DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
     OnnxDepthPro2Estimator, frame_to_nchw_f32, load_onnx_runtime,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
@@ -146,6 +146,48 @@ fn calibration_keeps_the_first_attention_block_in_single_precision()
     assert_eq!(
         model.single_precision_nodes(&magnitudes)?,
         ["node_MatMul_250", "node_Softmax_251"]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+fn compares_operators_in_the_requested_order() -> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model_path =
+        PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let model = Model::load(&model_path)?;
+    let outputs = ["val_253", "val_252"];
+    let probes = model.isolating(&outputs)?;
+    let (inputs, _) = probes.interface()?;
+    let mut exposed = outputs.to_vec();
+    exposed.extend(inputs.iter().map(|tensor| tensor.name.as_str()));
+    let dir = tempfile::tempdir()?;
+    let reference_path = dir.path().join("reference.onnx");
+    let probe_path = dir.path().join("probes.onnx");
+    model.exposing(&exposed)?.save(&reference_path)?;
+    probes
+        .to_float16(&["node_Softmax_251"])?
+        .save(&probe_path)?;
+
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(reference_path)
+    };
+    let mut reference = DepthSession::load(&config)?;
+    let mut probes = ActivationProbe::load(&DepthPro2Config {
+        model_path: probe_path,
+        ..config
+    })?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), reference.graph_spec().input_dimensions)?;
+    let mut errors = outputs.map(|output| (output, 0.0));
+
+    reference.measure_activations(&pixels.view(), Some(500.0), &mut probes, &mut errors)?;
+
+    assert_eq!(
+        errors.map(|(output, error)| (output, error < 1e-6)),
+        [("val_253", true), ("val_252", true)]
     );
     Ok(())
 }

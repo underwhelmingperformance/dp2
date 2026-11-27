@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     GraphError, Model,
@@ -163,6 +163,107 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Builds a graph that runs the producers of `outputs` independently.
+    /// Its inputs have their original names and its outputs are in the
+    /// requested order. Weights used by the producers remain initialisers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::UnknownTensor`] for a requested output without
+    /// a producer or for a tensor with no declared type.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_graph::Model;
+    ///
+    /// let model = Model::load("depthpro2-s.onnx".as_ref())?;
+    /// let probes = model.isolating(&["val_252", "val_253"])?;
+    /// probes.save("probes.onnx".as_ref())?;
+    /// # Ok::<(), dp2_graph::GraphError>(())
+    /// ```
+    pub fn isolating(&self, outputs: &[&str]) -> Result<Self, GraphError> {
+        let source = self.graph()?;
+        let typed = typed_values(source);
+        let weights: HashMap<_, _> = source
+            .initializer
+            .iter()
+            .filter_map(|weight| Some((weight.name.as_deref()?, weight)))
+            .collect();
+        let indices: HashMap<_, _> = outputs.iter().copied().zip(0..).collect();
+        let mut prefix = "dp2_probe_".to_owned();
+        while typed.keys().any(|name| name.starts_with(&prefix))
+            || weights.keys().any(|name| name.starts_with(&prefix))
+        {
+            prefix.push('_');
+        }
+
+        let mut inputs = BTreeMap::new();
+        let mut initializers = BTreeMap::new();
+        let mut results = BTreeMap::new();
+        let mut nodes = Vec::new();
+        let mut next = outputs.len();
+        for node in &source.node {
+            if !node
+                .output
+                .iter()
+                .any(|name| indices.contains_key(name.as_str()))
+            {
+                continue;
+            }
+            let mut probe = node.clone();
+            for name in node.input.iter().filter(|name| !name.is_empty()) {
+                if let Some(weight) = weights.get(name.as_str()) {
+                    initializers.insert(name, *weight);
+                    continue;
+                }
+                inputs.insert(name, typed_value(&typed, name)?);
+            }
+            for name in probe.output.iter_mut().filter(|name| !name.is_empty()) {
+                if let Some(&index) = indices.get(name.as_str()) {
+                    let mut value = typed_value(&typed, name)?.clone();
+                    *name = format!("{prefix}{index}");
+                    value.name = Some(name.clone());
+                    results.insert(index, value);
+                    continue;
+                }
+                *name = format!("{prefix}{next}");
+                next += 1;
+            }
+            nodes.push(probe);
+        }
+
+        let mut probed = self.clone();
+        *probed.graph_mut()? = GraphProto {
+            name: Some("dp2_probes".to_owned()),
+            input: inputs.into_values().cloned().collect(),
+            output: outputs
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    results
+                        .remove(&index)
+                        .ok_or_else(|| GraphError::UnknownTensor((*name).to_owned()))
+                })
+                .collect::<Result<_, _>>()?,
+            initializer: initializers.into_values().cloned().collect(),
+            node: nodes,
+            ..GraphProto::default()
+        };
+        Ok(probed)
+    }
+}
+
+fn typed_value<'a>(
+    typed: &'a HashMap<String, ValueInfoProto>,
+    name: &str,
+) -> Result<&'a ValueInfoProto, GraphError> {
+    typed
+        .get(name)
+        .ok_or_else(|| GraphError::UnknownTensor(name.to_owned()))
+}
+
 /// The graph's inputs, outputs and intermediate tensors whose type is
 /// recorded, by name.
 fn typed_values(graph: &GraphProto) -> HashMap<String, ValueInfoProto> {
@@ -269,6 +370,26 @@ mod tests {
         assert_eq!(
             exposed.graph()?.output,
             vec![value("y"), value("z"), value("b"), value("a")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probes_adjacent_nodes_with_independent_inputs() -> Result<(), GraphError> {
+        let probes = chain().isolating(&["a", "b"])?;
+        let graph = probes.graph()?;
+
+        assert_eq!(
+            (&graph.input, &graph.output, &graph.node, &graph.initializer),
+            (
+                &vec![value("a"), value("x")],
+                &vec![value("dp2_probe_0"), value("dp2_probe_1")],
+                &vec![
+                    node("Mul", &["x", "w1"], "dp2_probe_0"),
+                    node("Add", &["a", "w2"], "dp2_probe_1"),
+                ],
+                &vec![weight("w1"), weight("w2")],
+            ),
         );
         Ok(())
     }

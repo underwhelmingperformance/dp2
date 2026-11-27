@@ -21,8 +21,8 @@ use ort::{
     device::Device,
     environment::Environment,
     memory::{DeviceType, MemoryInfo},
-    session::{Session, SessionInputValue, builder::GraphOptimizationLevel},
-    value::{DynValue, Tensor, TensorElementType, TensorRef, ValueType},
+    session::{Session, SessionInputValue, SessionOutputs, builder::GraphOptimizationLevel},
+    value::{DynValue, Shape, Tensor, TensorElementType, TensorRef, ValueType},
 };
 use tracing::{debug, info, info_span, warn};
 
@@ -536,7 +536,7 @@ impl DepthSession {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
-        self.run(pixels, focal_length_px, |_, _| {})
+        self.run(pixels, focal_length_px, |_| Ok(()))
     }
 
     /// Runs the model on `pixels`, a tensor of the model's input size in the
@@ -594,16 +594,16 @@ impl DepthSession {
                 tensor: "pixel_values".into(),
                 source,
             })?;
-        self.run_input(SessionInputValue::from(tensor), focal_length_px, |_, _| {})
+        self.run_input(SessionInputValue::from(tensor), focal_length_px, |_| Ok(()))
     }
 
-    /// Runs the model on `pixels` in host memory, passes each output with its
-    /// name to `each_output`, and returns the depth.
+    /// Runs the model on `pixels` in host memory, passes the outputs to
+    /// `inspect_outputs`, and returns the depth.
     fn run(
         &mut self,
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
-        each_output: impl FnMut(&str, &DynValue),
+        inspect_outputs: impl FnOnce(&SessionOutputs<'_>) -> Result<(), DepthError>,
     ) -> Result<RawDepth, DepthError> {
         let pixel_tensor =
             TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
@@ -613,7 +613,7 @@ impl DepthSession {
         self.run_input(
             SessionInputValue::from(pixel_tensor),
             focal_length_px,
-            each_output,
+            inspect_outputs,
         )
     }
 
@@ -623,7 +623,7 @@ impl DepthSession {
         &mut self,
         pixel_input: SessionInputValue<'_>,
         focal_length_px: Option<f32>,
-        mut each_output: impl FnMut(&str, &DynValue),
+        inspect_outputs: impl FnOnce(&SessionOutputs<'_>) -> Result<(), DepthError>,
     ) -> Result<RawDepth, DepthError> {
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
@@ -654,9 +654,7 @@ impl DepthSession {
             .session
             .run(inputs)
             .map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
-        for (name, value) in &outputs {
-            each_output(name, &value);
-        }
+        inspect_outputs(&outputs)?;
 
         let depth_val = outputs
             .get(self.spec.depth_output_name.as_str())
@@ -737,18 +735,55 @@ impl DepthSession {
         focal_length_px: Option<f32>,
         magnitudes: &mut BTreeMap<String, f32>,
     ) -> Result<RawDepth, DepthError> {
-        self.run(pixels, focal_length_px, |name, value| {
-            let Ok(values) = value.try_extract_array::<f32>() else {
-                return;
-            };
-            let largest = values
-                .iter()
-                .fold(0.0_f32, |largest, &value| larger_magnitude(largest, value));
-            magnitudes
-                .entry(name.to_owned())
-                .and_modify(|recorded| *recorded = larger_magnitude(*recorded, largest))
-                .or_insert(largest);
+        self.run(pixels, focal_length_px, |outputs| {
+            for (name, value) in outputs {
+                let Ok((_, values)) = value.try_extract_tensor::<f32>() else {
+                    continue;
+                };
+                let largest = values
+                    .iter()
+                    .fold(0.0_f32, |largest, &value| larger_magnitude(largest, value));
+                magnitudes
+                    .entry(name.to_owned())
+                    .and_modify(|recorded| *recorded = larger_magnitude(*recorded, largest))
+                    .or_insert(largest);
+            }
+            Ok(())
         })
+    }
+
+    /// Runs the reference frame and feeds its exposed activations into
+    /// `probe`. Each entry in `errors` is updated with the largest relative
+    /// peak error measured for that output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either graph fails or a required output is missing.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{ActivationProbe, DepthPro2Config, DepthSession};
+    /// use ndarray::Array4;
+    ///
+    /// let mut reference = DepthSession::load(&DepthPro2Config::new("exposed.onnx"))?;
+    /// let mut probe = ActivationProbe::load(&DepthPro2Config::new("probes.onnx"))?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let mut errors = [("val_252", 0.0)];
+    /// reference.measure_activations(&pixels.view(), None, &mut probe, &mut errors)?;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn measure_activations(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+        probe: &mut ActivationProbe,
+        errors: &mut [(&str, f64)],
+    ) -> Result<(), DepthError> {
+        self.run(pixels, focal_length_px, |outputs| {
+            probe.compare(outputs, errors)
+        })?;
+        Ok(())
     }
 
     /// Runs the focal length model on `pixels`, a 1x3xHxW tensor at
@@ -1467,6 +1502,125 @@ fn build_session(
             .pop()
             .map_or(DepthError::NoModelLoaded, |(_, err)| err)),
     }
+}
+
+/// A session that runs independent operators on activations from a
+/// reference model.
+pub struct ActivationProbe {
+    session: Session,
+    output_names: Vec<String>,
+}
+
+impl ActivationProbe {
+    /// Loads an operator graph on the execution provider in `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ONNX Runtime or the model cannot load.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{ActivationProbe, DepthPro2Config};
+    ///
+    /// let _probe = ActivationProbe::load(&DepthPro2Config::new("probes.onnx"))?;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn load(config: &DepthPro2Config) -> Result<Self, DepthError> {
+        let env = shared_ort_environment(ort_dylib_path(config), &config.provider_libraries)?;
+        let (session, _, _) = build_session(&env, &config.model_path, config)?;
+        let output_names = session
+            .outputs()
+            .iter()
+            .map(|outlet| outlet.name().to_owned())
+            .collect();
+        Ok(Self {
+            session,
+            output_names,
+        })
+    }
+
+    fn compare(
+        &mut self,
+        reference: &SessionOutputs<'_>,
+        errors: &mut [(&str, f64)],
+    ) -> Result<(), DepthError> {
+        let inputs = self
+            .session
+            .inputs()
+            .iter()
+            .map(|input| {
+                let name = input.name();
+                Ok((
+                    name.to_owned(),
+                    SessionInputValue::from(find_activation(reference, name)?),
+                ))
+            })
+            .collect::<Result<Vec<_>, DepthError>>()?;
+        let outputs = self
+            .session
+            .run(inputs)
+            .map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
+        for (index, (name, error)) in errors.iter_mut().enumerate() {
+            let output = self
+                .output_names
+                .get(index)
+                .ok_or_else(|| OnnxError::MissingOutput {
+                    model: OnnxModel::Depth,
+                    output: (*name).to_owned(),
+                })?;
+            let (expected_shape, expected) = activation(reference, name)?;
+            let (actual_shape, actual) = activation(&outputs, output)?;
+            let measured = if expected_shape == actual_shape {
+                relative_peak_error(expected, actual)
+            } else {
+                f64::INFINITY
+            };
+            *error = error.max(measured);
+        }
+        Ok(())
+    }
+}
+
+fn find_activation<'a>(
+    outputs: &'a SessionOutputs<'_>,
+    name: &str,
+) -> Result<&'a DynValue, DepthError> {
+    outputs.get(name).ok_or_else(|| {
+        OnnxError::MissingOutput {
+            model: OnnxModel::Depth,
+            output: name.to_owned(),
+        }
+        .into()
+    })
+}
+
+fn activation<'a>(
+    outputs: &'a SessionOutputs<'_>,
+    name: &str,
+) -> Result<(&'a Shape, &'a [f32]), DepthError> {
+    find_activation(outputs, name)?
+        .try_extract_tensor::<f32>()
+        .map_err(|source| {
+            OnnxError::Tensor {
+                tensor: name.to_owned(),
+                source,
+            }
+            .into()
+        })
+}
+
+fn relative_peak_error(reference: &[f32], actual: &[f32]) -> f64 {
+    let mut peak = 0.0_f64;
+    let mut error = 0.0_f64;
+    for (&expected, &actual) in reference.iter().zip(actual) {
+        if !expected.is_finite() || !actual.is_finite() {
+            return f64::INFINITY;
+        }
+        peak = peak.max(f64::from(expected).abs());
+        error = error.max((f64::from(actual) - f64::from(expected)).abs());
+    }
+    error / peak.max(f64::MIN_POSITIVE)
 }
 
 /// The larger of two magnitudes, or not a number if either is not a number.

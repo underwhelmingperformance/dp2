@@ -30,6 +30,7 @@ use super::{InferenceError, scope, slot};
 use crate::{
     Acknowledged, CalibrateReply, ChildMemoryMax, Deadline, FocalInfo, FocalReply, InferReply,
     InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, TensorBinding,
+    interface::MeasureReply,
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
@@ -68,6 +69,14 @@ pub(super) trait InferenceProxy {
         single_precision: &[String],
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+    async fn measure(
+        &mut self,
+        settings: &LoadSettings,
+        frames: u32,
+        focal_length_px: Option<f32>,
+        single_precision: &[String],
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<MeasureReply, InferenceServiceError>>;
     async fn calibrate(
         &mut self,
         settings: &LoadSettings,

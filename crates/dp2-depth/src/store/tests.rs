@@ -601,6 +601,46 @@ async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
 }
 
 #[tokio::test]
+async fn variants_for_different_providers_keep_their_own_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+    let id = ModelId::new("s");
+    let kind = VariantKind::HalfPrecision;
+    let checked = CheckEnvironment("driver 3".to_owned());
+    cache.ensure_model(&id, &no_progress).await?;
+    let staging = cache.variant_staging_path(&id, kind).ok_or("known model")?;
+
+    fs::write(&staging, b"calibrated")?;
+    let migraphx = cache.install_variant(&id, kind, &[], ExecutionProvider::Migraphx, &checked)?;
+    fs::write(&staging, b"measured")?;
+    let webgpu = cache.install_variant(
+        &id,
+        kind,
+        &["matmul".to_owned()],
+        ExecutionProvider::WebGpu,
+        &checked,
+    )?;
+
+    assert_eq!(
+        (
+            cache.variant(&id, kind, ExecutionProvider::Migraphx, &checked),
+            cache.variant(&id, kind, ExecutionProvider::WebGpu, &checked),
+            fs::read(&migraphx)?,
+            fs::read(&webgpu)?,
+        ),
+        (
+            Some(migraphx),
+            Some(webgpu),
+            b"calibrated".to_vec(),
+            b"measured".to_vec()
+        ),
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_speed_rejection_applies_to_the_model_and_backend_that_were_timed()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;

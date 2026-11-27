@@ -24,10 +24,11 @@ use rustix::net::{AddressFamily, SocketType};
 use tracing::{info, warn};
 use zlink::{Connection, Server, Service, interface};
 
-use super::{InferenceError, hip::ImportedTensor, slot};
+use super::{InferenceError, hip::ImportedTensor, measure, slot};
 use crate::{
     Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, InferenceServiceError,
     LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorBinding, TensorMagnitude,
+    interface::{MeasureReply, NodeError},
 };
 
 /// The slots of a session, and buffers for reading them.
@@ -64,7 +65,7 @@ impl InferenceInterface {
 }
 
 /// `error` and its sources, separated by colons.
-fn describe(error: &dyn Error) -> String {
+pub(super) fn describe(error: &dyn Error) -> String {
     let mut description = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -75,7 +76,6 @@ fn describe(error: &dyn Error) -> String {
     description
 }
 
-/// The path through which the child opens the file that `fd` refers to.
 fn conversion_failed(error: impl Error) -> InferenceServiceError {
     InferenceServiceError::ConversionFailed {
         description: describe(&error),
@@ -88,9 +88,9 @@ fn calibration_failed(error: impl Error) -> InferenceServiceError {
     }
 }
 
-/// A sealed memfd that contains `bytes`, which ONNX Runtime can open through
+/// A memfd that contains `bytes`, which ONNX Runtime can open through
 /// `/proc/self/fd`.
-fn memfd_with(name: &str, bytes: &[u8]) -> std::io::Result<OwnedFd> {
+pub(super) fn memfd_with(name: &str, bytes: &[u8]) -> std::io::Result<OwnedFd> {
     let fd = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC)?;
     let mut file = std::fs::File::from(fd);
     file.write_all(bytes)?;
@@ -135,7 +135,8 @@ fn config_from(
     })
 }
 
-fn fd_path(fd: &OwnedFd) -> PathBuf {
+/// The path through which the child opens the file for `fd`.
+pub(super) fn fd_path(fd: &OwnedFd) -> PathBuf {
     Path::new("/proc/self/fd").join(fd.as_raw_fd().to_string())
 }
 
@@ -166,7 +167,7 @@ const fn size(dimensions: Dimensions) -> SizeInfo {
 )]
 #[interface(
     interface = "uk.org.orangesquash.dp2.Inference",
-    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude]
+    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude, NodeError]
 )]
 impl InferenceInterface {
     async fn load(
@@ -421,6 +422,27 @@ impl InferenceInterface {
                 })
                 .collect(),
         })
+    }
+
+    async fn measure(
+        &mut self,
+        settings: LoadSettings,
+        frames: u32,
+        focal_length_px: Option<f32>,
+        single_precision: Vec<String>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<MeasureReply, InferenceServiceError> {
+        let [model_fd, frames_fd] =
+            <[OwnedFd; 2]>::try_from(fds).map_err(|fds| wrong_descriptors(2, fds.len()))?;
+        let config = config_from(&settings, fd_path(&model_fd), FocalLengthPolicy::default())?;
+        measure::measure(
+            &config,
+            &frames_fd,
+            frames,
+            focal_length_px,
+            &single_precision,
+        )
+        .map(|errors| MeasureReply { errors })
     }
 
     async fn convert(

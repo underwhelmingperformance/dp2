@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,9 +35,9 @@ struct Environment {
 }
 
 /// A [`VariantMaker`] that does every step in `dp2 infer` children started
-/// from `executable`: the model's reference depth on the CPU, calibration and
-/// conversion in a [`VariantWorker`](crate::VariantWorker), and the check on
-/// the backend.
+/// from `executable`. The children run the reference model on the CPU and
+/// check candidates on the backend. A [`VariantWorker`](crate::VariantWorker)
+/// calibrates the model, measures operators and converts candidates.
 #[derive(Debug, Clone)]
 pub struct ChildVariantMaker {
     inference: ChildSettings,
@@ -117,6 +118,40 @@ impl ChildVariantMaker {
     }
 }
 
+struct ValidationFrames<'a> {
+    frames: &'a [ArrayView4<'a, f32>],
+    focal_length_px: Option<f32>,
+    expected: &'a [f32],
+}
+
+impl ChildVariantMaker {
+    fn check_candidate(
+        &self,
+        config: &DepthPro2Config,
+        output: &Path,
+        worker: &mut VariantWorker,
+        kept: &[String],
+        validation: &ValidationFrames<'_>,
+    ) -> Result<(RemoteSession, VariantCheck), DepthError> {
+        let file =
+            File::create(output).map_err(|err| DepthError::Inference(ErrorCause::new(err)))?;
+        worker
+            .convert(&config.model_path, file, kept)
+            .map_err(inference)?;
+        let variant_config = DepthPro2Config {
+            model_path: output.to_owned(),
+            ..config.clone()
+        };
+        let mut variant =
+            RemoteSession::start_with(&self.inference, &variant_config).map_err(inference)?;
+        let actual = depths(&mut variant, validation.frames, validation.focal_length_px)
+            .map_err(inference)?;
+        let check = VariantCheck::compare(validation.expected, &actual);
+        info!(provider = %variant.execution_provider(), single_precision = kept.len(), ?check, "checked model variant accuracy");
+        Ok((variant, check))
+    }
+}
+
 impl VariantMaker for ChildVariantMaker {
     fn make(
         &self,
@@ -156,27 +191,61 @@ impl VariantMaker for ChildVariantMaker {
         let calibration = worker
             .calibrate(&reference_config, &views, focal_length_px)
             .map_err(inference)?;
-        let file =
-            File::create(output).map_err(|err| DepthError::Inference(ErrorCause::new(err)))?;
-        worker
-            .convert(&config.model_path, file, &calibration.single_precision)
-            .map_err(inference)?;
+        let mut single_precision = calibration.single_precision;
+        let validation = ValidationFrames {
+            frames: &views,
+            focal_length_px,
+            expected: &expected,
+        };
+        let (candidate, mut check) =
+            self.check_candidate(config, output, &mut worker, &single_precision, &validation)?;
+        let provider = candidate.execution_provider();
+        let mut variant = check.passed().then_some(candidate);
+        if variant.is_none() {
+            let target = DepthPro2Config {
+                execution_provider: provider.into(),
+                ..config.clone()
+            };
+            let errors = worker
+                .measure(&target, &views, focal_length_px, &single_precision)
+                .map_err(inference)?;
+            let mut selected: BTreeSet<_> = single_precision.iter().cloned().collect();
+            for threshold in [0.004, 0.002, 0.001, 0.0005] {
+                let previous = selected.len();
+                selected.extend(
+                    errors
+                        .iter()
+                        .filter(|error| error.relative_peak.is_none_or(|peak| peak > threshold))
+                        .map(|error| error.node.clone()),
+                );
+                if selected.len() == previous {
+                    continue;
+                }
+                single_precision = selected.iter().cloned().collect();
+                let (candidate, retry) = self.check_candidate(
+                    &target,
+                    output,
+                    &mut worker,
+                    &single_precision,
+                    &validation,
+                )?;
+                check = retry;
+                info!(
+                    %provider, threshold,
+                    single_precision = single_precision.len(),
+                    ?check, "checked measured model variant accuracy"
+                );
+                if retry.passed() {
+                    variant = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let Some(mut variant) = variant else {
+            return Ok(VariantOutcome::Rejected(check));
+        };
         drop(worker);
 
-        let variant_config = DepthPro2Config {
-            model_path: output.to_owned(),
-            ..config.clone()
-        };
-        let mut variant =
-            RemoteSession::start_with(&self.inference, &variant_config).map_err(inference)?;
-        let actual = depths(&mut variant, &views, focal_length_px).map_err(inference)?;
-
-        let check = VariantCheck::compare(&expected, &actual);
-        if !check.passed() {
-            return Ok(VariantOutcome::Rejected(check));
-        }
-
-        let provider = variant.execution_provider();
         let variant_median =
             median_inference_time(&mut variant, &views, focal_length_px).map_err(inference)?;
         drop(variant);
@@ -199,9 +268,7 @@ impl VariantMaker for ChildVariantMaker {
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
-        Ok(VariantOutcome::Passed {
-            single_precision: calibration.single_precision,
-        })
+        Ok(VariantOutcome::Passed { single_precision })
     }
 
     fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment {
