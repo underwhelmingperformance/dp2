@@ -1141,6 +1141,7 @@ impl FakeModelControl {
                     self.install(model);
                 }
             }
+            JobTarget::RestartModel(_) => {}
             JobTarget::RefreshModels => {
                 let checked: Vec<ModelId> = lock(&self.models).keys().cloned().collect();
                 let mut board = lock(&self.board);

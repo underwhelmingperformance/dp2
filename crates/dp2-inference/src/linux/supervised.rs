@@ -8,7 +8,7 @@ use std::{
 };
 
 use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider};
-use dp2_depth::{DepthPro2Config, GraphSpec, RawDepth, TensorSession};
+use dp2_depth::{DepthPro2Config, GraphSpec, RawDepth, RestartObserver, TensorSession};
 use ndarray::ArrayView4;
 use tracing::{info, warn};
 
@@ -22,6 +22,7 @@ pub struct SupervisedSession {
     executable: PathBuf,
     config: DepthPro2Config,
     clock: Arc<dyn Clock>,
+    restarts: Arc<dyn RestartObserver>,
     session: Option<RemoteSession>,
     backoff: Backoff,
     spec: GraphSpec,
@@ -32,7 +33,7 @@ pub struct SupervisedSession {
 impl SupervisedSession {
     /// Starts `executable infer` as the child and loads the model that
     /// `config` names, as [`RemoteSession::start`] does. `clock` decides when
-    /// a failed child may start again.
+    /// a failed child may start again, and `restarts` receives each restart.
     ///
     /// # Errors
     ///
@@ -44,13 +45,22 @@ impl SupervisedSession {
     /// use std::{path::Path, sync::Arc};
     ///
     /// use dp2_core::SystemClock;
-    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_depth::{DepthPro2Config, RestartObserver};
     /// use dp2_inference::SupervisedSession;
+    ///
+    /// struct Quiet;
+    ///
+    /// impl RestartObserver for Quiet {
+    ///     fn restarting(&self) {}
+    ///     fn restarted(&self) {}
+    ///     fn closed(&self) {}
+    /// }
     ///
     /// let _session = SupervisedSession::start(
     ///     Path::new("/proc/self/exe"),
     ///     &DepthPro2Config::new("model.onnx"),
     ///     Arc::new(SystemClock::default()),
+    ///     Arc::new(Quiet),
     /// )?;
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
@@ -58,12 +68,14 @@ impl SupervisedSession {
         executable: &Path,
         config: &DepthPro2Config,
         clock: Arc<dyn Clock>,
+        restarts: Arc<dyn RestartObserver>,
     ) -> Result<Self, InferenceError> {
         let session = RemoteSession::start(executable, config)?;
         Ok(Self {
             executable: executable.to_owned(),
             config: config.clone(),
             clock,
+            restarts,
             spec: session.graph_spec().clone(),
             execution_provider: session.execution_provider(),
             focal_model_input: session.focal_model_input(),
@@ -81,13 +93,22 @@ impl SupervisedSession {
     /// use std::{path::Path, sync::Arc};
     ///
     /// use dp2_core::SystemClock;
-    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_depth::{DepthPro2Config, RestartObserver};
     /// use dp2_inference::SupervisedSession;
+    ///
+    /// struct Quiet;
+    ///
+    /// impl RestartObserver for Quiet {
+    ///     fn restarting(&self) {}
+    ///     fn restarted(&self) {}
+    ///     fn closed(&self) {}
+    /// }
     ///
     /// let session = SupervisedSession::start(
     ///     Path::new("/proc/self/exe"),
     ///     &DepthPro2Config::new("model.onnx"),
     ///     Arc::new(SystemClock::default()),
+    ///     Arc::new(Quiet),
     /// )?;
     /// println!("{:?}", session.pid());
     /// # Ok::<(), dp2_inference::InferenceError>(())
@@ -108,6 +129,7 @@ impl SupervisedSession {
                 Ok(session) => {
                     info!("started the inference process again");
                     self.session = Some(session);
+                    self.restarts.restarted();
                 }
                 Err(err) => {
                     self.backoff.failed(self.clock.now());
@@ -128,6 +150,7 @@ impl SupervisedSession {
                 warn!(error = %err, "the inference process failed");
                 self.session = None;
                 self.backoff.failed(self.clock.now());
+                self.restarts.restarting();
             }
         }
         result
@@ -175,6 +198,14 @@ impl TensorSession for SupervisedSession {
     fn reset(&mut self) {
         if let Some(session) = &mut self.session {
             session.reset();
+        }
+    }
+}
+
+impl Drop for SupervisedSession {
+    fn drop(&mut self) {
+        if self.session.is_none() {
+            self.restarts.closed();
         }
     }
 }

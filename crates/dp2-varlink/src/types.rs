@@ -829,6 +829,8 @@ pub enum JobKindInfo {
     DownloadModel,
     /// Refresh every cached model from its remote source.
     RefreshModels,
+    /// Start the process that runs the installed model again after it failed.
+    RestartModel,
 }
 
 impl From<JobKind> for JobKindInfo {
@@ -837,6 +839,7 @@ impl From<JobKind> for JobKindInfo {
             JobKind::SelectModel => Self::SelectModel,
             JobKind::DownloadModel => Self::DownloadModel,
             JobKind::RefreshModels => Self::RefreshModels,
+            JobKind::RestartModel => Self::RestartModel,
         }
     }
 }

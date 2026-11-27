@@ -13,11 +13,11 @@ export type JobPhase =
     }
   | { state: "finished"; result: JobResult; message: string | null };
 
-/** A model job. Selection and download jobs always have a model. */
+/** A model job. Selection, download and restart jobs always have a model. */
 export type Job =
   | {
       id: JobId;
-      kind: "select_model" | "download_model";
+      kind: "select_model" | "download_model" | "restart_model";
       model: ModelId;
       phase: JobPhase;
     }
@@ -56,7 +56,8 @@ function phaseOf(job: ModelJob): JobPhase {
 }
 
 /**
- * Converts a job from the wire. A selection or download job without a model,
+ * Converts a job from the wire. A selection, download or restart job without a
+ * model,
  * or a finished job without a result, raises an {@link InvalidJobError}.
  */
 export function jobFrom(job: ModelJob): Job {
