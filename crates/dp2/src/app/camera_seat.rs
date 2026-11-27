@@ -98,15 +98,19 @@ mod tests {
         #[case] active_seat: Option<bool>,
         #[case] kinds: Vec<SourceKind>,
         #[case] expected: Option<CameraDiscoveryIssue>,
-    ) {
-        let sources: Vec<_> = kinds
+    ) -> Result<(), dp2_core::InvalidSourceName> {
+        let sources = kinds
             .into_iter()
-            .map(|kind| VideoDeviceDescriptor {
-                name: SourceName::new("source"),
-                description: "Source".into(),
-                kind,
+            .map(|kind| {
+                Ok(VideoDeviceDescriptor {
+                    name: SourceName::new("source")?,
+                    description: "Source".into(),
+                    kind,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, dp2_core::InvalidSourceName>>()?;
+
         assert_eq!(discovery_issue(active_seat, &sources), expected);
+        Ok(())
     }
 }
