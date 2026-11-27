@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Times the GPU passes against the CPU code that they replace: the
-//! preprocessing of camera-sized NV12 frames into a 640x480 tensor, and the
-//! depth-map effect on a 640x480 depth map. Run it with
+//! preprocessing of camera-sized NV12 frames into a 640x480 tensor, the
+//! depth-map effect on a 640x480 depth map, the background blur, previews and
+//! the import of Motion JPEG frames. Run it with
 //! `cargo run --release --example pass_timings -p dp2-gpu`.
 
 #![expect(
@@ -25,8 +26,8 @@ use dp2_core::{
 };
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{
-    BackgroundBlurPass, DepthInput, DepthMapPass, Frame, FrameLayout, GpuContext, Preprocessor,
-    SubjectDepthPass,
+    BackgroundBlurPass, DepthInput, DepthMapPass, Frame, FrameLayout, GpuContext, GpuImporter,
+    GpuPolicy, LazyGpuContext, Preprocessor, SubjectDepthPass,
 };
 
 const WARM_UP: u32 = 10;
@@ -118,7 +119,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu.as_secs_f64() * 1000.0
     );
 
-    time_background_blur(&context, input, &depths)
+    time_background_blur(&context, input, &depths)?;
+    time_mjpeg_imports()
+}
+
+/// Times importing Motion JPEG frames of camera sizes on the CPU, and on the
+/// GPU importer, which decodes them on the CPU and uploads the result.
+fn time_mjpeg_imports() -> Result<(), Box<dyn std::error::Error>> {
+    let gpu = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)));
+    for (width, height) in [(1280_u16, 720_u16), (1920, 1080)] {
+        let dimensions = Dimensions::new(u32::from(width), u32::from(height))?;
+        let jpeg = camera_like_jpeg(width, height)?;
+        let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 0, 0);
+        let cpu_time = mean(|| {
+            std::hint::black_box(CpuImporter.import(&captured)?);
+            Ok(())
+        })?;
+        let gpu_time = mean(|| {
+            std::hint::black_box(gpu.import(&captured)?);
+            Ok(())
+        })?;
+        println!(
+            "{width}x{height} Motion JPEG of {} KiB: CPU import {:.2} ms, GPU import {:.2} ms",
+            jpeg.len() / 1024,
+            cpu_time.as_secs_f64() * 1000.0,
+            gpu_time.as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
+}
+
+/// A 4:2:2 JPEG at quality 90 with smooth gradients and a little noise, which
+/// compresses roughly as a camera's frames do.
+fn camera_like_jpeg(width: u16, height: u16) -> Result<Vec<u8>, jpeg_encoder::EncodingError> {
+    let mut state: u32 = 0x2545_f491;
+    let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+    for y in 0..height {
+        for x in 0..width {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = state.to_be_bytes()[0] / 16;
+            let horizontal = u8::try_from(u32::from(x) * 200 / u32::from(width)).unwrap_or(0);
+            let vertical = u8::try_from(u32::from(y) * 200 / u32::from(height)).unwrap_or(0);
+            rgb.extend_from_slice(&[
+                horizontal.saturating_add(noise),
+                vertical.saturating_add(noise),
+                (horizontal / 2 + vertical / 2).saturating_add(noise),
+            ]);
+        }
+    }
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_2);
+    encoder.encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)?;
+    Ok(jpeg)
 }
 
 /// Times the background blur on a frame of `input` with `depths`, in total
