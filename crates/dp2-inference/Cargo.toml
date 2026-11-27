@@ -41,6 +41,10 @@ tokio.workspace = true
 zbus.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [dev-dependencies]
+assert_matches.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true

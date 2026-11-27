@@ -174,12 +174,15 @@ pidfd and the connection with its event loop, so it learns of an exit without
 polling. It detects these failures:
 
 - **Exit or crash.** The pidfd becomes readable, or the connection closes.
-- **Hang.** Each `Infer` has a deadline of several times the session's measured
-  inference time. When it passes, the daemon kills the child with
-  `pidfd_send_signal(SIGKILL)` and treats it as crashed. systemd's
-  `WatchdogSec=` follows the same idea for services. A child that is blocked in
-  a driver may take time to die, and its GPU memory stays allocated until it
-  does, so the replacement may fail to allocate at first.
+- **Hang.** Loading a model has a 300 s deadline. A MIGraphX session gets 20
+  minutes for its first successful inference because the plugin can compile the
+  model on that call. For other providers, the first inference has a 300 s
+  deadline. The first inference time does not enter the running average. The
+  second inference has a 300 s deadline and supplies the first timing sample.
+  Later calls get eight times the running average, with a minimum of 2 s. The
+  daemon kills a child that misses a deadline. A child that is blocked in a
+  driver may take time to die, and its GPU memory stays allocated until it does,
+  so the replacement may fail to allocate at first.
 - **Out of memory.** Each child has a memory limit in its own transient scope.
   The kernel can kill the child when the scope runs out of memory. The scope's
   parent slice keeps the kernel's OOM kill count after systemd removes the
@@ -245,9 +248,11 @@ case.
 
 The child needs the model descriptors, the slots, the GPU device nodes
 (`/dev/dri`, and `/dev/kfd` for ROCm), `/sys` and `/proc` for device discovery,
-the provider libraries, and a writable cache directory for compiled kernels and
-engines. Without that cache, every restart recompiles the model, which takes
-minutes with MIGraphX or TensorRT. The daemon keeps network access for
+the provider libraries, and a writable cache directory for compiled models. The
+daemon passes the same compiled model directory to each replacement child.
+MIGraphX can reuse models that the previous child finished compiling. The
+default is `$XDG_CACHE_HOME/dp2/compiled` (or `~/.cache/dp2/compiled`). Use
+`dp2 run --compiled-model-dir` to set it. The daemon keeps network access for
 downloads; the child does not need it. Restricting the child with namespaces,
 Landlock or seccomp can come later without changing the interface. Some systemd
 sandboxing directives do not suit it: in a user unit they need unprivileged user

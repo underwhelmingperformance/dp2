@@ -43,24 +43,24 @@ learning, and IPC adapters through dependency-injection traits:
   the depth that the same model gives in-process. The daemon loads models
   through `SupervisedSession`. When the child exits, its connection fails, or it
   misses its deadline, the frame gets an error and the session starts a new
-  child on a later frame. A provider can compile the model during the first
-  call, so the deadline is 300 s until the session has measured a later frame.
-  After that, it is eight times the typical inference time and at least 2 s, and
-  the session kills a child that misses it. The wait before a new child starts
-  is 0.5 s at first, doubles with each failure in a row up to 30 s, and resets
-  after a frame succeeds. Under the `auto` provider preference, a child that
-  crashes or hangs while it loads a model is started once more with the CPU
-  provider. After three failures in a row under `auto`, later children use the
-  CPU provider, and the status reports it. The daemon records both kinds of
-  failure in `$XDG_STATE_HOME/dp2/provider-outcomes.json`, keyed by the model
-  file, the ONNX Runtime and plugin libraries, and the Vulkan driver's version.
-  Later loads of that model under `auto` skip a recorded provider, or start on
-  the CPU after a recorded failure while loading, until one of those versions
-  changes. When the daemon runs as a systemd user service, it puts each child in
-  a transient scope unit, `dp2-infer-<pid>.scope`, in the daemon's slice and
-  with `OOMPolicy=continue`, so an out-of-memory kill stops only the child.
-  Outside systemd, as with `dp2 run` in a terminal, the child stays in the
-  daemon's cgroup.
+  child on a later frame. MIGraphX gets 20 minutes for the first inference,
+  which can include compilation. Other providers get 300 s. The deadline for the
+  second inference is 300 s. After that, the deadline is eight times the typical
+  inference time and at least 2 s. The wait before a new child starts is 0.5 s
+  at first, doubles with each failure in a row up to 30 s, and resets after a
+  frame succeeds. Under the `auto` provider preference, a child that crashes or
+  hangs while it loads a model is started once more with the CPU provider. After
+  three failures in a row under `auto`, later children use the CPU provider, and
+  the status reports it. The daemon records both kinds of failure in
+  `$XDG_STATE_HOME/dp2/provider-outcomes.json`, keyed by the model file, the
+  ONNX Runtime and plugin libraries, and the Vulkan driver's version. Later
+  loads of that model under `auto` skip a recorded provider, or start on the CPU
+  after a recorded failure while loading, until one of those versions changes.
+  When the daemon runs as a systemd user service, it puts each child in a
+  transient scope unit, `dp2-infer-<pid>.scope`, in the daemon's slice and with
+  `OOMPolicy=continue`, so an out-of-memory kill stops only the child. Outside
+  systemd, as with `dp2 run` in a terminal, the child stays in the daemon's
+  cgroup.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the
