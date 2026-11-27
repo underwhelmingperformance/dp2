@@ -1,0 +1,358 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{
+    collections::HashMap,
+    error::Error,
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::net::UnixStream as StdUnixStream,
+    },
+    path::{Path, PathBuf},
+};
+
+use dp2_core::Dimensions;
+use dp2_depth::{
+    DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
+};
+use ndarray::ArrayView4;
+use rustix::net::{AddressFamily, SocketType};
+use tracing::info;
+use zlink::{Connection, Server, Service, interface};
+
+use super::{InferenceError, slot};
+use crate::{
+    Acknowledged, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
+    LoadSettings, ProviderInfo, SizeInfo,
+};
+
+/// The slots of a session, and buffers for reading them.
+struct Slots {
+    input: OwnedFd,
+    output: OwnedFd,
+    focal_input: Option<OwnedFd>,
+    pixels: Vec<f32>,
+    focal_pixels: Vec<f32>,
+    bytes: Vec<u8>,
+}
+
+struct ChildSession {
+    session: DepthSession,
+    slots: Option<Slots>,
+}
+
+#[derive(Default)]
+struct InferenceInterface {
+    sessions: HashMap<String, ChildSession>,
+}
+
+impl InferenceInterface {
+    fn session(&mut self, name: &str) -> Result<&mut ChildSession, InferenceServiceError> {
+        self.sessions
+            .get_mut(name)
+            .ok_or_else(|| InferenceServiceError::UnknownSession {
+                session: name.to_owned(),
+            })
+    }
+}
+
+/// `error` and its sources, separated by colons.
+fn describe(error: &dyn Error) -> String {
+    let mut description = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        description.push_str(": ");
+        description.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    description
+}
+
+/// The path through which the child opens the file that `fd` refers to.
+fn fd_path(fd: &OwnedFd) -> PathBuf {
+    Path::new("/proc/self/fd").join(fd.as_raw_fd().to_string())
+}
+
+fn wrong_descriptors(expected: usize, received: usize) -> InferenceServiceError {
+    InferenceServiceError::WrongDescriptors {
+        expected: u32::try_from(expected).unwrap_or(u32::MAX),
+        received: u32::try_from(received).unwrap_or(u32::MAX),
+    }
+}
+
+fn slot_failed(errno: rustix::io::Errno) -> InferenceServiceError {
+    InferenceServiceError::SlotFailed {
+        description: errno.to_string(),
+    }
+}
+
+const fn size(dimensions: Dimensions) -> SizeInfo {
+    SizeInfo {
+        width: dimensions.width(),
+        height: dimensions.height(),
+    }
+}
+
+#[expect(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    reason = "zlink::interface awaits every generated method handler"
+)]
+#[interface(
+    interface = "uk.org.orangesquash.dp2.Inference",
+    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo]
+)]
+impl InferenceInterface {
+    async fn load(
+        &mut self,
+        settings: LoadSettings,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<LoadReply, InferenceServiceError> {
+        let expected = if settings.focal_model { 2 } else { 1 };
+        if fds.len() != expected {
+            return Err(wrong_descriptors(expected, fds.len()));
+        }
+        let execution_provider = settings
+            .execution_provider
+            .parse::<ExecutionProviderPreference>()
+            .map_err(|_| InferenceServiceError::UnknownExecutionProvider {
+                execution_provider: settings.execution_provider.clone(),
+            })?;
+        let focal_length = fds.get(1).map_or_else(FocalLengthPolicy::default, |fd| {
+            FocalLengthPolicy::EstimateWithModel(fd_path(fd))
+        });
+        let config = DepthPro2Config {
+            model_path: fd_path(&fds[0]),
+            ort_dylib_path: settings.ort_dylib.map(PathBuf::from),
+            focal_length,
+            intra_threads: settings.intra_threads.map(|threads| threads as usize),
+            execution_provider,
+            provider_libraries: settings
+                .provider_libraries
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            compiled_model_dir: settings.compiled_model_dir.map(PathBuf::from),
+            gpu_address: settings
+                .gpu_address
+                .as_deref()
+                .and_then(|address| address.parse().ok()),
+        };
+        let session =
+            DepthSession::load(&config).map_err(|err| InferenceServiceError::LoadFailed {
+                description: describe(&err),
+            })?;
+        let spec = session.graph_spec();
+        let reply = LoadReply {
+            input: size(spec.input_dimensions),
+            focal: match spec.focal {
+                GraphFocal::Input => FocalInfo::Input,
+                GraphFocal::Output(_) => FocalInfo::Output,
+                GraphFocal::Absent => FocalInfo::Absent,
+            },
+            focal_model_input: session.focal_model_input().map(size),
+            execution_provider: session.execution_provider().into(),
+        };
+        info!(session = settings.session, "loaded a model");
+        self.sessions.insert(
+            settings.session,
+            ChildSession {
+                session,
+                slots: None,
+            },
+        );
+        Ok(reply)
+    }
+
+    async fn bind(
+        &mut self,
+        session: String,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<Acknowledged, InferenceServiceError> {
+        let child = self.session(&session)?;
+        let expected = if child.session.focal_model_input().is_some() {
+            3
+        } else {
+            2
+        };
+        if fds.len() != expected {
+            return Err(wrong_descriptors(expected, fds.len()));
+        }
+        let mut fds = fds.into_iter();
+        let (Some(input), Some(output)) = (fds.next(), fds.next()) else {
+            return Err(wrong_descriptors(expected, 0));
+        };
+        child.slots = Some(Slots {
+            input,
+            output,
+            focal_input: fds.next(),
+            pixels: Vec::new(),
+            focal_pixels: Vec::new(),
+            bytes: Vec::new(),
+        });
+        Ok(Acknowledged { ok: true })
+    }
+
+    async fn infer(
+        &mut self,
+        session: String,
+        focal_length_px: Option<f32>,
+    ) -> Result<InferReply, InferenceServiceError> {
+        let child = self.session(&session)?;
+        let slots = child
+            .slots
+            .as_mut()
+            .ok_or_else(|| InferenceServiceError::NotBound {
+                session: session.clone(),
+            })?;
+        let dims = child.session.graph_spec().input_dimensions;
+        let (width, height) = (dims.width() as usize, dims.height() as usize);
+        slots.pixels.resize(3 * width * height, 0.0);
+        slot::read(slots.input.as_fd(), &mut slots.pixels, &mut slots.bytes)
+            .map_err(slot_failed)?;
+        let pixels =
+            ArrayView4::from_shape((1, 3, height, width), &slots.pixels).map_err(|err| {
+                InferenceServiceError::InferFailed {
+                    description: err.to_string(),
+                }
+            })?;
+        let depth = child
+            .session
+            .infer(&pixels, focal_length_px)
+            .map_err(|err| InferenceServiceError::InferFailed {
+                description: describe(&err),
+            })?;
+        slot::write(slots.output.as_fd(), &depth.values_meters).map_err(slot_failed)?;
+        Ok(InferReply {
+            focal_length_px: depth.focal_length_px,
+        })
+    }
+
+    async fn estimate_focal_length(
+        &mut self,
+        session: String,
+    ) -> Result<FocalReply, InferenceServiceError> {
+        let child = self.session(&session)?;
+        let Some(dims) = child.session.focal_model_input() else {
+            return Ok(FocalReply {
+                focal_length_px: None,
+            });
+        };
+        let slots = child
+            .slots
+            .as_mut()
+            .ok_or_else(|| InferenceServiceError::NotBound {
+                session: session.clone(),
+            })?;
+        let Some(focal_input) = &slots.focal_input else {
+            return Err(InferenceServiceError::NotBound { session });
+        };
+        let (width, height) = (dims.width() as usize, dims.height() as usize);
+        slots.focal_pixels.resize(3 * width * height, 0.0);
+        slot::read(
+            focal_input.as_fd(),
+            &mut slots.focal_pixels,
+            &mut slots.bytes,
+        )
+        .map_err(slot_failed)?;
+        let pixels =
+            ArrayView4::from_shape((1, 3, height, width), &slots.focal_pixels).map_err(|err| {
+                InferenceServiceError::InferFailed {
+                    description: err.to_string(),
+                }
+            })?;
+        let focal_length_px = child
+            .session
+            .estimate_focal_length(&pixels)
+            .map_err(|err| InferenceServiceError::InferFailed {
+                description: describe(&err),
+            })?;
+        Ok(FocalReply { focal_length_px })
+    }
+
+    async fn reset(&mut self, session: String) -> Result<Acknowledged, InferenceServiceError> {
+        self.session(&session)?.session.reset();
+        Ok(Acknowledged { ok: true })
+    }
+
+    async fn unload(&mut self, session: String) -> Result<Acknowledged, InferenceServiceError> {
+        self.sessions
+            .remove(&session)
+            .ok_or(InferenceServiceError::UnknownSession { session })?;
+        Ok(Acknowledged { ok: true })
+    }
+}
+
+#[derive(Service)]
+#[zlink(
+    vendor = "dp2",
+    product = "dp2 inference process",
+    version = "0.1.0",
+    url = "https://github.com/underwhelmingperformance/dp2"
+)]
+struct InferenceService(InferenceInterface);
+
+/// A listener that accepts no connections. The child serves only the
+/// connection that the daemon passed to it, and its server returns when that
+/// connection closes.
+#[derive(Debug, Default)]
+struct NoListener {
+    closed: bool,
+}
+
+impl zlink::Listener for NoListener {
+    type Socket = zlink::tokio::unix::Stream;
+
+    /// Reports once that no connections will come. zlink's contract requires
+    /// every later call to pend forever, and a listener that reports it
+    /// again keeps the server from serving its connection.
+    async fn accept(&mut self) -> zlink::Result<Option<Connection<Self::Socket>>> {
+        if self.closed {
+            std::future::pending::<()>().await;
+        }
+        self.closed = true;
+        Ok(None)
+    }
+}
+
+/// Serves the inference interface on the connected socket that the daemon
+/// passed as the first `LISTEN_FDS` descriptor, until the daemon closes it.
+/// `dp2 infer` runs this in the child.
+///
+/// # Errors
+///
+/// Returns an error when the process has no connected Unix socket in
+/// `LISTEN_FDS`, or the connection fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// dp2_inference::serve_child()?;
+/// # Ok::<(), dp2_inference::InferenceError>(())
+/// ```
+pub fn serve_child() -> Result<(), InferenceError> {
+    let stream: StdUnixStream = listenfd::ListenFd::from_env()
+        .take_custom(
+            0,
+            i32::from(AddressFamily::UNIX.as_raw()),
+            i32::try_from(SocketType::STREAM.as_raw()).map_err(|_| InferenceError::NoSocket)?,
+            "connected Unix stream socket",
+        )?
+        .ok_or(InferenceError::NoSocket)?;
+    stream.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let stream = tokio::net::UnixStream::from_std(stream)?;
+        let connection = Connection::new(stream.try_into()?);
+        let server = Server::new(
+            NoListener::default(),
+            InferenceService(InferenceInterface::default()),
+        )
+        .with_connections([connection]);
+        server.run().await?;
+        Ok(())
+    })
+}

@@ -42,6 +42,12 @@ Use British English for project-owned prose.
   test-only `dp2-test-camera`. The tests compare each pass with the CPU code
   that it replaces; they need a Vulkan device, and the `gpu-passes` check runs
   them on lavapipe.
+- `dp2-inference` runs the depth model in a child process, as
+  `docs/inference-process.md` describes. The child is `dp2 infer`, which serves
+  the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
+  daemon passes as `LISTEN_FDS`. `RemoteSession` implements `dp2-depth`'s
+  `TensorSession` over that interface, and the tensors travel through sealed
+  memfds. It builds on Linux only.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors

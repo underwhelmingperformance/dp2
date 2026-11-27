@@ -74,6 +74,20 @@ pub enum AppError {
     /// Pipeline worker thread panicked.
     #[error("pipeline worker thread terminated unexpectedly")]
     PipelinePanicked,
+
+    /// The inference process failed.
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Inference(#[from] dp2_inference::InferenceError),
+
+    /// The thread that serves the inference process panicked.
+    #[error("the inference thread terminated unexpectedly")]
+    InferenceThread(#[from] tokio::task::JoinError),
+
+    /// The inference process runs only on Linux.
+    #[cfg(not(target_os = "linux"))]
+    #[error("the inference process runs only on Linux")]
+    InferenceUnsupported,
 }
 
 /// A model that a refresh job could not refresh, with the daemon's reason.

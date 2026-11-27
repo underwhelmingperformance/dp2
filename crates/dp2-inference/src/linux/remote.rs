@@ -1,0 +1,272 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{
+    fs::File,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream as StdUnixStream,
+    },
+    path::Path,
+    process::{Child, Command},
+};
+
+use command_fds::{CommandFdExt, FdMapping};
+use dp2_core::{DepthError, Dimensions, ErrorCause, ExecutionProvider};
+use dp2_depth::{
+    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, TensorSession,
+};
+use ndarray::ArrayView4;
+use tracing::warn;
+use zlink::{Connection, proxy, tokio::unix::Stream};
+
+use super::{InferenceError, slot};
+use crate::{
+    Acknowledged, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply, LoadSettings,
+};
+
+#[proxy("uk.org.orangesquash.dp2.Inference")]
+trait InferenceProxy {
+    async fn load(
+        &mut self,
+        settings: &LoadSettings,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<LoadReply, InferenceServiceError>>;
+    async fn bind(
+        &mut self,
+        session: &str,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+    async fn infer(
+        &mut self,
+        session: &str,
+        focal_length_px: Option<f32>,
+    ) -> zlink::Result<Result<InferReply, InferenceServiceError>>;
+    async fn estimate_focal_length(
+        &mut self,
+        session: &str,
+    ) -> zlink::Result<Result<FocalReply, InferenceServiceError>>;
+    async fn reset(
+        &mut self,
+        session: &str,
+    ) -> zlink::Result<Result<Acknowledged, InferenceServiceError>>;
+}
+
+/// The name of the session that a [`RemoteSession`] loads in its child,
+/// which hosts only that session.
+const SESSION: &str = "depth";
+
+/// A Depth Pro 2 model that runs in a child process. The child serves the
+/// inference interface on one end of a socket pair, and the tensors travel
+/// through sealed memfds that both processes read and write.
+pub struct RemoteSession {
+    runtime: tokio::runtime::Runtime,
+    connection: Connection<Stream>,
+    child: Child,
+    spec: GraphSpec,
+    execution_provider: ExecutionProvider,
+    focal_model_input: Option<Dimensions>,
+    input: OwnedFd,
+    output: OwnedFd,
+    focal_input: Option<OwnedFd>,
+    bytes: Vec<u8>,
+}
+
+impl RemoteSession {
+    /// Starts `executable infer` as the child and loads the model that
+    /// `config` names in it. The daemon passes its own executable, so the
+    /// child comes from the same build.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the child cannot start, a model cannot be
+    /// opened, or the child cannot load it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    ///
+    /// use dp2_depth::DepthPro2Config;
+    /// use dp2_inference::RemoteSession;
+    ///
+    /// let _session = RemoteSession::start(
+    ///     Path::new("/proc/self/exe"),
+    ///     &DepthPro2Config::new("model.onnx"),
+    /// )?;
+    /// # Ok::<(), dp2_inference::InferenceError>(())
+    /// ```
+    pub fn start(executable: &Path, config: &DepthPro2Config) -> Result<Self, InferenceError> {
+        let (ours, theirs) = StdUnixStream::pair()?;
+        let mut command = Command::new(executable);
+        command
+            .arg("infer")
+            .env("LISTEN_FDS", "1")
+            .env("LISTEN_FDNAMES", "varlink")
+            .env_remove("LISTEN_PID")
+            .fd_mappings(vec![FdMapping {
+                parent_fd: theirs.into(),
+                child_fd: 3,
+            }])
+            .map_err(|_| InferenceError::NoSocket)?;
+        let child = command.spawn()?;
+        // The command keeps the child's end open until it drops. Closing it
+        // here lets this process see the connection close when the child
+        // exits.
+        drop(command);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        ours.set_nonblocking(true)?;
+        let mut connection = runtime.block_on(async {
+            let stream = tokio::net::UnixStream::from_std(ours)?;
+            Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
+        })?;
+
+        let mut fds: Vec<OwnedFd> = vec![File::open(&config.model_path)?.into()];
+        if let FocalLengthPolicy::EstimateWithModel(path) = &config.focal_length {
+            fds.push(File::open(path)?.into());
+        }
+        let settings = LoadSettings {
+            session: SESSION.to_owned(),
+            execution_provider: config.execution_provider.as_str().to_owned(),
+            provider_libraries: config
+                .provider_libraries
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            ort_dylib: config
+                .ort_dylib_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            compiled_model_dir: config
+                .compiled_model_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            intra_threads: config
+                .intra_threads
+                .and_then(|threads| u32::try_from(threads).ok()),
+            focal_model: fds.len() == 2,
+            gpu_address: config.gpu_address.map(|address| address.to_string()),
+        };
+        let loaded = runtime.block_on(connection.load(&settings, fds))??;
+
+        let input_dimensions = Dimensions::new(loaded.input.width, loaded.input.height)?;
+        let focal_model_input = loaded
+            .focal_model_input
+            .map(|size| Dimensions::new(size.width, size.height))
+            .transpose()?;
+        let input = slot::create("dp2-pixels", 3 * input_dimensions.pixel_count())?;
+        let output = slot::create("dp2-depth", input_dimensions.pixel_count())?;
+        let focal_input = focal_model_input
+            .map(|dims| slot::create("dp2-focal-pixels", 3 * dims.pixel_count()))
+            .transpose()?;
+        let mut bound = vec![input.try_clone()?, output.try_clone()?];
+        if let Some(focal_input) = &focal_input {
+            bound.push(focal_input.try_clone()?);
+        }
+        runtime.block_on(connection.bind(SESSION, bound))??;
+
+        Ok(Self {
+            runtime,
+            connection,
+            child,
+            // The child keeps the graph's tensor names. The estimator needs
+            // only the input size and how the graph handles the focal length.
+            spec: GraphSpec {
+                input_dimensions,
+                focal: match loaded.focal {
+                    FocalInfo::Input => GraphFocal::Input,
+                    FocalInfo::Output => GraphFocal::Output(String::new()),
+                    FocalInfo::Absent => GraphFocal::Absent,
+                },
+                state_specs: Vec::new(),
+                depth_output_name: String::new(),
+            },
+            execution_provider: loaded.execution_provider.into(),
+            focal_model_input,
+            input,
+            output,
+            focal_input,
+            bytes: Vec::new(),
+        })
+    }
+}
+
+fn depth_error(error: impl Into<InferenceError>) -> DepthError {
+    DepthError::Inference(ErrorCause::new(error.into()))
+}
+
+/// The values of `pixels` in row-major order.
+fn values(pixels: &ArrayView4<'_, f32>) -> Vec<f32> {
+    pixels
+        .as_slice()
+        .map_or_else(|| pixels.iter().copied().collect(), <[f32]>::to_vec)
+}
+
+impl TensorSession for RemoteSession {
+    fn graph_spec(&self) -> &GraphSpec {
+        &self.spec
+    }
+
+    fn execution_provider(&self) -> ExecutionProvider {
+        self.execution_provider
+    }
+
+    fn focal_model_input(&self) -> Option<Dimensions> {
+        self.focal_model_input
+    }
+
+    fn infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        slot::write(self.input.as_fd(), &values(pixels)).map_err(depth_error)?;
+        let reply = self
+            .runtime
+            .block_on(self.connection.infer(SESSION, focal_length_px))
+            .map_err(depth_error)?
+            .map_err(depth_error)?;
+        let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
+        slot::read(self.output.as_fd(), &mut values_meters, &mut self.bytes)
+            .map_err(depth_error)?;
+        Ok(RawDepth {
+            values_meters,
+            focal_length_px: reply.focal_length_px,
+        })
+    }
+
+    fn estimate_focal_length(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+    ) -> Result<Option<f32>, DepthError> {
+        let Some(focal_input) = &self.focal_input else {
+            return Ok(None);
+        };
+        slot::write(focal_input.as_fd(), &values(pixels)).map_err(depth_error)?;
+        let reply = self
+            .runtime
+            .block_on(self.connection.estimate_focal_length(SESSION))
+            .map_err(depth_error)?
+            .map_err(depth_error)?;
+        Ok(reply.focal_length_px)
+    }
+
+    fn reset(&mut self) {
+        match self.runtime.block_on(self.connection.reset(SESSION)) {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(error = %err, "the inference process could not reset"),
+            Err(err) => warn!(error = %err, "could not ask the inference process to reset"),
+        }
+    }
+}
+
+impl Drop for RemoteSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
