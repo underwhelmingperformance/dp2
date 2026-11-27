@@ -26,6 +26,7 @@ use crate::{
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
     subject_depth::SubjectDepths,
+    thumbnail::Thumbnailer,
 };
 
 const ANAGLYPH_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/anaglyph.spv"));
@@ -101,6 +102,7 @@ struct PixelEffectPass {
     descriptors: DescriptorSet,
     statistics: Statistics,
     blurs: Vec<BoxBlur>,
+    thumbnailer: Option<Thumbnailer>,
     pixels: HostBuffer,
     depth: HostBuffer,
     uploaded: UploadedDepth,
@@ -158,6 +160,7 @@ impl PixelEffectPass {
         bindings.extend(blurs.iter().map(|blur| Binding::Storage(blur.output())));
         let descriptors = DescriptorSet::new(context, &bindings)?;
         let pipeline = Pipeline::new(context, &descriptors, shader)?;
+        let thumbnailer = Thumbnailer::new(context, dimensions, output.buffer())?;
         let groups = [
             u32::try_from(len.div_ceil(WORKGROUP)).unwrap_or(u32::MAX),
             1,
@@ -169,6 +172,7 @@ impl PixelEffectPass {
             descriptors,
             statistics,
             blurs,
+            thumbnailer,
             pixels,
             depth,
             uploaded: UploadedDepth::default(),
@@ -223,15 +227,19 @@ impl PixelEffectPass {
         let device = self.context.device();
         // SAFETY: the previous submission has finished. The source is the
         // pass's own buffer or a frame that the caller keeps until the
-        // returned frame's submission finishes, and the output buffer lives
-        // until the returned frame drops.
-        unsafe {
+        // returned frame's submission finishes, and the output buffer, which
+        // the thumbnailer reads, lives until the returned frame drops.
+        let thumbnail = unsafe {
             self.descriptors.set_storage(device, 0, source);
             self.descriptors.set_storage(device, 3, output.buffer());
             for blur in &self.blurs {
                 blur.set_source(device, source);
             }
-        }
+            match &mut self.thumbnailer {
+                Some(thumbnailer) => Some(thumbnailer.prepare(device, output.buffer())?),
+                None => None,
+            }
+        };
         let recording = EffectRecording {
             blurs: &self.blurs,
             statistics: &self.statistics,
@@ -240,17 +248,26 @@ impl PixelEffectPass {
             output: output.buffer(),
             groups: self.groups,
         };
+        let thumbnailer = self.thumbnailer.as_ref();
         let fence = self
             .submission
             .record_and_submit(|device, command_buffer| {
                 recording.record(device, command_buffer);
+                if let (Some(thumbnailer), Some(thumbnail)) = (thumbnailer, &thumbnail) {
+                    thumbnailer.record(device, command_buffer, thumbnail.buffer());
+                }
             })?;
-        Ok(GpuFrame::submitted(
-            output,
-            self.layout == FrameLayout::Bgra8,
-            self.dimensions,
-            fence,
-        ))
+        let bgra = self.layout == FrameLayout::Bgra8;
+        let frame = GpuFrame::submitted(output, bgra, self.dimensions, Arc::clone(&fence));
+        Ok(match (thumbnail, &self.thumbnailer) {
+            (Some(thumbnail), Some(thumbnailer)) => frame.with_thumbnail(GpuFrame::submitted(
+                thumbnail,
+                bgra,
+                thumbnailer.dimensions(),
+                fence,
+            )),
+            _ => frame,
+        })
     }
 
     /// Sets the radius of blur `index` for the next submission.

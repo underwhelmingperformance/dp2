@@ -18,6 +18,7 @@ use crate::{
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
+    thumbnail::Thumbnailer,
 };
 
 const BOUNDS_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/depth_bounds.spv"));
@@ -42,6 +43,7 @@ pub struct DepthMapPass {
     bounds_pipeline: Pipeline,
     colour_pipeline: Pipeline,
     descriptors: DescriptorSet,
+    thumbnailer: Option<Thumbnailer>,
     depth: HostBuffer,
     uploaded: UploadedDepth,
     bounds: HostBuffer,
@@ -112,6 +114,7 @@ impl DepthMapPass {
         )?;
         let bounds_pipeline = Pipeline::new(context, &descriptors, BOUNDS_SHADER)?;
         let colour_pipeline = Pipeline::new(context, &descriptors, COLOUR_SHADER)?;
+        let thumbnailer = Thumbnailer::new(context, dimensions, first.buffer())?;
         let groups = [
             u32::try_from(len.div_ceil(WORKGROUP as usize)).unwrap_or(u32::MAX),
             1,
@@ -122,6 +125,7 @@ impl DepthMapPass {
             bounds_pipeline,
             colour_pipeline,
             descriptors,
+            thumbnailer,
             depth,
             uploaded: UploadedDepth::default(),
             bounds,
@@ -175,12 +179,17 @@ impl DepthMapPass {
         self.uploaded.write(&mut self.depth, depth);
         self.settings.write(0, &settings(config, bgra));
         let output = self.frames.take()?;
+        let device = self.context.device();
         // SAFETY: the previous submission has finished, and the output
-        // buffer lives until the returned frame drops.
-        unsafe {
-            self.descriptors
-                .set_storage(self.context.device(), 3, output.buffer());
-        }
+        // buffer, which the thumbnailer reads, lives until the returned frame
+        // drops.
+        let thumbnail = unsafe {
+            self.descriptors.set_storage(device, 3, output.buffer());
+            match &mut self.thumbnailer {
+                Some(thumbnailer) => Some(thumbnailer.prepare(device, output.buffer())?),
+                None => None,
+            }
+        };
         let recording = Recording {
             bounds: self.bounds.buffer,
             colours: output.buffer(),
@@ -189,12 +198,25 @@ impl DepthMapPass {
             descriptors: &self.descriptors,
             groups: self.groups,
         };
+        let thumbnailer = self.thumbnailer.as_ref();
         let fence = self
             .submission
             .record_and_submit(|device, command_buffer| {
                 recording.record(device, command_buffer);
+                if let (Some(thumbnailer), Some(thumbnail)) = (thumbnailer, &thumbnail) {
+                    thumbnailer.record(device, command_buffer, thumbnail.buffer());
+                }
             })?;
-        Ok(GpuFrame::submitted(output, bgra, self.dimensions, fence))
+        let frame = GpuFrame::submitted(output, bgra, self.dimensions, Arc::clone(&fence));
+        Ok(match (thumbnail, &self.thumbnailer) {
+            (Some(thumbnail), Some(thumbnailer)) => frame.with_thumbnail(GpuFrame::submitted(
+                thumbnail,
+                bgra,
+                thumbnailer.dimensions(),
+                fence,
+            )),
+            _ => frame,
+        })
     }
 }
 

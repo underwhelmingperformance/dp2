@@ -29,6 +29,7 @@ mod pass;
 mod preprocess;
 mod resources;
 mod subject_depth;
+mod thumbnail;
 #[cfg(target_os = "linux")]
 mod work;
 

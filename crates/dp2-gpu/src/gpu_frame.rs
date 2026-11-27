@@ -141,6 +141,8 @@ pub struct GpuFrame {
     /// [`PixelFormat::Rgba8`] or [`PixelFormat::Bgra8`].
     format: PixelFormat,
     dimensions: Dimensions,
+    /// A smaller copy that the same submission writes, which previews read.
+    thumbnail: Option<Arc<GpuFrame>>,
 }
 
 impl GpuFrame {
@@ -157,6 +159,7 @@ impl GpuFrame {
                 PixelFormat::Rgba8
             },
             dimensions,
+            thumbnail: None,
         }
     }
 
@@ -173,6 +176,13 @@ impl GpuFrame {
             fence: Some(fence),
             ..Self::new(buffer, bgra, dimensions)
         }
+    }
+
+    /// Gives the frame `thumbnail`, a smaller copy that the same submission
+    /// writes.
+    pub(crate) fn with_thumbnail(mut self, thumbnail: Self) -> Self {
+        self.thumbnail = Some(Arc::new(thumbnail));
+        self
     }
 
     /// Keeps `object`, such as a frame that the submission reads, until the
@@ -308,6 +318,7 @@ impl fmt::Debug for GpuFrame {
             .field("format", &self.format)
             .field("dimensions", &self.dimensions)
             .field("submitted", &self.fence.is_some())
+            .field("thumbnail", &self.thumbnail)
             .finish()
     }
 }
@@ -333,5 +344,11 @@ impl DeviceFrame for GpuFrame {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn thumbnail(&self) -> Option<Arc<dyn DeviceFrame>> {
+        self.thumbnail
+            .clone()
+            .map(|thumbnail| thumbnail as Arc<dyn DeviceFrame>)
     }
 }
