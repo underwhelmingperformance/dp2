@@ -12,7 +12,10 @@
     reason = "the example reports its timings on standard output"
 )]
 
-use std::time::{Duration, Instant};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use dp2_core::{
     BackgroundBlurConfig, CaptureFormat, CapturedFrame, CpuImporter, DepthMap, DepthMapConfig,
@@ -26,6 +29,8 @@ use dp2_gpu::{
 
 const WARM_UP: u32 = 10;
 const RUNS: u32 = 100;
+/// The time between frames from a camera at 30 frames per second.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 fn mean(
     mut run: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
@@ -117,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut blur = BackgroundBlurPass::new(&context, FrameLayout::Rgba8, input)?;
     let gpu = mean(|| {
         // The sink downloads the output, which reads it.
-        std::hint::black_box(blur.run(frame, &depths, &config)?.bytes().to_vec());
+        std::hint::black_box(blur.run(frame, &depths, &config)?.bytes()?.to_vec());
         Ok(())
     })?;
     let convert = mean(|| {
@@ -132,6 +137,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "1280x720 background blur: GPU {:.2} ms, of which converting the depth map to bytes {:.2} ms",
         gpu.as_secs_f64() * 1000.0,
         convert.as_secs_f64() * 1000.0
+    );
+
+    let mut submit = Duration::ZERO;
+    for _ in 0..RUNS {
+        thread::sleep(FRAME_INTERVAL);
+        let start = Instant::now();
+        std::hint::black_box(blur.run(frame, &depths, &config)?);
+        submit += start.elapsed();
+    }
+    println!(
+        "1280x720 background blur on the frame thread, one frame every {} ms: {:.2} ms",
+        FRAME_INTERVAL.as_millis(),
+        (submit / RUNS).as_secs_f64() * 1000.0
     );
     Ok(())
 }

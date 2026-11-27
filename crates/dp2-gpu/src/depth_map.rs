@@ -150,7 +150,7 @@ impl DepthMapPass {
     /// let context = GpuContext::new()?;
     /// let mut pass = DepthMapPass::new(&context, FrameLayout::Rgba8, Dimensions::new(2, 1)?)?;
     /// let frame = pass.run(&[1.0, 2.0], &DepthMapConfig::default())?;
-    /// assert_eq!(frame.bytes().len(), 8);
+    /// assert_eq!(frame.bytes()?.len(), 8);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run(&mut self, depth: &[f32], config: &DepthMapConfig) -> Result<GpuFrame, GpuError> {
@@ -161,6 +161,7 @@ impl DepthMapPass {
                 actual: depth.len(),
             });
         }
+        self.submission.wait_for_previous()?;
         let bgra = self.layout == FrameLayout::Bgra8;
         let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
         self.depth.write(0, &depth_bytes);
@@ -180,10 +181,12 @@ impl DepthMapPass {
             descriptors: &self.descriptors,
             groups: self.groups,
         };
-        self.submission.record_and_run(|device, command_buffer| {
-            recording.record(device, command_buffer);
-        })?;
-        Ok(GpuFrame::new(output, bgra, self.dimensions))
+        let fence = self
+            .submission
+            .record_and_submit(|device, command_buffer| {
+                recording.record(device, command_buffer);
+            })?;
+        Ok(GpuFrame::submitted(output, bgra, self.dimensions, fence))
     }
 }
 

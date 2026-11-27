@@ -76,7 +76,7 @@ fn the_gpu_colours_match_the_cpu_effect(
 
     let context = GpuContext::new()?;
     let mut pass = DepthMapPass::new(&context, layout, dimensions)?;
-    let actual = pass.run(&values, &config)?.bytes().to_vec();
+    let actual = pass.run(&values, &config)?.bytes()?.to_vec();
 
     let mismatches: Vec<(usize, u8, u8)> = expected
         .data()?

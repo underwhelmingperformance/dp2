@@ -11,7 +11,12 @@
     reason = "ash exposes every Vulkan call as unsafe; each block states what it relies on"
 )]
 
-use std::{io::Cursor, sync::Arc};
+use std::{
+    any::Any,
+    io::Cursor,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use ash::vk;
 
@@ -234,12 +239,83 @@ impl Pipeline {
     }
 }
 
-/// A command buffer that a pass submits for each frame, waiting for each
-/// submission to finish. Most passes record it once. A pass whose buffers
-/// change from frame to frame records it again before each submission.
+/// The fence of one submission, shared by the frames that the submission
+/// writes. It keeps the objects passed to [`SubmissionFence::keep`] until the
+/// submission has finished: dropping the last reference waits for the
+/// submission before it releases them.
+pub(crate) struct SubmissionFence {
+    context: Arc<GpuContext>,
+    fence: vk::Fence,
+    kept: Mutex<Vec<Box<dyn Any + Send + Sync>>>,
+}
+
+impl SubmissionFence {
+    fn new(context: &Arc<GpuContext>) -> Result<Self, GpuError> {
+        // SAFETY: the create info outlives the call.
+        let fence = unsafe {
+            context
+                .device()
+                .create_fence(&vk::FenceCreateInfo::default(), None)?
+        };
+        Ok(Self {
+            context: Arc::clone(context),
+            fence,
+            kept: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Waits for the submission for at most `timeout`, and returns whether it
+    /// has finished.
+    pub(crate) fn wait(&self, timeout: Duration) -> Result<bool, GpuError> {
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the fence belongs to this device and has been submitted.
+        let waited = unsafe {
+            self.context
+                .device()
+                .wait_for_fences(&[self.fence], true, nanos)
+        };
+        match waited {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Keeps `object`, such as a frame that the submission reads, until the
+    /// submission has finished.
+    pub(crate) fn keep(&self, object: impl Any + Send + Sync) {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(object));
+    }
+}
+
+impl Drop for SubmissionFence {
+    fn drop(&mut self) {
+        if !self.wait(Duration::from_secs(1)).unwrap_or(false) {
+            tracing::warn!(
+                "a GPU submission did not finish within a second; waiting for the device"
+            );
+            let _ = self.context.wait_idle();
+        }
+        // SAFETY: the submission has finished, so the GPU no longer uses the
+        // fence.
+        unsafe { self.context.device().destroy_fence(self.fence, None) };
+    }
+}
+
+/// A command buffer that a pass submits for each frame. Most passes record it
+/// once. A pass whose buffers change from frame to frame records it again
+/// before each submission.
+///
+/// [`Submission::run`] waits for the submission to finish.
+/// [`Submission::record_and_submit`] returns without waiting, and the next use
+/// of the command buffer waits for the previous submission instead.
 pub(crate) struct Submission {
     context: Arc<GpuContext>,
     command_buffer: vk::CommandBuffer,
+    previous: Option<Arc<SubmissionFence>>,
     // Fields drop in this order. The pool frees the command buffer.
     fence: Owned<vk::Fence>,
     pool: Owned<vk::CommandPool>,
@@ -278,9 +354,20 @@ impl Submission {
         Ok(Self {
             context: Arc::clone(context),
             command_buffer,
+            previous: None,
             fence,
             pool,
         })
+    }
+
+    /// Waits for the previous submission of the command buffer to finish, so
+    /// the pass can write the buffers that the submission reads.
+    pub(crate) fn wait_for_previous(&mut self) -> Result<(), GpuError> {
+        if let Some(previous) = &self.previous {
+            previous.wait(Duration::MAX)?;
+        }
+        self.previous = None;
+        Ok(())
     }
 
     /// Records the command buffer again with `record`, then submits it and
@@ -289,9 +376,38 @@ impl Submission {
         &mut self,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), GpuError> {
+        self.rerecord(record)?;
+        self.run()
+    }
+
+    /// Records the command buffer again with `record` and submits it, and
+    /// returns the submission's fence without waiting for it.
+    pub(crate) fn record_and_submit(
+        &mut self,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<Arc<SubmissionFence>, GpuError> {
+        self.rerecord(record)?;
+        let fence = Arc::new(SubmissionFence::new(&self.context)?);
+        let command_buffers = [self.command_buffer];
+        let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+        // SAFETY: the command buffer refers only to objects of its pass, which
+        // the pass keeps until it waits for this submission, and the fence is
+        // new.
+        unsafe { self.context.submit(&submit, fence.fence)? };
+        self.previous = Some(Arc::clone(&fence));
+        Ok(fence)
+    }
+
+    /// Waits for the previous submission, then records the command buffer
+    /// again with `record`.
+    fn rerecord(
+        &mut self,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), GpuError> {
+        self.wait_for_previous()?;
         let device = self.context.device();
-        // SAFETY: the previous submission has finished, because `run` waits
-        // for it, so resetting the pool releases nothing that the GPU uses.
+        // SAFETY: the previous submission has finished, so resetting the pool
+        // releases nothing that the GPU uses.
         unsafe {
             device.reset_command_pool(self.pool.get(), vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(
@@ -303,11 +419,12 @@ impl Submission {
         record(device, self.command_buffer);
         // SAFETY: recording began above.
         unsafe { device.end_command_buffer(self.command_buffer)? };
-        self.run()
+        Ok(())
     }
 
     /// Submits the command buffer and waits for it to finish.
     pub(crate) fn run(&mut self) -> Result<(), GpuError> {
+        self.wait_for_previous()?;
         let device = self.context.device();
         let fences = [self.fence.get()];
         let command_buffers = [self.command_buffer];

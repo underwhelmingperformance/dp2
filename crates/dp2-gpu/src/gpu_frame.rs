@@ -11,13 +11,15 @@ use std::{
     any::Any,
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::Duration,
 };
 
 use ash::vk;
 use dp2_core::{DeviceFrame, Dimensions, ErrorCause, PixelFormat};
 
 use crate::{
-    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose, pass::buffer_barrier,
+    Frame, FrameLayout, GpuContext, GpuError, MemoryPurpose,
+    pass::{SubmissionFence, buffer_barrier},
     resources::HostBuffer,
 };
 
@@ -125,7 +127,16 @@ impl Drop for PooledBuffer {
 
 /// A frame's pixels in a GPU buffer, tightly packed as RGBA or BGRA. The
 /// buffer is host-visible, cached memory, so a download is one copy.
+///
+/// The submission that writes the frame may still be running. Later commands
+/// on the queue can read the frame without waiting, and a read on the CPU
+/// waits for the submission first.
 pub struct GpuFrame {
+    /// The submission that writes the frame, or `None` when it had finished
+    /// before the frame was created. It drops before the buffer, so the
+    /// buffer returns to its pool only after the submission has finished or
+    /// while the pass still waits for it.
+    fence: Option<Arc<SubmissionFence>>,
     buffer: PooledBuffer,
     /// [`PixelFormat::Rgba8`] or [`PixelFormat::Bgra8`].
     format: PixelFormat,
@@ -138,6 +149,7 @@ impl GpuFrame {
     /// made visible to the host.
     pub(crate) const fn new(buffer: PooledBuffer, bgra: bool, dimensions: Dimensions) -> Self {
         Self {
+            fence: None,
             buffer,
             format: if bgra {
                 PixelFormat::Bgra8
@@ -145,6 +157,29 @@ impl GpuFrame {
                 PixelFormat::Rgba8
             },
             dimensions,
+        }
+    }
+
+    /// Wraps `buffer`, which the submission of `fence` fills with a frame of
+    /// `dimensions` and makes visible to the host, in BGRA when `bgra` is true
+    /// and RGBA otherwise.
+    pub(crate) fn submitted(
+        buffer: PooledBuffer,
+        bgra: bool,
+        dimensions: Dimensions,
+        fence: Arc<SubmissionFence>,
+    ) -> Self {
+        Self {
+            fence: Some(fence),
+            ..Self::new(buffer, bgra, dimensions)
+        }
+    }
+
+    /// Keeps `object`, such as a frame that the submission reads, until the
+    /// submission that writes this frame has finished.
+    pub(crate) fn keep_until_written(&self, object: impl Any + Send + Sync) {
+        if let Some(fence) = &self.fence {
+            fence.keep(object);
         }
     }
 
@@ -179,7 +214,13 @@ impl GpuFrame {
         self.buffer.is_on(context)
     }
 
-    /// The pixels, tightly packed in the frame's [`DeviceFrame::format`].
+    /// The pixels, tightly packed in the frame's [`DeviceFrame::format`],
+    /// once the submission that writes them has finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::Vulkan`] when the device reports an error while
+    /// the frame waits for its submission, as when the device is lost.
     ///
     /// # Examples
     ///
@@ -197,12 +238,14 @@ impl GpuFrame {
     ///     .device()
     ///     .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
     ///     .ok_or("the frame is not on the GPU")?;
-    /// assert_eq!(gpu.bytes(), &[10, 20, 30, 255]);
+    /// assert_eq!(gpu.bytes()?, &[10, 20, 30, 255]);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        self.buffer.bytes()
+    pub fn bytes(&self) -> Result<&[u8], GpuError> {
+        if let Some(fence) = &self.fence {
+            fence.wait(Duration::MAX)?;
+        }
+        Ok(self.buffer.bytes())
     }
 
     /// How the pixels are laid out.
@@ -264,14 +307,15 @@ impl fmt::Debug for GpuFrame {
             .field("buffer", &self.buffer())
             .field("format", &self.format)
             .field("dimensions", &self.dimensions)
+            .field("submitted", &self.fence.is_some())
             .finish()
     }
 }
 
-// SAFETY: the mapped memory is written only by the submission that filled it,
-// which finished before the frame was created, and the buffer returns to its
-// pool, where it can be written again, only when the frame drops. Every
-// thread that shares the frame only reads the memory.
+// SAFETY: the mapped memory is written only by the submission that fills it,
+// and `bytes` reads it only after waiting for that submission. The buffer
+// returns to its pool, where it can be written again, only when the frame
+// drops. Every thread that shares the frame only reads the memory.
 unsafe impl Sync for GpuFrame {}
 
 impl DeviceFrame for GpuFrame {
@@ -284,7 +328,7 @@ impl DeviceFrame for GpuFrame {
     }
 
     fn download(&self) -> Result<Vec<u8>, ErrorCause> {
-        Ok(self.buffer.bytes().to_vec())
+        Ok(self.bytes().map_err(ErrorCause::new)?.to_vec())
     }
 
     fn as_any(&self) -> &dyn Any {

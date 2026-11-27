@@ -208,14 +208,16 @@ impl GpuEffect {
             .device()
             .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
             .filter(|gpu| gpu.is_on(context));
-        let output = match on_device {
-            Some(gpu) => pass.run(built_in, PassInput::Gpu(gpu), depth.values_meters())?,
-            None => pass.run(
+        let Some(gpu) = on_device else {
+            let frame = Frame::new(layout, dimensions, input.data()?)?;
+            return Ok(Some(pass.run(
                 built_in,
-                Frame::new(layout, dimensions, input.data()?)?.into(),
+                frame.into(),
                 depth.values_meters(),
-            )?,
+            )?));
         };
+        let output = pass.run(built_in, PassInput::Gpu(gpu), depth.values_meters())?;
+        output.keep_until_written(input.clone());
         Ok(Some(output))
     }
 

@@ -78,95 +78,119 @@ too.
 ### A frame's journey
 
 The PipeWire thread owns the buffer table and the raw `pw_buffer` pointers. The
-frame thread sees only `OutputBuffer` references and table identifiers.
+frame thread never sees an output buffer.
 
-1. The frame thread asks the PipeWire thread for a buffer. The PipeWire thread
-   dequeues one and hands over its identifier, its generation and a reference to
-   its `OutputBuffer`. If no buffer is free, because the consumer still has them
-   all, the frame thread skips the output for this frame. The newest frame wins,
-   as it does today.
-2. The frame thread records the effect into a command buffer from a ring of
-   submission slots, submits it with a fence, and exports the fence as a
-   `sync_file` through `VK_KHR_external_fence_fd`.
-3. The frame thread sends the PipeWire thread a frame in flight: the identifier,
-   the generation, the `sync_file`, and references to everything that the
-   submission reads or writes. That includes the `OutputBuffer`, the input
-   frame, the depth buffer and the submission slot.
-4. The PipeWire thread adds the `sync_file` to its loop with `add_io`. A
-   `sync_file` becomes readable when its fence signals.
-5. When it becomes readable, the PipeWire thread checks the table. If the
-   identifier still has the same generation, it queues the buffer. In every case
-   it drops the frame in flight, which releases the input frame, the depth
-   buffer and the slot.
+1. The effect's pass records its shader into its command buffer and submits it
+   with a new fence, without waiting. The pass writes into a `GpuFrame` from its
+   own frame pool, and returns the frame with a reference to the submission's
+   fence. When the pass reads a `GpuFrame` from the importer, the fence also
+   keeps that input frame until the submission finishes. A frame frees its
+   buffer if it drops after its importer has gone. If the fence did not keep the
+   input frame, the GPU could then read freed memory.
+2. The frame thread hands the frame to the virtual camera's stream and returns
+   to the next captured frame.
+3. In its `process` callback, the PipeWire thread dequeues a buffer. If no
+   buffer is free, because the consumer still has them all, it drops the frame.
+   The newest frame wins, as it does today.
+4. For a DMA-BUF buffer, the PipeWire thread submits a copy from the frame into
+   the buffer's memory with an exportable fence, and records the frame in flight
+   in the table with the buffer's identifier and generation. The copy is later
+   in submission order than the effect, and the effect's command buffer ends
+   with a barrier whose second scope includes later transfers on the queue, so
+   the copy reads the finished frame without waiting on the CPU. For a memfd
+   buffer, the PipeWire thread waits for the frame's fence, encodes the frame
+   into the memfd's mapping and queues the buffer at once.
+5. A waiter thread for each stream waits for the copy's fence and sends the
+   PipeWire thread a command when it signals. `pipewire-rs` borrows the loop for
+   each I/O source, so the stream cannot keep a `sync_file` source in its state.
+6. The PipeWire thread checks the table. If the identifier still has the same
+   generation, it queues the buffer. In every case it drops the frame in flight,
+   which releases the frame and the copy's command buffer.
 
-A `sync_file` of `-1` means that the fence had already signalled when it was
-exported. The PipeWire thread handles that frame at once. Submissions on one
-queue complete in order, so buffers reach the consumer in the order of their
-frames.
+Submissions on one queue complete in order, so buffers reach the consumer in the
+order of their frames.
 
 Where the consumer supports PipeWire's explicit sync, a later change can queue
-the buffer at once with an acquire point from the same fence. The ownership
+the buffer at once with an acquire point from the copy's fence. The ownership
 rules stay the same, because the frame in flight still lives until the fence
 signals.
 
-### Submission slots
+A pass could write straight into the dequeued buffer and save the copy, but the
+frame thread would then have to lease a buffer from the PipeWire thread for
+every frame and rebind the pass's output for each buffer. The copy of a 640x480
+frame is a single transfer command of 1.2 MB, and the frame from the pass also
+gives the preview and memfd consumers a buffer that no consumer is reading.
 
-A slot contains a command buffer, its pool, its descriptor sets and its fence.
-The ring has one slot per output buffer, plus one. When a frame in flight drops,
-its slot returns to the ring. The fence has signalled by then, so the frame
-thread can reset the fence and record into the slot again without waiting. If
-the ring is empty, the frame thread skips the output for this frame, as it does
-when no buffer is free.
+### Submissions in flight
+
+Each pass has one command buffer and keeps one submission in flight. Before it
+writes the buffers that its shader reads, such as the depth map and the
+settings, the pass waits for its previous submission. Frames arrive at the
+camera's rate, so the previous submission has usually finished by then: on
+bonington, a 1280x720 background blur at 30 frames per second occupies the frame
+thread for 1.13 ms, against 3.65 ms for the pass and a CPU readback of its
+output. A ring of command buffers and upload buffers would let a pass start a
+frame while the previous one runs, which matters only when the GPU takes longer
+than the interval between frames.
+
+The fence of each submission is new and belongs to the frames that the
+submission writes, so a frame can wait for its own submission from any thread
+after the pass has moved on. Dropping the last reference to a fence before it
+signals waits for the submission, for at most a second, before it releases the
+objects that the fence keeps.
 
 ### Failures
 
 - **The device is lost.** amdgpu signals a reset GPU's fences with an error.
-  When a `sync_file` signals with an error, the PipeWire thread discards the
+  When a copy's fence signals with an error, the PipeWire thread discards the
   frame and reports the loss through the stream's existing error path. The stall
   timer below covers a driver that never signals.
-- **A fence does not signal.** The stream keeps a timer on its loop for the
-  oldest frame in flight. After one second it logs the stall and stops leasing
-  buffers until the frame completes.
+- **A fence does not signal.** When the oldest frame in flight has waited for
+  more than a second, the stream stops leasing buffers until the frame
+  completes.
 - **The device cannot export the memory.** When the device lacks
   `VK_EXT_external_memory_dma_buf` or `VK_KHR_external_fence_fd`, the stream
   offers memfds only and copies each finished frame into them.
 
 ### Shutdown
 
-Dropping a frame in flight before its fence signals waits on the fence, with a
-timeout, before releasing anything. The PipeWire thread drops its frames in
-flight when a stream closes and when its loop ends, so closing a stream can
-block the PipeWire thread for at most the remaining GPU time of those frames.
-Every frame in flight also keeps a reference to the `GpuContext`, so the device
-outlives them.
+When a stream closes, the PipeWire thread waits for each frame in flight, for at
+most a second each, and drops it. A frame whose copy is still pending after that
+is leaked, so the memory stays valid while the GPU may still write into it.
+Closing a stream can therefore block the PipeWire thread for at most a second
+for each frame in flight. Every frame in flight also keeps a reference to the
+`GpuContext`, so the device outlives them.
 
 ### Preview
 
-The preview needs a CPU copy of the output. While a client watches the output
-preview, the frame thread adds a downsampled copy into a small `GpuFrame` to the
-same submission, and the preview reads that frame after the fence signals. A
-consumer then never waits for the preview, and the preview never reads a buffer
-that a consumer has.
+The preview reads the latest frame from the effect's pass. The frame comes from
+the pass's own pool, so the preview never reads a buffer that a consumer has,
+and reading it waits only for the effect's submission. The preview runs on its
+own thread, so a consumer never waits for it.
 
 ## Consequences
 
 - A consumer that accepts DMA-BUFs receives each frame from one GPU write into
   the memory that it maps.
 - The frame thread no longer waits for the effect's submission, so effect time
-  and inference time overlap.
+  and inference time overlap. The status's effect time for a GPU effect is the
+  time to record and submit it.
 - `dp2-pipewire`'s output stream gains a buffer table, `add_buffer` and
-  `remove_buffer` handlers, and `sync_file` sources on its loop. It needs
-  `unsafe` code to fill the raw buffer data, like the capture stream's DMA-BUF
-  access.
-- `dp2-gpu` gains DMA-BUF export, fence export and the slot ring.
+  `remove_buffer` handlers, and a waiter thread. It needs `unsafe` code to fill
+  the raw buffer data, like the capture stream's DMA-BUF access.
+- `dp2-gpu` gains DMA-BUF export, fence export and a fence for each submission
+  of a pass.
 
 ## Testing
 
-- The buffer table and the frames in flight are plain Rust with a fake fence and
-  a fake loop. Unit tests on every platform cover a buffer removed while its
-  frame is in flight, a buffer removed and replaced before completion, an empty
-  ring, an already signalled fence, a failed fence and shutdown with frames in
-  flight.
+- The buffer table and the frames in flight are plain Rust with a fake fence.
+  Unit tests on every platform cover a buffer removed while its frame is in
+  flight, a buffer removed and replaced before completion, a stalled fence, an
+  already signalled fence, a failed fence and shutdown with frames in flight.
+- The `gpu-passes` check runs the passes under the validation layers with
+  synchronisation validation. Its tests include consecutive frames through one
+  pass and an effect whose imported input frame is dropped before the GPU has
+  read it.
 - lavapipe cannot export DMA-BUFs, so tests on hardware cover the export: they
   write a frame into an exported DMA-BUF and compare its contents with the
   frame. The `gpu-passes` check skips them, and the VM test covers the memfd
@@ -182,7 +206,8 @@ that a consumer has.
   26.1.8 has `VK_KHR_external_fence_fd`, but it exports `-1` for semaphores. The
   design handles `-1`, but the VM test would then not cover a pending fence.
 - Which consumers, such as OBS, browsers and GNOME Snapshot, accept a linear
-  DMA-BUF from a virtual camera, and which fall back to memfds.
+  DMA-BUF from a virtual camera, and which fall back to memfds. GStreamer's
+  `pipewiresrc` maps the DMA-BUFs on bonington.
 - Whether PipeWire can call `remove_buffer` for a buffer that dp2 has dequeued
   and not yet queued.
 - Whether drivers other than amdgpu signal a lost device's fences, with or
