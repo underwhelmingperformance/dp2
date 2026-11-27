@@ -21,6 +21,8 @@ mod gpu_frame;
 mod importer;
 mod lazy_context;
 #[cfg(target_os = "linux")]
+mod mapped_memfd;
+#[cfg(target_os = "linux")]
 mod output_memory;
 mod pass;
 mod preprocess;
@@ -43,6 +45,8 @@ pub use gpu_effect::GpuEffect;
 pub use gpu_frame::{GpuFrame, PassInput};
 pub use importer::GpuImporter;
 pub use lazy_context::{GpuPolicy, LazyGpuContext};
+#[cfg(target_os = "linux")]
+pub use mapped_memfd::MappedMemfd;
 #[cfg(target_os = "linux")]
 pub use output_memory::GpuOutputAllocator;
 pub use preprocess::Preprocessor;

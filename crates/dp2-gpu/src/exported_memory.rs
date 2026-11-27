@@ -257,6 +257,11 @@ impl ExportedMemory {
         })
     }
 
+    /// The start of the host mapping of the memory.
+    pub(crate) const fn mapping_ptr(&self) -> *mut u8 {
+        self.mapping.as_ptr().cast::<u8>()
+    }
+
     /// The device that allocated the memory.
     pub(crate) const fn context(&self) -> &Arc<GpuContext> {
         &self.context

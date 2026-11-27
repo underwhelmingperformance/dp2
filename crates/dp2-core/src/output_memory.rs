@@ -9,8 +9,18 @@ use std::{os::fd::BorrowedFd, time::Duration};
 
 use crate::{ErrorCause, PixelFormat, VideoFrame};
 
+/// What kind of file an [`OutputMemory`] gives a consumer, which decides how
+/// PipeWire describes the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    /// A DMA-BUF, which a consumer imports or maps.
+    DmaBuf,
+    /// A memfd, which a consumer maps.
+    MemFd,
+}
+
 /// A device's write into an [`OutputMemory`] that may not have finished.
-pub trait PendingWrite: Send {
+pub trait PendingWrite: Send + Sync {
     /// A file descriptor that becomes readable when the write finishes, such
     /// as a `sync_file`, or `None` when the write has already finished.
     ///
@@ -33,6 +43,9 @@ pub trait OutputMemory: Send + Sync {
     /// The file that a consumer maps.
     fn fd(&self) -> BorrowedFd<'_>;
 
+    /// What kind of file [`OutputMemory::fd`] is.
+    fn kind(&self) -> OutputKind;
+
     /// The size of the file in bytes.
     fn len(&self) -> usize;
 
@@ -40,6 +53,11 @@ pub trait OutputMemory: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Calls `write` with the memory's bytes, so the CPU can encode a frame
+    /// into them. Call it only while no device write into the memory is
+    /// pending and no consumer has the buffer.
+    fn write_with(&self, write: &mut dyn FnMut(&mut [u8]));
 
     /// Writes `frame` into the memory on the device, when the frame is on the
     /// device and laid out as `format` with rows of `stride` bytes. Returns
@@ -60,8 +78,7 @@ pub trait OutputMemory: Send + Sync {
 /// Dependency-injection port that creates [`OutputMemory`] for the output
 /// stream's buffers.
 pub trait OutputMemoryAllocator: Send + Sync {
-    /// Creates memory called `name` of at least `len` bytes. Returns `None`
-    /// when the device cannot provide such memory. The stream then uses its
-    /// own buffers.
-    fn allocate(&self, name: &str, len: usize) -> Option<Box<dyn OutputMemory>>;
+    /// Creates memory of `kind` called `name` of at least `len` bytes.
+    /// Returns `None` when such memory cannot be created.
+    fn allocate(&self, kind: OutputKind, name: &str, len: usize) -> Option<Box<dyn OutputMemory>>;
 }
