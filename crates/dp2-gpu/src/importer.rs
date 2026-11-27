@@ -18,7 +18,7 @@ use std::{
 use ash::vk;
 use dp2_core::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause, FrameImport,
-    FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
+    FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame, YuvMatrix,
 };
 use tracing::{debug, info, warn};
 
@@ -147,7 +147,7 @@ impl GpuImporter {
             .used_len()
             .and_then(|decoded_len| check_dma_buf(&captured, decoded_len).map(|()| decoded_len));
         match decoded_len {
-            Ok(decoded_len) => self.convert(&captured, decoded_len, YuvRange::Full),
+            Ok(decoded_len) => self.convert(&captured, decoded_len, YuvEncoding::Full601),
             Err(err) => {
                 warn!(error = %err, "decoding JPEG frames on the CPU, because the hardware decoder's output is too small");
                 self.hardware_jpeg_failed.store(true, Ordering::Relaxed);
@@ -157,14 +157,14 @@ impl GpuImporter {
     }
 
     /// Converts `frame`, whose format and size use `len` bytes and whose YUV
-    /// samples use `range`, on the GPU, building a pass when the buffer's
+    /// samples use `encoding`, on the GPU, building a pass when the buffer's
     /// format or size changed. Returns `None` when the GPU is unavailable or
     /// has failed before.
     fn import_on_gpu(
         &self,
         frame: &CapturedFrame<'_>,
         len: usize,
-        range: YuvRange,
+        encoding: YuvEncoding,
     ) -> Result<Option<GpuFrame>, GpuError> {
         let mut state = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, PassState::Failed) {
@@ -180,20 +180,20 @@ impl GpuImporter {
         let PassState::Built(pass) = &mut *state else {
             return Ok(None);
         };
-        pass.run(frame.source(), len, range).map(Some)
+        pass.run(frame.source(), len, encoding).map(Some)
     }
 
     /// Converts `frame`, whose format and size use `len` bytes and whose YUV
-    /// samples use `range`, on the GPU. Returns `None` when the GPU is
+    /// samples use `encoding`, on the GPU. Returns `None` when the GPU is
     /// unavailable or fails, and imports on the CPU from the first failure
     /// onwards.
     fn convert(
         &self,
         frame: &CapturedFrame<'_>,
         len: usize,
-        range: YuvRange,
+        encoding: YuvEncoding,
     ) -> Option<VideoFrame> {
-        match self.import_on_gpu(frame, len, range) {
+        match self.import_on_gpu(frame, len, encoding) {
             Ok(converted) => converted.map(|converted| {
                 VideoFrame::on_device(Arc::new(converted), frame.timestamp_ns(), frame.sequence())
             }),
@@ -217,19 +217,27 @@ impl GpuImporter {
                 decoded.timestamp_ns(),
                 decoded.sequence(),
             );
-            self.convert(&packed, rgba.len(), YuvRange::Limited)
+            self.convert(&packed, rgba.len(), YuvEncoding::Limited601)
         });
         uploaded.unwrap_or(decoded)
     }
 }
 
-/// The range of a frame's YUV samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum YuvRange {
-    /// BT.601 limited range, which cameras send.
-    Limited,
-    /// The full range that JPEG stores.
-    Full,
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum YuvEncoding {
+    Limited601 = 0,
+    Full601 = 1,
+    Limited709 = 2,
+}
+
+impl From<YuvMatrix> for YuvEncoding {
+    fn from(matrix: YuvMatrix) -> Self {
+        match matrix {
+            YuvMatrix::Bt601 => Self::Limited601,
+            YuvMatrix::Bt709 => Self::Limited709,
+        }
+    }
 }
 
 /// Checks that the DMA-BUF of `frame`, if it has one, has the `len` bytes
@@ -299,7 +307,7 @@ impl FrameImporter for GpuImporter {
             let decoded = import_on_cpu(frame, len)?;
             return Ok(self.upload(decoded));
         }
-        match self.convert(frame, len, YuvRange::Limited) {
+        match self.convert(frame, len, frame.yuv_matrix().into()) {
             Some(converted) => Ok(converted),
             None => import_on_cpu(frame, len),
         }
@@ -460,12 +468,12 @@ impl ConvertPass {
     }
 
     /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`],
-    /// whose YUV samples use `range`.
+    /// whose YUV samples use `encoding`.
     fn run(
         &mut self,
         source: CapturedPixels<'_>,
         len: usize,
-        range: YuvRange,
+        encoding: YuvEncoding,
     ) -> Result<GpuFrame, GpuError> {
         let (source_buffer, offset, foreign) = self.bind_source(source, len)?;
         let words = [
@@ -475,7 +483,7 @@ impl ConvertPass {
             self.format_code,
             u32::try_from(offset).unwrap_or(u32::MAX),
             u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
-            u32::from(range == YuvRange::Full),
+            encoding as u32,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.settings.write(0, &bytes);

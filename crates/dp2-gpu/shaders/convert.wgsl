@@ -16,9 +16,8 @@ struct Settings {
     offset: u32,
     // The length of a row of the chroma planes of NV12 and I420.
     chroma_stride: u32,
-    // 0 for YUV in BT.601 limited range, as cameras send it, 1 for the full
-    // range of JPEG.
-    full_range: u32,
+    // Matches YuvEncoding in importer.rs.
+    yuv_encoding: u32,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<u32>;
@@ -37,17 +36,19 @@ fn clamp_u8(value: i32) -> u32 {
 fn yuv_to_rgb(luma: u32, cb: u32, cr: u32) -> vec3<u32> {
     let chroma_blue = i32(cb) - 128;
     let chroma_red = i32(cr) - 128;
-    if settings.full_range == 1u {
+    if settings.yuv_encoding == 1u {
         let scaled = i32(luma) * 256;
         let red = (scaled + 359 * chroma_red + 128) >> 8u;
         let green = (scaled - 88 * chroma_blue - 183 * chroma_red + 128) >> 8u;
         let blue = (scaled + 454 * chroma_blue + 128) >> 8u;
         return vec3<u32>(clamp_u8(red), clamp_u8(green), clamp_u8(blue));
     }
-    let y_shifted = i32(luma) - 16;
-    let red = (298 * y_shifted + 409 * chroma_red + 128) >> 8u;
-    let green = (298 * y_shifted - 100 * chroma_blue - 208 * chroma_red + 128) >> 8u;
-    let blue = (298 * y_shifted + 516 * chroma_blue + 128) >> 8u;
+    let scaled = 298 * (i32(luma) - 16) + 128;
+    let bt709 = settings.yuv_encoding == 2u;
+    let coefficients = select(vec4(409, -100, -208, 516), vec4(459, -55, -136, 541), bt709);
+    let red = (scaled + coefficients.x * chroma_red) >> 8u;
+    let green = (scaled + coefficients.y * chroma_blue + coefficients.z * chroma_red) >> 8u;
+    let blue = (scaled + coefficients.w * chroma_blue) >> 8u;
     return vec3<u32>(clamp_u8(red), clamp_u8(green), clamp_u8(blue));
 }
 
