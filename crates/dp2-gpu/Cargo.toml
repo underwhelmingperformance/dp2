@@ -34,3 +34,6 @@ dp2-depth.workspace = true
 jpeg-encoder.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+dp2-vaapi.workspace = true

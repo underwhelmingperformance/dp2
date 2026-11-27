@@ -50,8 +50,9 @@
       // {
         pname = "dp2-gpu-passes";
         cargoExtraArgs = "--locked --package dp2-gpu";
-        # lavapipe cannot export DMA-BUFs, so the export tests run on hardware.
-        cargoTestExtraArgs = "-- --ignored --skip dma_buf_export_";
+        # lavapipe cannot export DMA-BUFs and the check has no VA-API device,
+        # so those tests run on hardware.
+        cargoTestExtraArgs = "-- --ignored --skip dma_buf_export_ --skip va_api_";
         env = {
           LD_LIBRARY_PATH = "${pkgs.vulkan-loader}/lib";
           VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";

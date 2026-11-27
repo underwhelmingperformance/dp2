@@ -15,6 +15,7 @@ mod effect;
 mod effects;
 mod error;
 mod frame;
+mod hardware_jpeg;
 mod jobs;
 mod output_memory;
 mod parameters;
@@ -56,6 +57,7 @@ pub use error::{
     PipelineError, SinkError, SourceError,
 };
 pub use frame::{DeviceFrame, Dimensions, FrameRate, PixelFormat, VideoFrame};
+pub use hardware_jpeg::{DecodedJpeg, HardwareDecodeError, HardwareJpegDecoder};
 pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,

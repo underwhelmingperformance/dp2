@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "dp2-vaapi"
+description = "VA-API decoding of Motion JPEG camera frames for dp2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dp2-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_matches.workspace = true
+jpeg-encoder.workspace = true
+pretty_assertions.workspace = true
+rstest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cros-libva.workspace = true

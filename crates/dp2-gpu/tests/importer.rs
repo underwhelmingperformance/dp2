@@ -5,10 +5,22 @@
 //! The GPU importer against the CPU importer.
 
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::{
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use dp2_core::{
     CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImporter, PixelFormat, VideoFrame,
 };
+#[cfg(target_os = "linux")]
+use dp2_core::{
+    DecodedJpeg, ErrorCause, HardwareDecodeError, HardwareJpegDecoder, OutputKind, OutputMemory,
+    OutputMemoryAllocator,
+};
+#[cfg(target_os = "linux")]
+use dp2_gpu::GpuOutputAllocator;
 use dp2_gpu::{GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -59,6 +71,282 @@ fn mjpeg_frames_are_decoded_and_uploaded() -> Result<(), Box<dyn std::error::Err
     let mut expected_summary = summary(&expected)?;
     expected_summary.0 = true;
     assert_eq!(summary(&actual)?, expected_summary);
+    Ok(())
+}
+
+/// A hardware decoder that returns what `decode` makes and counts its calls.
+#[cfg(target_os = "linux")]
+struct FakeDecoder {
+    decode: Box<dyn Fn() -> Result<DecodedJpeg, HardwareDecodeError> + Send + Sync>,
+    calls: AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl HardwareJpegDecoder for FakeDecoder {
+    fn decode(&self, _jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        (self.decode)()
+    }
+}
+
+/// A buffer that the importer reads as a DMA-BUF: one that the GPU exports
+/// when it can, because RADV imports only real DMA-BUFs, or a memfd, which
+/// lavapipe imports and cannot export.
+#[cfg(target_os = "linux")]
+enum TestDmaBuf {
+    Exported(Box<dyn OutputMemory>),
+    Memfd(OwnedFd),
+}
+
+#[cfg(target_os = "linux")]
+impl TestDmaBuf {
+    fn new(
+        context: &Arc<LazyGpuContext>,
+        bytes: &[u8],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let allocator = GpuOutputAllocator::new(Arc::clone(context));
+        if let Some(memory) = allocator.allocate(OutputKind::DmaBuf, "decoded", bytes.len()) {
+            memory.write_with(&mut |mapped| mapped[..bytes.len()].copy_from_slice(bytes));
+            return Ok(Self::Exported(memory));
+        }
+        let fd = rustix::fs::memfd_create("decoded", rustix::fs::MemfdFlags::CLOEXEC)?;
+        let mut written = 0;
+        while written < bytes.len() {
+            written += rustix::io::write(&fd, &bytes[written..])?;
+        }
+        Ok(Self::Memfd(fd))
+    }
+
+    fn fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Exported(memory) => memory.fd(),
+            Self::Memfd(fd) => fd.as_fd(),
+        }
+    }
+}
+
+/// Converts full-range YCbCr, as JPEG stores it, to RGB.
+#[cfg(target_os = "linux")]
+fn full_range_rgb(luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let luma = i32::from(luma) * 256;
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    [
+        (luma + 359 * cr + 128) >> 8,
+        (luma - 88 * cb - 183 * cr + 128) >> 8,
+        (luma + 454 * cb + 128) >> 8,
+    ]
+    .map(|value| u8::try_from(value.clamp(0, 255)).unwrap_or(0))
+}
+
+/// The RGB pixels of a full-range frame of `format` in `raw`.
+#[cfg(target_os = "linux")]
+fn full_range_pixels(
+    format: CaptureFormat,
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Vec<u8> {
+    (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            if format == CaptureFormat::Yuy2 {
+                let pair = y * stride + (x / 2) * 4;
+                return full_range_rgb(raw[pair + (x % 2) * 2], raw[pair + 1], raw[pair + 3]);
+            }
+            let chroma = stride * height + (y / 2) * stride + (x / 2) * 2;
+            full_range_rgb(raw[y * stride + x], raw[chroma], raw[chroma + 1])
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::yuy2(CaptureFormat::Yuy2, 32, 32 * 6)]
+#[case::nv12(CaptureFormat::Nv12, 16, 16 * 6 * 3 / 2)]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn hardware_decoded_jpegs_are_converted_from_full_range(
+    #[case] format: CaptureFormat,
+    #[case] stride: usize,
+    #[case] len: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(8, 6)?;
+    let raw = bytes(len);
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let dma_buf = TestDmaBuf::new(&context, &raw)?;
+    let decoder = FakeDecoder {
+        decode: Box::new(move || {
+            let fd = dma_buf
+                .fd()
+                .try_clone_to_owned()
+                .map_err(|err| HardwareDecodeError::Failed(ErrorCause::new(err)))?;
+            Ok(DecodedJpeg::new(fd, format, dimensions, stride, len))
+        }),
+        calls: AtomicUsize::new(0),
+    };
+    let importer = GpuImporter::new(context).with_jpeg_decoder(Arc::new(decoder));
+
+    let actual = importer.import(&CapturedFrame::new(
+        dimensions,
+        CaptureFormat::Mjpeg,
+        b"not decoded on the CPU",
+        0,
+        11,
+        12,
+    ))?;
+
+    assert_eq!(
+        summary(&actual)?,
+        (
+            true,
+            dimensions,
+            11,
+            12,
+            full_range_pixels(format, &raw, 8, 6, stride)
+        )
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::unsupported(
+    HardwareDecodeError::Unsupported(ErrorCause::new(std::io::Error::other("4:4:4"))),
+    2
+)]
+#[case::failed(
+    HardwareDecodeError::Failed(ErrorCause::new(std::io::Error::other("device lost"))),
+    1
+)]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn jpegs_that_the_hardware_does_not_decode_are_decoded_on_the_cpu(
+    #[case] error: HardwareDecodeError,
+    #[case] calls: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(48, 32)?;
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(
+        &bytes(48 * 32 * 3),
+        48,
+        32,
+        jpeg_encoder::ColorType::Rgb,
+    )?;
+    let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 11, 12);
+    let mut expected = summary(&CpuImporter.import(&captured)?)?;
+    expected.0 = true;
+    let decoder = Arc::new(FakeDecoder {
+        decode: Box::new(move || Err(error.clone())),
+        calls: AtomicUsize::new(0),
+    });
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)))
+        .with_jpeg_decoder(Arc::clone(&decoder) as Arc<dyn HardwareJpegDecoder>);
+
+    let first = summary(&importer.import(&captured)?)?;
+    let second = summary(&importer.import(&captured)?)?;
+
+    assert_eq!(
+        (first, second, decoder.calls.load(Ordering::Relaxed)),
+        (expected.clone(), expected, calls)
+    );
+    Ok(())
+}
+
+/// A hardware decoder that records whether each of its decodes succeeded.
+#[cfg(target_os = "linux")]
+struct RecordingDecoder {
+    decoder: dp2_vaapi::VaapiJpegDecoder,
+    outcomes: std::sync::Mutex<Vec<bool>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HardwareJpegDecoder for RecordingDecoder {
+    fn decode(&self, jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
+        let decoded = self.decoder.decode(jpeg);
+        self.outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(decoded.is_ok());
+        decoded
+    }
+}
+
+/// A camera-like 4:2:2 JPEG: gradients with a little noise, at quality 90.
+#[cfg(target_os = "linux")]
+fn camera_jpeg(width: u16, height: u16) -> Result<Vec<u8>, jpeg_encoder::EncodingError> {
+    let noise = bytes(usize::from(width) * usize::from(height));
+    let mut rgb = Vec::with_capacity(noise.len() * 3);
+    for (index, grain) in noise.iter().enumerate() {
+        let x = u32::try_from(index % usize::from(width)).unwrap_or(0);
+        let y = u32::try_from(index / usize::from(width)).unwrap_or(0);
+        let horizontal = u8::try_from(x * 200 / u32::from(width)).unwrap_or(0);
+        let vertical = u8::try_from(y * 200 / u32::from(height)).unwrap_or(0);
+        let grain = grain / 16;
+        rgb.extend_from_slice(&[
+            horizontal.saturating_add(grain),
+            vertical.saturating_add(grain),
+            (horizontal / 2 + vertical / 2).saturating_add(grain),
+        ]);
+    }
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_2);
+    encoder.encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)?;
+    Ok(jpeg)
+}
+
+/// The two decoders upsample chroma differently, so the frames differ
+/// slightly at colour edges. The test requires a mean difference below 2 in
+/// each colour channel.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a VA-API device that decodes JPEG, which lavapipe's check does not have"]
+fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(320, 240)?;
+    let jpeg = camera_jpeg(320, 240)?;
+    let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 11, 12);
+    let (_, _, _, _, expected_pixels) = summary(&CpuImporter.import(&captured)?)?;
+    let decoder = Arc::new(RecordingDecoder {
+        decoder: dp2_vaapi::VaapiJpegDecoder::new()?,
+        outcomes: std::sync::Mutex::new(Vec::new()),
+    });
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)))
+        .with_jpeg_decoder(Arc::clone(&decoder) as Arc<dyn HardwareJpegDecoder>);
+
+    let (on_device, size, timestamp, sequence, pixels) = summary(&importer.import(&captured)?)?;
+    let difference: u64 = pixels
+        .iter()
+        .zip(&expected_pixels)
+        .map(|(actual, expected)| u64::from(actual.abs_diff(*expected)))
+        .sum();
+    let channels = u64::try_from(expected_pixels.len())?;
+    let outcomes = decoder
+        .outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    assert_eq!(
+        (
+            on_device,
+            size,
+            timestamp,
+            sequence,
+            pixels.len(),
+            difference < 2 * channels,
+            outcomes
+        ),
+        (
+            true,
+            dimensions,
+            11,
+            12,
+            expected_pixels.len(),
+            true,
+            vec![true]
+        ),
+        "total difference {difference} over {channels} channels"
+    );
     Ok(())
 }
 

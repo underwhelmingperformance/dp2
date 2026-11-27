@@ -30,6 +30,9 @@ bytes = "1.12.2"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 command-fds = "0.3.3"
 crossbeam-channel = "0.5.15"
+# The JPEG decoding buffers are on the main branch, after the latest release
+# (0.0.13).
+cros-libva = { git = "https://github.com/chromeos/cros-libva", rev = "59384456ac2ae78c0c3e5515f41ef1efd9b802cf" }
 derive_more = { version = "2.1.1", features = ["display", "from", "into"] }
 dp2-core = { path = "crates/dp2-core" }
 dp2-depth = { path = "crates/dp2-depth" }
@@ -38,6 +41,7 @@ dp2-gpu = { path = "crates/dp2-gpu" }
 dp2-inference = { path = "crates/dp2-inference" }
 dp2-pipewire = { path = "crates/dp2-pipewire" }
 dp2-test-hub = { path = "crates/dp2-test-hub" }
+dp2-vaapi = { path = "crates/dp2-vaapi" }
 dp2-varlink = { path = "crates/dp2-varlink" }
 futures-executor = "0.3.34"
 futures-util = "0.3.32"

@@ -9,15 +9,18 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ash::vk;
 use dp2_core::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause,
-    FrameImporter, ImportError, VideoFrame,
+    FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     GpuContext, GpuError, LazyGpuContext, MemoryPurpose,
@@ -34,7 +37,7 @@ const WORKGROUP: usize = 64;
 const SOURCE_BINDING: u32 = 0;
 /// The binding of the output buffer, which changes for each frame.
 const OUTPUT_BINDING: u32 = 2;
-/// The size of the shader's `Settings` uniform: six words, padded to a
+/// The size of the shader's `Settings` uniform: seven words, padded to a
 /// multiple of 16 bytes.
 const SETTINGS_LEN: usize = 32;
 
@@ -44,6 +47,10 @@ const SETTINGS_LEN: usize = 32;
 pub struct GpuImporter {
     context: Arc<LazyGpuContext>,
     pass: Mutex<PassState>,
+    jpeg_decoder: Option<Arc<dyn HardwareJpegDecoder>>,
+    /// Whether the hardware decoder has failed, so frames are decoded on the
+    /// CPU from then on.
+    hardware_jpeg_failed: AtomicBool,
 }
 
 /// The conversion pass for the most recent kind of buffer.
@@ -70,16 +77,89 @@ impl GpuImporter {
         Self {
             context,
             pass: Mutex::new(PassState::Unbuilt),
+            jpeg_decoder: None,
+            hardware_jpeg_failed: AtomicBool::new(false),
         }
     }
 
-    /// Converts `frame`, whose format and size use `len` bytes, on the GPU,
-    /// building a pass when the buffer's format or size changed. Returns
-    /// `None` when the GPU is unavailable or has failed before.
+    /// Decodes Motion JPEG frames with `decoder` and converts its output on
+    /// the GPU. Frames that the decoder does not decode are decoded on the
+    /// CPU, and so is every frame after the decoder fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{DecodedJpeg, ErrorCause, HardwareDecodeError, HardwareJpegDecoder};
+    /// use dp2_gpu::{GpuImporter, LazyGpuContext};
+    ///
+    /// struct NoDecoder;
+    ///
+    /// impl HardwareJpegDecoder for NoDecoder {
+    ///     fn decode(&self, _jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
+    ///         Err(HardwareDecodeError::Failed(ErrorCause::new(
+    ///             std::io::Error::other("no hardware"),
+    ///         )))
+    ///     }
+    /// }
+    ///
+    /// let _importer =
+    ///     GpuImporter::new(LazyGpuContext::shared()).with_jpeg_decoder(Arc::new(NoDecoder));
+    /// ```
+    #[must_use]
+    pub fn with_jpeg_decoder(mut self, decoder: Arc<dyn HardwareJpegDecoder>) -> Self {
+        self.jpeg_decoder = Some(decoder);
+        self
+    }
+
+    /// Decodes the JPEG `frame`, of `len` bytes, with the hardware decoder
+    /// and converts the result on the GPU. Returns `None` when there is no
+    /// decoder or GPU, or when either does not take the frame.
+    fn decode_in_hardware(&self, frame: &CapturedFrame<'_>, len: usize) -> Option<VideoFrame> {
+        let decoder = self.jpeg_decoder.as_ref()?;
+        if self.hardware_jpeg_failed.load(Ordering::Relaxed) || !self.accepts_dma_buf() {
+            return None;
+        }
+        let image = match with_bytes(frame, len, |jpeg| decoder.decode(jpeg)) {
+            Ok(Ok(image)) => image,
+            Ok(Err(HardwareDecodeError::Unsupported(err))) => {
+                debug!(error = %err, "decoding a JPEG frame on the CPU");
+                return None;
+            }
+            Ok(Err(HardwareDecodeError::Failed(err))) => {
+                warn!(error = %err, "decoding JPEG frames on the CPU, because the hardware decoder failed");
+                self.hardware_jpeg_failed.store(true, Ordering::Relaxed);
+                return None;
+            }
+            Err(err) => {
+                debug!(error = %err, "could not map a JPEG frame for the hardware decoder");
+                return None;
+            }
+        };
+        let captured = image.frame(frame.timestamp_ns(), frame.sequence());
+        let decoded_len = captured
+            .used_len()
+            .and_then(|decoded_len| check_dma_buf(&captured, decoded_len).map(|()| decoded_len));
+        match decoded_len {
+            Ok(decoded_len) => self.convert(&captured, decoded_len, YuvRange::Full),
+            Err(err) => {
+                warn!(error = %err, "decoding JPEG frames on the CPU, because the hardware decoder's output is too small");
+                self.hardware_jpeg_failed.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Converts `frame`, whose format and size use `len` bytes and whose YUV
+    /// samples use `range`, on the GPU, building a pass when the buffer's
+    /// format or size changed. Returns `None` when the GPU is unavailable or
+    /// has failed before.
     fn import_on_gpu(
         &self,
         frame: &CapturedFrame<'_>,
         len: usize,
+        range: YuvRange,
     ) -> Result<Option<GpuFrame>, GpuError> {
         let mut state = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, PassState::Failed) {
@@ -95,14 +175,20 @@ impl GpuImporter {
         let PassState::Built(pass) = &mut *state else {
             return Ok(None);
         };
-        pass.run(frame.source(), len).map(Some)
+        pass.run(frame.source(), len, range).map(Some)
     }
 
-    /// Converts `frame`, whose format and size use `len` bytes, on the GPU.
-    /// Returns `None` when the GPU is unavailable or fails, and imports on the
-    /// CPU from the first failure onwards.
-    fn convert(&self, frame: &CapturedFrame<'_>, len: usize) -> Option<VideoFrame> {
-        match self.import_on_gpu(frame, len) {
+    /// Converts `frame`, whose format and size use `len` bytes and whose YUV
+    /// samples use `range`, on the GPU. Returns `None` when the GPU is
+    /// unavailable or fails, and imports on the CPU from the first failure
+    /// onwards.
+    fn convert(
+        &self,
+        frame: &CapturedFrame<'_>,
+        len: usize,
+        range: YuvRange,
+    ) -> Option<VideoFrame> {
+        match self.import_on_gpu(frame, len, range) {
             Ok(converted) => converted.map(|converted| {
                 VideoFrame::on_device(Arc::new(converted), frame.timestamp_ns(), frame.sequence())
             }),
@@ -126,55 +212,89 @@ impl GpuImporter {
                 decoded.timestamp_ns(),
                 decoded.sequence(),
             );
-            self.convert(&packed, rgba.len())
+            self.convert(&packed, rgba.len(), YuvRange::Limited)
         });
         uploaded.unwrap_or(decoded)
     }
 }
 
-/// Imports `frame`, whose format and size use `len` bytes, on the CPU, mapping
-/// it first when it is a DMA-BUF.
-fn import_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<VideoFrame, ImportError> {
+/// The range of a frame's YUV samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YuvRange {
+    /// BT.601 limited range, which cameras send.
+    Limited,
+    /// The full range that JPEG stores.
+    Full,
+}
+
+/// Checks that the DMA-BUF of `frame`, if it has one, has the `len` bytes
+/// from the frame's offset that its format and size use. The producer
+/// reports the offset and length, so check them against the DMA-BUF itself
+/// before the GPU or the CPU reads it.
+fn check_dma_buf(frame: &CapturedFrame<'_>, len: usize) -> Result<(), ImportError> {
     let CapturedPixels::DmaBuf(plane) = frame.source() else {
-        return CpuImporter.import(frame);
+        return Ok(());
+    };
+    let size = dma_buf_size(plane.fd()).map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
+    let available = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(plane.offset());
+    if available < len {
+        return Err(ImportError::BufferTooSmall {
+            format: frame.format(),
+            actual: available,
+            required: len,
+        });
+    }
+    Ok(())
+}
+
+/// Calls `read` with the `len` bytes of `frame`, mapping the frame first when
+/// it is a DMA-BUF.
+fn with_bytes<T>(
+    frame: &CapturedFrame<'_>,
+    len: usize,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Result<T, ImportError> {
+    let plane = match frame.source() {
+        CapturedPixels::Mapped(data) => return Ok(read(&data[..len])),
+        CapturedPixels::DmaBuf(plane) => plane,
     };
     let mapped = MappedDmaBuf::new(plane.fd(), plane.offset() + len)
         .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
-    let bytes = &mapped.bytes()[plane.offset()..];
-    CpuImporter.import(&CapturedFrame::new(
-        frame.dimensions(),
-        frame.format(),
-        bytes,
-        frame.stride(),
-        frame.timestamp_ns(),
-        frame.sequence(),
-    ))
+    Ok(read(&mapped.bytes()[plane.offset()..plane.offset() + len]))
+}
+
+/// Imports `frame`, whose format and size use `len` bytes, on the CPU, mapping
+/// it first when it is a DMA-BUF.
+fn import_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<VideoFrame, ImportError> {
+    if matches!(frame.source(), CapturedPixels::Mapped(_)) {
+        return CpuImporter.import(frame);
+    }
+    with_bytes(frame, len, |bytes| {
+        CpuImporter.import(&CapturedFrame::new(
+            frame.dimensions(),
+            frame.format(),
+            bytes,
+            frame.stride(),
+            frame.timestamp_ns(),
+            frame.sequence(),
+        ))
+    })?
 }
 
 impl FrameImporter for GpuImporter {
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
         let len = frame.used_len()?;
-        if let CapturedPixels::DmaBuf(plane) = frame.source() {
-            // The producer reports the frame's offset and length. Check them
-            // against the DMA-BUF itself before the GPU or the CPU reads it.
-            let size = dma_buf_size(plane.fd())
-                .map_err(|err| ImportError::DmaBuf(ErrorCause::new(err)))?;
-            let available = usize::try_from(size)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(plane.offset());
-            if available < len {
-                return Err(ImportError::BufferTooSmall {
-                    format: frame.format(),
-                    actual: available,
-                    required: len,
-                });
-            }
-        }
+        check_dma_buf(frame, len)?;
         if frame.format() == CaptureFormat::Mjpeg {
+            if let Some(converted) = self.decode_in_hardware(frame, len) {
+                return Ok(converted);
+            }
             let decoded = import_on_cpu(frame, len)?;
             return Ok(self.upload(decoded));
         }
-        match self.convert(frame, len) {
+        match self.convert(frame, len, YuvRange::Limited) {
             Some(converted) => Ok(converted),
             None => import_on_cpu(frame, len),
         }
@@ -303,8 +423,14 @@ impl ConvertPass {
         }
     }
 
-    /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`].
-    fn run(&mut self, source: CapturedPixels<'_>, len: usize) -> Result<GpuFrame, GpuError> {
+    /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`],
+    /// whose YUV samples use `range`.
+    fn run(
+        &mut self,
+        source: CapturedPixels<'_>,
+        len: usize,
+        range: YuvRange,
+    ) -> Result<GpuFrame, GpuError> {
         let (source_buffer, offset, foreign) = self.bind_source(source, len)?;
         let words = [
             self.dimensions.width(),
@@ -313,6 +439,7 @@ impl ConvertPass {
             self.format_code,
             u32::try_from(offset).unwrap_or(u32::MAX),
             u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
+            u32::from(range == YuvRange::Full),
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.settings.write(0, &bytes);
