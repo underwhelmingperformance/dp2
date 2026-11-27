@@ -7,11 +7,10 @@ use std::{
     os::fd::AsRawFd,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crossbeam_channel::Sender;
@@ -46,24 +45,42 @@ use crate::{
     output_buffers::{Completion, Fence, FenceStatus, OutputBuffers, STALL},
 };
 
-/// A device write into an output buffer, as the buffer table's fence. The
-/// table and the stream's waiter thread share it.
-struct WriteFence(Arc<dyn PendingWrite>);
+struct WriteFence(Arc<OnceLock<FenceStatus>>);
 
 impl Fence for WriteFence {
     fn status(&self) -> FenceStatus {
-        self.wait(Duration::ZERO)
+        self.0.get().copied().unwrap_or(FenceStatus::Pending)
     }
+}
 
-    fn wait(&self, timeout: Duration) -> FenceStatus {
-        match self.0.wait(timeout) {
-            Ok(true) => FenceStatus::Signalled,
-            Ok(false) => FenceStatus::Pending,
-            Err(err) => {
-                warn!(error = %err, "a GPU write into an output buffer failed");
-                FenceStatus::Failed
+struct DeviceWrite {
+    write: Box<dyn PendingWrite>,
+    memory: Arc<dyn OutputMemory>,
+    fence: WriteFence,
+}
+
+impl DeviceWrite {
+    fn finish(self) {
+        let mut late = false;
+        let status = loop {
+            match self.write.wait(STALL) {
+                Ok(true) => break FenceStatus::Signalled,
+                Ok(false) if late => {}
+                Ok(false) => {
+                    warn!("a GPU write into an output buffer is late");
+                    late = true;
+                }
+                Err(err) => {
+                    warn!(error = %err, "a GPU write into an output buffer failed");
+                    break FenceStatus::Failed;
+                }
             }
-        }
+        };
+        // Dropping the write can still wait for the device after an error.
+        // Keep the memory alive and leave the fence pending until then.
+        drop(self.write);
+        drop(self.memory);
+        let _ = self.fence.0.set(status);
     }
 }
 
@@ -71,57 +88,31 @@ impl Fence for WriteFence {
 /// for the device writes into them.
 struct Allocated {
     allocator: Arc<dyn OutputMemoryAllocator>,
-    buffers: OutputBuffers<Box<dyn OutputMemory>, WriteFence>,
+    buffers: OutputBuffers<dyn OutputMemory, WriteFence>,
     waiter: Option<Waiter>,
     started: Instant,
     /// Whether the stream has reported its first device write.
     wrote_on_device: bool,
 }
 
-impl Drop for Allocated {
-    /// Waits for the frames in flight before their buffers' memory goes, as
-    /// when the stream closes.
-    fn drop(&mut self) {
-        self.buffers.shutdown();
-    }
-}
-
 /// A thread that waits for each device write in turn and then calls the
 /// stream's `ready` notifier, which wakes the PipeWire thread to queue the
 /// finished buffers. Device writes on one queue finish in order.
-struct Waiter {
-    writes: Option<Sender<Arc<dyn PendingWrite>>>,
-    thread: Option<JoinHandle<()>>,
-    /// Tells the thread to give up on a write that does not finish, so the
-    /// stream can close on a hung GPU.
-    stop: Arc<AtomicBool>,
-}
+struct Waiter(Sender<DeviceWrite>);
 
 impl Waiter {
     fn spawn(ready: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
-        let (writes, pending) = crossbeam_channel::unbounded::<Arc<dyn PendingWrite>>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
+        let (writes, pending) = crossbeam_channel::unbounded::<DeviceWrite>();
         let thread = std::thread::Builder::new()
             .name("dp2-output-wait".into())
             .spawn(move || {
                 for write in pending {
-                    loop {
-                        match write.wait(STALL) {
-                            Ok(true) | Err(_) => break,
-                            Ok(false) if thread_stop.load(Ordering::Acquire) => return,
-                            Ok(false) => warn!("a GPU write into an output buffer is late"),
-                        }
-                    }
+                    write.finish();
                     ready();
                 }
             });
         match thread {
-            Ok(thread) => Some(Self {
-                writes: Some(writes),
-                thread: Some(thread),
-                stop,
-            }),
+            Ok(_) => Some(Self(writes)),
             Err(err) => {
                 warn!(error = %err, "could not start the output stream's waiter");
                 None
@@ -129,20 +120,17 @@ impl Waiter {
         }
     }
 
-    fn wait_for(&self, write: Arc<dyn PendingWrite>) {
-        if let Some(writes) = &self.writes {
-            let _ = writes.send(write);
+    fn wait_for(&self, write: Box<dyn PendingWrite>, memory: Arc<dyn OutputMemory>) -> WriteFence {
+        let status = Arc::new(OnceLock::new());
+        if let Err(err) = self.0.send(DeviceWrite {
+            write,
+            memory,
+            fence: WriteFence(Arc::clone(&status)),
+        }) {
+            warn!("the output waiter stopped, so its pending write and buffer are leaked");
+            std::mem::forget(err.0);
         }
-    }
-}
-
-impl Drop for Waiter {
-    fn drop(&mut self) {
-        self.writes = None;
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        WriteFence(status)
     }
 }
 
@@ -215,10 +203,11 @@ impl OutputState {
 /// A virtual camera stream on the PipeWire thread.
 pub(super) struct Output {
     node_name: String,
-    state: Rc<RefCell<OutputState>>,
     alive: Arc<AtomicBool>,
     _listener: StreamListener<()>,
     stream: StreamRc,
+    // The stream still uses the allocated buffers while it disconnects.
+    state: Rc<RefCell<OutputState>>,
 }
 
 impl Output {
@@ -280,9 +269,6 @@ pub(super) fn open(
     props.insert(*pw::keys::NODE_VIRTUAL, "true");
     props.insert(*pw::keys::NODE_DRIVER, "true");
 
-    let stream =
-        StreamRc::new(core.clone(), &config.node_name, props).map_err(PipeWireError::Stream)?;
-
     let allocated = allocator.map(|allocator| Allocated {
         allocator,
         buffers: OutputBuffers::new(),
@@ -298,6 +284,8 @@ pub(super) fn open(
         streaming: false,
         allocated,
     }));
+    let stream =
+        StreamRc::new(core.clone(), &config.node_name, props).map_err(PipeWireError::Stream)?;
 
     let mut listener = stream
         .add_local_listener_with_user_data(())
@@ -577,32 +565,24 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
         return;
     };
 
-    let device_write = memory
-        .write_on_device(&frame, format, stride)
-        .unwrap_or_else(|err| {
-            warn!(error = %err, "a GPU write into an output buffer could not start");
-            None
-        });
-    if let Some(write) = device_write {
+    if let Some(waiter) = &allocated.waiter
+        && let Some(write) = memory
+            .write_on_device(&frame, format, stride)
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "a GPU write into an output buffer could not start");
+                None
+            })
+    {
         if !allocated.wrote_on_device {
             allocated.wrote_on_device = true;
             debug!("the virtual camera receives frames from the GPU without a CPU copy");
         }
-        let write: Arc<dyn PendingWrite> = Arc::from(write);
         // SAFETY: the buffer is dequeued and belongs to this stream.
         unsafe { set_chunk(raw, stride, size, false) };
-        let completions = allocated.buffers.submit(
-            key,
-            WriteFence(Arc::clone(&write)),
-            memory,
-            Box::new(()),
-            now,
-        );
-        if allocated.buffers.has_pending()
-            && let Some(waiter) = &allocated.waiter
-        {
-            waiter.wait_for(write);
-        }
+        let fence = waiter.wait_for(write, Arc::clone(&memory));
+        let completions = allocated
+            .buffers
+            .submit(key, fence, memory, Box::new(()), now);
         drop(state);
         queue_completed(stream, &completions);
         return;

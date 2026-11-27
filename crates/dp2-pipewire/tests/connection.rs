@@ -18,7 +18,11 @@ use std::{
     },
     path::Path,
     rc::Rc,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -283,6 +287,8 @@ fn wait_for_running_node(
 struct DeferredWrite {
     waiting: mpsc::SyncSender<()>,
     finished: Arc<(Mutex<bool>, Condvar)>,
+    buffer_dropped: Option<mpsc::Sender<()>>,
+    waited_on_pipewire: Arc<AtomicBool>,
 }
 
 impl DeferredWrite {
@@ -304,6 +310,9 @@ impl PendingWrite for DeferredWrite {
         if timeout.is_zero() || *finished {
             return Ok(*finished);
         }
+        if thread::current().name() == Some("dp2-pipewire") {
+            self.waited_on_pipewire.store(true, Ordering::Relaxed);
+        }
         let _ = self.waiting.try_send(());
         let (finished, _) = changed
             .wait_timeout_while(finished, timeout, |finished| !*finished)
@@ -316,6 +325,17 @@ struct DeferredMemory {
     file: File,
     len: usize,
     write: DeferredWrite,
+    written: AtomicBool,
+}
+
+impl Drop for DeferredMemory {
+    fn drop(&mut self) {
+        if *self.written.get_mut()
+            && let Some(dropped) = &self.write.buffer_dropped
+        {
+            let _ = dropped.send(());
+        }
+    }
 }
 
 impl OutputMemory for DeferredMemory {
@@ -341,6 +361,7 @@ impl OutputMemory for DeferredMemory {
         _format: PixelFormat,
         _stride: usize,
     ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+        self.written.store(true, Ordering::Relaxed);
         Ok(Some(Box::new(self.write.clone())))
     }
 }
@@ -357,6 +378,7 @@ impl OutputMemoryAllocator for DeferredWrite {
             file,
             len,
             write: self.clone(),
+            written: AtomicBool::new(false),
         }))
     }
 }
@@ -498,6 +520,8 @@ fn a_deferred_output_reaches_the_consumer_after_the_last_publication(
     let write = DeferredWrite {
         waiting,
         finished: Arc::default(),
+        buffer_dropped: None,
+        waited_on_pipewire: Arc::default(),
     };
     let producer = PipeWireConnection::connect_with_outputs(
         Some(&remote),
@@ -574,6 +598,65 @@ fn a_deferred_output_reaches_the_consumer_after_the_last_publication(
     if let Some((_input, capture)) = input {
         check_import_order(capture, &expected, TIMEOUT)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn closing_an_output_keeps_its_pending_buffer_until_the_fence_signals()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const CAMERA: &str = "test-camera-pw-followups";
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path(), "pipewire-pw-followups")?;
+    let remote = pipewire.remote.to_string_lossy();
+    let (waiting, waiter_started) = mpsc::sync_channel(1);
+    let (buffer_dropped, dropped) = mpsc::channel();
+    let write = DeferredWrite {
+        waiting,
+        finished: Arc::default(),
+        buffer_dropped: Some(buffer_dropped),
+        waited_on_pipewire: Arc::default(),
+    };
+    let producer = PipeWireConnection::connect_with_outputs(
+        Some(&remote),
+        Arc::new(CpuImporter),
+        Some(Arc::new(write.clone())),
+    )?;
+    let consumer = PipeWireConnection::connect(Some(&remote))?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let changes = consumer.subscribe();
+    let mut camera =
+        producer.open_output(PipeWireSinkConfig::new(CAMERA, "Test Camera", dimensions))?;
+    wait_until(&changes, || camera_names(&consumer) == [CAMERA]);
+    let mut config = PipeWireSourceConfig::new(SourceTarget::named(CAMERA)?);
+    config.stream_name = "test-capture-pw-followups".into();
+    let _capture = consumer.open_capture(config)?;
+    wait_for_running_node(&remote, CAMERA, TIMEOUT)?;
+
+    camera.publish_frame(&frame(dimensions)?)?;
+    let waiting = waiter_started.recv_timeout(TIMEOUT);
+    let (closed, done) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        drop(camera);
+        let _ = closed.send(());
+    });
+    let closed_before_signal = done.recv_timeout(TIMEOUT);
+    let dropped_before_signal = dropped.try_recv();
+    let waited_on_pipewire = write.waited_on_pipewire.load(Ordering::Relaxed);
+    write.finish();
+    worker.join().expect("output close returns");
+
+    waiting.expect("the output waiter observes the pending write");
+    assert_eq!(
+        (
+            closed_before_signal,
+            dropped_before_signal,
+            waited_on_pipewire
+        ),
+        (Ok(()), Err(mpsc::TryRecvError::Empty), false)
+    );
+    dropped.recv_timeout(TIMEOUT)?;
     Ok(())
 }
 
