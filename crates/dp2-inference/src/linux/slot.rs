@@ -8,6 +8,7 @@ use rustix::{
     fs::{self, MemfdFlags, SealFlags},
     io,
 };
+use zerocopy::IntoBytes;
 
 /// Creates a memfd of `len` 32-bit floats, sealed so that neither process
 /// can change its size.
@@ -23,10 +24,7 @@ pub(super) fn create(name: &str, len: usize) -> io::Result<OwnedFd> {
 
 /// Writes `values` at the start of the slot `fd`.
 pub(super) fn write(fd: BorrowedFd<'_>, values: &[f32]) -> io::Result<()> {
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|value| value.to_ne_bytes())
-        .collect();
+    let bytes = values.as_bytes();
     let mut written = 0;
     while written < bytes.len() {
         written += io::pwrite(fd, &bytes[written..], written as u64)?;
@@ -35,8 +33,8 @@ pub(super) fn write(fd: BorrowedFd<'_>, values: &[f32]) -> io::Result<()> {
 }
 
 /// Reads `values.len()` floats from the start of the slot `fd`.
-pub(super) fn read(fd: BorrowedFd<'_>, values: &mut [f32], bytes: &mut Vec<u8>) -> io::Result<()> {
-    bytes.resize(values.len() * 4, 0);
+pub(super) fn read(fd: BorrowedFd<'_>, values: &mut [f32]) -> io::Result<()> {
+    let bytes = values.as_mut_bytes();
     let mut read = 0;
     while read < bytes.len() {
         let count = io::pread(fd, &mut bytes[read..], read as u64)?;
@@ -45,9 +43,48 @@ pub(super) fn read(fd: BorrowedFd<'_>, values: &mut [f32], bytes: &mut Vec<u8>) 
         }
         read += count;
     }
-    let (chunks, _) = bytes.as_chunks::<4>();
-    for (value, chunk) in values.iter_mut().zip(chunks) {
-        *value = f32::from_ne_bytes(*chunk);
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn values_written_to_a_slot_read_back_unchanged() -> io::Result<()> {
+        let written: Vec<f32> = (0..1000_u16)
+            .map(|index| f32::from(index) * 0.25 - 7.5)
+            .collect();
+        let slot = create("test", written.len())?;
+        write(slot.as_fd(), &written)?;
+
+        let mut read_back = vec![0.0; written.len()];
+        read(slot.as_fd(), &mut read_back)?;
+
+        assert_eq!(read_back, written);
+        Ok(())
+    }
+
+    #[test]
+    fn reading_more_values_than_the_slot_has_fails() -> io::Result<()> {
+        let slot = create("test", 4)?;
+        write(slot.as_fd(), &[1.0, 2.0, 3.0, 4.0])?;
+
+        let mut too_many = vec![0.0; 5];
+
+        assert_eq!(read(slot.as_fd(), &mut too_many), Err(io::Errno::NODATA));
+        Ok(())
+    }
+
+    #[test]
+    fn a_slot_cannot_grow() -> io::Result<()> {
+        let slot = create("test", 2)?;
+
+        assert_eq!(write(slot.as_fd(), &[1.0, 2.0, 3.0]), Err(io::Errno::PERM));
+        Ok(())
+    }
 }

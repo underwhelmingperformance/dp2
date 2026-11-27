@@ -119,6 +119,7 @@ zlink = { version = "0.9.1", default-features = false, features = [
   "tokio",
   "tracing",
 ] }
+zerocopy = { version = "0.8.64", default-features = false }
 zune-jpeg = "0.5.15"
 
 

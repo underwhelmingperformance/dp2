@@ -37,6 +37,7 @@ rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde_json.workspace = true
 tokio.workspace = true
 zbus.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
