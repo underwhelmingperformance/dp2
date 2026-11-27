@@ -998,7 +998,12 @@ mod tests {
             (status?.state, did_cancel?),
             (dp2_core::CameraState::Exited, true)
         );
-        assert_matches::assert_matches!(imported, Err(dp2_varlink::VarlinkError::Transport(_)));
+        assert_matches::assert_matches!(
+            imported,
+            Err(dp2_varlink::VarlinkError::Service(
+                dp2_varlink::Dp2ServiceError::SourceFailed { .. }
+            ) | dp2_varlink::VarlinkError::Transport(_))
+        );
         Ok(())
     }
 

@@ -9,6 +9,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinError,
 };
+use tokio_util::task::TaskTracker;
 use tracing::{Span, error};
 
 use crate::Dp2ServiceError;
@@ -52,18 +53,24 @@ impl WorkQueue {
     }
 }
 
-pub(crate) struct DeferredDrop<T: Send + 'static>(Option<T>);
+pub(crate) struct DeferredDrop<T: Send + 'static> {
+    value: Option<T>,
+    background: TaskTracker,
+}
 
 impl<T: Send + 'static> DeferredDrop<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(Some(value))
+    pub(crate) fn new(value: T, background: TaskTracker) -> Self {
+        Self {
+            value: Some(value),
+            background,
+        }
     }
 }
 
 impl<T: Send + 'static> Drop for DeferredDrop<T> {
     fn drop(&mut self) {
-        let value = self.0.take();
-        tokio::task::spawn_blocking(move || drop(value));
+        let value = self.value.take();
+        self.background.spawn_blocking(move || drop(value));
     }
 }
 
@@ -104,10 +111,12 @@ fn report(result: Result<(), JoinError>) {
 }
 
 pub(crate) async fn read<T: Send + 'static>(
+    background: TaskTracker,
     work: impl FnOnce() -> Result<T, Dp2ServiceError> + Send + 'static,
 ) -> Result<T, Dp2ServiceError> {
     let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work))
+    background
+        .spawn_blocking(move || span.in_scope(work))
         .await
         .map_err(|err| {
             error!(error = %err, "control read stopped");
