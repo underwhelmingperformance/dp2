@@ -13,7 +13,7 @@ use std::{
 
 use dp2_core::{
     CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImport, FrameImporter, PixelFormat,
-    VideoFrame, YuvMatrix,
+    VideoFrame, YuvMatrix, YuvRange,
 };
 #[cfg(target_os = "linux")]
 use dp2_core::{
@@ -403,11 +403,14 @@ fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error
 }
 
 #[rstest]
-#[case::bt601(YuvMatrix::Bt601, [152, 85, 23, 175, 108, 46])]
-#[case::bt709(YuvMatrix::Bt709, [159, 88, 20, 182, 111, 43])]
+#[case::limited601(YuvMatrix::Bt601, YuvRange::Limited, [152, 85, 23, 175, 108, 46])]
+#[case::limited709(YuvMatrix::Bt709, YuvRange::Limited, [159, 88, 20, 182, 111, 43])]
+#[case::full601(YuvMatrix::Bt601, YuvRange::Full, [148, 88, 34, 168, 108, 54])]
+#[case::full709(YuvMatrix::Bt709, YuvRange::Full, [154, 91, 31, 174, 111, 51])]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
-fn the_gpu_importer_uses_the_matrix_of_each_frame(
+fn the_gpu_importer_uses_the_matrix_and_range_of_each_frame(
     #[case] matrix: YuvMatrix,
+    #[case] range: YuvRange,
     #[case] pixels: [u8; 6],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dimensions = Dimensions::new(2, 2)?;
@@ -422,7 +425,7 @@ fn the_gpu_importer_uses_the_matrix_of_each_frame(
     let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)));
     importer.import(&captured)?;
 
-    let actual = importer.import(&captured.with_yuv_matrix(matrix))?;
+    let actual = importer.import(&captured.with_yuv_matrix(matrix).with_yuv_range(range))?;
 
     assert_eq!(
         summary(&actual)?,

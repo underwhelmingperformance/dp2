@@ -63,13 +63,14 @@ pub enum YuvMatrix {
     Bt709,
 }
 
-impl YuvMatrix {
-    const fn chroma_coefficients(self) -> [i32; 4] {
-        match self {
-            Self::Bt601 => [409, -100, -208, 516],
-            Self::Bt709 => [459, -55, -136, 541],
-        }
-    }
+/// The sample range for a raw camera's YUV data.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum YuvRange {
+    /// Luma from 16 to 235 and chroma from 16 to 240. The default for raw YUV.
+    #[default]
+    Limited,
+    /// Luma and chroma from 0 to 255.
+    Full,
 }
 
 /// A linear DMA-BUF that contains a captured frame.
@@ -200,6 +201,7 @@ pub struct CapturedFrame<'a> {
     dimensions: Dimensions,
     format: CaptureFormat,
     yuv_matrix: YuvMatrix,
+    yuv_range: YuvRange,
     source: CapturedPixels<'a>,
     stride: usize,
     timestamp_ns: u64,
@@ -239,6 +241,7 @@ impl<'a> CapturedFrame<'a> {
             dimensions,
             format,
             yuv_matrix: YuvMatrix::Bt601,
+            yuv_range: YuvRange::Limited,
             source: CapturedPixels::Mapped(data),
             stride,
             timestamp_ns,
@@ -276,6 +279,7 @@ impl<'a> CapturedFrame<'a> {
             dimensions,
             format,
             yuv_matrix: YuvMatrix::Bt601,
+            yuv_range: YuvRange::Limited,
             source: CapturedPixels::DmaBuf(plane),
             stride,
             timestamp_ns,
@@ -327,6 +331,52 @@ impl<'a> CapturedFrame<'a> {
     #[must_use]
     pub const fn yuv_matrix(&self) -> YuvMatrix {
         self.yuv_matrix
+    }
+
+    /// Sets the sample range for a raw YUV frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, YuvRange};
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(2, 1)?,
+    ///     CaptureFormat::Yuy2,
+    ///     &[0; 4],
+    ///     4,
+    ///     0,
+    ///     1,
+    /// )
+    /// .with_yuv_range(YuvRange::Full);
+    /// assert_eq!(frame.yuv_range(), YuvRange::Full);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_yuv_range(mut self, range: YuvRange) -> Self {
+        self.yuv_range = range;
+        self
+    }
+
+    /// Returns the sample range for a raw YUV frame.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, CapturedFrame, Dimensions, YuvRange};
+    /// let frame = CapturedFrame::new(
+    ///     Dimensions::new(2, 1)?,
+    ///     CaptureFormat::Yuy2,
+    ///     &[0; 4],
+    ///     4,
+    ///     0,
+    ///     1,
+    /// );
+    /// assert_eq!(frame.yuv_range(), YuvRange::Limited);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn yuv_range(&self) -> YuvRange {
+        self.yuv_range
     }
 
     /// The frame's size.
@@ -817,7 +867,7 @@ pub trait FrameImporter: Send + Sync {
 
 /// Imports captured buffers into host memory. The RGB layouts keep their
 /// stride, `RGBx` and `BGRx` become `Rgba8` and `Bgra8`, the YUV layouts
-/// become packed `Rgba8` with limited-range conversion, and JPEG
+/// become packed `Rgba8` using the frame's matrix and range, and JPEG
 /// frames are decoded into packed `Rgba8`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CpuImporter;
@@ -855,19 +905,19 @@ fn decode_yuy2(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
     let height = frame.dimensions().height() as usize;
     let row_stride = frame.row_stride();
     let raw = frame.pixels()?;
-    let coefficients = frame.yuv_matrix().chroma_coefficients();
+    let convert = YuvToRgb::new(frame);
 
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         let row = &raw[y * row_stride..y * row_stride + width * 2];
         let (pairs, remainder) = row.as_chunks::<4>();
         for &[y0, cb, y1, cr] in pairs {
-            let [r0, g0, b0] = yuv_to_rgb(y0, cb, cr, coefficients);
-            let [r1, g1, b1] = yuv_to_rgb(y1, cb, cr, coefficients);
+            let [r0, g0, b0] = convert.rgb(y0, cb, cr);
+            let [r1, g1, b1] = convert.rgb(y1, cb, cr);
             rgba.extend_from_slice(&[r0, g0, b0, 255, r1, g1, b1, 255]);
         }
         if let Some(&luma) = remainder.first() {
-            let [red, green, blue] = yuv_to_rgb(luma, 128, 128, coefficients);
+            let [red, green, blue] = convert.rgb(luma, 128, 128);
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
     }
@@ -880,7 +930,7 @@ fn decode_i420(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
     let (row, chroma_row) = (frame.row_stride(), frame.chroma_stride());
     let chroma_len = chroma_row * height.div_ceil(2);
     let raw = frame.pixels()?;
-    let coefficients = frame.yuv_matrix().chroma_coefficients();
+    let convert = YuvToRgb::new(frame);
 
     let (y_plane, chroma) = raw.split_at(row * height);
     let (u_plane, v_plane) = chroma.split_at(chroma_len);
@@ -889,8 +939,7 @@ fn decode_i420(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
         for x in 0..width {
             let luma = y_plane[y * row + x];
             let uv_idx = (y / 2) * chroma_row + (x / 2);
-            let [red, green, blue] =
-                yuv_to_rgb(luma, u_plane[uv_idx], v_plane[uv_idx], coefficients);
+            let [red, green, blue] = convert.rgb(luma, u_plane[uv_idx], v_plane[uv_idx]);
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
     }
@@ -902,7 +951,7 @@ fn decode_nv12(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
     let height = frame.dimensions().height() as usize;
     let (row, chroma_row) = (frame.row_stride(), frame.chroma_stride());
     let raw = frame.pixels()?;
-    let coefficients = frame.yuv_matrix().chroma_coefficients();
+    let convert = YuvToRgb::new(frame);
 
     let (y_plane, uv_plane) = raw.split_at(row * height);
     let mut rgba = Vec::with_capacity(width * height * 4);
@@ -910,8 +959,7 @@ fn decode_nv12(frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
         for x in 0..width {
             let luma = y_plane[y * row + x];
             let uv_idx = (y / 2) * chroma_row + (x / 2) * 2;
-            let [red, green, blue] =
-                yuv_to_rgb(luma, uv_plane[uv_idx], uv_plane[uv_idx + 1], coefficients);
+            let [red, green, blue] = convert.rgb(luma, uv_plane[uv_idx], uv_plane[uv_idx + 1]);
             rgba.extend_from_slice(&[red, green, blue, 255]);
         }
     }
@@ -945,16 +993,43 @@ fn packed_rgba(frame: &CapturedFrame<'_>, rgba: Vec<u8>) -> Result<VideoFrame, I
     )?)
 }
 
-fn yuv_to_rgb(luma: u8, cb: u8, cr: u8, coefficients: [i32; 4]) -> [u8; 3] {
-    let scaled = 298 * (i32::from(luma) - 16) + 128;
-    let chroma_blue = i32::from(cb) - 128;
-    let chroma_red = i32::from(cr) - 128;
+struct YuvToRgb {
+    luma_offset: i32,
+    luma_scale: i32,
+    chroma: [i32; 4],
+}
 
-    let red = (scaled + coefficients[0] * chroma_red) >> 8;
-    let green = (scaled + coefficients[1] * chroma_blue + coefficients[2] * chroma_red) >> 8;
-    let blue = (scaled + coefficients[3] * chroma_blue) >> 8;
+impl YuvToRgb {
+    fn new(frame: &CapturedFrame<'_>) -> Self {
+        let range = frame.yuv_range();
+        let (luma_offset, luma_scale) = match range {
+            YuvRange::Limited => (16, 298),
+            YuvRange::Full => (0, 256),
+        };
+        let chroma = match (frame.yuv_matrix(), range) {
+            (YuvMatrix::Bt601, YuvRange::Limited) => [409, -100, -208, 516],
+            (YuvMatrix::Bt709, YuvRange::Limited) => [459, -55, -136, 541],
+            (YuvMatrix::Bt601, YuvRange::Full) => [359, -88, -183, 454],
+            (YuvMatrix::Bt709, YuvRange::Full) => [403, -48, -120, 475],
+        };
+        Self {
+            luma_offset,
+            luma_scale,
+            chroma,
+        }
+    }
 
-    [clamp_u8(red), clamp_u8(green), clamp_u8(blue)]
+    fn rgb(&self, luma: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let scaled = self.luma_scale * (i32::from(luma) - self.luma_offset) + 128;
+        let chroma_blue = i32::from(cb) - 128;
+        let chroma_red = i32::from(cr) - 128;
+        let [red_scale, green_from_blue, green_from_red, blue_scale] = self.chroma;
+        let red = (scaled + red_scale * chroma_red) >> 8;
+        let green = (scaled + green_from_blue * chroma_blue + green_from_red * chroma_red) >> 8;
+        let blue = (scaled + blue_scale * chroma_blue) >> 8;
+
+        [clamp_u8(red), clamp_u8(green), clamp_u8(blue)]
+    }
 }
 
 fn clamp_u8(value: i32) -> u8 {
@@ -975,23 +1050,23 @@ mod tests {
     #[case::yuy2(CaptureFormat::Yuy2, &[100, 91, 120, 162, 100, 91, 120, 162])]
     #[case::i420(CaptureFormat::I420, &[100, 120, 100, 120, 91, 162])]
     #[case::nv12(CaptureFormat::Nv12, &[100, 120, 100, 120, 91, 162])]
-    fn raw_yuv_uses_the_bt709_matrix(
+    fn raw_yuv_uses_the_bt709_matrix_and_sample_range(
         #[case] format: CaptureFormat,
         #[case] raw: &[u8],
+        #[values(YuvRange::Limited, YuvRange::Full)] range: YuvRange,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let size = Dimensions::new(2, 2)?;
-        let captured =
-            CapturedFrame::new(size, format, raw, 0, 10, 1).with_yuv_matrix(YuvMatrix::Bt709);
+        let captured = CapturedFrame::new(size, format, raw, 0, 10, 1)
+            .with_yuv_matrix(YuvMatrix::Bt709)
+            .with_yuv_range(range);
+        let pixels = match range {
+            YuvRange::Limited => [159, 88, 20, 255, 182, 111, 43, 255],
+            YuvRange::Full => [154, 91, 31, 255, 174, 111, 51, 255],
+        };
 
         assert_eq!(
             CpuImporter.import(&captured)?,
-            VideoFrame::packed(
-                size,
-                PixelFormat::Rgba8,
-                10,
-                1,
-                [159, 88, 20, 255, 182, 111, 43, 255].repeat(2),
-            )?
+            VideoFrame::packed(size, PixelFormat::Rgba8, 10, 1, pixels.repeat(2))?
         );
         Ok(())
     }

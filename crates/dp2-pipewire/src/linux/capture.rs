@@ -589,6 +589,7 @@ fn prepare_import(
         format: capture_format,
         dimensions,
         yuv_matrix,
+        yuv_range,
         ..
     } = format;
     let datas = buffer.datas_mut();
@@ -615,7 +616,8 @@ fn prepare_import(
         let valid = slice.get(offset..offset.saturating_add(size))?;
         CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence)
     }
-    .with_yuv_matrix(yuv_matrix);
+    .with_yuv_matrix(yuv_matrix)
+    .with_yuv_range(yuv_range);
     Some(
         Arc::clone(&data.importer)
             .prepare_import(&captured)

@@ -32,7 +32,7 @@ pub use accelerator::{ActiveModel, ComputeDevice, ExecutionProvider};
 pub use async_depth::{AsyncDepthEstimator, CompletedDepth, Submission, ThreadedDepth};
 pub use capture::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DmaBufPlane, FrameImport,
-    FrameImporter, ImportError, YuvMatrix,
+    FrameImporter, ImportError, YuvMatrix, YuvRange,
 };
 pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};

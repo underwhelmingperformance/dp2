@@ -19,7 +19,7 @@ use ash::vk;
 use dp2_core::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DecodedJpeg, Dimensions, ErrorCause,
     FrameImport, FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
-    YuvMatrix,
+    YuvMatrix, YuvRange,
 };
 use tracing::{debug, info, warn};
 
@@ -303,13 +303,16 @@ enum YuvEncoding {
     Limited601 = 0,
     Full601 = 1,
     Limited709 = 2,
+    Full709 = 3,
 }
 
-impl From<YuvMatrix> for YuvEncoding {
-    fn from(matrix: YuvMatrix) -> Self {
-        match matrix {
-            YuvMatrix::Bt601 => Self::Limited601,
-            YuvMatrix::Bt709 => Self::Limited709,
+impl From<&CapturedFrame<'_>> for YuvEncoding {
+    fn from(frame: &CapturedFrame<'_>) -> Self {
+        match (frame.yuv_matrix(), frame.yuv_range()) {
+            (YuvMatrix::Bt601, YuvRange::Limited) => Self::Limited601,
+            (YuvMatrix::Bt601, YuvRange::Full) => Self::Full601,
+            (YuvMatrix::Bt709, YuvRange::Limited) => Self::Limited709,
+            (YuvMatrix::Bt709, YuvRange::Full) => Self::Full709,
         }
     }
 }
@@ -359,14 +362,17 @@ fn import_on_cpu(frame: &CapturedFrame<'_>, len: usize) -> Result<VideoFrame, Im
         return CpuImporter.import(frame);
     }
     with_bytes(frame, len, |bytes| {
-        CpuImporter.import(&CapturedFrame::new(
+        let mapped = CapturedFrame::new(
             frame.dimensions(),
             frame.format(),
             bytes,
             frame.stride(),
             frame.timestamp_ns(),
             frame.sequence(),
-        ))
+        )
+        .with_yuv_matrix(frame.yuv_matrix())
+        .with_yuv_range(frame.yuv_range());
+        CpuImporter.import(&mapped)
     })?
 }
 
@@ -384,7 +390,7 @@ impl FrameImporter for GpuImporter {
             return Ok(self.upload(decoded));
         }
         match self
-            .submit(frame, len, frame.yuv_matrix().into())
+            .submit(frame, len, frame.into())
             .and_then(|pending| self.finish(pending).ok())
         {
             Some(converted) => Ok(converted),
@@ -401,7 +407,7 @@ impl FrameImporter for GpuImporter {
         if frame.format() == CaptureFormat::Mjpeg {
             return self.prepare_jpeg(frame, len);
         }
-        let Some(pending) = self.submit(frame, len, frame.yuv_matrix().into()) else {
+        let Some(pending) = self.submit(frame, len, frame.into()) else {
             return import_on_cpu(frame, len).map(FrameImport::Ready);
         };
         Ok(FrameImport::Pending(Box::new(move || {
