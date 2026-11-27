@@ -8,7 +8,10 @@ use std::{
 };
 
 use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider};
-use dp2_depth::{DepthPro2Config, GraphSpec, RawDepth, RestartObserver, TensorSession};
+use dp2_depth::{
+    DepthPro2Config, ExecutionProviderPreference, GraphSpec, RawDepth, RestartObserver,
+    TensorSession,
+};
 use ndarray::ArrayView4;
 use tracing::{info, warn};
 
@@ -52,7 +55,7 @@ impl SupervisedSession {
     ///
     /// impl RestartObserver for Quiet {
     ///     fn restarting(&self) {}
-    ///     fn restarted(&self) {}
+    ///     fn restarted(&self, _: dp2_core::ExecutionProvider) {}
     ///     fn closed(&self) {}
     /// }
     ///
@@ -100,7 +103,7 @@ impl SupervisedSession {
     ///
     /// impl RestartObserver for Quiet {
     ///     fn restarting(&self) {}
-    ///     fn restarted(&self) {}
+    ///     fn restarted(&self, _: dp2_core::ExecutionProvider) {}
     ///     fn closed(&self) {}
     /// }
     ///
@@ -128,11 +131,12 @@ impl SupervisedSession {
             match RemoteSession::start(&self.executable, &self.config) {
                 Ok(session) => {
                     info!("started the inference process again");
+                    self.execution_provider = session.execution_provider();
+                    self.restarts.restarted(self.execution_provider);
                     self.session = Some(session);
-                    self.restarts.restarted();
                 }
                 Err(err) => {
-                    self.backoff.failed(self.clock.now());
+                    self.failed();
                     return Err(err);
                 }
             }
@@ -149,12 +153,44 @@ impl SupervisedSession {
             Err(err) => {
                 warn!(error = %err, "the inference process failed");
                 self.session = None;
-                self.backoff.failed(self.clock.now());
+                self.failed();
                 self.restarts.restarting();
             }
         }
         result
     }
+}
+
+impl SupervisedSession {
+    /// Records a failure of the child, and moves later children to the CPU
+    /// provider when [`cpu_fallback`] says so.
+    fn failed(&mut self) {
+        self.backoff.failed(self.clock.now());
+        if let Some(preference) =
+            cpu_fallback(self.config.execution_provider, self.backoff.failures())
+        {
+            warn!(
+                failures = self.backoff.failures(),
+                "the inference process keeps failing, so later ones use the CPU provider"
+            );
+            self.config.execution_provider = preference;
+        }
+    }
+}
+
+/// The number of failures in a row after which a child under
+/// [`ExecutionProviderPreference::Auto`] falls back to the CPU provider.
+const CPU_FALLBACK_AFTER: u32 = 3;
+
+/// The preference for later children after `failures` failures in a row
+/// under `preference`, or `None` to keep it. Only `Auto` falls back, because a
+/// provider that the user chose explicitly must run the model.
+fn cpu_fallback(
+    preference: ExecutionProviderPreference,
+    failures: u32,
+) -> Option<ExecutionProviderPreference> {
+    (preference == ExecutionProviderPreference::Auto && failures >= CPU_FALLBACK_AFTER)
+        .then_some(ExecutionProviderPreference::Cpu)
 }
 
 fn depth_error(error: InferenceError) -> DepthError {
@@ -207,5 +243,31 @@ impl Drop for SupervisedSession {
         if self.session.is_none() {
             self.restarts.closed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dp2_depth::ExecutionProviderPreference;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::cpu_fallback;
+
+    #[rstest]
+    #[case::two_failures_under_auto(ExecutionProviderPreference::Auto, 2, None)]
+    #[case::three_failures_under_auto(
+        ExecutionProviderPreference::Auto,
+        3,
+        Some(ExecutionProviderPreference::Cpu)
+    )]
+    #[case::a_named_provider(ExecutionProviderPreference::Migraphx, 5, None)]
+    #[case::already_on_the_cpu(ExecutionProviderPreference::Cpu, 5, None)]
+    fn repeated_failures_under_auto_fall_back_to_the_cpu(
+        #[case] preference: ExecutionProviderPreference,
+        #[case] failures: u32,
+        #[case] fallback: Option<ExecutionProviderPreference>,
+    ) {
+        assert_eq!(cpu_fallback(preference, failures), fallback);
     }
 }

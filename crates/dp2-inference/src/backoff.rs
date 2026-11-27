@@ -62,6 +62,25 @@ impl Backoff {
         self.retry_at = Duration::ZERO;
     }
 
+    /// The number of failures in a row.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_inference::Backoff;
+    ///
+    /// let mut backoff = Backoff::default();
+    /// backoff.failed(Duration::ZERO);
+    /// backoff.failed(Duration::ZERO);
+    /// assert_eq!(backoff.failures(), 2);
+    /// ```
+    #[must_use]
+    pub const fn failures(&self) -> u32 {
+        self.failures
+    }
+
     /// Whether a new attempt may start at `now`.
     ///
     /// # Examples

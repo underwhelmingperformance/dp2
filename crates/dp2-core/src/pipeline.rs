@@ -18,11 +18,11 @@ use tracing::{debug, info, info_span, warn};
 use crate::{
     ActiveModel, AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, CompletedDepth,
     DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig, EffectDescriptor, EffectError,
-    EffectRegistry, EstimatorSink, FrameEffect, FrameError, FrameRate, JobHandle, JobId,
-    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice,
-    PipelineError, PreviewFrame, PreviewStage, PreviewWidth, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, SourceName, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect, FrameError, FrameRate,
+    JobHandle, JobId, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot,
+    OutputDevice, PipelineError, PreviewFrame, PreviewStage, PreviewWidth, SinkInfo, SourceError,
+    SourceFactory, SourceInfo, SourceName, SourceTarget, Submission, VideoDeviceDescriptor,
+    VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -1998,6 +1998,17 @@ impl EstimatorSink for PipelineController {
             state.depth = DepthSupply::Models(Some(model));
         });
     }
+
+    fn set_execution_provider(&self, model: &ModelId, provider: ExecutionProvider) {
+        self.change_output(|state| {
+            if let DepthSupply::Models(Some(active)) = &mut state.depth
+                && &active.id == model
+            {
+                info!(model = %model, execution_provider = %provider, "the model changed its execution provider");
+                active.execution_provider = provider;
+            }
+        });
+    }
 }
 
 /// Result of processing one step in [`Pipeline::step`].
@@ -2503,8 +2514,46 @@ mod tests {
     use crate::{
         AsyncDepthEstimator, Colormap, CompletedDepth, DepthError, DepthMapConfig, DepthRange,
         EffectId, PixelFormat, Submission, VideoFrame,
-        testing::{FakeClock, FakeDepthEstimator, FakeVideoSource, SpyObserver, SpyVideoSink},
+        testing::{
+            FakeClock, FakeDepthEstimator, FakeModelControl, FakeVideoSource, SpyObserver,
+            SpyVideoSink,
+        },
     };
+
+    #[test]
+    fn a_fallback_changes_the_active_models_provider_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )
+        .models(Arc::new(FakeModelControl::new()))
+        .build()?;
+        let small = ModelId::new("s");
+        controller.install_estimator(
+            ActiveModel {
+                id: small.clone(),
+                execution_provider: ExecutionProvider::Migraphx,
+            },
+            Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
+        );
+
+        controller.set_execution_provider(&ModelId::new("b"), ExecutionProvider::Cuda);
+        controller.set_execution_provider(&small, ExecutionProvider::Cpu);
+
+        assert_eq!(
+            controller.status().active_model,
+            Some(ActiveModel {
+                id: small,
+                execution_provider: ExecutionProvider::Cpu,
+            })
+        );
+        Ok(())
+    }
 
     fn test_frame(seq: u64, rgb: [u8; 3]) -> Result<VideoFrame, Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 1)?;

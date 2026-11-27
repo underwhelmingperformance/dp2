@@ -45,8 +45,8 @@ pub trait RestartObserver: Send + Sync {
     /// The process failed, and the estimator will start a new one.
     fn restarting(&self);
 
-    /// A new process has loaded the model.
-    fn restarted(&self);
+    /// A new process has loaded the model and runs it on `execution_provider`.
+    fn restarted(&self, execution_provider: ExecutionProvider);
 
     /// The estimator closed while it was restarting, because another model or
     /// another version replaced it.
@@ -306,6 +306,7 @@ struct ModelRestarts {
     model: ModelId,
     state: Arc<Mutex<State>>,
     changes: ChangeNotifier,
+    sink: Arc<dyn EstimatorSink>,
 }
 
 impl ModelRestarts {
@@ -347,7 +348,9 @@ impl RestartObserver for ModelRestarts {
         info!(job = %handle.job.id, model = %self.model, "restarting the inference process");
     }
 
-    fn restarted(&self) {
+    fn restarted(&self, execution_provider: ExecutionProvider) {
+        self.sink
+            .set_execution_provider(&self.model, execution_provider);
         self.finish(JobEnd::Done);
     }
 
@@ -767,15 +770,15 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// ```
     pub async fn run(mut self, sink: Arc<dyn EstimatorSink>) {
         while let Some(job) = self.commands.recv().await {
-            self.inner.run(job, sink.as_ref()).await;
+            self.inner.run(job, &sink).await;
         }
     }
 
     /// Runs every job queued so far and returns once the queue is empty.
     #[cfg(test)]
-    async fn run_pending(&mut self, sink: &dyn EstimatorSink) {
+    async fn run_pending(&mut self, sink: Arc<dyn EstimatorSink>) {
         while let Ok(job) = self.commands.try_recv() {
-            self.inner.run(job, sink).await;
+            self.inner.run(job, &sink).await;
         }
     }
 }
@@ -896,19 +899,21 @@ impl<S> Inner<S> {
         &self,
         model: &ModelId,
         config: DepthPro2Config,
+        sink: &Arc<dyn EstimatorSink>,
     ) -> Result<LoadedEstimator, LoadError> {
         let loader = Arc::clone(&self.loader);
         let restarts = Arc::new(ModelRestarts {
             model: model.clone(),
             state: Arc::clone(&self.state),
             changes: self.changes.clone(),
+            sink: Arc::clone(sink),
         });
         Ok(tokio::task::spawn_blocking(move || loader.load(&config, restarts)).await??)
     }
 }
 
 impl<S: ModelSource> Inner<S> {
-    async fn run(&self, id: JobId, sink: &dyn EstimatorSink) {
+    async fn run(&self, id: JobId, sink: &Arc<dyn EstimatorSink>) {
         let Some((target, cancel)) = self.start(id) else {
             return;
         };
@@ -938,7 +943,7 @@ impl<S: ModelSource> Inner<S> {
         job: JobId,
         model: &ModelId,
         cancel: &CancelHandle,
-        sink: &dyn EstimatorSink,
+        sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
         let path = self.obtain(job, model, cancel).await?;
         self.install(model, path, Activation::Always, cancel, sink)
@@ -952,7 +957,7 @@ impl<S: ModelSource> Inner<S> {
         job: JobId,
         model: &ModelId,
         cancel: &CancelHandle,
-        sink: &dyn EstimatorSink,
+        sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
         let path = self.obtain(job, model, cancel).await?;
         if !lock(&self.state).is_idle() {
@@ -1000,7 +1005,7 @@ impl<S: ModelSource> Inner<S> {
         path: PathBuf,
         activation: Activation,
         cancel: &CancelHandle,
-        sink: &dyn EstimatorSink,
+        sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
         let config = self.catalog.config_for(path);
         if !config.model_path.is_file() {
@@ -1013,7 +1018,7 @@ impl<S: ModelSource> Inner<S> {
         }
 
         let loaded = self
-            .load(model, config)
+            .load(model, config, sink)
             .await
             .map_err(|err| JobEnd::Failed {
                 message: err.to_string(),
@@ -1038,7 +1043,12 @@ impl<S: ModelSource> Inner<S> {
         Ok(())
     }
 
-    async fn refresh(&self, job: JobId, cancel: &CancelHandle, sink: &dyn EstimatorSink) -> JobEnd {
+    async fn refresh(
+        &self,
+        job: JobId,
+        cancel: &CancelHandle,
+        sink: &Arc<dyn EstimatorSink>,
+    ) -> JobEnd {
         let Some(cache) = &self.cache else {
             return JobEnd::Done;
         };
@@ -1085,13 +1095,13 @@ impl<S: ModelSource> Inner<S> {
         &self,
         entry: &ModelEntry,
         path: PathBuf,
-        sink: &dyn EstimatorSink,
+        sink: &Arc<dyn EstimatorSink>,
     ) -> Option<String> {
         let id = &entry.metadata.id;
         if lock(&self.state).installed.as_ref() != Some(id) {
             return None;
         }
-        match self.load(id, self.catalog.config_for(path)).await {
+        match self.load(id, self.catalog.config_for(path), sink).await {
             Ok(loaded) => {
                 let state = lock(&self.state);
                 if state.installed.as_ref() == Some(id) {

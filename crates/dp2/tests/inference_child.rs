@@ -142,7 +142,7 @@ impl RestartObserver for SpyRestarts {
         self.record("restarting");
     }
 
-    fn restarted(&self) {
+    fn restarted(&self, _execution_provider: dp2_core::ExecutionProvider) {
         self.record("restarted");
     }
 
