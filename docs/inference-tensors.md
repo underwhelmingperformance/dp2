@@ -6,8 +6,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Inference tensors
 
-Status: proposed. This note extends the tensors section of
-[inference-process.md](inference-process.md).
+Status: accepted. This note extends the tensors section of
+[inference-process.md](inference-process.md). The decision is at the end.
 
 ## Context
 
@@ -98,22 +98,63 @@ release. This is a few dozen lines of `unsafe` FFI in dp2-depth, next to the
 existing function that reads the PCI address. It has no use until a provider on
 dp2's machines imports Linux handles.
 
-## Recommendation
+### Sealed memfds, one per frame
 
-Change nothing now. The copies cost under 2 % of a frame with the fastest
-backend, and neither zero-copy route works on dp2's machines without `unsafe`
-code that rests on unverified driver behaviour.
+`memmap2`'s safe `map_if_safe` maps a memfd that has write and shrink seals, so
+a child could read a sealed tensor without `unsafe` code. A seal cannot be
+removed, so every frame would need a new memfd, and creating, filling, mapping
+and unmapping 3.7 MB each frame costs about as much as the copy that it saves.
 
-Revisit when one of these happens:
+## Experiments on bonington
 
-- AMD's MIGraphX plugin imports opaque file descriptors on Linux. Then declare
-  the interop table through `ort::sys` and pass the preprocessed tensor as
-  Vulkan memory with a timeline semaphore.
-- A faster backend makes the copies a larger share of a frame. Then map the
-  memfds.
+Two scratch programs ran on bonington (gfx1152, RADV, ROCm 10.1, MIGraphX plugin
+1.0.0, ONNX Runtime 1.29) in a sandbox:
+
+- `hipImportExternalMemory` imports memory that RADV exports, both as an opaque
+  file descriptor and as the DMA-BUF that dp2-gpu already exports, and HIP reads
+  the same bytes that Vulkan wrote. `hipHostRegister` accepts a memfd mapping
+  but rejects a mapping of a DMA-BUF.
+- The MIGraphX plugin runs Depth Pro 2 on a tensor that `ort`'s
+  `TensorRefMut::from_raw` builds over the imported HIP pointer, with the memory
+  information of the plugin's device. The depth map is identical to the depth
+  map from a host tensor. HIP's log shows an allocation and a copy from host to
+  device of the tensor on every run with a host tensor, and neither with the
+  device tensor.
+
+## Decision
+
+1. The slots stay, and both processes write and read them from the float slices
+   through byte views, without intermediate buffers. The input's round trip
+   dropped from about 0.61 ms to 0.26 ms per frame.
+2. When the child runs the MIGraphX plugin, the input tensor stays on the GPU:
+   - The GPU preprocessing writes the tensor into memory that dp2-gpu exports as
+     a DMA-BUF, and releases it to other APIs after each frame.
+   - The daemon passes the DMA-BUF to the child once, and again whenever the
+     preprocessing pass is rebuilt.
+   - The child imports it with `hipImportExternalMemory`, from the HIP runtime
+     that the plugin has already loaded, so the process has one copy of HIP.
+   - Each `Infer` then builds the input tensor over the HIP pointer with
+     `TensorRefMut::from_raw`. The daemon writes no slot, and the plugin copies
+     nothing.
+   - With any other provider, or when the import fails, the child declines the
+     DMA-BUF and the daemon writes the slot as before. When inference on the
+     imported memory fails, the daemon writes the slot and runs the frame again,
+     and uses the slot from then on.
+
+   Inference returns before the daemon preprocesses the next frame, so one
+   buffer is enough. The depth map returns through its slot.
+
+   This needs `unsafe` code in the child for the HIP calls and in dp2-depth for
+   `from_raw`. It uses no fork: `ort`'s public API, HIP's public API and the
+   plugin's handling of HIP tensors.
+
+3. When AMD's plugin imports Linux handles through `OrtInteropApi`, the child
+   moves to that API, which removes the HIP calls.
 
 ## Unverified
 
-- Whether HIP imports RADV's opaque file descriptors on gfx1152.
+- How much time the GPU path saves per frame. On bonington, a run with the
+  full-precision model took 112 to 124 ms with either tensor, so the saving of
+  about 1 ms was below the variation between runs.
 - That the published WebGPU plugin wheels match the source, which has no
   importer. The finding comes from the source at the 1.27.1 release branch.
