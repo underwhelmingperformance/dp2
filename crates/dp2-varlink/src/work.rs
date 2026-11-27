@@ -9,12 +9,19 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinError,
 };
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{Span, error};
 
 use crate::Dp2ServiceError;
 
 type Work = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkLifetime {
+    // Accepted mutations, including oneway commands, outlive their caller.
+    Mutation,
+    Request,
+}
 
 #[derive(Clone)]
 pub(crate) struct WorkQueue(mpsc::Sender<Work>);
@@ -29,6 +36,7 @@ impl WorkQueue {
 
     pub(crate) fn submit<T, F>(
         &self,
+        lifetime: WorkLifetime,
         work: F,
     ) -> impl Future<Output = Result<T, Dp2ServiceError>> + use<T, F>
     where
@@ -38,6 +46,9 @@ impl WorkQueue {
         let span = Span::current();
         let (send, receive) = oneshot::channel();
         let queued = self.0.try_send(Box::new(move || {
+            if lifetime == WorkLifetime::Request && send.is_closed() {
+                return;
+            }
             let result = span.in_scope(work);
             let _ = send.send(result);
         }));
@@ -115,8 +126,7 @@ pub(crate) async fn read<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Dp2ServiceError> + Send + 'static,
 ) -> Result<T, Dp2ServiceError> {
     let span = Span::current();
-    background
-        .spawn_blocking(move || span.in_scope(work))
+    AbortOnDropHandle::new(background.spawn_blocking(move || span.in_scope(work)))
         .await
         .map_err(|err| {
             error!(error = %err, "control read stopped");
@@ -133,6 +143,38 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn an_abandoned_read_skips_the_blocking_work() -> Result<(), Box<dyn std::error::Error>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let background = TaskTracker::new();
+                let (release, gate) = sync_mpsc::channel();
+                let (started, running) = oneshot::channel();
+                let hold = background.spawn_blocking(move || {
+                    let _ = started.send(());
+                    gate.recv_timeout(Duration::from_secs(5))
+                });
+                tokio::time::timeout(Duration::from_secs(5), running).await??;
+
+                let (executed, did_execute) = oneshot::channel();
+                let job = read(background.clone(), move || {
+                    let _ = executed.send(());
+                    Ok(())
+                });
+                assert_eq!(job.now_or_never(), None);
+                release.send(())?;
+                hold.await??;
+                background.close();
+                tokio::time::timeout(Duration::from_secs(5), background.wait()).await?;
+
+                assert_matches::assert_matches!(did_execute.await, Err(_));
+                Ok(())
+            })
+    }
+
     #[tokio::test]
     async fn shutdown_discards_queued_operations_and_joins_the_active_operation()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -141,13 +183,13 @@ mod tests {
         let (started, running) = oneshot::channel();
         let (release, gate) = sync_mpsc::channel();
         let (finished, mut drained) = oneshot::channel();
-        let active = queue.submit(move || {
+        let active = queue.submit(WorkLifetime::Mutation, move || {
             let _ = started.send(());
             gate.recv_timeout(Duration::from_secs(10))
                 .map_err(|_| Dp2ServiceError::ControlWorkerStopped)?;
             Ok(1)
         });
-        let queued = queue.submit(|| Ok(2));
+        let queued = queue.submit(WorkLifetime::Mutation, || Ok(2));
         let worker = async {
             worker.run(&shutdown).await;
             let _ = finished.send(());
@@ -157,7 +199,7 @@ mod tests {
             shutdown.request();
             assert_eq!(queued.await, Err(Dp2ServiceError::ControlWorkerStopped));
             assert_eq!(
-                queue.submit(|| Ok(3)).await,
+                queue.submit(WorkLifetime::Mutation, || Ok(3)).await,
                 Err(Dp2ServiceError::ControlWorkerStopped)
             );
             assert_eq!(drained.try_recv(), Err(oneshot::error::TryRecvError::Empty));
