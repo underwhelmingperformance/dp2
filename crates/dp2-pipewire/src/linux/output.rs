@@ -486,10 +486,12 @@ fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buff
     let accepted = unsafe {
         let spa_buffer = (*buffer).buffer;
         if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 {
+            debug!("PipeWire added an output buffer without a data plane");
             return;
         }
         (*(*spa_buffer).datas).type_
     };
+    debug!(accepted, "PipeWire added an output buffer");
     let dma_buf = accepted & (1 << spa::sys::SPA_DATA_DmaBuf) != 0;
     let memory = dma_buf
         .then(|| {
