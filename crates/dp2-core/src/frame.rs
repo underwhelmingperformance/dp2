@@ -274,6 +274,13 @@ pub trait DeviceFrame: Send + Sync + fmt::Debug {
 
     /// The frame as [`Any`], for downcasting to the implementing type.
     fn as_any(&self) -> &dyn Any;
+
+    /// A smaller copy of the frame, which previews read in place of the
+    /// frame when it is at least as wide as the preview, so a preview
+    /// downloads only the copy. Frames without one return `None`.
+    fn thumbnail(&self) -> Option<Arc<dyn DeviceFrame>> {
+        None
+    }
 }
 
 /// Where a frame's pixels are.

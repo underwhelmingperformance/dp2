@@ -4,7 +4,7 @@
 
 use std::{fmt, num::NonZeroU32, str::FromStr};
 
-use crate::{Dimensions, FrameError, VideoFrame};
+use crate::{DeviceFrame, Dimensions, FrameError, VideoFrame};
 
 /// The point in the pipeline that a preview shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -29,6 +29,10 @@ impl PreviewWidth {
     pub const MAX: Self = Self(NonZeroU32::new(1280).expect("1280 is not zero"));
     /// The width of a preview when the caller does not choose one.
     pub const DEFAULT: Self = Self(NonZeroU32::new(240).expect("240 is not zero"));
+    /// The width of the thumbnails that GPU frames keep for previews. The
+    /// settings app's previews are this wide, and the Shell extension's are
+    /// narrower, so their previews read only the thumbnail.
+    pub const THUMBNAIL: Self = Self(NonZeroU32::new(640).expect("640 is not zero"));
 
     /// Returns `width` limited to the range from [`PreviewWidth::MIN`] to
     /// [`PreviewWidth::MAX`].
@@ -169,10 +173,16 @@ pub fn downsample_preview(
         (max_width, dst_h)
     };
     let dimensions = Dimensions::new(dst_w, dst_h)?;
-    let rgb = frame.to_rgb8()?;
+    let thumbnail = frame
+        .device()
+        .and_then(DeviceFrame::thumbnail)
+        .filter(|thumbnail| thumbnail.dimensions().width() >= dst_w)
+        .map(|thumbnail| VideoFrame::on_device(thumbnail, frame.timestamp_ns(), frame.sequence()));
+    let source = thumbnail.as_ref().unwrap_or(frame);
+    let rgb = source.to_rgb8()?;
 
-    let src_width = src_w as usize;
-    let src_height = src_h as usize;
+    let src_width = source.dimensions().width() as usize;
+    let src_height = source.dimensions().height() as usize;
     let dst_width = dst_w as usize;
     let dst_height = dst_h as usize;
 
@@ -195,10 +205,54 @@ pub fn downsample_preview(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
-    use crate::PixelFormat;
+    use crate::{PixelFormat, testing::FakeDeviceFrame};
+
+    #[rstest]
+    #[case::as_wide_as_the_thumbnail(32, (32, 2), 9, 0)]
+    #[case::narrower_than_the_thumbnail(16, (16, 1), 9, 0)]
+    #[case::wider_than_the_thumbnail(64, (64, 4), 1, 1)]
+    fn previews_read_a_thumbnail_that_is_wide_enough(
+        #[case] width: u32,
+        #[case] size: (u32, u32),
+        #[case] grey: u8,
+        #[case] full_downloads: usize,
+    ) -> Result<(), FrameError> {
+        let thumbnail = FakeDeviceFrame::new(
+            Dimensions::new(32, 2)?,
+            PixelFormat::Rgb8,
+            vec![9; 32 * 2 * 3],
+        );
+        let full = Arc::new(
+            FakeDeviceFrame::new(
+                Dimensions::new(64, 4)?,
+                PixelFormat::Rgb8,
+                vec![1; 64 * 4 * 3],
+            )
+            .with_thumbnail(thumbnail),
+        );
+        let frame = VideoFrame::on_device(full.clone(), 0, 5);
+
+        let preview = downsample_preview(&frame, PreviewWidth::clamped(width))?;
+
+        assert_eq!(
+            (preview, full.downloads()),
+            (
+                PreviewFrame {
+                    dimensions: Dimensions::new(size.0, size.1)?,
+                    rgba: [grey, grey, grey, 255].repeat((size.0 * size.1) as usize),
+                    sequence: 5,
+                },
+                full_downloads
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn downsample_preview_preserves_aspect_ratio() -> Result<(), FrameError> {

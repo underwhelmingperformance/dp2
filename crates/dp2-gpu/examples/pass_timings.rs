@@ -20,7 +20,8 @@ use std::{
 
 use dp2_core::{
     BackgroundBlurConfig, CaptureFormat, CapturedFrame, CpuImporter, DepthMap, DepthMapConfig,
-    DepthMapEffect, Dimensions, FrameEffect, FrameImporter, PixelFormat, VideoFrame,
+    DepthMapEffect, Dimensions, FrameEffect, FrameImporter, PixelFormat, PreviewWidth, VideoFrame,
+    downsample_preview,
 };
 use dp2_depth::frame_to_nchw_f32;
 use dp2_gpu::{
@@ -171,6 +172,22 @@ fn time_background_blur(
             "1280x720 background blur on the frame thread, one frame every {} ms, {label}: {:.2} ms",
             FRAME_INTERVAL.as_millis(),
             (submit / RUNS).as_secs_f64() * 1000.0
+        );
+    }
+
+    // A VideoFrame downloads a device frame's pixels once and reuses them.
+    // Each run therefore wraps the GPU frame in a new VideoFrame, so every
+    // run downloads the pixels, as the preview of each new output frame does.
+    let output = Arc::new(blur.run(frame, &depth_map, &config)?);
+    for width in [288, 640] {
+        let preview = mean(|| {
+            let fresh = VideoFrame::on_device(Arc::clone(&output) as _, 0, 0);
+            std::hint::black_box(downsample_preview(&fresh, PreviewWidth::clamped(width))?);
+            Ok(())
+        })?;
+        println!(
+            "preview {width} pixels wide of a 1280x720 GPU frame: {:.2} ms",
+            preview.as_secs_f64() * 1000.0
         );
     }
     Ok(())

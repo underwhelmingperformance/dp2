@@ -1414,9 +1414,30 @@ pub struct FakeDeviceFrame {
     /// The packed pixels, or `None` for a frame whose downloads fail.
     pixels: Option<Vec<u8>>,
     downloads: AtomicUsize,
+    thumbnail: Option<Arc<Self>>,
 }
 
 impl FakeDeviceFrame {
+    /// Gives the frame `thumbnail`, which previews read in place of the
+    /// frame when it is wide enough.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DeviceFrame, Dimensions, PixelFormat, testing::FakeDeviceFrame};
+    ///
+    /// let thumbnail = FakeDeviceFrame::new(Dimensions::new(1, 1)?, PixelFormat::Rgb8, vec![9; 3]);
+    /// let frame = FakeDeviceFrame::new(Dimensions::new(2, 2)?, PixelFormat::Rgb8, vec![1; 12])
+    ///     .with_thumbnail(thumbnail);
+    /// assert!(frame.thumbnail().is_some());
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub fn with_thumbnail(mut self, thumbnail: Self) -> Self {
+        self.thumbnail = Some(Arc::new(thumbnail));
+        self
+    }
+
     /// A device frame with packed `pixels` in `format`.
     ///
     /// # Examples
@@ -1435,6 +1456,7 @@ impl FakeDeviceFrame {
             format,
             pixels: Some(pixels),
             downloads: AtomicUsize::new(0),
+            thumbnail: None,
         }
     }
 
@@ -1462,10 +1484,11 @@ impl FakeDeviceFrame {
             format,
             pixels: None,
             downloads: AtomicUsize::new(0),
+            thumbnail: None,
         }
     }
 
-    /// How many times the frame has been downloaded.
+    /// The number of downloads of the frame so far.
     ///
     /// # Examples
     ///
@@ -1507,5 +1530,11 @@ impl DeviceFrame for FakeDeviceFrame {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn thumbnail(&self) -> Option<Arc<dyn DeviceFrame>> {
+        self.thumbnail
+            .clone()
+            .map(|thumbnail| thumbnail as Arc<dyn DeviceFrame>)
     }
 }

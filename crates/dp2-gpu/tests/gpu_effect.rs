@@ -14,8 +14,8 @@ use dp2_core::{
     ContourSpacing, ContourStyle, CpuImporter, DepthContoursConfig, DepthContoursEffect,
     DepthFogConfig, DepthFogEffect, DepthMap, DepthMapConfig, DepthMapEffect, DepthOfFieldConfig,
     DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectError,
-    FogDensity, FogTint, FrameEffect, FrameImporter, PixelFormat, RelightPreset, SplitViewConfig,
-    SplitViewEffect, VideoFrame,
+    FogDensity, FogTint, FrameEffect, FrameImporter, PixelFormat, PreviewWidth, RelightPreset,
+    SplitViewConfig, SplitViewEffect, VideoFrame, downsample_preview,
 };
 use dp2_gpu::{GpuEffect, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
@@ -283,6 +283,58 @@ fn each_new_depth_map_reaches_the_gpu() -> Result<(), Box<dyn std::error::Error>
         .map(|(cpu, gpu)| Ok(mismatches(cpu.data()?, gpu.data()?)))
         .collect::<Result<Vec<_>, dp2_core::FrameError>>()?;
     assert_eq!(differences, vec![Vec::new(), Vec::new(), Vec::new()]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn previews_of_gpu_output_read_its_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(1280, 720)?;
+    let (pixels, depths) = scene(1280, 720);
+    let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, pixels)?;
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let output = GpuEffect::wrap(&context, effect_for(&built_in)?).apply(&frame, Some(&depth))?;
+    let thumbnail = output
+        .device()
+        .and_then(dp2_core::DeviceFrame::thumbnail)
+        .map(|thumbnail| thumbnail.dimensions());
+    let from_thumbnail = downsample_preview(&output, PreviewWidth::THUMBNAIL)?;
+    let host_copy = VideoFrame::packed(
+        dimensions,
+        PixelFormat::Rgba8,
+        0,
+        1,
+        output.data()?.to_vec(),
+    )?;
+    let from_full_frame = downsample_preview(&host_copy, PreviewWidth::THUMBNAIL)?;
+
+    // A diff of two previews of this size would not fit in memory, so the
+    // pixels are compared as a count of differing bytes.
+    let differing = from_thumbnail
+        .rgba
+        .iter()
+        .zip(&from_full_frame.rgba)
+        .filter(|(thumbnail, full)| thumbnail != full)
+        .count();
+    assert_eq!(
+        (
+            thumbnail,
+            from_thumbnail.dimensions,
+            from_thumbnail.sequence,
+            from_thumbnail.rgba.len(),
+            differing
+        ),
+        (
+            Some(Dimensions::new(640, 360)?),
+            from_full_frame.dimensions,
+            from_full_frame.sequence,
+            from_full_frame.rgba.len(),
+            0
+        )
+    );
     Ok(())
 }
 

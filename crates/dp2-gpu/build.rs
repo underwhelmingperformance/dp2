@@ -31,6 +31,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("depth_relight", &["effect", "palette", "depth_relight"]),
     ("preprocess", &["resample", "preprocess"]),
     ("split_view", &["effect", "palette", "split_view"]),
+    ("thumbnail", &["thumbnail"]),
     ("statistics_count", &["statistics", "statistics_count"]),
     ("statistics_setup", &["statistics", "statistics_setup"]),
     (
