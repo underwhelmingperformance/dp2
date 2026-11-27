@@ -10,9 +10,9 @@ use std::{
 use assert_matches::assert_matches;
 use dp2_core::{
     ActiveModel, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, ExecutionProvider,
-    JobEnd, JobHandle, JobId, JobPhase, JobProgress, JobSubscription, JobTarget, ModelControl,
-    ModelControlError, ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, UserSettings,
+    InputFrames, JobEnd, JobHandle, JobId, JobPhase, JobProgress, JobSubscription, JobTarget,
+    ModelControl, ModelControlError, ModelId, ModelJob, ModelJobOutcome, ModelOutcome,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, UserSettings, VideoFrame,
     testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
@@ -21,9 +21,11 @@ use rstest::rstest;
 
 use super::{
     CacheFiles, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, RestartObserver,
+    VariantSupport,
 };
 use crate::{
     DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
+    VariantCheck, VariantKind, VariantMaker, VariantOutcome,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
@@ -227,8 +229,23 @@ fn manager_with(
     dir: &Path,
     source: &Arc<FakeSource>,
     ids: &[&str],
+    downloads_and_settings: (DownloadPolicy, Arc<FakeSettingsStore>),
+    loader: Arc<dyn EstimatorLoader>,
+) -> (
+    ModelManager<Arc<FakeSource>>,
+    ModelManagerTask<Arc<FakeSource>>,
+    Arc<SpySink>,
+) {
+    manager_with_variants(dir, source, ids, downloads_and_settings, loader, None)
+}
+
+fn manager_with_variants(
+    dir: &Path,
+    source: &Arc<FakeSource>,
+    ids: &[&str],
     (downloads, settings): (DownloadPolicy, Arc<FakeSettingsStore>),
     loader: Arc<dyn EstimatorLoader>,
+    variants: Option<VariantSupport>,
 ) -> (
     ModelManager<Arc<FakeSource>>,
     ModelManagerTask<Arc<FakeSource>>,
@@ -242,7 +259,8 @@ fn manager_with(
     );
     let catalog = ModelCatalog::new(DepthPro2Config::new("unused.onnx")).with_cached_models(&cache);
     let sink = Arc::new(SpySink::default());
-    let (manager, task) = ModelManager::new(catalog, Some(cache), downloads, settings, loader);
+    let (manager, task) =
+        ModelManager::new(catalog, Some(cache), downloads, settings, loader, variants);
     (manager, task, sink)
 }
 
@@ -1291,6 +1309,139 @@ async fn a_restart_of_the_installed_model_is_a_job(
                 execution_provider,
             }],
         )
+    );
+    Ok(())
+}
+
+/// A [`VariantMaker`] that writes a placeholder variant and gives a fixed
+/// outcome.
+struct FakeVariantMaker {
+    outcome: VariantOutcome,
+    made: Mutex<usize>,
+}
+
+impl VariantMaker for FakeVariantMaker {
+    fn make(
+        &self,
+        _config: &DepthPro2Config,
+        _kind: VariantKind,
+        frames: &[Arc<VideoFrame>],
+        output: &Path,
+    ) -> Result<VariantOutcome, DepthError> {
+        assert_eq!(frames.len(), 1, "the manager passes the latest frame");
+        *self
+            .made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        std::fs::write(output, b"variant")
+            .map_err(|err| DepthError::Inference(dp2_core::ErrorCause::new(err)))?;
+        Ok(self.outcome.clone())
+    }
+}
+
+/// [`InputFrames`] with one frame.
+struct OneFrame(Arc<VideoFrame>);
+
+impl InputFrames for OneFrame {
+    fn latest_input(&self) -> Option<Arc<VideoFrame>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
+    Ok(VideoFrame::packed(
+        dp2_core::Dimensions::new(1, 1)?,
+        dp2_core::PixelFormat::Rgb8,
+        0,
+        0,
+        vec![1, 2, 3],
+    )?)
+}
+
+/// What happens after a model loads on `provider` when the variant maker
+/// gives `outcome`: which files the loader loads, how often the maker runs,
+/// and whether the cache then has a variant for the provider.
+#[rstest]
+#[case::a_cpu_provider_makes_no_variant(
+    ExecutionProvider::Cpu,
+    VariantOutcome::Passed { single_precision: Vec::new() },
+    &["depthpro2-s.onnx"],
+    0,
+    false
+)]
+#[case::a_passing_variant_replaces_the_model(
+    ExecutionProvider::Migraphx,
+    VariantOutcome::Passed { single_precision: vec!["node_MatMul_250".to_owned()] },
+    &["depthpro2-s.onnx", "depthpro2-s.fp16.onnx"],
+    1,
+    true
+)]
+#[case::a_rejected_variant_keeps_the_model(
+    ExecutionProvider::Migraphx,
+    VariantOutcome::Rejected(VariantCheck::NonFinite { pixels: 3 }),
+    &["depthpro2-s.onnx"],
+    1,
+    false
+)]
+#[tokio::test]
+async fn a_backend_that_uses_variants_gets_one_made(
+    #[case] provider: ExecutionProvider,
+    #[case] outcome: VariantOutcome,
+    #[case] loaded: &[&str],
+    #[case] made: usize,
+    #[case] cached: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = Arc::new(FakeLoader {
+        execution_provider: provider,
+        ..FakeLoader::default()
+    });
+    let maker = Arc::new(FakeVariantMaker {
+        outcome,
+        made: Mutex::new(0),
+    });
+    let (manager, mut task, sink) = manager_with_variants(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader.clone(),
+        Some(VariantSupport {
+            maker: maker.clone(),
+            frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
+        }),
+    );
+    let id = ModelId::new("s");
+
+    manager.select_model(&id)?;
+    task.run_pending(sink.clone()).await;
+
+    let cache = ModelCache::new(
+        dir.path(),
+        vec![spec("s")],
+        Arc::clone(&source),
+        Arc::new(OsStagingStorage),
+    );
+    let files: Vec<PathBuf> = loaded.iter().map(|name| dir.path().join(name)).collect();
+    assert_eq!(
+        (
+            loader
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            *maker
+                .made
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            cache
+                .variant(&id, VariantKind::HalfPrecision, provider)
+                .is_some(),
+            staging_files(dir.path()),
+            manager.snapshot().jobs,
+        ),
+        (files, made, cached, Vec::<String>::new(), Vec::new())
     );
     Ok(())
 }

@@ -223,6 +223,15 @@ finishes as `canceled`. The process restarts itself, so a client cannot start
 such a job. `CancelJob` on one has no effect, and the job keeps running until
 the restart ends.
 
+When a model loads on CUDA, MIGraphX or WebGPU, the daemon queues a
+`make_variant` job, as [model-variants.md](model-variants.md) describes. If the
+model cache has a half-precision variant that passed its check on that provider,
+the job loads it. Otherwise the job calibrates the model on the latest input
+frame in `dp2 infer` children, converts it, checks the variant against the model
+on the CPU, and loads the variant if it passes. Depth runs on the original model
+until then. A variant that fails its check fails the job, and the original model
+stays in use.
+
 `ListModels` lists every known model, including the ones that are not
 downloaded, and reports whether the daemon may download models in `downloads`:
 

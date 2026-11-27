@@ -831,6 +831,9 @@ pub enum JobKindInfo {
     RefreshModels,
     /// Start the process that runs the installed model again after it failed.
     RestartModel,
+    /// Make a variant of the installed model for its backend, and switch to
+    /// it once it passes its check.
+    MakeVariant,
 }
 
 impl From<JobKind> for JobKindInfo {
@@ -840,6 +843,7 @@ impl From<JobKind> for JobKindInfo {
             JobKind::DownloadModel => Self::DownloadModel,
             JobKind::RefreshModels => Self::RefreshModels,
             JobKind::RestartModel => Self::RestartModel,
+            JobKind::MakeVariant => Self::MakeVariant,
         }
     }
 }

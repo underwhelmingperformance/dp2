@@ -8,19 +8,20 @@ use std::{
     os::unix::net::UnixListener as StdUnixListener,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
 };
 
 use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, Clock, DeferredVideoSink, DownloadPolicy, DynamicDepthEstimator,
-    DynamicVideoSource, EffectRegistry, JobId, ModelId, Pipeline, PipelineController,
+    DynamicVideoSource, EffectRegistry, InputFrames, JobId, ModelId, Pipeline, PipelineController,
     PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, ThreadedDepth,
-    UserSettings, VideoSink, VideoSource,
+    UserSettings, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
-    EstimatorLoader, ModelManager, default_compiled_model_dir, default_model_cache_dir,
+    EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
+    default_model_cache_dir,
 };
 #[cfg(not(target_os = "linux"))]
 use dp2_depth::{OnnxEstimatorLoader, load_onnx_runtime};
@@ -381,6 +382,36 @@ fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
     Arc::new(OnnxEstimatorLoader)
 }
 
+/// The pipeline's input frames, which the model manager calibrates variants
+/// on. The manager is built before the controller that contains it, so the
+/// controller arrives afterwards, and until then there are no frames.
+#[derive(Default)]
+struct PipelineInput(OnceLock<PipelineController>);
+
+impl InputFrames for PipelineInput {
+    fn latest_input(&self) -> Option<Arc<VideoFrame>> {
+        self.0.get()?.latest_input()
+    }
+}
+
+/// Makes model variants in `dp2 infer` children, which exist only on Linux.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "other platforms have no child maker and return None"
+)]
+fn variant_support(input: Arc<PipelineInput>) -> Option<VariantSupport> {
+    Some(VariantSupport {
+        maker: Arc::new(dp2_inference::ChildVariantMaker::new("/proc/self/exe")),
+        frames: input,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn variant_support(_input: Arc<PipelineInput>) -> Option<VariantSupport> {
+    None
+}
+
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
     let mut args = args.clone();
     args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
@@ -411,7 +442,15 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
     let (downloads, settings) = download_settings(args.no_auto_download || cache.is_none());
-    let (manager, manager_task) = ModelManager::new(catalog, cache, downloads, settings, loader);
+    let input = Arc::new(PipelineInput::default());
+    let (manager, manager_task) = ModelManager::new(
+        catalog,
+        cache,
+        downloads,
+        settings,
+        loader,
+        variant_support(Arc::clone(&input)),
+    );
     let controller =
         PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
             .sources(source_manager)
@@ -419,6 +458,9 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
             .models(Arc::new(manager))
             .end_of_stream(args.end_of_stream())
             .build()?;
+    if input.0.set(controller.clone()).is_err() {
+        warn!("the model manager already has the pipeline's input");
+    }
     let manager_runner = tokio::spawn(manager_task.run(Arc::new(controller.clone())));
     if let Some(id) = primary_model_id {
         if let Err(err) = controller.select_model(&id) {

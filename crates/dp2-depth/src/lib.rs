@@ -28,7 +28,7 @@ pub use config::{
 };
 pub use manager::{
     EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, OnnxEstimatorLoader,
-    RestartObserver,
+    RestartObserver, VariantSupport,
 };
 pub use onnx::{
     DepthSession, GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator, RawDepth,

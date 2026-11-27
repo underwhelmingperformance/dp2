@@ -70,6 +70,9 @@ pub enum JobKind {
     RefreshModels,
     /// Start the process that runs the installed model again after it failed.
     RestartModel,
+    /// Make a variant of the installed model for its backend, and switch to
+    /// it once it passes its check.
+    MakeVariant,
 }
 
 /// What a [`ModelJob`] does, and to which model.
@@ -87,6 +90,9 @@ pub enum JobTarget {
     /// Start the process that runs the installed model again after it failed.
     /// The process restarts itself, and the job reports the restart.
     RestartModel(ModelId),
+    /// Make a variant of the installed model for its backend, and switch to
+    /// it once it passes its check.
+    MakeVariant(ModelId),
 }
 
 impl JobTarget {
@@ -107,6 +113,7 @@ impl JobTarget {
             Self::DownloadModel(_) => JobKind::DownloadModel,
             Self::RefreshModels => JobKind::RefreshModels,
             Self::RestartModel(_) => JobKind::RestartModel,
+            Self::MakeVariant(_) => JobKind::MakeVariant,
         }
     }
 
@@ -124,9 +131,10 @@ impl JobTarget {
     #[must_use]
     pub const fn model(&self) -> Option<&ModelId> {
         match self {
-            Self::SelectModel(model) | Self::DownloadModel(model) | Self::RestartModel(model) => {
-                Some(model)
-            }
+            Self::SelectModel(model)
+            | Self::DownloadModel(model)
+            | Self::RestartModel(model)
+            | Self::MakeVariant(model) => Some(model),
             Self::RefreshModels => None,
         }
     }
