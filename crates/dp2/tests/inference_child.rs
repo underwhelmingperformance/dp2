@@ -12,6 +12,7 @@
 
 use std::{
     env,
+    os::fd::AsFd,
     path::PathBuf,
     process::Command,
     sync::{Arc, Mutex},
@@ -23,16 +24,16 @@ use dp2_core::{
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, TensorSession, VariantKind, VariantMaker, VariantOutcome,
-    frame_to_nchw_f32,
+    RawDepth, RestartObserver, SharedTensor, TensorSession, VariantKind, VariantMaker,
+    VariantOutcome, frame_to_nchw_f32,
 };
-use dp2_gpu::{GpuPolicy, LazyGpuContext};
+use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuPolicy, LazyGpuContext, Preprocessor};
 use dp2_graph::Model;
 use dp2_inference::{
     Backoff, ChildVariantMaker, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession,
     VariantWorker,
 };
-use ndarray::Array4;
+use ndarray::{Array4, ArrayView4};
 use pretty_assertions::assert_eq;
 
 /// The `dp2` binary that this test builds, which the sessions start as
@@ -120,6 +121,88 @@ fn a_session_can_be_dropped_inside_an_async_task() -> Result<(), Box<dyn std::er
     // drops the old session there.
     tokio::runtime::Runtime::new()?.block_on(async move { drop(session) });
     Ok(())
+}
+
+/// Runs Depth Pro 2 Small on `MIGraphX` over the GPU preprocessing's tensor:
+/// once from the exported DMA-BUF, once from the slot, and once with a
+/// regular file in place of the DMA-BUF, which HIP cannot import.
+#[test]
+#[ignore = "needs an AMD GPU and AMD's MIGraphX plugin in DP2_TEST_MIGRAPHX_PLUGIN"]
+fn a_migraphx_child_reads_the_tensor_from_the_daemons_gpu() -> Result<(), Box<dyn std::error::Error>>
+{
+    let plugin =
+        env::var_os("DP2_TEST_MIGRAPHX_PLUGIN").ok_or("DP2_TEST_MIGRAPHX_PLUGIN is not set")?;
+    let context = GpuContext::new()?;
+    let config = DepthPro2Config {
+        execution_provider: ExecutionProviderPreference::Migraphx,
+        provider_libraries: vec![PathBuf::from(plugin)],
+        compiled_model_dir: env::var_os("DP2_TEST_COMPILED_MODEL_DIR").map(PathBuf::from),
+        gpu_address: context.pci_address(),
+        ..child_config()?
+    };
+    let mut session = RemoteSession::start(&dp2_executable(), &config)?;
+    let size = Dimensions::new(640, 480)?;
+    let mut preprocessor = Preprocessor::new_exported(&context, FrameLayout::Rgba8, size, size)?;
+    let rgba: Vec<u8> = synthetic_frame()
+        .data()?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[red, green, blue]| [red, green, blue, 255])
+        .collect();
+    preprocessor.run(&Frame::new(FrameLayout::Rgba8, size, &rgba)?)?;
+    let pixels = ArrayView4::from_shape((1, 3, 480, 640), preprocessor.tensor())?;
+    let exported = preprocessor
+        .exported_tensor()
+        .ok_or("the preprocessor exported no tensor")?;
+    let not_a_dma_buf = tempfile::tempfile()?;
+    not_a_dma_buf.set_len(u64::try_from(exported.len())?)?;
+
+    let focal_length_px = Some(500.0);
+
+    let from_gpu = session.try_infer_shared(
+        &pixels,
+        Some(SharedTensor::new(exported.dma_buf(), exported.len())),
+        focal_length_px,
+    )?;
+    let imported = session.reads_shared_tensors();
+    let from_slot = session.try_infer(&pixels, focal_length_px)?;
+    let declined = session.try_infer_shared(
+        &pixels,
+        Some(SharedTensor::new(not_a_dma_buf.as_fd(), exported.len())),
+        focal_length_px,
+    )?;
+
+    // A diff of two whole depth maps would need hundreds of gigabytes.
+    assert_eq!(
+        (
+            imported,
+            session.reads_shared_tensors(),
+            centimetre_grid(&from_gpu.values_meters),
+            from_gpu.focal_length_px,
+            close(&from_gpu, &from_slot),
+            close(&from_gpu, &declined),
+        ),
+        (
+            true,
+            false,
+            centimetre_grid(&from_slot.values_meters),
+            from_slot.focal_length_px,
+            true,
+            true,
+        )
+    );
+    Ok(())
+}
+
+/// Whether every depth of `a` is within 10 µm of the depth of `b`.
+/// `MIGraphX` gives depths that differ by up to about 0.6 µm between runs
+/// over the same input.
+fn close(a: &RawDepth, b: &RawDepth) -> bool {
+    a.values_meters
+        .iter()
+        .zip(&b.values_meters)
+        .all(|(a, b)| (a - b).abs() <= 1e-5)
 }
 
 /// A [`RestartObserver`] that records what the session reported.

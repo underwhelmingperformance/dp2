@@ -150,6 +150,14 @@ pub struct CalibrateReply {
     pub single_precision: Vec<String>,
 }
 
+/// The result of `BindTensor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct TensorBinding {
+    /// Whether the child imported the DMA-BUF into its device, so `Infer`
+    /// can read the input tensor from it.
+    pub imported: bool,
+}
+
 /// The reply to a call that returns nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct Acknowledged {
@@ -175,6 +183,12 @@ pub enum InferenceServiceError {
     },
     /// `Infer` or `EstimateFocalLength` came before `Bind`.
     NotBound {
+        /// The session.
+        session: String,
+    },
+    /// `Infer` asked for the imported tensor, but the session has imported
+    /// none.
+    NoImportedTensor {
         /// The session.
         session: String,
     },
@@ -223,6 +237,9 @@ impl std::fmt::Display for InferenceServiceError {
                 )
             }
             Self::NotBound { session } => write!(f, "the session {session:?} has no slots yet"),
+            Self::NoImportedTensor { session } => {
+                write!(f, "the session {session:?} has imported no input tensor")
+            }
             Self::UnknownExecutionProvider { execution_provider } => {
                 write!(
                     f,

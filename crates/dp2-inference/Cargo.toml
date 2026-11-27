@@ -31,6 +31,8 @@ dp2-depth.workspace = true
 dp2-gpu.workspace = true
 dp2-graph.workspace = true
 futures-util.workspace = true
+libc.workspace = true
+libloading.workspace = true
 listenfd.workspace = true
 ndarray.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process"] }

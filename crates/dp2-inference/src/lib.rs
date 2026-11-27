@@ -18,7 +18,8 @@ pub use backoff::Backoff;
 pub use deadline::Deadline;
 pub use interface::{
     Acknowledged, CalibrateReply, FocalInfo, FocalReply, INTERFACE_NAME, InferReply,
-    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude,
+    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorBinding,
+    TensorMagnitude,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{
