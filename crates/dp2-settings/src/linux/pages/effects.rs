@@ -26,7 +26,6 @@ pub(crate) struct EffectsPage {
     setup: adw::PreferencesGroup,
     setup_rows: Vec<(ModelSize, adw::ActionRow, RefCell<Vec<gtk::Widget>>)>,
     effect_groups: RefCell<Vec<adw::PreferencesGroup>>,
-    effect_checks: RefCell<Vec<(gtk::CheckButton, bool)>>,
     options: adw::PreferencesGroup,
     option_rows: RefCell<Vec<OptionRow>>,
     options_effect: RefCell<Option<String>>,
@@ -103,7 +102,6 @@ impl EffectsPage {
             setup,
             setup_rows,
             effect_groups: RefCell::new(Vec::new()),
-            effect_checks: RefCell::new(Vec::new()),
             options,
             option_rows: RefCell::new(Vec::new()),
             options_effect: RefCell::new(None),
@@ -135,7 +133,6 @@ impl EffectsPage {
             self.root.remove(&group);
         }
         self.root.remove(&self.options);
-        let mut checks = Vec::new();
         let mut groups = Vec::new();
         for view in effect_groups(effects) {
             let group = adw::PreferencesGroup::builder()
@@ -143,7 +140,11 @@ impl EffectsPage {
                 .build();
             for effect in view.effects {
                 let check = gtk::CheckButton::builder()
-                    .action_name("app.select-effect")
+                    .action_name(if effect.requires_depth {
+                        "app.select-depth-effect"
+                    } else {
+                        "app.select-effect"
+                    })
                     .action_target(&effect.id.to_variant())
                     .valign(gtk::Align::Center)
                     .build();
@@ -154,24 +155,16 @@ impl EffectsPage {
                     .build();
                 row.add_prefix(&check);
                 group.add(&row);
-                checks.push((check, effect.requires_depth));
             }
             self.root.add(&group);
             groups.push(group);
         }
         self.root.add(&self.options);
-        self.effect_checks.replace(checks);
         self.effect_groups.replace(groups);
         self.options_effect.replace(None);
     }
 
     fn render_status(self: &std::rc::Rc<Self>, state: &SettingsState) {
-        let has_model = state
-            .status()
-            .is_some_and(|status| status.active_model.is_some());
-        for (check, requires_depth) in self.effect_checks.borrow().iter() {
-            check.set_sensitive(has_model || !requires_depth);
-        }
         self.render_preview(state);
         self.render_options(state);
         self.warning.show(state.performance_warning().as_ref());

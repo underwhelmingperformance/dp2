@@ -12,7 +12,7 @@ use tracing::error;
 use tracing_subscriber::EnvFilter;
 
 use super::{actions, bridge::Bridge, i18n, window::SettingsWindow};
-use crate::{Change, Command, Event, SettingsState};
+use crate::{Command, Event, SettingsState};
 
 /// The application's id, which is also its D-Bus name.
 const APP_ID: &str = "uk.org.orangesquash.dp2.Settings";
@@ -49,7 +49,7 @@ pub(crate) struct Controller {
     pub(crate) bridge: Bridge,
     pub(crate) state: RefCell<SettingsState>,
     pub(crate) window: SettingsWindow,
-    pub(crate) actions: actions::StatefulActions,
+    pub(crate) actions: actions::Actions,
     /// The previews that the bridge was last asked to follow.
     watched: RefCell<(bool, bool)>,
 }
@@ -67,7 +67,7 @@ impl Controller {
             }
         };
         let window = SettingsWindow::new(app);
-        let actions = actions::install(app);
+        let actions = actions::Actions::install(app);
         let controller = Rc::new(Self {
             bridge,
             state: RefCell::new(SettingsState::default()),
@@ -108,16 +108,7 @@ impl Controller {
     fn handle(&self, event: Event) {
         let change = self.state.borrow_mut().apply(event);
         let state = self.state.borrow();
-        if change == Change::Status
-            && let Some(status) = state.status()
-        {
-            self.actions
-                .select_effect
-                .set_state(&status.active_effect.id.to_variant());
-            self.actions
-                .select_source
-                .set_state(&status.source_name.clone().unwrap_or_default().to_variant());
-        }
+        self.actions.update(&state, &change);
         self.window.render(&state, &change);
     }
 

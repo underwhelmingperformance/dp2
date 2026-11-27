@@ -23,7 +23,6 @@ pub(crate) struct ModelsPage {
     steady_row: adw::ActionRow,
     downloads: adw::SwitchRow,
     updates: adw::ActionRow,
-    check: gtk::Button,
     /// Set while the page copies the daemon's values into its widgets, so
     /// the widgets' signals do not send them back.
     updating: Cell<bool>,
@@ -115,7 +114,6 @@ impl ModelsPage {
             steady_row,
             downloads,
             updates,
-            check,
             updating: Cell::new(false),
         });
 
@@ -213,7 +211,6 @@ impl ModelsPage {
         } else {
             gettext("Model downloads are off")
         });
-        self.check.set_sensitive(allowed && !models.refreshing);
 
         self.updating.set(false);
     }
@@ -231,7 +228,8 @@ mod tests {
 
     use super::ModelsPage;
     use crate::{
-        Event, SettingsState,
+        Change, Event, SettingsState,
+        linux::actions::Actions,
         testing::{catalogue, job, status},
     };
 
@@ -258,7 +256,7 @@ mod tests {
     struct Downloads {
         allowed: bool,
         switch_sensitive: bool,
-        check_sensitive: bool,
+        can_check: bool,
     }
 
     fn describe(widget: &gtk::Widget) -> String {
@@ -284,7 +282,7 @@ mod tests {
         format!("{}{disabled}", widget.type_().name())
     }
 
-    fn shown(page: &ModelsPage) -> Shown {
+    fn shown(page: &ModelsPage, window: &adw::ApplicationWindow) -> Shown {
         let revealed = page.banner.is_revealed();
         Shown {
             banner: revealed.then(|| page.banner.title().to_string()),
@@ -312,7 +310,10 @@ mod tests {
             downloads: Downloads {
                 allowed: page.downloads.is_active(),
                 switch_sensitive: page.downloads.is_sensitive(),
-                check_sensitive: page.check.is_sensitive(),
+                can_check: window
+                    .application()
+                    .expect("the window has an application")
+                    .is_action_enabled("check-for-updates"),
             },
         }
     }
@@ -324,6 +325,7 @@ mod tests {
         Rc<ModelsPage>,
         Rc<RefCell<Vec<bool>>>,
         adw::ApplicationWindow,
+        Actions,
     ) {
         adw::init().expect("libadwaita initialises");
         let app = adw::Application::builder()
@@ -337,7 +339,6 @@ mod tests {
             ("cancel-job", Some(glib::VariantTy::UINT64)),
             ("use-size", Some(glib::VariantTy::STRING)),
             ("remove-size", Some(glib::VariantTy::STRING)),
-            ("check-for-updates", None),
             ("allow-downloads", Some(glib::VariantTy::BOOLEAN)),
         ] {
             app.add_action(&gio::SimpleAction::new(name, parameter));
@@ -351,12 +352,13 @@ mod tests {
                 .extend(parameter.and_then(glib::Variant::get::<bool>));
         });
         app.add_action(&action);
+        let actions = Actions::install(&app);
         let page = ModelsPage::new(&app);
         let window = adw::ApplicationWindow::builder()
             .application(&app)
             .content(&page.root)
             .build();
-        (page, requests, window)
+        (page, requests, window, actions)
     }
 
     /// The daemon runs `active`, only `local` models are downloaded, and
@@ -391,13 +393,15 @@ mod tests {
         #[case] banner: Option<&str>,
         #[case] banner_button: Option<&str>,
     ) {
-        let (page, requests, _window) = page();
+        let (page, requests, window, actions) = page();
         let allowed = downloads == DownloadPolicyInfo::Allowed;
 
-        page.render_models(&state("s-stream4", &["s-stream4"], downloads));
+        let state = state("s-stream4", &["s-stream4"], downloads);
+        actions.update(&state, &Change::Models);
+        page.render_models(&state);
 
         assert_eq!(
-            (shown(&page), requests.borrow().clone()),
+            (shown(&page, &window), requests.borrow().clone()),
             (
                 Shown {
                     banner: banner.map(str::to_owned),
@@ -421,7 +425,7 @@ mod tests {
                     downloads: Downloads {
                         allowed,
                         switch_sensitive: downloads != DownloadPolicyInfo::Locked,
-                        check_sensitive: allowed,
+                        can_check: allowed,
                     },
                 },
                 Vec::new()
@@ -432,7 +436,7 @@ mod tests {
     #[gtk::test]
     #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
     fn flipping_steady_depth_asks_for_it_and_the_track_follows_the_daemon() {
-        let (page, requests, _window) = page();
+        let (page, requests, _window, _actions) = page();
         page.render_models(&state(
             "s",
             &["s", "s-stream4"],
