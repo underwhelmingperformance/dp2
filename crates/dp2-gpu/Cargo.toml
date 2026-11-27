@@ -37,3 +37,6 @@ rstest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 dp2-vaapi.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+memmap2.workspace = true

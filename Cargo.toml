@@ -57,6 +57,7 @@ hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 jpeg-encoder = "0.7.1"
 listenfd = "1.0.2"
+memmap2 = "0.9.12"
 naga = { version = "30.0.2", default-features = false, features = ["spv-out", "wgsl-in"] }
 ndarray = "0.17.2"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [

@@ -8,16 +8,13 @@
 )]
 
 use std::{
-    ffi::c_void,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    ptr::{NonNull, null_mut},
+    sync::{Mutex, PoisonError},
 };
 
 use dp2_core::{ErrorCause, OutputKind, OutputMemory, PendingWrite, PixelFormat, VideoFrame};
-use rustix::{
-    fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create},
-    mm::{MapFlags, ProtFlags, mmap, munmap},
-};
+use memmap2::{MmapMut, MmapOptions};
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 
 use crate::GpuError;
 
@@ -26,23 +23,17 @@ use crate::GpuError;
 /// against growing and shrinking.
 pub struct MappedMemfd {
     fd: OwnedFd,
-    mapping: NonNull<c_void>,
+    mapping: Mutex<MmapMut>,
     size: usize,
 }
-
-// SAFETY: the mapping lives as long as this value. The CPU writes it only
-// through `write_with`, whose callers guarantee exclusive use.
-unsafe impl Send for MappedMemfd {}
-// SAFETY: as for `Send`.
-unsafe impl Sync for MappedMemfd {}
 
 impl MappedMemfd {
     /// Creates a memfd called `name` of `len` bytes and maps it.
     ///
     /// # Errors
     ///
-    /// Returns [`GpuError::System`] when the memfd cannot be created or
-    /// mapped.
+    /// Returns [`GpuError::System`] when the memfd cannot be created, and
+    /// [`GpuError::Map`] when it cannot be mapped.
     ///
     /// # Examples
     ///
@@ -58,20 +49,17 @@ impl MappedMemfd {
         let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
         ftruncate(&fd, size as u64)?;
         fcntl_add_seals(&fd, SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL)?;
-        // SAFETY: a new shared mapping of the whole memfd, which its seals
-        // keep at `size` bytes.
-        let mapping = unsafe {
-            mmap(
-                null_mut(),
-                size,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                &fd,
-                0,
-            )?
-        };
-        let mapping = NonNull::new(mapping).ok_or(GpuError::System(rustix::io::Errno::NOMEM))?;
-        Ok(Self { fd, mapping, size })
+        // SAFETY: a shared mapping of the whole memfd, which its seals keep
+        // at `size` bytes. The consumer maps the memfd too, but reads it only
+        // after the stream queues the buffer, and the CPU writes it only
+        // before, through `write_with`.
+        let mapping =
+            unsafe { MmapOptions::new().len(size).map_mut(&fd) }.map_err(GpuError::Map)?;
+        Ok(Self {
+            fd,
+            mapping: Mutex::new(mapping),
+            size,
+        })
     }
 
     /// The size of the memfd in bytes.
@@ -105,13 +93,6 @@ impl MappedMemfd {
     }
 }
 
-impl Drop for MappedMemfd {
-    fn drop(&mut self) {
-        // SAFETY: nothing refers to the mapping once its owner drops.
-        let _ = unsafe { munmap(self.mapping.as_ptr(), self.size) };
-    }
-}
-
 impl OutputMemory for MappedMemfd {
     fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
@@ -126,12 +107,8 @@ impl OutputMemory for MappedMemfd {
     }
 
     fn write_with(&self, write: &mut dyn FnMut(&mut [u8])) {
-        // SAFETY: the mapping covers `size` bytes, and the caller guarantees
-        // that nothing else writes or reads it meanwhile.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(self.mapping.as_ptr().cast::<u8>(), self.size)
-        };
-        write(bytes);
+        let mut mapping = self.mapping.lock().unwrap_or_else(PoisonError::into_inner);
+        write(&mut mapping);
     }
 
     fn write_on_device(
