@@ -25,7 +25,7 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 use super::{InferenceError, scope, slot};
 use crate::{
     Acknowledged, Deadline, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
-    LoadSettings,
+    LoadSettings, ProviderInfo,
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
@@ -377,6 +377,12 @@ fn load_settings(config: &DepthPro2Config, focal_model: bool) -> LoadSettings {
             .and_then(|threads| u32::try_from(threads).ok()),
         focal_model,
         gpu_address: config.gpu_address.map(|address| address.to_string()),
+        excluded_providers: config
+            .excluded_providers
+            .iter()
+            .copied()
+            .map(ProviderInfo::from)
+            .collect(),
     }
 }
 

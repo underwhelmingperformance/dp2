@@ -12,6 +12,7 @@ mod deadline;
 mod interface;
 #[cfg(target_os = "linux")]
 mod linux;
+mod outcomes;
 
 pub use backoff::Backoff;
 pub use deadline::Deadline;
@@ -23,3 +24,4 @@ pub use interface::{
 pub use linux::{
     ChildEstimatorLoader, InferenceError, RemoteSession, SupervisedSession, serve_child,
 };
+pub use outcomes::{FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes};

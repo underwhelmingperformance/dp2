@@ -32,6 +32,9 @@ pub struct LoadSettings {
     /// The PCI address of the daemon's GPU, in the form `dddd:bb:dd.f`, so the
     /// child runs the model on the same GPU.
     pub gpu_address: Option<String>,
+    /// Providers that `auto` skips, because they failed with this model
+    /// before.
+    pub excluded_providers: Vec<ProviderInfo>,
 }
 
 /// How a graph handles the camera's focal length.

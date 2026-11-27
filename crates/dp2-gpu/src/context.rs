@@ -26,6 +26,7 @@ pub struct GpuContext {
     queue_family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
+    driver_version: u32,
     hardware: bool,
     pci_address: Option<PciAddress>,
     /// The functions that import DMA-BUFs, when the device can.
@@ -38,6 +39,7 @@ struct OpenedDevice {
     queue_family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
+    driver_version: u32,
     hardware: bool,
     pci_address: Option<PciAddress>,
     dma_buf: bool,
@@ -95,6 +97,7 @@ impl GpuContext {
                     queue_family: opened.queue_family,
                     memory: opened.memory,
                     name: opened.name,
+                    driver_version: opened.driver_version,
                     hardware: opened.hardware,
                     pci_address: opened.pci_address,
                     external_memory,
@@ -122,6 +125,23 @@ impl GpuContext {
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// The driver's version number, in the vendor's own encoding. A new
+    /// driver gives a new number.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_gpu::GpuContext;
+    ///
+    /// let context = GpuContext::new()?;
+    /// println!("driver version {:#x}", context.driver_version());
+    /// # Ok::<(), dp2_gpu::GpuError>(())
+    /// ```
+    #[must_use]
+    pub const fn driver_version(&self) -> u32 {
+        self.driver_version
     }
 
     /// Whether the device is a GPU, not a CPU implementation such as
@@ -341,6 +361,7 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
         queue_family,
         memory,
         name,
+        driver_version: properties.driver_version,
         hardware,
         pci_address,
         dma_buf,

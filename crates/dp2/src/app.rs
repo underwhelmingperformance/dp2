@@ -358,7 +358,15 @@ async fn run_control_command<W: Write>(
 /// Runtime.
 #[cfg(target_os = "linux")]
 fn estimator_loader(_args: &RunArgs) -> Arc<dyn EstimatorLoader> {
-    Arc::new(dp2_inference::ChildEstimatorLoader::new("/proc/self/exe"))
+    let loader = dp2_inference::ChildEstimatorLoader::new("/proc/self/exe");
+    let xdg_state = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let Some(path) =
+        crate::outcomes::FileProviderOutcomes::default_path(xdg_state.as_deref(), home.as_deref())
+    else {
+        return Arc::new(loader);
+    };
+    Arc::new(loader.with_outcomes(Arc::new(crate::outcomes::FileProviderOutcomes::new(path))))
 }
 
 /// Loads each model in the daemon's process, where memfds and pidfds do not

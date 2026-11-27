@@ -26,7 +26,7 @@ use dp2_depth::{
     RawDepth, RestartObserver, TensorSession,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
-use dp2_inference::{Backoff, InferenceError, RemoteSession, SupervisedSession};
+use dp2_inference::{Backoff, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession};
 use ndarray::Array4;
 use pretty_assertions::assert_eq;
 
@@ -184,6 +184,7 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
         &child_config()?,
         clock.clone(),
         restarts.clone(),
+        OutcomeRecorder::disabled(),
     )?;
     let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
     // Depth Pro 2 Small takes the focal length as an input.
@@ -229,6 +230,7 @@ fn a_hung_child_is_killed_at_the_deadline() -> Result<(), Box<dyn std::error::Er
         &child_config()?,
         clock.clone(),
         Arc::new(SpyRestarts::default()),
+        OutcomeRecorder::disabled(),
     )?;
     let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
     let focal_length_px = Some(500.0);

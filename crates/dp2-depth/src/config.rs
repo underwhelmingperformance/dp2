@@ -190,6 +190,9 @@ pub struct DepthPro2Config {
     /// The PCI address of the GPU that should run the model, which is the
     /// GPU that dp2-gpu opened. `None` asks dp2-gpu when the session loads.
     pub gpu_address: Option<PciAddress>,
+    /// Providers that `Auto` skips, because they failed with this model
+    /// before. The CPU provider is never skipped.
+    pub excluded_providers: Vec<ExecutionProvider>,
 }
 
 impl DepthPro2Config {
@@ -222,6 +225,7 @@ impl DepthPro2Config {
             provider_libraries: Vec::new(),
             compiled_model_dir: None,
             gpu_address: None,
+            excluded_providers: Vec::new(),
         }
     }
 }

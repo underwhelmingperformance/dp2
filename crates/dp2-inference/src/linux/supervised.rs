@@ -16,7 +16,7 @@ use ndarray::ArrayView4;
 use tracing::{info, warn};
 
 use super::{InferenceError, RemoteSession};
-use crate::Backoff;
+use crate::{Backoff, OutcomeRecorder, ProviderFailure};
 
 /// A [`RemoteSession`] that starts its child again when the child or the
 /// connection fails. The frame that failed gets an error. Later frames also
@@ -26,6 +26,7 @@ pub struct SupervisedSession {
     config: DepthPro2Config,
     clock: Arc<dyn Clock>,
     restarts: Arc<dyn RestartObserver>,
+    recorder: OutcomeRecorder,
     session: Option<RemoteSession>,
     backoff: Backoff,
     spec: GraphSpec,
@@ -36,7 +37,8 @@ pub struct SupervisedSession {
 impl SupervisedSession {
     /// Starts `executable infer` as the child and loads the model that
     /// `config` names, as [`RemoteSession::start`] does. `clock` decides when
-    /// a failed child may start again, and `restarts` receives each restart.
+    /// a failed child may start again, `restarts` receives each restart, and
+    /// `recorder` keeps a provider that keeps failing.
     ///
     /// # Errors
     ///
@@ -49,7 +51,7 @@ impl SupervisedSession {
     ///
     /// use dp2_core::SystemClock;
     /// use dp2_depth::{DepthPro2Config, RestartObserver};
-    /// use dp2_inference::SupervisedSession;
+    /// use dp2_inference::{OutcomeRecorder, SupervisedSession};
     ///
     /// struct Quiet;
     ///
@@ -64,6 +66,7 @@ impl SupervisedSession {
     ///     &DepthPro2Config::new("model.onnx"),
     ///     Arc::new(SystemClock::default()),
     ///     Arc::new(Quiet),
+    ///     OutcomeRecorder::disabled(),
     /// )?;
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
@@ -72,6 +75,7 @@ impl SupervisedSession {
         config: &DepthPro2Config,
         clock: Arc<dyn Clock>,
         restarts: Arc<dyn RestartObserver>,
+        recorder: OutcomeRecorder,
     ) -> Result<Self, InferenceError> {
         let session = RemoteSession::start(executable, config)?;
         Ok(Self {
@@ -79,6 +83,7 @@ impl SupervisedSession {
             config: config.clone(),
             clock,
             restarts,
+            recorder,
             spec: session.graph_spec().clone(),
             execution_provider: session.execution_provider(),
             focal_model_input: session.focal_model_input(),
@@ -97,7 +102,7 @@ impl SupervisedSession {
     ///
     /// use dp2_core::SystemClock;
     /// use dp2_depth::{DepthPro2Config, RestartObserver};
-    /// use dp2_inference::SupervisedSession;
+    /// use dp2_inference::{OutcomeRecorder, SupervisedSession};
     ///
     /// struct Quiet;
     ///
@@ -112,6 +117,7 @@ impl SupervisedSession {
     ///     &DepthPro2Config::new("model.onnx"),
     ///     Arc::new(SystemClock::default()),
     ///     Arc::new(Quiet),
+    ///     OutcomeRecorder::disabled(),
     /// )?;
     /// println!("{:?}", session.pid());
     /// # Ok::<(), dp2_inference::InferenceError>(())
@@ -173,6 +179,10 @@ impl SupervisedSession {
                 failures = self.backoff.failures(),
                 "the inference process keeps failing, so later ones use the CPU provider"
             );
+            if self.execution_provider != ExecutionProvider::Cpu {
+                self.recorder
+                    .record(ProviderFailure::Provider(self.execution_provider));
+            }
             self.config.execution_provider = preference;
         }
     }

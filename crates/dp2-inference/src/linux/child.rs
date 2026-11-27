@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dp2_core::Dimensions;
+use dp2_core::{Dimensions, ExecutionProvider};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
 };
@@ -138,6 +138,12 @@ impl InferenceInterface {
                 .gpu_address
                 .as_deref()
                 .and_then(|address| address.parse().ok()),
+            excluded_providers: settings
+                .excluded_providers
+                .iter()
+                .copied()
+                .map(ExecutionProvider::from)
+                .collect(),
         };
         let session =
             DepthSession::load(&config).map_err(|err| InferenceServiceError::LoadFailed {
