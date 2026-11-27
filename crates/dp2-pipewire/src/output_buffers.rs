@@ -153,10 +153,12 @@ impl<B, F: Fence> OutputBuffers<B, F> {
                 .table
                 .get(&key.id)
                 .is_some_and(|(generation, _)| *generation == key.generation);
-            completed.push(match (status, current) {
-                (FenceStatus::Failed, _) => Completion::Failed(key),
-                (_, false) => Completion::Removed(key),
-                (_, true) => Completion::Queue(key.id),
+            // A buffer that PipeWire has removed must not be touched again,
+            // whatever its write did.
+            completed.push(match (current, status) {
+                (false, _) => Completion::Removed(key),
+                (true, FenceStatus::Failed) => Completion::Failed(key),
+                (true, _) => Completion::Queue(key.id),
             });
             self.in_flight.pop_front();
         }
@@ -164,14 +166,16 @@ impl<B, F: Fence> OutputBuffers<B, F> {
     }
 
     /// Waits for every frame in flight, for at most [`SHUTDOWN_WAIT`] each,
-    /// and drops them.
+    /// and drops it. A frame whose write is still pending is leaked, so its
+    /// buffer's memory stays valid while the GPU may still write into it.
     pub(crate) fn shutdown(&mut self) {
         for frame in self.in_flight.drain(..) {
             if frame.fence.wait(SHUTDOWN_WAIT) == FenceStatus::Pending {
                 tracing::warn!(
                     buffer = frame.key.id,
-                    "a GPU submission did not finish before the stream closed"
+                    "a GPU write did not finish before the stream closed, so its buffer is leaked"
                 );
+                std::mem::forget(frame);
             }
         }
     }
@@ -191,12 +195,18 @@ mod tests {
 
     use super::{BufferKey, Completion, Fence, FenceStatus, OutputBuffers, STALL};
 
+    /// A fence whose status the test sets. Waiting signals it, unless it
+    /// never signals, as on a hung GPU.
     #[derive(Clone)]
-    struct FakeFence(Arc<Mutex<FenceStatus>>);
+    struct FakeFence(Arc<Mutex<FenceStatus>>, bool);
 
     impl FakeFence {
         fn new(status: FenceStatus) -> Self {
-            Self(Arc::new(Mutex::new(status)))
+            Self(Arc::new(Mutex::new(status)), false)
+        }
+
+        fn hung() -> Self {
+            Self(Arc::new(Mutex::new(FenceStatus::Pending)), true)
         }
 
         fn set(&self, status: FenceStatus) {
@@ -216,6 +226,9 @@ mod tests {
         }
 
         fn wait(&self, _timeout: Duration) -> FenceStatus {
+            if self.1 {
+                return FenceStatus::Pending;
+            }
             self.set(FenceStatus::Signalled);
             FenceStatus::Signalled
         }
@@ -386,5 +399,33 @@ mod tests {
             (fence.status(), dropped.load(Ordering::SeqCst)),
             (FenceStatus::Signalled, 1)
         );
+    }
+
+    #[test]
+    fn a_failed_write_into_a_removed_buffer_is_removed() {
+        let (mut buffers, dropped) = buffers();
+        buffers.add(4, Probe(Arc::clone(&dropped)));
+        let fence = FakeFence::new(FenceStatus::Pending);
+        let (key, buffer) = buffers.lease(4, NOW).expect("buffer 4 is known");
+        buffers.submit(key, fence.clone(), buffer, Box::new(()), NOW);
+
+        buffers.remove(4);
+        fence.set(FenceStatus::Failed);
+
+        assert_eq!(buffers.poll(), vec![Completion::Removed(key)]);
+    }
+
+    #[test]
+    fn shutdown_keeps_the_memory_of_a_write_that_never_finishes() {
+        let (mut buffers, dropped) = buffers();
+        buffers.add(4, Probe(Arc::clone(&dropped)));
+        let (key, buffer) = buffers.lease(4, NOW).expect("buffer 4 is known");
+        buffers.submit(key, FakeFence::hung(), buffer, Box::new(()), NOW);
+        buffers.remove(4);
+
+        buffers.shutdown();
+        drop(buffers);
+
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
     }
 }
