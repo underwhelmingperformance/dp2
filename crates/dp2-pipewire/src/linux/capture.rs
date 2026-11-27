@@ -4,6 +4,8 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
+    mem::{ManuallyDrop, forget},
     os::fd::BorrowedFd,
     rc::Rc,
     sync::Arc,
@@ -11,20 +13,22 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
-    CaptureFormat, CapturedFrame, DmaBufPlane, FrameImport, FrameImporter, FrameRate, SourceError,
-    SourceInfo, SourceStop, VideoFrame, VideoSource,
+    CaptureFormat, CapturedFrame, DmaBufPlane, FrameImport, FrameImporter, FrameRate, ImportError,
+    SourceError, SourceInfo, SourceStop, VideoFrame, VideoSource,
 };
 use pipewire as pw;
 use pw::{
+    buffer::Buffer,
     properties::PropertiesBox,
     spa,
-    stream::{StreamListener, StreamRc, StreamState},
+    stream::{StreamListener, StreamRc, StreamState, StreamWeak},
 };
+use self_cell::self_cell;
 use spa::{buffer::DataType, param::ParamType, pod::Pod, utils::Direction};
 use tracing::{debug, info, warn};
 
 use super::{
-    connection::{PipeWireConnection, StreamId},
+    connection::{ImportJob, PipeWireConnection, StreamId},
     pods::{
         CaptureVideo, build_capture_buffers_pod, build_capture_format_pods, parse_capture_format,
     },
@@ -227,6 +231,9 @@ fn end(queue: &SharedQueue, message: Option<PipeWireError>) -> bool {
 
 struct CaptureData {
     importer: Arc<dyn FrameImporter>,
+    stream: StreamWeak,
+    jobs: ImportSender,
+    imports: Rc<RefCell<CaptureImports>>,
     /// Whether the importer reads DMA-BUFs, so the stream asks for them.
     dma_buf: bool,
     format: Option<CaptureVideo>,
@@ -238,6 +245,7 @@ struct CaptureData {
 /// A capture stream on the PipeWire thread.
 pub(super) struct Capture {
     queue: SharedQueue,
+    imports: Rc<RefCell<CaptureImports>>,
     /// The node that feeds the stream, once PipeWire has linked one.
     source_node: Cell<Option<u32>>,
     _listener: StreamListener<CaptureData>,
@@ -258,10 +266,133 @@ impl Capture {
         if self.source_node.get() == Some(node)
             && end(&self.queue, Some(PipeWireError::CameraRemoved))
         {
+            self.imports.borrow_mut().invalidate();
             info!(
                 node,
                 "ended a capture stream because its camera was removed"
             );
+        }
+    }
+
+    pub(super) fn complete_import(&self, sequence: u64, frame: Result<FrameImport, ImportError>) {
+        let mut imports = self.imports.borrow_mut();
+        imports.complete(sequence, frame);
+        if let Some(queue) = self.queue.borrow().as_ref() {
+            imports.deliver(queue);
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.imports.borrow_mut().invalidate();
+    }
+}
+
+pub(super) struct ImportSender {
+    id: StreamId,
+    jobs: Sender<ImportJob>,
+}
+
+impl ImportSender {
+    pub(super) const fn new(id: StreamId, jobs: Sender<ImportJob>) -> Self {
+        Self { id, jobs }
+    }
+
+    fn start(&self, sequence: u64, import: FrameImport) -> bool {
+        self.jobs
+            .send(ImportJob {
+                id: self.id,
+                sequence,
+                import,
+            })
+            .is_ok()
+    }
+}
+
+type Dequeued<'s> = Option<ManuallyDrop<Buffer<'s>>>;
+
+self_cell!(
+    struct CaptureBuffer {
+        owner: StreamRc,
+
+        #[covariant]
+        dependent: Dequeued,
+    }
+);
+
+impl CaptureBuffer {
+    fn requeue(&mut self) {
+        self.with_dependent_mut(|_, buffer| drop(buffer.take().map(ManuallyDrop::into_inner)));
+    }
+
+    fn forget(&mut self) {
+        self.with_dependent_mut(|_, buffer| {
+            if let Some(buffer) = buffer.take() {
+                forget(ManuallyDrop::into_inner(buffer));
+            }
+        });
+    }
+}
+
+struct OrderedImport {
+    sequence: u64,
+    buffer: CaptureBuffer,
+    state: ImportState,
+}
+
+enum ImportState {
+    Pending,
+    Ready(FrameMessage),
+    Discarded,
+}
+
+#[derive(Default)]
+struct CaptureImports {
+    frames: VecDeque<OrderedImport>,
+    buffer_count: usize,
+    in_flight: usize,
+}
+
+impl CaptureImports {
+    fn can_submit(&self) -> bool {
+        // A replacement pool can reuse the previous pool's DMA-BUFs.
+        self.frames.len() < self.buffer_count && (self.in_flight == 0 || !self.frames.is_empty())
+    }
+
+    fn complete(&mut self, sequence: u64, frame: Result<FrameImport, ImportError>) {
+        self.in_flight -= 1;
+        if let Some(next) = self.frames.front_mut()
+            && next.sequence == sequence
+        {
+            next.state = match frame {
+                Err(ImportError::Device(err)) => {
+                    debug!(error = %err, sequence, "discarded a capture after a device import failed");
+                    ImportState::Discarded
+                }
+                frame => ImportState::Ready(frame.map_err(PipeWireError::from)),
+            };
+        }
+    }
+
+    fn deliver(&mut self, queue: &FrameQueue) {
+        while let Some(mut next) = self
+            .frames
+            .pop_front_if(|next| !matches!(next.state, ImportState::Pending))
+        {
+            next.buffer.requeue();
+            if let ImportState::Ready(frame) = next.state {
+                queue.push(frame);
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        // PipeWire clears the entire pool on the first removal. A later
+        // completion must never requeue a buffer from that pool.
+        self.buffer_count = 0;
+        for mut frame in self.frames.drain(..) {
+            frame.buffer.forget();
         }
     }
 }
@@ -273,6 +404,7 @@ pub(super) fn open(
     config: &PipeWireSourceConfig,
     importer: Arc<dyn FrameImporter>,
     channels: CaptureSender,
+    jobs: ImportSender,
 ) -> Result<Capture, PipeWireError> {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
@@ -286,9 +418,13 @@ pub(super) fn open(
         StreamRc::new(core.clone(), &config.stream_name, props).map_err(PipeWireError::Stream)?;
 
     let queue = Rc::new(RefCell::new(Some(channels.queue)));
+    let imports = Rc::new(RefCell::new(CaptureImports::default()));
     let data = CaptureData {
         dma_buf: importer.accepts_dma_buf(),
         importer,
+        stream: stream.downgrade(),
+        jobs,
+        imports: Rc::clone(&imports),
         format: None,
         sequence: 0,
         queue: Rc::clone(&queue),
@@ -298,7 +434,9 @@ pub(super) fn open(
         .add_local_listener_with_user_data(data)
         .state_changed(|_, data, old, new| handle_state_changed(data, &old, new))
         .param_changed(handle_param_changed)
-        .process(handle_process)
+        .add_buffer(|_, data, _| data.imports.borrow_mut().buffer_count += 1)
+        .remove_buffer(|_, data, _| data.imports.borrow_mut().invalidate())
+        .process(|_, data| handle_process(data))
         .register()
         .map_err(PipeWireError::Stream)?;
 
@@ -323,6 +461,7 @@ pub(super) fn open(
 
     Ok(Capture {
         queue,
+        imports,
         source_node: Cell::new(None),
         _listener: listener,
         stream,
@@ -337,11 +476,13 @@ fn handle_state_changed(data: &mut CaptureData, old: &StreamState, new: StreamSt
         StreamState::Error(message) => {
             warn!(error = %message, "PipeWire capture stream failed");
             end(&data.queue, Some(PipeWireError::StreamFailed(message)));
+            data.imports.borrow_mut().invalidate();
         }
         StreamState::Unconnected => {
             if end(&data.queue, None) {
                 info!("PipeWire capture stream disconnected");
             }
+            data.imports.borrow_mut().invalidate();
         }
         StreamState::Connecting | StreamState::Paused | StreamState::Streaming => {}
     }
@@ -353,12 +494,14 @@ fn handle_param_changed(
     id: u32,
     param: Option<&Pod>,
 ) {
-    let Some(param) = param else {
-        return;
-    };
     if id != ParamType::Format.as_raw() {
         return;
     }
+    data.imports.borrow_mut().invalidate();
+    data.format = None;
+    let Some(param) = param else {
+        return;
+    };
     let Some(format) = parse_capture_format(param.as_bytes()) else {
         warn!("PipeWire negotiated a capture format that dp2 did not offer");
         return;
@@ -386,14 +529,62 @@ fn handle_param_changed(
     }
 }
 
-fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
-    let Some(mut buffer) = stream.dequeue_buffer() else {
+fn handle_process(data: &mut CaptureData) {
+    let Some(stream) = data.stream.upgrade() else {
         return;
     };
+    let mut buffer = CaptureBuffer::new(stream, |owner| {
+        owner.dequeue_buffer().map(ManuallyDrop::new)
+    });
+    let mut imports = data.imports.borrow_mut();
     let queue = data.queue.borrow();
     let (Some(format), Some(queue)) = (data.format, queue.as_ref()) else {
+        buffer.requeue();
         return;
     };
+    if !imports.can_submit() {
+        buffer.requeue();
+        return;
+    }
+    let sequence = data.sequence + 1;
+    let import = buffer.with_dependent_mut(|_, buffer| {
+        prepare_import(buffer.as_deref_mut()?, format, data, sequence)
+    });
+    let Some(import) = import else {
+        buffer.requeue();
+        return;
+    };
+    data.sequence = sequence;
+
+    let state = match import {
+        Ok(import @ FrameImport::Pending(_)) => {
+            if !data.jobs.start(sequence, import) {
+                buffer.forget();
+                return;
+            }
+            imports.in_flight += 1;
+            ImportState::Pending
+        }
+        frame if imports.frames.is_empty() => {
+            buffer.requeue();
+            queue.push(frame);
+            return;
+        }
+        frame => ImportState::Ready(frame),
+    };
+    imports.frames.push_back(OrderedImport {
+        sequence,
+        buffer,
+        state,
+    });
+}
+
+fn prepare_import(
+    buffer: &mut Buffer<'_>,
+    format: CaptureVideo,
+    data: &CaptureData,
+    sequence: u64,
+) -> Option<FrameMessage> {
     let CaptureVideo {
         format: capture_format,
         dimensions,
@@ -401,20 +592,13 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
         ..
     } = format;
     let datas = buffer.datas_mut();
-    let Some(plane) = datas.first_mut() else {
-        return;
-    };
+    let plane = datas.first_mut()?;
     let chunk = plane.chunk();
     let offset = usize::try_from(chunk.offset()).unwrap_or(0);
     let size = usize::try_from(chunk.size()).unwrap_or(0);
     let stride = usize::try_from(chunk.stride()).unwrap_or(0);
-    data.sequence += 1;
-    let sequence = data.sequence;
-
     let captured = if data.dma_buf && plane.type_() == DataType::DmaBuf {
-        let Some(fd) = borrow_fd(plane) else {
-            return;
-        };
+        let fd = borrow_fd(plane)?;
         let start = usize::try_from(plane.as_raw().mapoffset)
             .unwrap_or(0)
             .saturating_add(offset);
@@ -427,20 +611,16 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
             sequence,
         )
     } else {
-        let Some(slice) = plane.data() else {
-            return;
-        };
-        let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
-            return;
-        };
+        let slice = plane.data()?;
+        let valid = slice.get(offset..offset.saturating_add(size))?;
         CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence)
     }
     .with_yuv_matrix(yuv_matrix);
-    let import = Arc::clone(&data.importer)
-        .prepare_import(&captured)
-        .map_err(PipeWireError::from);
-    drop(buffer);
-    queue.push(import);
+    Some(
+        Arc::clone(&data.importer)
+            .prepare_import(&captured)
+            .map_err(PipeWireError::from),
+    )
 }
 
 /// Borrows the DMA-BUF of `data`, which belongs to a dequeued buffer, or

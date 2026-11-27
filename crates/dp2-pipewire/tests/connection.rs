@@ -25,16 +25,18 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ChangeSubscription, CpuImporter, Dimensions, ErrorCause, FrameRate, OutputKind, OutputMemory,
-    OutputMemoryAllocator, PendingWrite, PixelFormat, SourceError, SourceKind, SourceName,
-    SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    CapturedFrame, ChangeSubscription, CpuImporter, Dimensions, ErrorCause, FrameImport,
+    FrameImporter, FrameRate, ImportError, OutputKind, OutputMemory, OutputMemoryAllocator,
+    PendingWrite, PixelFormat, SourceError, SourceKind, SourceName, SourceStop, SourceTarget,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_pipewire::{
-    PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, Playback,
-    PlaybackCallback, PlaybackEvent, VideoPlayer,
+    PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSink,
+    PipeWireVideoSource, Playback, PlaybackCallback, PlaybackEvent, VideoPlayer,
 };
 use pipewire as pw;
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 use support::start_pipewire;
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
@@ -359,17 +361,139 @@ impl OutputMemoryAllocator for DeferredWrite {
     }
 }
 
-#[test]
+struct GatedImporter {
+    entered: mpsc::Sender<()>,
+    ready: mpsc::Sender<u64>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FrameImporter for GatedImporter {
+    fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+        CpuImporter.import(frame)
+    }
+
+    fn prepare_import(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
+    ) -> Result<FrameImport, ImportError> {
+        let frame = self.import(frame)?;
+        if frame.sequence() > 1 {
+            let _ = self.ready.send(frame.sequence());
+            return Ok(FrameImport::Ready(frame));
+        }
+        Ok(FrameImport::Pending(Box::new(move || {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().expect("lock the import gate").recv();
+            Ok(FrameImport::Ready(frame))
+        })))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureCase {
+    Control,
+    Deliver,
+    Close,
+}
+
+fn open_gated_capture(
+    consumer: &PipeWireConnection,
+    producer: &PipeWireConnection,
+    remote: &str,
+    dimensions: Dimensions,
+    timeout: Duration,
+) -> Result<(PipeWireVideoSink, PipeWireVideoSource), Box<dyn std::error::Error>> {
+    const INPUT: &str = "test-input-async-import";
+    let input = consumer.open_output(PipeWireSinkConfig::new(INPUT, "Test Input", dimensions))?;
+    let mut config = PipeWireSourceConfig::new(SourceTarget::named(INPUT)?);
+    config.stream_name = "test-gated-capture-async-import".into();
+    let capture = producer.open_capture(config)?;
+    wait_for_running_node(remote, INPUT, timeout)?;
+    Ok((input, capture))
+}
+
+fn close_gated_capture(
+    (input, capture): (PipeWireVideoSink, PipeWireVideoSource),
+    release: mpsc::Sender<()>,
+    timeout: Duration,
+) -> Result<(), mpsc::RecvTimeoutError> {
+    let (done, finished) = mpsc::channel();
+    let closer = thread::spawn(move || {
+        drop(capture);
+        let _ = done.send(());
+        drop(input);
+    });
+    let result = finished.recv_timeout(timeout);
+    drop(release);
+    closer.join().expect("capture close returns");
+    result
+}
+
+fn check_import_order(
+    capture: PipeWireVideoSource,
+    expected: &VideoFrame,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stop = SourceStop::new();
+    let mut capture = capture.with_stop(stop.clone());
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        for _ in 0..2 {
+            let _ = frame_tx.send(capture.next_frame());
+        }
+    });
+    let imported = [
+        frame_rx.recv_timeout(timeout),
+        frame_rx.recv_timeout(timeout),
+    ];
+    stop.request();
+    worker.join().expect("the import reader returns");
+    let [first, second] = imported;
+    let first = first??.expect("the pending import reaches the capture");
+    let second = second??.expect("the ready import reaches the capture");
+    let summary = |frame: &VideoFrame| -> Result<_, dp2_core::FrameError> {
+        Ok((
+            frame.sequence(),
+            frame.dimensions(),
+            frame.format(),
+            frame.data()?.to_vec(),
+        ))
+    };
+    let (_, dimensions, format, pixels) = summary(expected)?;
+    assert_eq!(
+        [summary(&first)?, summary(&second)?],
+        [1, 2].map(|sequence| (sequence, dimensions, format, pixels.clone()))
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::no_capture(CaptureCase::Control)]
+#[case::pending_import(CaptureCase::Deliver)]
+#[case::close_with_pending_import(CaptureCase::Close)]
 #[ignore = "requires pipewire and wireplumber"]
-fn a_deferred_output_reaches_the_consumer_after_the_last_publication()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_deferred_output_reaches_the_consumer_after_the_last_publication(
+    #[case] capture_case: CaptureCase,
+) -> Result<(), Box<dyn std::error::Error>> {
     const TIMEOUT: Duration = Duration::from_secs(5);
-    const CAMERA: &str = "test-camera-output-gap";
-    const CAPTURE: &str = "test-capture-output-gap";
+    const CAMERA: &str = "test-camera-async-import";
+    const CAPTURE: &str = "test-capture-async-import";
     let runtime_dir = tempfile::tempdir()?;
-    let pipewire = start_pipewire(runtime_dir.path(), "pipewire-output-gap")?;
+    let pipewire = start_pipewire(runtime_dir.path(), "pipewire-async-import")?;
     let remote = pipewire.remote.to_string_lossy();
     let consumer = PipeWireConnection::connect(Some(&remote))?;
+    let (entered, importing) = mpsc::channel();
+    let (ready, next_ready) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let importer: Arc<dyn FrameImporter> = if capture_case == CaptureCase::Control {
+        Arc::new(CpuImporter)
+    } else {
+        Arc::new(GatedImporter {
+            entered,
+            ready,
+            release: Mutex::new(released),
+        })
+    };
     let (waiting, waiter_started) = mpsc::sync_channel(1);
     let write = DeferredWrite {
         waiting,
@@ -377,7 +501,7 @@ fn a_deferred_output_reaches_the_consumer_after_the_last_publication()
     };
     let producer = PipeWireConnection::connect_with_outputs(
         Some(&remote),
-        Arc::new(CpuImporter),
+        importer,
         Some(Arc::new(write.clone())),
     )?;
     let dimensions = Dimensions::new(64, 48)?;
@@ -391,28 +515,65 @@ fn a_deferred_output_reaches_the_consumer_after_the_last_publication()
     config.stream_name = CAPTURE.into();
     let mut capture = consumer.open_capture(config)?.with_stop(stop.clone());
     wait_for_running_node(&remote, CAMERA, TIMEOUT)?;
+
+    let mut input = if capture_case == CaptureCase::Control {
+        None
+    } else {
+        Some(open_gated_capture(
+            &consumer, &producer, &remote, dimensions, TIMEOUT,
+        )?)
+    };
+
+    let expected = frame(dimensions)?;
     let (frame_tx, frame_rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         let _ = frame_tx.send(capture.next_frame());
     });
 
-    camera.publish_frame(&frame(dimensions)?)?;
-    let waiting = waiter_started.recv_timeout(TIMEOUT);
-    write.finish();
-    let received = waiting.and_then(|()| frame_rx.recv_timeout(TIMEOUT));
+    let delivery = (|| -> Result<_, Box<dyn std::error::Error>> {
+        if let Some((input, _)) = input.as_mut() {
+            input.publish_frame(&expected)?;
+            importing.recv_timeout(TIMEOUT)?;
+            if capture_case == CaptureCase::Deliver {
+                input.publish_frame(&expected)?;
+                next_ready.recv_timeout(TIMEOUT)?;
+            }
+        }
+        camera.publish_frame(&expected)?;
+        let waiting = waiter_started.recv_timeout(TIMEOUT);
+        write.finish();
+        Ok((
+            waiting,
+            waiting.and_then(|()| frame_rx.recv_timeout(TIMEOUT)),
+        ))
+    })();
+    let closed = if capture_case == CaptureCase::Close {
+        close_gated_capture(
+            input.take().expect("the gated capture is open"),
+            release,
+            TIMEOUT,
+        )
+    } else {
+        drop(release);
+        Ok(())
+    };
     stop.request();
     worker.join().expect("capture worker returns");
 
+    let (waiting, received) = delivery?;
     waiting.expect("the output waiter observes the pending write");
+    closed.expect("the capture closes before the import finishes");
     let received = received
         .expect("the consumer receives the completed write without another publication")
         .expect("capture succeeds")
         .expect("capture has a frame");
-    let expected = frame(dimensions)?;
     assert_eq!(
         (received.dimensions(), received.format(), received.data()?),
         (expected.dimensions(), expected.format(), expected.data()?)
     );
+    if let Some((_input, capture)) = input {
+        check_import_order(capture, &expected, TIMEOUT)?;
+    }
     Ok(())
 }
 

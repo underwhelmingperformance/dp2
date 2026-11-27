@@ -246,6 +246,7 @@ impl Pipeline {
 pub(crate) struct SubmissionFence {
     context: Arc<GpuContext>,
     fence: vk::Fence,
+    submitted: bool,
     kept: Mutex<Vec<Box<dyn Any + Send + Sync>>>,
 }
 
@@ -260,6 +261,7 @@ impl SubmissionFence {
         Ok(Self {
             context: Arc::clone(context),
             fence,
+            submitted: false,
             kept: Mutex::new(Vec::new()),
         })
     }
@@ -293,7 +295,7 @@ impl SubmissionFence {
 
 impl Drop for SubmissionFence {
     fn drop(&mut self) {
-        if !self.wait(Duration::from_secs(1)).unwrap_or(false) {
+        if self.submitted && !self.wait(Duration::from_secs(1)).unwrap_or(false) {
             tracing::warn!(
                 "a GPU submission did not finish within a second; waiting for the device"
             );
@@ -316,6 +318,7 @@ pub(crate) struct Submission {
     context: Arc<GpuContext>,
     command_buffer: vk::CommandBuffer,
     previous: Option<Arc<SubmissionFence>>,
+    running: bool,
     // Fields drop in this order. The pool frees the command buffer.
     fence: Owned<vk::Fence>,
     pool: Owned<vk::CommandPool>,
@@ -355,6 +358,7 @@ impl Submission {
             context: Arc::clone(context),
             command_buffer,
             previous: None,
+            running: false,
             fence,
             pool,
         })
@@ -387,13 +391,15 @@ impl Submission {
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<Arc<SubmissionFence>, GpuError> {
         self.rerecord(record)?;
-        let fence = Arc::new(SubmissionFence::new(&self.context)?);
+        let mut fence = SubmissionFence::new(&self.context)?;
         let command_buffers = [self.command_buffer];
         let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
         // SAFETY: the command buffer refers only to objects of its pass, which
         // the pass keeps until it waits for this submission, and the fence is
         // new.
         unsafe { self.context.submit(&submit, fence.fence)? };
+        fence.submitted = true;
+        let fence = Arc::new(fence);
         self.previous = Some(Arc::clone(&fence));
         Ok(fence)
     }
@@ -429,6 +435,7 @@ impl Submission {
         let fences = [self.fence.get()];
         let command_buffers = [self.command_buffer];
         let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+        self.running = true;
         // SAFETY: the command buffer refers only to objects of its pass, the
         // previous submission's fence has been waited for and reset, and
         // `&mut self` keeps other submissions of this command buffer out.
@@ -437,6 +444,7 @@ impl Submission {
             device.wait_for_fences(&fences, true, u64::MAX)?;
             device.reset_fences(&fences)?;
         }
+        self.running = false;
         Ok(())
     }
 }
@@ -445,7 +453,9 @@ impl Drop for Submission {
     fn drop(&mut self) {
         // `run` can fail after submitting. Waiting here keeps the GPU from
         // using the objects that the pass destroys after this.
-        let _ = self.context.wait_idle();
+        if self.running || self.previous.is_some() {
+            let _ = self.context.wait_idle();
+        }
     }
 }
 

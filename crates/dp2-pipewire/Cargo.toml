@@ -29,6 +29,7 @@ gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
 pipewire.workspace = true
+self_cell.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true

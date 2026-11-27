@@ -217,7 +217,7 @@ fn hardware_decoded_jpegs_are_converted_from_full_range(
     let raw = bytes(len);
     let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let dma_buf = TestDmaBuf::new(&context, &raw)?;
-    let decoder = FakeDecoder {
+    let decoder = Arc::new(FakeDecoder {
         decode: Box::new(move || {
             let fd = dma_buf
                 .fd()
@@ -226,10 +226,13 @@ fn hardware_decoded_jpegs_are_converted_from_full_range(
             Ok(DecodedJpeg::new(fd, format, dimensions, stride, len))
         }),
         calls: AtomicUsize::new(0),
-    };
-    let importer = GpuImporter::new(context).with_jpeg_decoder(Arc::new(decoder));
+    });
+    let importer = Arc::new(
+        GpuImporter::new(context)
+            .with_jpeg_decoder(Arc::clone(&decoder) as Arc<dyn HardwareJpegDecoder>),
+    );
 
-    let actual = importer.import(&CapturedFrame::new(
+    let prepared = importer.prepare_import(&CapturedFrame::new(
         dimensions,
         CaptureFormat::Mjpeg,
         b"not decoded on the CPU",
@@ -237,6 +240,9 @@ fn hardware_decoded_jpegs_are_converted_from_full_range(
         11,
         12,
     ))?;
+    assert_matches::assert_matches!(prepared, FrameImport::Pending(_));
+    assert_eq!(decoder.calls.load(Ordering::Relaxed), 0);
+    let actual = prepared.finish()?;
 
     assert_eq!(
         summary(&actual)?,
@@ -514,5 +520,39 @@ fn imported_frames_keep_their_pixels_while_later_frames_arrive()
         (first.data()?, second.data()?),
         (first_raw.as_slice(), second_raw.as_slice())
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn pending_imports_keep_their_pixels_across_submissions_and_format_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let importer = Arc::new(GpuImporter::new(Arc::new(LazyGpuContext::new(
+        GpuPolicy::Any,
+    ))));
+    let dimensions = Dimensions::new(2, 1)?;
+    let mut pending = Vec::new();
+    let mut expected = Vec::new();
+    for (sequence, (format, raw)) in [
+        (CaptureFormat::Rgba, [10_u8, 20, 30, 255, 11, 21, 31, 255]),
+        (CaptureFormat::Rgba, [40, 50, 60, 255, 41, 51, 61, 255]),
+        (CaptureFormat::Bgra, [90, 80, 70, 255, 91, 81, 71, 255]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let captured = CapturedFrame::new(dimensions, format, &raw, 0, 123, sequence as u64);
+        pending.push(Arc::clone(&importer).prepare_import(&captured)?);
+        let (_, size, timestamp, sequence, pixels) = summary(&CpuImporter.import(&captured)?)?;
+        expected.push((true, size, timestamp, sequence, pixels));
+    }
+    drop(importer);
+
+    let mut actual = Vec::new();
+    for import in pending {
+        assert_matches::assert_matches!(import, FrameImport::Pending(_));
+        actual.push(summary(&import.finish()?)?);
+    }
+    assert_eq!(actual, expected);
     Ok(())
 }

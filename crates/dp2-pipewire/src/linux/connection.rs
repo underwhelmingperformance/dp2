@@ -14,10 +14,11 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
 use dp2_core::{
-    ChangeSubscription, CpuImporter, FrameImporter, OutputMemoryAllocator, SinkInfo, SourceInfo,
-    SourceKind, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
+    ChangeSubscription, CpuImporter, FrameImport, FrameImporter, ImportError,
+    OutputMemoryAllocator, SinkInfo, SourceInfo, SourceKind, SourceName, SourceTarget,
+    VideoDeviceDescriptor, VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -41,6 +42,12 @@ pub(super) struct StreamId(u64);
 /// Identifies a published video, so its player's frames reach its stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VideoId(u64);
+
+pub(super) struct ImportJob {
+    pub(super) id: StreamId,
+    pub(super) sequence: u64,
+    pub(super) import: FrameImport,
+}
 
 /// A request to the PipeWire thread.
 enum Command {
@@ -78,6 +85,11 @@ enum Command {
         id: StreamId,
         done: Sender<()>,
     },
+    ImportReady {
+        id: StreamId,
+        sequence: u64,
+        frame: Result<FrameImport, ImportError>,
+    },
     /// A device write into one of an output's buffers has finished.
     OutputReady {
         id: StreamId,
@@ -102,6 +114,7 @@ struct Inner {
     next_video: AtomicU64,
     sources: Arc<SourceList>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    import_waiter: Option<JoinHandle<()>>,
 }
 
 impl Drop for Inner {
@@ -114,6 +127,9 @@ impl Drop for Inner {
             .take();
         if let Some(worker) = worker {
             let _ = worker.join();
+        }
+        if let Some(waiter) = self.import_waiter.take() {
+            let _ = waiter.join();
         }
     }
 }
@@ -196,6 +212,26 @@ impl PipeWireConnection {
         let (commands, commands_rx) = pw::channel::channel::<Command>();
         let thread_commands = commands.clone();
         let (ready_tx, ready_rx) = bounded::<Result<(), PipeWireError>>(1);
+        let (import_jobs, imports) = unbounded();
+        let import_commands = commands.clone();
+        let import_waiter = thread::Builder::new()
+            .name("dp2-capture-wait".into())
+            .spawn(move || {
+                for ImportJob {
+                    id,
+                    sequence,
+                    import,
+                } in imports
+                {
+                    let frame = import.wait_for_device();
+                    let _ = import_commands.send(Command::ImportReady {
+                        id,
+                        sequence,
+                        frame,
+                    });
+                }
+            })
+            .map_err(PipeWireError::ThreadSpawn)?;
 
         let thread_sources = Arc::clone(&sources);
         let worker = thread::Builder::new()
@@ -206,6 +242,7 @@ impl PipeWireConnection {
                     (importer, allocator),
                     &thread_sources,
                     (thread_commands, commands_rx),
+                    import_jobs,
                     &ready_tx,
                 ) {
                     let _ = ready_tx.send(Err(err));
@@ -218,6 +255,7 @@ impl PipeWireConnection {
             next_video: AtomicU64::new(0),
             sources,
             worker: Mutex::new(Some(worker)),
+            import_waiter: Some(import_waiter),
         });
         ready_rx
             .recv()
@@ -501,6 +539,7 @@ struct Streams {
     /// Sends commands to this thread, as an output's waiter does when a
     /// device write has finished.
     commands: pw::channel::Sender<Command>,
+    import_jobs: Sender<ImportJob>,
     sources: Arc<SourceList>,
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
@@ -632,6 +671,23 @@ impl Streams {
         }
     }
 
+    fn open_capture(
+        &mut self,
+        config: &PipeWireSourceConfig,
+        channels: CaptureSender,
+    ) -> Result<StreamId, PipeWireError> {
+        let id = self.next_id();
+        let capture = capture::open(
+            &self.core,
+            config,
+            Arc::clone(&self.importer),
+            channels,
+            capture::ImportSender::new(id, self.import_jobs.clone()),
+        )?;
+        self.captures.insert(id, capture);
+        Ok(id)
+    }
+
     /// Handles `command` and returns whether the thread keeps running.
     fn handle(&mut self, command: Command) -> bool {
         match command {
@@ -640,15 +696,7 @@ impl Streams {
                 channels,
                 reply,
             } => {
-                let opened =
-                    capture::open(&self.core, &config, Arc::clone(&self.importer), channels).map(
-                        |capture| {
-                            let id = self.next_id();
-                            self.captures.insert(id, capture);
-                            id
-                        },
-                    );
-                let _ = reply.send(opened);
+                let _ = reply.send(self.open_capture(&config, channels));
             }
             Command::OpenOutput {
                 config,
@@ -702,6 +750,15 @@ impl Streams {
                     let _ = done.send(());
                 }
             }
+            Command::ImportReady {
+                id,
+                sequence,
+                frame,
+            } => {
+                if let Some(capture) = self.captures.get(&id) {
+                    capture.complete_import(sequence, frame);
+                }
+            }
             Command::OutputReady { id } => {
                 if let Some(output) = self.outputs.get(&id) {
                     output.complete_writes();
@@ -734,6 +791,7 @@ fn run(
     ),
     sources: &Arc<SourceList>,
     (sender, commands): (pw::channel::Sender<Command>, pw::channel::Receiver<Command>),
+    import_jobs: Sender<ImportJob>,
     ready: &Sender<Result<(), PipeWireError>>,
 ) -> Result<(), PipeWireError> {
     pw::init();
@@ -753,6 +811,7 @@ fn run(
         importer,
         allocator,
         commands: sender,
+        import_jobs,
         sources: Arc::clone(sources),
         next_id: 0,
         captures: HashMap::new(),
