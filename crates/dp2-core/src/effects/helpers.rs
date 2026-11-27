@@ -117,7 +117,7 @@ impl EffectParams<'_> {
 }
 
 /// Describes the values of an optional distance parameter.
-const OPTIONAL_METERS: &str = "a positive number of metres or auto";
+const OPTIONAL_METERS: &str = "a positive number of meters or auto";
 
 /// Describes the values of a blur radius.
 pub(crate) const BLUR_RADIUS: &str = "a whole number of pixels from 1 to 64";
@@ -135,8 +135,8 @@ pub(crate) fn check_blur_radius(effect: &str, radius: usize) -> Result<(), Effec
     })
 }
 
-/// Returns an error unless the distance `meters` of the parameter `key` is
-/// absent or positive.
+/// Checks an optional distance in metres. A supplied value must be finite
+/// and positive.
 pub(crate) fn check_optional_meters(
     effect: &str,
     key: &str,

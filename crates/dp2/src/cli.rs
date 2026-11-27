@@ -818,11 +818,17 @@ pub struct DepthMapEffectArgs {
 /// scales each frame to its own nearest and farthest depths.
 #[derive(Debug, Clone, Copy, PartialEq, Args)]
 pub struct DepthRangeArgs {
-    /// Fixed near depth bound in metres. Requires `--max-depth`.
-    #[arg(long, requires = "max_depth")]
+    #[arg(
+        long,
+        requires = "max_depth",
+        help = "Fixed near depth bound in meters. Requires `--max-depth`"
+    )]
     min_depth: Option<f32>,
-    /// Fixed far depth bound in metres. Requires `--min-depth`.
-    #[arg(long, requires = "min_depth")]
+    #[arg(
+        long,
+        requires = "min_depth",
+        help = "Fixed far depth bound in meters. Requires `--min-depth`"
+    )]
     max_depth: Option<f32>,
 }
 

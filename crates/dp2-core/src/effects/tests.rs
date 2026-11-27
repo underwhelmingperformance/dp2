@@ -383,7 +383,7 @@ fn every_offered_parameter_value_builds(#[case] id: &str) {
     "depth-of-field",
     "focus_meters",
     "-1",
-    "a positive number of metres or auto"
+    "a positive number of meters or auto"
 )]
 #[case::colour(
     "background-replace",
