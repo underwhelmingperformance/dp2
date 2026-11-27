@@ -21,8 +21,8 @@ use crate::{
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
     FrameError, FrameRate, InputFrames, JobHandle, JobId, ModelControl, ModelControlError,
     ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame,
-    PreviewStage, PreviewWidth, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName,
-    SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
+    SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
     VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
@@ -226,15 +226,28 @@ impl PreviewSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn latest(&self) -> Option<Arc<VideoFrame>> {
+    fn latest(&self, source: &SourceSlot) -> Option<Arc<VideoFrame>> {
         self.latest
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .filter(|frame| frame.source_generation() == Some(source.generation()))
+            .cloned()
     }
 
     fn clear(&self) {
         if self.write().take().is_some() {
+            self.changes.notify();
+        }
+    }
+
+    fn clear_before(&self, generation: SourceGeneration) {
+        let old = self.write().take_if(|frame| {
+            frame
+                .source_generation()
+                .is_some_and(|source| source < generation)
+        });
+        if old.is_some() {
             self.changes.notify();
         }
     }
@@ -826,6 +839,8 @@ impl PipelineController {
         {
             Queued::Accepted { replaced } => {
                 drop(replaced);
+                self.inner.input_preview.clear_before(generation);
+                self.inner.output_preview.clear_before(generation);
                 self.show_source(&info);
                 info!(source = %info.name, "queued runtime video source switch");
             }
@@ -1387,10 +1402,14 @@ impl PipelineController {
         stage: PreviewStage,
         max_width: PreviewWidth,
     ) -> Result<Option<PreviewFrame>, FrameError> {
-        match self.preview(stage).latest() {
-            Some(frame) => Ok(Some(downsample_preview(&frame, max_width)?)),
-            None => Ok(None),
+        let Some(frame) = self.preview(stage).latest(&self.inner.source) else {
+            return Ok(None);
+        };
+        let preview = downsample_preview(&frame, max_width);
+        if frame.source_generation() != Some(self.current_source_generation()) {
+            return Ok(None);
         }
+        preview.map(Some)
     }
 
     /// Returns a snapshot of the current pipeline status.
@@ -1712,19 +1731,37 @@ impl PipelineController {
         }
     }
 
-    /// Records `frame` as the newest input frame while the input is open.
-    fn record_input(&self, frame: Arc<VideoFrame>) {
+    fn record_input(&self, frame: Arc<VideoFrame>, generation: SourceGeneration) -> bool {
+        let preview = &self.inner.input_preview;
+        if self
+            .inner
+            .source
+            .with_current_input(generation, || *preview.write() = Some(frame))
+            .is_none()
         {
-            let mut latest = self.inner.input_preview.write();
-            // Closing the input happens before the preview is cleared under
-            // this lock, so a frame read during the close cannot put the
-            // preview back.
-            if !self.inner.source.is_input_open() {
-                return;
-            }
-            *latest = Some(frame);
+            return false;
         }
-        self.inner.input_preview.changes.notify();
+        preview.changes.notify();
+        true
+    }
+
+    fn publish_output(
+        &self,
+        sink: &mut impl VideoSink,
+        frame: VideoFrame,
+        generation: SourceGeneration,
+    ) -> Result<bool, SinkError> {
+        let preview = &self.inner.output_preview;
+        let Some(result) = self.inner.source.with_current_output(generation, || {
+            sink.publish_frame(&frame)?;
+            *preview.write() = Some(Arc::new(frame.with_source_generation(generation)));
+            Ok::<(), SinkError>(())
+        }) else {
+            return Ok(false);
+        };
+        result?;
+        preview.changes.notify();
+        Ok(true)
     }
 
     /// Starts a stopped camera: the selected source is opened again, and the
@@ -1893,15 +1930,26 @@ impl PipelineController {
 
     /// Records that a frame arrived from the source, which reports `rate` as
     /// its frame rate and `format` as its capture format.
-    pub(crate) fn source_delivered(&self, rate: Option<FrameRate>, format: Option<CaptureFormat>) {
+    fn source_delivered(
+        &self,
+        generation: SourceGeneration,
+        rate: Option<FrameRate>,
+        format: Option<CaptureFormat>,
+    ) {
         let record = |status: &mut PipelineStatus| {
+            if generation != self.current_source_generation() {
+                return false;
+            }
             let changed = (status.input_frame_rate, status.input_format) != (rate, format);
             status.input_frame_rate = rate;
             status.input_format = format;
             changed
         };
-        if self.inner.source.set_live() {
+        if self.inner.source.set_live(generation) {
             self.publish_state_with(|status| {
+                if generation != self.current_source_generation() {
+                    return false;
+                }
                 let had_error = status.source_error.take().is_some();
                 record(status) || had_error
             });
@@ -2058,20 +2106,7 @@ impl PipelineController {
         self.inner.frame_epoch.load(Ordering::Acquire)
     }
 
-    fn record_frame(&self, output: VideoFrame, now: Duration, metrics: FrameMetrics) {
-        let dimensions = output.dimensions();
-        {
-            let mut latest = self.inner.output_preview.write();
-            // `stop` sets the flag before it clears the preview under this
-            // lock, so a frame that finishes during `stop` cannot put the
-            // preview back.
-            if self.is_stopped() {
-                return;
-            }
-            *latest = Some(Arc::new(output));
-        }
-        self.inner.output_preview.changes.notify();
-
+    fn record_frame(&self, dimensions: Dimensions, now: Duration, metrics: FrameMetrics) {
         let (snapshot, changed) = {
             let mut status = self
                 .inner
@@ -2210,7 +2245,7 @@ impl EstimatorSink for PipelineController {
 
 impl InputFrames for PipelineController {
     fn latest_input(&self) -> Option<Arc<VideoFrame>> {
-        self.inner.input_preview.latest()
+        self.inner.input_preview.latest(&self.inner.source)
     }
 }
 
@@ -2219,8 +2254,8 @@ impl InputFrames for PipelineController {
 pub enum StepOutcome {
     /// One frame was read, processed, and published.
     Processed,
-    /// One frame was read and dropped, because no effect can produce output
-    /// yet, or because depth estimation or the effect failed for it.
+    /// One frame was read and dropped because its source was replaced or no
+    /// output could be produced.
     Dropped,
     /// One frame was read for the input preview while the camera is off.
     Previewed,
@@ -2242,6 +2277,7 @@ pub struct Pipeline<S, K, D, C> {
     /// The newest depth map that the estimator finished, which each frame
     /// uses until a newer one finishes.
     depth: Option<LatestDepth>,
+    depth_source: Option<SourceGeneration>,
     /// The frames that the estimator took and has not finished, oldest first.
     submitted: VecDeque<Submitted>,
     /// When the pipeline accepted the previous depth map, by its clock.
@@ -2348,6 +2384,7 @@ where
             controller,
             last_frame: None,
             depth: None,
+            depth_source: None,
             submitted: VecDeque::new(),
             last_depth_at: None,
             depth_rate: None,
@@ -2461,16 +2498,25 @@ where
             return Ok(StepOutcome::Shutdown);
         }
 
+        let generation_before_read = self.controller.current_source_generation();
         let Some(frame) = self.source.next_frame()? else {
             return Ok(StepOutcome::EndOfStream);
         };
         if self.controller.is_shutdown_requested() {
             return Ok(StepOutcome::Shutdown);
         }
-        self.controller
-            .source_delivered(self.source.frame_rate(), self.source.capture_format());
-        let frame = Arc::new(frame);
-        self.controller.record_input(Arc::clone(&frame));
+        let generation = frame.source_generation().unwrap_or(generation_before_read);
+        let frame = Arc::new(frame.with_source_generation(generation));
+        if !self.controller.record_input(Arc::clone(&frame), generation) {
+            debug!("the input changed while the frame was read; dropping it");
+            self.controller.record_dropped(self.clock.now());
+            return Ok(StepOutcome::Dropped);
+        }
+        self.controller.source_delivered(
+            generation,
+            self.source.frame_rate(),
+            self.source.capture_format(),
+        );
         if self.controller.is_stopped() {
             return Ok(StepOutcome::Previewed);
         }
@@ -2490,7 +2536,7 @@ where
             return Ok(StepOutcome::Dropped);
         };
         let (depth, depth_metrics) = if effect.requires_depth() {
-            match self.depth_for(&frame) {
+            match self.depth_for(&frame, generation) {
                 Ok((map, metrics)) => (Some(map), Some(metrics)),
                 Err(outcome) => return Ok(outcome),
             }
@@ -2512,18 +2558,21 @@ where
             .filter(|previous| previous.epoch == epoch)
             .map(|previous| now.saturating_sub(previous.published_at));
 
-        if self.controller.is_stopped() {
-            debug!("the camera stopped while the frame was processed; dropping it");
+        let dimensions = output.dimensions();
+        if !self
+            .controller
+            .publish_output(&mut self.sink, output, generation)?
+        {
+            debug!("the camera stopped or changed source while the frame was processed");
             self.controller.record_dropped(now);
             return Ok(StepOutcome::Dropped);
         }
-        self.sink.publish_frame(&output)?;
         self.last_frame = Some(FrameTiming {
             epoch,
             published_at: now,
         });
         self.controller.record_frame(
-            output,
+            dimensions,
             now,
             FrameMetrics {
                 interval,
@@ -2540,8 +2589,10 @@ where
     fn depth_for(
         &mut self,
         frame: &Arc<VideoFrame>,
+        generation: SourceGeneration,
     ) -> Result<(Arc<DepthMap>, DepthMetrics), StepOutcome> {
-        if self.controller.take_stale_depth() {
+        let previous = self.depth_source.replace(generation);
+        if self.controller.take_stale_depth() || previous.is_some_and(|old| old != generation) {
             debug!("resetting depth estimator temporal state");
             self.estimator.reset();
             self.depth = None;
@@ -2551,14 +2602,16 @@ where
         }
 
         let t0 = self.clock.now();
-        if let Some(done) = self.estimator.poll() {
+        if let Some(done) = self.estimator.poll()
+            && self.depth_is_current(&done, generation)
+        {
             let submitted_at = self.take_submission(done.sequence);
             if let Err(err) = self.accept_depth(done, t0, Duration::ZERO, submitted_at) {
                 return Err(self.drop_frame(&err));
             }
         }
         match self.estimator.submit(frame) {
-            Submission::Completed(done) => {
+            Submission::Completed(done) if self.depth_is_current(&done, generation) => {
                 let finished = self.clock.now();
                 let elapsed = finished.saturating_sub(t0);
                 if let Err(err) = self.accept_depth(done, finished, elapsed, Some(t0)) {
@@ -2566,7 +2619,7 @@ where
                 }
             }
             Submission::Taken => self.remember_submission(frame.sequence(), t0),
-            Submission::Busy => {}
+            Submission::Busy | Submission::Completed(_) => {}
         }
         let Some(latest) = &self.depth else {
             debug!("no depth map has finished yet; dropping the frame");
@@ -2582,6 +2635,11 @@ where
             rate: self.depth_rate.take(),
         };
         Ok((Arc::clone(&latest.map), metrics))
+    }
+
+    fn depth_is_current(&self, done: &CompletedDepth, generation: SourceGeneration) -> bool {
+        done.source_generation == Some(generation)
+            && generation == self.controller.current_source_generation()
     }
 
     /// Keeps a finished depth map for this frame and later ones, or returns
@@ -2987,6 +3045,7 @@ mod tests {
     fn one_metre(sequence: u64) -> Result<CompletedDepth, Box<dyn std::error::Error>> {
         Ok(CompletedDepth {
             sequence,
+            source_generation: Some(SourceGeneration::default()),
             result: Ok(crate::DepthMap::new(
                 Dimensions::new(2, 1)?,
                 vec![1.0; 2],
@@ -3174,6 +3233,7 @@ mod tests {
             polls: VecDeque::from([
                 Some(CompletedDepth {
                     sequence: 0,
+                    source_generation: Some(SourceGeneration::default()),
                     result: Err(DepthError::NoModelLoaded),
                     inference: None,
                 }),

@@ -339,16 +339,39 @@ impl Eq for Pixels {}
 
 /// A decoded video frame, in host memory or on a device. Two frames on a
 /// device are equal only when they share the same [`DeviceFrame`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct VideoFrame {
     dimensions: Dimensions,
     format: PixelFormat,
     timestamp_ns: u64,
     sequence: u64,
     pixels: Pixels,
+    source_generation: Option<crate::source_state::SourceGeneration>,
+}
+
+impl PartialEq for VideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.dimensions == other.dimensions
+            && self.format == other.format
+            && self.timestamp_ns == other.timestamp_ns
+            && self.sequence == other.sequence
+            && self.pixels == other.pixels
+    }
 }
 
 impl VideoFrame {
+    pub(crate) const fn source_generation(&self) -> Option<crate::source_state::SourceGeneration> {
+        self.source_generation
+    }
+
+    pub(crate) fn with_source_generation(
+        mut self,
+        generation: crate::source_state::SourceGeneration,
+    ) -> Self {
+        self.source_generation = Some(generation);
+        self
+    }
+
     /// Creates a video frame with an explicit row stride.
     ///
     /// # Errors
@@ -395,6 +418,7 @@ impl VideoFrame {
             timestamp_ns,
             sequence,
             pixels: Pixels::Host { stride, data },
+            source_generation: None,
         })
     }
 
@@ -424,6 +448,7 @@ impl VideoFrame {
                 frame,
                 host: OnceLock::new(),
             },
+            source_generation: None,
         }
     }
 

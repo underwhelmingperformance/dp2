@@ -456,13 +456,38 @@ impl SourceSlot {
     /// Whether the camera is off, including while its input is open for a
     /// preview.
     pub(crate) fn is_stopped(&self) -> bool {
-        !matches!(
-            self.lock().activity,
+        !Self::camera_on(&self.lock())
+    }
+
+    fn camera_on(state: &SourceState) -> bool {
+        matches!(
+            state.activity,
             Activity::Running {
                 camera: Camera::On,
                 ..
             }
         )
+    }
+
+    pub(crate) fn with_current_input<T>(
+        &self,
+        generation: SourceGeneration,
+        record: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.lock();
+        (self.generation() == generation && matches!(state.activity, Activity::Running { .. }))
+            .then(record)
+    }
+
+    pub(crate) fn with_current_output<T>(
+        &self,
+        generation: SourceGeneration,
+        publish: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.lock();
+        // Keep the source lock until the sink accepts the frame. Stop and
+        // Start could otherwise run between the check and publication.
+        (self.generation() == generation && Self::camera_on(&state)).then(publish)
     }
 
     /// Decides what the pipeline loop does next. Blocks while the camera is
@@ -493,8 +518,11 @@ impl SourceSlot {
     }
 
     /// Records that the pipeline receives frames. Returns whether that is new.
-    pub(crate) fn set_live(&self) -> bool {
+    pub(crate) fn set_live(&self, generation: SourceGeneration) -> bool {
         let mut state = self.lock();
+        if self.generation() != generation {
+            return false;
+        }
         let Activity::Running { feed, .. } = &mut state.activity else {
             return false;
         };
@@ -777,7 +805,7 @@ mod tests {
             SourceName::new("cam0").expect("a test source has a name"),
         );
         let _ = slot.next_step(false);
-        slot.set_live();
+        slot.set_live(first);
         let _ = slot.ended(first);
         let after_ending = slot.lost();
 

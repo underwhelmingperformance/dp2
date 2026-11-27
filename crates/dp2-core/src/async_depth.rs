@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{DepthError, DepthEstimator, DepthMap, VideoFrame};
+use crate::{DepthError, DepthEstimator, DepthMap, VideoFrame, source_state::SourceGeneration};
 
 /// A depth map that an estimator finished, and the frame that it describes.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +21,35 @@ pub struct CompletedDepth {
     /// pipeline times an estimator that finishes inside
     /// [`AsyncDepthEstimator::submit`] with its own clock.
     pub inference: Option<Duration>,
+    pub(crate) source_generation: Option<SourceGeneration>,
+}
+
+impl CompletedDepth {
+    /// Associates an estimation result with the frame submitted for it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CompletedDepth, DepthError, Dimensions, PixelFormat, VideoFrame};
+    ///
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgb8, 0, 7, vec![0; 3])?;
+    /// let done = CompletedDepth::new(&frame, Err(DepthError::NoModelLoaded), None);
+    /// assert_eq!(done.sequence, 7);
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn new(
+        frame: &VideoFrame,
+        result: Result<DepthMap, DepthError>,
+        inference: Option<Duration>,
+    ) -> Self {
+        Self {
+            sequence: frame.sequence(),
+            result,
+            inference,
+            source_generation: frame.source_generation(),
+        }
+    }
 }
 
 /// What an [`AsyncDepthEstimator`] did with a frame.
@@ -73,11 +102,7 @@ impl<E: DepthEstimator> AsyncDepthEstimator for E {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     fn submit(&mut self, frame: &Arc<VideoFrame>) -> Submission {
-        Submission::Completed(CompletedDepth {
-            sequence: frame.sequence(),
-            result: self.estimate(frame),
-            inference: None,
-        })
+        Submission::Completed(CompletedDepth::new(frame, self.estimate(frame), None))
     }
 
     /// Returns `None`, because the estimator finishes inside `submit`.
@@ -111,24 +136,26 @@ impl<E: DepthEstimator> AsyncDepthEstimator for E {
 
 /// A request to the worker thread of a [`ThreadedDepth`].
 enum Request {
-    Estimate {
-        frame: Arc<VideoFrame>,
-        generation: u64,
-    },
+    Estimate(Arc<VideoFrame>),
     Reset,
     Stop,
+}
+
+enum InFlight {
+    Current {
+        sequence: u64,
+        source_generation: Option<SourceGeneration>,
+    },
+    // The worker remains busy until this result is received.
+    Discard,
 }
 
 /// Runs a [`DepthEstimator`] on a thread of its own, one frame at a time.
 pub struct ThreadedDepth {
     requests: mpsc::Sender<Request>,
-    results: mpsc::Receiver<(u64, CompletedDepth)>,
+    results: mpsc::Receiver<CompletedDepth>,
     worker: Option<thread::JoinHandle<()>>,
-    /// Increases at every reset. A result from an earlier generation is
-    /// discarded.
-    generation: u64,
-    /// The sequence number of the frame that the worker is estimating.
-    in_flight: Option<u64>,
+    in_flight: Option<InFlight>,
     stopped: bool,
 }
 
@@ -155,15 +182,11 @@ impl ThreadedDepth {
             .spawn(move || {
                 for request in received {
                     match request {
-                        Request::Estimate { frame, generation } => {
+                        Request::Estimate(frame) => {
                             let started = Instant::now();
                             let result = estimator.estimate(&frame);
-                            let done = CompletedDepth {
-                                sequence: frame.sequence(),
-                                result,
-                                inference: Some(started.elapsed()),
-                            };
-                            if finished.send((generation, done)).is_err() {
+                            let done = CompletedDepth::new(&frame, result, Some(started.elapsed()));
+                            if finished.send(done).is_err() {
                                 return;
                             }
                         }
@@ -176,25 +199,29 @@ impl ThreadedDepth {
             requests,
             results,
             worker: Some(worker),
-            generation: 0,
             in_flight: None,
             stopped: false,
         })
     }
 
-    /// Accepts a result from the worker, and discards it when it belongs to
-    /// a generation before the latest reset.
-    fn accept(&mut self, generation: u64, done: CompletedDepth) -> Option<CompletedDepth> {
-        self.in_flight = None;
-        (generation == self.generation).then_some(done)
+    fn accept(&mut self, done: CompletedDepth) -> Option<CompletedDepth> {
+        matches!(self.in_flight.take(), Some(InFlight::Current { .. })).then_some(done)
     }
 
     /// Records that the worker has stopped, and returns the error for the
     /// frame that it was estimating.
     fn stop(&mut self) -> Option<CompletedDepth> {
         self.stopped = true;
-        self.in_flight.take().map(|sequence| CompletedDepth {
+        let InFlight::Current {
             sequence,
+            source_generation,
+        } = self.in_flight.take()?
+        else {
+            return None;
+        };
+        Some(CompletedDepth {
+            sequence,
+            source_generation,
             result: Err(DepthError::EstimatorStopped),
             inference: None,
         })
@@ -221,17 +248,11 @@ impl ThreadedDepth {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn wait(&mut self) -> Option<CompletedDepth> {
-        while self.in_flight.is_some() {
-            match self.results.recv() {
-                Ok((generation, done)) => {
-                    if let Some(done) = self.accept(generation, done) {
-                        return Some(done);
-                    }
-                }
-                Err(mpsc::RecvError) => return self.stop(),
-            }
+        self.in_flight.as_ref()?;
+        match self.results.recv() {
+            Ok(done) => self.accept(done),
+            Err(mpsc::RecvError) => self.stop(),
         }
-        None
     }
 }
 
@@ -247,11 +268,11 @@ impl Drop for ThreadedDepth {
 impl AsyncDepthEstimator for ThreadedDepth {
     fn submit(&mut self, frame: &Arc<VideoFrame>) -> Submission {
         let stopped = || {
-            Submission::Completed(CompletedDepth {
-                sequence: frame.sequence(),
-                result: Err(DepthError::EstimatorStopped),
-                inference: None,
-            })
+            Submission::Completed(CompletedDepth::new(
+                frame,
+                Err(DepthError::EstimatorStopped),
+                None,
+            ))
         };
         if self.stopped {
             return stopped();
@@ -259,29 +280,31 @@ impl AsyncDepthEstimator for ThreadedDepth {
         if self.in_flight.is_some() {
             return Submission::Busy;
         }
-        let request = Request::Estimate {
-            frame: Arc::clone(frame),
-            generation: self.generation,
-        };
+        let request = Request::Estimate(Arc::clone(frame));
         if self.requests.send(request).is_err() {
             self.stopped = true;
             return stopped();
         }
-        self.in_flight = Some(frame.sequence());
+        self.in_flight = Some(InFlight::Current {
+            sequence: frame.sequence(),
+            source_generation: frame.source_generation(),
+        });
         Submission::Taken
     }
 
     fn poll(&mut self) -> Option<CompletedDepth> {
-        self.in_flight?;
+        self.in_flight.as_ref()?;
         match self.results.try_recv() {
-            Ok((generation, done)) => self.accept(generation, done),
+            Ok(done) => self.accept(done),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => self.stop(),
         }
     }
 
     fn reset(&mut self) {
-        self.generation += 1;
+        if let Some(in_flight) = &mut self.in_flight {
+            *in_flight = InFlight::Discard;
+        }
         if !self.stopped {
             let _ = self.requests.send(Request::Reset);
         }
@@ -297,6 +320,7 @@ mod tests {
     };
 
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::{AsyncDepthEstimator, CompletedDepth, Submission, ThreadedDepth};
     use crate::{
@@ -378,6 +402,7 @@ mod tests {
                 sequence: 7,
                 result: DepthMap::new(Dimensions::new(1, 1).expect("1x1"), vec![2.0], 500.0),
                 inference: None,
+                source_generation: None,
             })
         );
     }
@@ -386,7 +411,9 @@ mod tests {
     fn a_worker_takes_one_frame_at_a_time() {
         let (mut depth, gate, _) = gated();
 
-        let first = depth.submit(&frame(1));
+        let (generation, _) = crate::source_state::SourceSlot::default().reserve();
+        let first_frame = frame(1).as_ref().clone().with_source_generation(generation);
+        let first = depth.submit(&Arc::new(first_frame));
         let second = depth.submit(&frame(2));
         gate.send(()).expect("the worker is running");
         let done = untimed(depth.wait());
@@ -401,6 +428,7 @@ mod tests {
                     sequence: 1,
                     result: Ok(depth_of(1)),
                     inference: None,
+                    source_generation: Some(generation),
                 }),
                 Submission::Taken,
             )
@@ -427,6 +455,7 @@ mod tests {
                     sequence: 2,
                     result: Ok(depth_of(2)),
                     inference: None,
+                    source_generation: None,
                 }),
                 1,
             )
@@ -449,6 +478,7 @@ mod tests {
                     sequence: 1,
                     result: Err(DepthError::NoModelLoaded),
                     inference: None,
+                    source_generation: None,
                 }),
                 Submission::Taken,
             )
@@ -466,26 +496,36 @@ mod tests {
         fn reset(&mut self) {}
     }
 
-    #[test]
-    fn a_stopped_worker_reports_an_error() {
+    #[rstest]
+    #[case::active(false, Some(CompletedDepth {
+        sequence: 1,
+        result: Err(DepthError::EstimatorStopped),
+        inference: None,
+        source_generation: None,
+    }))]
+    #[case::reset(true, None)]
+    fn a_stopped_worker_reports_an_error_for_a_current_request(
+        #[case] reset: bool,
+        #[case] expected: Option<CompletedDepth>,
+    ) {
         let mut depth = ThreadedDepth::spawn(Panicking).expect("a worker thread");
 
         depth.submit(&frame(1));
+        if reset {
+            depth.reset();
+        }
         let failed = depth.wait();
         let next = depth.submit(&frame(2));
 
         assert_eq!(
             (failed, next),
             (
-                Some(CompletedDepth {
-                    sequence: 1,
-                    result: Err(DepthError::EstimatorStopped),
-                    inference: None,
-                }),
+                expected,
                 Submission::Completed(CompletedDepth {
                     sequence: 2,
                     result: Err(DepthError::EstimatorStopped),
                     inference: None,
+                    source_generation: None,
                 }),
             )
         );
