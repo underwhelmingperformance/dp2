@@ -223,13 +223,13 @@ MIGraphX, OpenVINO, WebGPU, and CoreML automatically and falls back to CPU when
 no GPU runtime is present.
 
 ONNX Runtime 1.23 and later also load execution providers from plugin libraries,
-such as the WebGPU provider, which runs on any GPU with a Vulkan driver. `dp2`
-registers each library passed with `--provider-library` or listed in
-`DP2_PROVIDER_LIBRARIES`, separated by colons, and the plugins that it knows
-when they are in the same directory as the ONNX Runtime library. A GPU device
-from a plugin comes before the built-in providers. When you choose a provider
-with `--execution-provider`, `dp2` uses a plugin's device for that provider if
-one is registered, such as AMD's MIGraphX plugin, `libmigraphx-ep.so`.
+such as the WebGPU provider, which runs on any GPU with a Vulkan driver. Use
+`--provider-library` or the colon-separated list in `DP2_PROVIDER_LIBRARIES` to
+register plugin libraries. `dp2` also registers known plugins in the same
+directory as the ONNX Runtime library. A GPU device from a plugin comes before
+the built-in providers. When you choose a provider with `--execution-provider`,
+`dp2` uses a plugin's device for that provider if one is registered, such as
+AMD's MIGraphX plugin, `libmigraphx-ep.so`.
 
 MIGraphX compiles a model before its first frame, which takes a few minutes.
 `dp2` keeps the compiled program in `$XDG_CACHE_HOME/dp2/compiled`, or in the
@@ -271,8 +271,8 @@ it, and waits for the download to finish. The daemon makes the model active only
 if no model is active yet. The daemon is the only process that writes the model
 cache.
 
-`--hub-endpoint` (or `DP2_HUB_ENDPOINT`) points downloads at a Hugging Face
-mirror instead of `https://huggingface.co`.
+`--hub-endpoint` (or `DP2_HUB_ENDPOINT`) sets the base URL for model downloads.
+It defaults to `https://huggingface.co` and accepts a Hugging Face mirror URL.
 
 ## Performance notes
 
