@@ -11,8 +11,8 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
-    CaptureFormat, CapturedFrame, DmaBufPlane, FrameImporter, FrameRate, SourceError, SourceInfo,
-    SourceStop, VideoFrame, VideoSource,
+    CaptureFormat, CapturedFrame, DmaBufPlane, FrameImport, FrameImporter, FrameRate, SourceError,
+    SourceInfo, SourceStop, VideoFrame, VideoSource,
 };
 use pipewire as pw;
 use pw::{
@@ -32,7 +32,7 @@ use super::{
 use crate::{PipeWireError, PipeWireSourceConfig};
 
 /// A captured frame, or the error that ended the capture stream.
-type FrameMessage = Result<VideoFrame, PipeWireError>;
+type FrameMessage = Result<FrameImport, PipeWireError>;
 
 /// The PipeWire thread's end of a capture's channels.
 pub(super) struct CaptureSender {
@@ -154,7 +154,10 @@ impl VideoSource for PipeWireVideoSource {
         }
         select! {
             recv(self.frames) -> message => match message {
-                Ok(Ok(frame)) => Ok(Some(self.received(frame))),
+                Ok(Ok(import)) => {
+                    let frame = import.finish().map_err(PipeWireError::from)?;
+                    Ok(Some(self.received(frame)))
+                }
                 Ok(Err(err)) => Err(err.into()),
                 Err(_) => Ok(None),
             },
@@ -407,33 +410,35 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     data.sequence += 1;
     let sequence = data.sequence;
 
-    if data.dma_buf && plane.type_() == DataType::DmaBuf {
+    let captured = if data.dma_buf && plane.type_() == DataType::DmaBuf {
         let Some(fd) = borrow_fd(plane) else {
             return;
         };
         let start = usize::try_from(plane.as_raw().mapoffset)
             .unwrap_or(0)
             .saturating_add(offset);
-        let captured = CapturedFrame::from_dma_buf(
+        CapturedFrame::from_dma_buf(
             dimensions,
             capture_format,
             DmaBufPlane::new(fd, start, size),
             stride,
             0,
             sequence,
-        );
-        queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
-        return;
-    }
-
-    let Some(slice) = plane.data() else {
-        return;
+        )
+    } else {
+        let Some(slice) = plane.data() else {
+            return;
+        };
+        let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
+            return;
+        };
+        CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence)
     };
-    let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
-        return;
-    };
-    let captured = CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence);
-    queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
+    let import = Arc::clone(&data.importer)
+        .prepare_import(&captured)
+        .map_err(PipeWireError::from);
+    drop(buffer);
+    queue.push(import);
 }
 
 /// Borrows the DMA-BUF of `data`, which belongs to a dequeued buffer, or
