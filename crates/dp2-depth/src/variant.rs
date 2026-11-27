@@ -163,6 +163,14 @@ impl VariantCheck {
     }
 }
 
+/// The versions of the software that a variant's check depends on, such as
+/// ONNX Runtime, the provider's plugin and the GPU driver.
+/// [`VariantMaker::environment`] composes them into one string. A check under
+/// a different string does not count, so new software checks the variant
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CheckEnvironment(pub String);
+
 /// The result of [`VariantMaker::make`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum VariantOutcome {
@@ -195,6 +203,9 @@ pub trait VariantMaker: Send + Sync + 'static {
         frames: &[Arc<VideoFrame>],
         output: &Path,
     ) -> Result<VariantOutcome, DepthError>;
+
+    /// The software that a check of a variant with `config` would run on.
+    fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment;
 }
 
 #[cfg(test)]
