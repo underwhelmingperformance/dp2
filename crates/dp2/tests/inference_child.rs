@@ -19,13 +19,14 @@ use std::{
     time::Duration,
 };
 
+use assert_matches::assert_matches;
 use dp2_core::{
     DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, SharedTensor, TensorSession, VariantKind, VariantMaker,
-    VariantOutcome, frame_to_nchw_f32,
+    RawDepth, RestartObserver, SharedTensor, TensorSession, VariantCheck, VariantKind,
+    VariantMaker, VariantOutcome, frame_to_nchw_f32,
 };
 use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuPolicy, LazyGpuContext, Preprocessor};
 use dp2_graph::Model;
@@ -379,7 +380,7 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
 
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
-fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu()
+fn a_half_precision_variant_that_is_slower_on_the_cpu_is_rejected()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = child_config()?;
     let dir = tempfile::tempdir()?;
@@ -392,14 +393,9 @@ fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu()
         &variant,
     )?;
 
-    assert_eq!(
-        (outcome, variant.is_file()),
-        (
-            VariantOutcome::Passed {
-                single_precision: vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()],
-            },
-            true
-        )
+    assert_matches!(
+        outcome,
+        VariantOutcome::Rejected(VariantCheck::TooSlow { .. })
     );
     Ok(())
 }

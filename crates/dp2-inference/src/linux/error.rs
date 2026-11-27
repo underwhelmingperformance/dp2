@@ -42,6 +42,9 @@ pub enum InferenceError {
     /// The child replied with a size that is not a valid frame size.
     #[error("the inference process reported an invalid size")]
     InvalidSize(#[from] dp2_core::FrameError),
+    /// Variant calibration and validation require at least one input frame.
+    #[error("no input frames are available to check the variant")]
+    NoCalibrationFrames,
 }
 
 impl InferenceError {

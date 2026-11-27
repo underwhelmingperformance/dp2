@@ -6,6 +6,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use dp2_core::{DepthError, ErrorCause, VideoFrame};
@@ -17,6 +18,7 @@ use dp2_depth::{
 use dp2_gpu::LazyGpuContext;
 use ndarray::{Array4, ArrayView4};
 use serde::Serialize;
+use tracing::info;
 
 use super::{InferenceError, RemoteSession, VariantWorker, remote::ChildSettings};
 use crate::{ChildMemoryMax, FileVersion};
@@ -27,6 +29,7 @@ use crate::{ChildMemoryMax, FileVersion};
 struct Environment {
     onnx_runtime: Option<FileVersion>,
     provider_libraries: Vec<Option<FileVersion>>,
+    gpu_address: Option<String>,
     gpu_driver: Option<u32>,
 }
 
@@ -84,6 +87,9 @@ impl VariantMaker for ChildVariantMaker {
         match kind {
             VariantKind::HalfPrecision => {}
         }
+        if frames.is_empty() {
+            return Err(inference(InferenceError::NoCalibrationFrames));
+        }
         let reference_config = DepthPro2Config {
             execution_provider: ExecutionProviderPreference::Cpu,
             ..config.clone()
@@ -128,24 +134,53 @@ impl VariantMaker for ChildVariantMaker {
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
+
+        let provider = variant.execution_provider();
+        let variant_median =
+            median_inference_time(&mut variant, &views, focal_length_px).map_err(inference)?;
+        drop(variant);
+
+        let original_config = DepthPro2Config {
+            execution_provider: provider.into(),
+            ..config.clone()
+        };
+        let mut original =
+            RemoteSession::start(&self.executable, &original_config).map_err(inference)?;
+        for frame in &views {
+            original
+                .try_infer(frame, focal_length_px)
+                .map_err(inference)?;
+        }
+        let original_median =
+            median_inference_time(&mut original, &views, focal_length_px).map_err(inference)?;
+        let check = check.requiring_speed(original_median, variant_median);
+        info!(%provider, ?original_median, ?variant_median, ?check, "checked model variant speed");
+        if !check.passed() {
+            return Ok(VariantOutcome::Rejected(check));
+        }
         Ok(VariantOutcome::Passed {
             single_precision: calibration.single_precision,
         })
     }
 
     fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment {
+        let context = LazyGpuContext::shared();
+        let gpu = context.get();
         let environment = Environment {
             onnx_runtime: config
                 .ort_dylib_path
                 .as_deref()
                 .and_then(|path| FileVersion::of(path).ok()),
             provider_libraries: config
-                .provider_library_paths()
+                .resolved_provider_libraries()
+                .iter()
                 .map(|path| FileVersion::of(path).ok())
                 .collect(),
-            gpu_driver: LazyGpuContext::shared()
-                .get()
-                .map(|context| context.driver_version()),
+            gpu_address: config
+                .gpu_address
+                .or_else(|| gpu?.pci_address())
+                .map(|address| address.to_string()),
+            gpu_driver: gpu.map(|context| context.driver_version()),
         };
         CheckEnvironment(serde_json::to_string(&environment).unwrap_or_default())
     }
@@ -167,4 +202,29 @@ fn depths(
         all.extend(session.try_infer(frame, focal_length_px)?.values_meters);
     }
     Ok(all)
+}
+
+fn median_inference_time(
+    session: &mut RemoteSession,
+    frames: &[ArrayView4<'_, f32>],
+    focal_length_px: Option<f32>,
+) -> Result<Duration, InferenceError> {
+    const PASSES: usize = 9;
+    for frame in frames {
+        session.try_infer(frame, focal_length_px)?;
+    }
+    let mut times = Vec::with_capacity(frames.len() * PASSES);
+    for _ in 0..PASSES {
+        for frame in frames {
+            let (_, elapsed) = session.timed_infer(frame, focal_length_px)?;
+            times.push(elapsed);
+        }
+    }
+    times.sort_unstable();
+    let upper = times.len() / 2;
+    let lower = times.len().saturating_sub(1) / 2;
+    let (Some(&lower), Some(&upper)) = (times.get(lower), times.get(upper)) else {
+        return Err(InferenceError::NoCalibrationFrames);
+    };
+    Ok(lower + upper.saturating_sub(lower) / 2)
 }

@@ -10,6 +10,8 @@ use std::{
 
 use dp2_core::{ExecutionProvider, PciAddress};
 
+use crate::provider_library::provider_libraries;
+
 /// Hardware execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProviderPreference {
@@ -99,6 +101,19 @@ impl ExecutionProviderPreference {
 impl fmt::Display for ExecutionProviderPreference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl From<ExecutionProvider> for ExecutionProviderPreference {
+    fn from(provider: ExecutionProvider) -> Self {
+        match provider {
+            ExecutionProvider::Cpu => Self::Cpu,
+            ExecutionProvider::Cuda => Self::Cuda,
+            ExecutionProvider::Migraphx => Self::Migraphx,
+            ExecutionProvider::OpenVino => Self::OpenVino,
+            ExecutionProvider::WebGpu => Self::WebGpu,
+            ExecutionProvider::CoreMl => Self::CoreMl,
+        }
     }
 }
 
@@ -253,6 +268,32 @@ impl DepthPro2Config {
             gpu_address: None,
             excluded_providers: Vec::new(),
         }
+    }
+
+    /// The configured and discovered provider libraries that dp2 tries to load.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::DepthPro2Config;
+    ///
+    /// let mut config = DepthPro2Config::new("model.onnx");
+    /// config.provider_libraries.push("webgpu.so".into());
+    /// assert_eq!(
+    ///     config.resolved_provider_libraries(),
+    ///     config.provider_libraries
+    /// );
+    /// ```
+    #[must_use]
+    pub fn resolved_provider_libraries(&self) -> Vec<PathBuf> {
+        let runtime = self
+            .ort_dylib_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(default_ort_dylib_name()));
+        provider_libraries(&self.provider_libraries, runtime, Path::is_file)
+            .into_iter()
+            .map(|library| library.path)
+            .collect()
     }
 }
 
