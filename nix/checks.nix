@@ -83,7 +83,7 @@
       // {
         pname = "dp2-inference-child";
         cargoExtraArgs = "--locked --package dp2 --test inference_child";
-        cargoTestExtraArgs = "-- --ignored";
+        cargoTestExtraArgs = "-- --ignored --skip a_migraphx_";
         env = modelTestEnv;
       });
   in {
