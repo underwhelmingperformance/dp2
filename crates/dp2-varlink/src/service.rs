@@ -38,8 +38,11 @@ use crate::{
     ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
     PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
     SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    transport::ClientSocket,
     work::{self, DeferredDrop, WorkLifetime, WorkQueue},
 };
+
+const MAX_CONNECTIONS: usize = 64;
 
 /// Reverse-DNS Varlink interface name exposed by `dp2`.
 pub const INTERFACE_NAME: &str = "uk.org.orangesquash.dp2";
@@ -672,19 +675,19 @@ struct ClientService {
     shutdown: SourceStop,
 }
 
-impl Service<UnixStream> for ClientService {
-    type MethodCall<'de> = <Dp2Service as Service<UnixStream>>::MethodCall<'de>;
-    type ReplyParams<'ser> = <Dp2Service as Service<UnixStream>>::ReplyParams<'ser>;
-    type ReplyError<'ser> = <Dp2Service as Service<UnixStream>>::ReplyError<'ser>;
-    type ReplyStream = <Dp2Service as Service<UnixStream>>::ReplyStream;
-    type ReplyStreamParams = <Dp2Service as Service<UnixStream>>::ReplyStreamParams;
-    type ReplyStreamError = <Dp2Service as Service<UnixStream>>::ReplyStreamError;
-    type Upgrade = <Dp2Service as Service<UnixStream>>::Upgrade;
+impl Service<ClientSocket> for ClientService {
+    type MethodCall<'de> = <Dp2Service as Service<ClientSocket>>::MethodCall<'de>;
+    type ReplyParams<'ser> = <Dp2Service as Service<ClientSocket>>::ReplyParams<'ser>;
+    type ReplyError<'ser> = <Dp2Service as Service<ClientSocket>>::ReplyError<'ser>;
+    type ReplyStream = <Dp2Service as Service<ClientSocket>>::ReplyStream;
+    type ReplyStreamParams = <Dp2Service as Service<ClientSocket>>::ReplyStreamParams;
+    type ReplyStreamError = <Dp2Service as Service<ClientSocket>>::ReplyStreamError;
+    type Upgrade = <Dp2Service as Service<ClientSocket>>::Upgrade;
 
     async fn handle<'ser>(
         &'ser mut self,
         call: &'ser Call<Self::MethodCall<'_>>,
-        connection: &mut Connection<UnixStream>,
+        connection: &mut Connection<ClientSocket>,
         fds: Vec<OwnedFd>,
     ) -> HandleResult<
         Self::ReplyParams<'ser>,
@@ -918,9 +921,10 @@ where
             () = &mut shutdown => break Ok(()),
             Some(()) = clients.next() => {}
             accepted = listener.accept() => match accepted {
-                Ok(Some(connection)) => {
+                Ok(Some(connection)) if clients.len() < MAX_CONNECTIONS => {
                     clients.push(serve_client(connection, interface.clone(), close));
                 }
+                Ok(Some(_)) => debug!(MAX_CONNECTIONS, "Varlink connection limit reached"),
                 Ok(None) => break Ok(()),
                 Err(err) => break Err(err.into()),
             }
@@ -960,6 +964,7 @@ async fn serve_client(
     };
     // A zlink server awaits each socket write before serving another
     // connection.
+    let connection = Connection::new(ClientSocket::from_accepted(connection));
     let client = Server::new(NoMoreConnections::default(), service).with_connections([connection]);
     tokio::select! {
         biased;
@@ -993,9 +998,9 @@ async fn peer_disconnected(peer: &TokioUnixStream) -> std::io::Result<()> {
 struct NoMoreConnections(bool);
 
 impl zlink::Listener for NoMoreConnections {
-    type Socket = UnixStream;
+    type Socket = ClientSocket;
 
-    async fn accept(&mut self) -> zlink::Result<Option<Connection<UnixStream>>> {
+    async fn accept(&mut self) -> zlink::Result<Option<Connection<ClientSocket>>> {
         if std::mem::replace(&mut self.0, true) {
             return future::pending().await;
         }
@@ -1051,6 +1056,147 @@ mod tests {
 
     use super::*;
     use crate::Dp2VarlinkClient;
+
+    fn test_controller() -> Result<PipelineController, dp2_core::EffectError> {
+        PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn the_server_closes_connections_above_the_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-robust.sock");
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, test_controller()?, async {
+            let _ = stopped.await;
+        });
+        let clients = async {
+            let mut connected = Vec::new();
+            for _ in 0..64 {
+                let mut client = Dp2VarlinkClient::connect(&socket).await?;
+                client.get_status().await?;
+                connected.push(client);
+            }
+            let mut excess = TokioUnixStream::connect(&socket).await?;
+            let mut received = Vec::new();
+            excess.read_to_end(&mut received).await?;
+            assert_eq!(received, Vec::<u8>::new());
+            connected[0].get_status().await?;
+            let _ = shutdown.send(());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+
+        let (server, clients) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, clients)
+        })
+        .await?;
+        server?;
+        clients
+    }
+
+    #[tokio::test]
+    async fn the_request_limit_includes_the_terminator_and_resets_each_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-robust.sock");
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, test_controller()?, async {
+            let _ = stopped.await;
+        });
+        let client = async {
+            let mut socket = BufReader::new(TokioUnixStream::connect(&socket).await?);
+            let mut request = br#"{"method":"uk.org.orangesquash.dp2.ResetDepthState"}"#.to_vec();
+            request.resize(64 * 1024 - 1, b' ');
+            request.push(0);
+
+            for _ in 0..2 {
+                socket.get_mut().write_all(&request).await?;
+                let mut reply = Vec::new();
+                socket.read_until(0, &mut reply).await?;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&reply[..reply.len() - 1])?,
+                    serde_json::json!({ "parameters": { "ok": true }, "continues": false })
+                );
+            }
+
+            let terminator = request.last_mut().expect("request terminator");
+            *terminator = b' ';
+            socket.get_mut().write_all(&request).await?;
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await?;
+            assert_eq!(received, Vec::<u8>::new());
+            let _ = shutdown.send(());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        server?;
+        client
+    }
+
+    fn blocked_socket() -> Result<(Connection<UnixStream>, TokioUnixStream, usize), VarlinkError> {
+        use std::{io::Write as _, os::unix::net::UnixStream as StdUnixStream};
+
+        let (mut server, peer) = StdUnixStream::pair()?;
+        server.set_nonblocking(true)?;
+        peer.set_nonblocking(true)?;
+        let mut queued = 0;
+        loop {
+            match server.write(&[b' '; 8192]) {
+                Ok(written) => queued += written,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok((
+            Connection::new(UnixStream::try_from(server)?),
+            TokioUnixStream::from_std(peer)?,
+            queued,
+        ))
+    }
+
+    fn test_interface(controller: PipelineController) -> Dp2Interface {
+        Dp2Interface {
+            controller,
+            sources: WorkQueue::new().0,
+            models: WorkQueue::new().0,
+            background: TaskTracker::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_with_no_write_progress_is_disconnected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (connection, mut peer, queued) = blocked_socket()?;
+        peer.write_all(b"{\"method\":\"uk.org.orangesquash.dp2.GetStatus\"}\0")
+            .await?;
+        let close = SourceStop::new();
+        let interface = test_interface(test_controller()?);
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            serve_client(connection, interface, &close),
+        )
+        .await?;
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await?;
+        assert_eq!(received, vec![b' '; queued]);
+        Ok(())
+    }
 
     struct GatedImport {
         sources: FakeSourceFactory,
