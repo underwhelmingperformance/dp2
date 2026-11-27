@@ -22,7 +22,7 @@ use ndarray::ArrayView4;
 use tracing::warn;
 use zlink::{Connection, proxy, tokio::unix::Stream};
 
-use super::{InferenceError, slot};
+use super::{InferenceError, scope, slot};
 use crate::{
     Acknowledged, Deadline, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
     LoadSettings,
@@ -187,6 +187,11 @@ impl RemoteSession {
         drop(command);
 
         let runtime = ConnectionRuntime::new()?;
+        // The child does nothing until its first call, so it is in its scope
+        // before it loads a model.
+        if let Some(pid) = child.id() {
+            runtime.block_on(scope::place(pid));
+        }
         ours.set_nonblocking(true)?;
         let mut connection = runtime
             .block_on(async {
@@ -199,28 +204,7 @@ impl RemoteSession {
         if let FocalLengthPolicy::EstimateWithModel(path) = &config.focal_length {
             fds.push(File::open(path)?.into());
         }
-        let settings = LoadSettings {
-            session: SESSION.to_owned(),
-            execution_provider: config.execution_provider.as_str().to_owned(),
-            provider_libraries: config
-                .provider_libraries
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-            ort_dylib: config
-                .ort_dylib_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            compiled_model_dir: config
-                .compiled_model_dir
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            intra_threads: config
-                .intra_threads
-                .and_then(|threads| u32::try_from(threads).ok()),
-            focal_model: fds.len() == 2,
-            gpu_address: config.gpu_address.map(|address| address.to_string()),
-        };
+        let settings = load_settings(config, fds.len() == 2);
         let loaded = runtime
             .block_on(async {
                 tokio::time::timeout(Deadline::FIRST, connection.load(&settings, fds)).await
@@ -366,6 +350,33 @@ impl RemoteSession {
         warn!(?limit, "the inference process did not answer in time");
         self.child.kill();
         InferenceError::DeadlineExceeded { limit }
+    }
+}
+
+/// The settings of `Load` for `config`. `focal_model` is whether the call
+/// also passes a focal length model.
+fn load_settings(config: &DepthPro2Config, focal_model: bool) -> LoadSettings {
+    LoadSettings {
+        session: SESSION.to_owned(),
+        execution_provider: config.execution_provider.as_str().to_owned(),
+        provider_libraries: config
+            .provider_libraries
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        ort_dylib: config
+            .ort_dylib_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        compiled_model_dir: config
+            .compiled_model_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        intra_threads: config
+            .intra_threads
+            .and_then(|threads| u32::try_from(threads).ok()),
+        focal_model,
+        gpu_address: config.gpu_address.map(|address| address.to_string()),
     }
 }
 

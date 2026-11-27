@@ -49,8 +49,9 @@ Use British English for project-owned prose.
   `TensorSession` over that interface, and the tensors travel through sealed
   memfds. `RemoteSession` kills a child that misses its `Deadline`, and
   `SupervisedSession` starts a new child when the child or its connection fails,
-  after a delay that `Backoff` doubles with each failure in a row. It builds on
-  Linux only.
+  after a delay that `Backoff` doubles with each failure in a row. When the
+  daemon runs as a systemd user service, each child runs in a transient scope
+  unit, which the daemon creates with `zbus`. It builds on Linux only.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors

@@ -161,6 +161,23 @@
             assert "dp2-video-flower" in nodes, nodes
             assert "dp2-depth" in nodes, nodes
 
+        with subtest("the inference process runs in a scope of its own"):
+            scopes = [
+                unit["unit"]
+                for unit in json.loads(
+                    as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
+                )
+            ]
+            assert len(scopes) == 1, scopes
+            shown = as_alice(f"systemctl --user show -p Slice -p OOMPolicy -p CollectMode {scopes[0]}")
+            daemon_slice = as_alice("systemctl --user show -p Slice --value dp2.service").strip()
+            properties = dict(line.split("=", 1) for line in shown.split())
+            assert properties == {
+                "Slice": daemon_slice,
+                "OOMPolicy": "continue",
+                "CollectMode": "inactive-or-failed",
+            }, (properties, daemon_slice)
+
         with subtest("hot-swap effects and models over Varlink at runtime"):
             as_alice("dp2 set-effect depth-map --colormap grayscale")
             dp2_await(
