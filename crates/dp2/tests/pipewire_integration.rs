@@ -8,13 +8,13 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "../../dp2-pipewire/tests/support/mod.rs"]
+mod support;
+
 use std::{
-    io::{BufRead, BufReader},
-    os::{fd::OwnedFd, unix::net::UnixListener},
+    os::unix::net::UnixListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    thread,
+    process::{Command, Stdio},
 };
 
 use dp2_core::{
@@ -27,96 +27,13 @@ use dp2_pipewire::{
 };
 use dp2_varlink::{CameraStateInfo, Dp2VarlinkClient};
 use pretty_assertions::assert_eq;
+use support::{ChildGuard, activated, start_pipewire};
 
 const REMOTE_NAME: &str = "pipewire-dp2-test";
 const SOURCE_NODE: &str = "dp2-test-camera";
 const SINK_NODE: &str = "dp2-depth-test";
 const FRAME_WIDTH: u32 = 640;
 const FRAME_HEIGHT: u32 = 480;
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn isolated(command: &str, runtime_dir: &Path) -> Command {
-    let mut command = Command::new(command);
-    command
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("PIPEWIRE_RUNTIME_DIR", runtime_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-/// Runs `program` with `listener` as its first activation socket,
-/// descriptor 3, as systemd passes one. Clients can connect to the socket
-/// before the program is ready, so nothing waits for the socket to appear.
-fn activated(
-    program: &str,
-    listener: UnixListener,
-    runtime_dir: &Path,
-) -> Result<Command, std::io::Error> {
-    listener.set_nonblocking(true)?;
-    let mut command = isolated("sh", runtime_dir);
-    command
-        .args([
-            "-c",
-            r#"LISTEN_PID=$$ exec "$0" "$@" 3<&0 0</dev/null"#,
-            program,
-        ])
-        .env("LISTEN_FDS", "1")
-        .stdin(OwnedFd::from(listener));
-    Ok(command)
-}
-
-fn start_isolated_pipewire(
-    runtime_dir: &Path,
-) -> Result<(ChildGuard, ChildGuard), Box<dyn std::error::Error>> {
-    let listener = UnixListener::bind(runtime_dir.join(REMOTE_NAME))?;
-    let pipewire = ChildGuard(
-        activated("pipewire", listener, runtime_dir)?
-            .env("PIPEWIRE_CORE", REMOTE_NAME)
-            .spawn()?,
-    );
-    let wireplumber = ChildGuard(
-        isolated("wireplumber", runtime_dir)
-            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
-            .spawn()?,
-    );
-    wait_for_wireplumber(runtime_dir)?;
-    Ok((pipewire, wireplumber))
-}
-
-/// Waits until WirePlumber has created its `default` metadata, which it does
-/// once it manages the graph. Until then, nothing links a capture stream to
-/// its camera.
-fn wait_for_wireplumber(runtime_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut monitor = ChildGuard(
-        isolated("pw-metadata", runtime_dir)
-            .env("PIPEWIRE_REMOTE", REMOTE_NAME)
-            .args(["--monitor", "--name", "default"])
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    let stdout = monitor.0.stdout.take().ok_or("pw-metadata has no output")?;
-    let (found_tx, found_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let found = BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line.starts_with("Found \"default\" metadata"));
-        let _ = found_tx.send(found);
-    });
-    match found_rx.recv() {
-        Ok(true) => Ok(()),
-        _ => Err("WirePlumber did not create its default metadata".into()),
-    }
-}
 
 /// Waits for changes to the camera list until it includes `node_name`.
 async fn wait_for_camera(
@@ -214,6 +131,11 @@ fn spawn_dp2_daemon(
             ort_dylib,
             "--effect",
             "depth-map",
+            "--execution-provider",
+            "cpu",
+            "--gpu",
+            "off",
+            "--no-auto-download",
             "--colormap",
             "turbo",
         ])
@@ -313,8 +235,8 @@ async fn verify_depth_and_hot_swap(
 async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
 -> Result<(), Box<dyn std::error::Error>> {
     let model_path = PathBuf::from(
-        std::env::var("DP2_MODEL_PATH")
-            .expect("DP2_MODEL_PATH must point to the Depth Pro 2 ONNX model"),
+        std::env::var("DP2_TEST_MODEL")
+            .expect("DP2_TEST_MODEL must point to the Depth Pro 2 ONNX model"),
     );
     let video_path = PathBuf::from(
         std::env::var("DP2_TEST_VIDEO").expect("DP2_TEST_VIDEO must point to a test video file"),
@@ -324,12 +246,10 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
 
     let dims = Dimensions::new(FRAME_WIDTH, FRAME_HEIGHT)?;
     let runtime_dir = tempfile::tempdir()?;
-    let (_pipewire, _wireplumber) = start_isolated_pipewire(runtime_dir.path())?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
 
     let varlink_socket = runtime_dir.path().join("uk.org.orangesquash.dp2");
-    let remote_full_path = runtime_dir.path().join(REMOTE_NAME);
-
-    let connection = PipeWireConnection::connect(Some(&remote_full_path.to_string_lossy()))?;
+    let connection = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
     let mut changes = connection.subscribe();
     let video = connection.publish_video(
         PipeWireSinkConfig::new(SOURCE_NODE, "Integration Test Video Camera", dims),
@@ -347,8 +267,8 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
 
     let mut dp2_child =
         spawn_dp2_daemon(runtime_dir.path(), &model_path, &ort_dylib, &varlink_socket)?;
-    wait_for_camera(&connection, &mut changes, SINK_NODE).await;
     assert_varlink_introspection(&varlink_socket)?;
+    wait_for_camera(&connection, &mut changes, SINK_NODE).await;
 
     let mut consumer =
         connection.open_capture(PipeWireSourceConfig::new(SourceTarget::named(SINK_NODE)?))?;

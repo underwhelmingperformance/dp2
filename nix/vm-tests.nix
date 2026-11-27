@@ -14,15 +14,9 @@
     modelStream4 = config.dp2.testModels.smallStream4;
     modelBase = config.dp2.testModels.base;
 
-    testVideoFile = pkgs.fetchurl {
-      name = "flower.webm";
-      url = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm";
-      hash = "sha256-xvijSJUzlVmKmnO5urFnZDZBB5e86fOY9L4VMdbnbdo=";
-    };
-
     testVideoDir = pkgs.runCommandLocal "dp2-test-videos" {} ''
       mkdir -p "$out"
-      ln -s ${testVideoFile} "$out/flower.webm"
+      ln -s ${config.dp2.testVideo} "$out/flower.webm"
     '';
 
     testVideo = "${testVideoDir}/flower.webm";

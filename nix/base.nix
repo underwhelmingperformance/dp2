@@ -70,6 +70,11 @@
         type = t.attrsOf t.package;
         description = "Depth Pro 2 models that the tests run";
       };
+
+      testVideo = lib.mkOption {
+        type = t.package;
+        description = "Video file used by the PipeWire tests";
+      };
     };
   });
 
@@ -156,6 +161,12 @@
           url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx";
           hash = "sha256-OgvyUNCrdVxpozQDE7Y7/CaF8zt5CEd+EfCJmBGgnkk=";
         };
+      };
+
+      testVideo = pkgs.fetchurl {
+        name = "flower.webm";
+        url = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm";
+        hash = "sha256-xvijSJUzlVmKmnO5urFnZDZBB5e86fOY9L4VMdbnbdo=";
       };
 
       devShellDigest = pkgs.writeShellApplication {
