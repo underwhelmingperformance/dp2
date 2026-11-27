@@ -29,10 +29,12 @@ zlink.workspace = true
 command-fds.workspace = true
 dp2-depth.workspace = true
 dp2-gpu.workspace = true
+futures-util.workspace = true
 listenfd.workspace = true
 ndarray.workspace = true
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 tokio.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true

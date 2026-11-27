@@ -6,6 +6,7 @@ mod child;
 mod error;
 mod loader;
 mod remote;
+mod scope;
 mod slot;
 mod supervised;
 
