@@ -195,9 +195,42 @@ Under systemd, the daemon asks the user's service manager to put each child in a
 transient scope unit, such as `dp2-infer-1234.scope`, with `StartTransientUnit`
 on D-Bus. The scope uses a dedicated child slice beneath the daemon's service
 slice. The daemon passes the child's pidfd (`PIDFDs`), `OOMPolicy=continue`,
-`MemoryMax=` and `CollectMode=inactive-or-failed`. Each inference or variant
-worker has a 15 GiB limit by default. `dp2 run --child-memory-max` and
-`services.dp2.childMemoryMax` accept a positive size such as `8G` or `infinity`.
+`MemoryMax=` and `CollectMode=inactive-or-failed`. Each inference child has an
+11 GiB limit by default, including the children that run a variant's quality and
+speed checks. Each model-variant worker that calibrates and converts models has
+a 15 GiB limit.
+
+| Child          | `dp2 run` option              | NixOS and Home Manager option         |
+| -------------- | ----------------------------- | ------------------------------------- |
+| Inference      | `--inference-memory-max`      | `services.dp2.inferenceMemoryMax`     |
+| Variant worker | `--variant-worker-memory-max` | `services.dp2.variantWorkerMemoryMax` |
+
+Both limits accept a positive byte count, a binary size such as `8G` or `8GiB`,
+or `infinity`. The existing `--child-memory-max` and
+`services.dp2.childMemoryMax` set both limits. A specific limit takes precedence
+for its child.
+
+For each kind of child, the default is twice its largest measured peak, rounded
+up to a whole GiB, with a minimum of 4 GiB. The largest variant worker peak on
+Bonington was 7,841,517,568 bytes (7.30 GiB), during CPU calibration of Base
+FP32.
+
+The following inference scope peaks are in bytes. The Bonington runs used the
+packaged MIGraphX gfx1152 plugin with ONNX Runtime 1.31.0, separate empty
+compiled-model caches and a looping test video. The runs overlapped. We reset
+`memory.peak` after load and after the first depth result, then sampled 32 later
+inference durations reported by the daemon.
+
+| Model      |          Load | First inference | Steady inference |
+| ---------- | ------------: | --------------: | ---------------: |
+| Small FP32 |   578,691,072 |   3,071,627,264 |    2,736,525,312 |
+| Small FP16 |   381,116,416 |   2,088,259,584 |    1,944,612,864 |
+| Base FP32  | 2,150,846,464 |   5,659,389,952 |    4,800,835,584 |
+| Base FP16  |   958,799,872 |   3,498,889,216 |    3,069,063,168 |
+
+The first inference on Base FP32 took 444 s and peaked at 5.27 GiB, the largest
+inference peak. Compilation runs in the same scope as inference, so the default
+includes its peak.
 
 systemd recommends scopes for a manager that starts its own processes
 ([CGROUP_DELEGATION][delegation]). A scope manages processes that something else

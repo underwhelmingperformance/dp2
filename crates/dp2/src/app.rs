@@ -363,7 +363,7 @@ async fn run_control_command<W: Write>(
 #[cfg(target_os = "linux")]
 fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
     let loader = dp2_inference::ChildEstimatorLoader::new("/proc/self/exe")
-        .with_memory_max(args.child_memory_max);
+        .with_memory_max(args.inference_memory_max());
     let xdg_state = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let home = env::var_os("HOME").map(PathBuf::from);
     let Some(path) =
@@ -426,8 +426,10 @@ fn output_allocator() -> Option<Arc<dyn dp2_core::OutputMemoryAllocator>> {
 fn variant_support(args: &RunArgs, input: Arc<PipelineInput>) -> Option<VariantSupport> {
     Some(VariantSupport {
         maker: Arc::new(
-            dp2_inference::ChildVariantMaker::new("/proc/self/exe")
-                .with_memory_max(args.child_memory_max),
+            dp2_inference::ChildVariantMaker::new("/proc/self/exe").with_memory_limits(
+                args.inference_memory_max(),
+                args.variant_worker_memory_max(),
+            ),
         ),
         frames: input,
     })

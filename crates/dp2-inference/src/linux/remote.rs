@@ -258,7 +258,10 @@ impl RemoteSession {
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn start(executable: &Path, config: &DepthPro2Config) -> Result<Self, InferenceError> {
-        Self::start_with(&ChildSettings::new(executable), config)
+        Self::start_with(
+            &ChildSettings::new(executable, ChildMemoryMax::INFERENCE),
+            config,
+        )
     }
 
     pub(super) fn start_with(
@@ -566,10 +569,10 @@ pub(super) struct ChildSettings {
 }
 
 impl ChildSettings {
-    pub(super) fn new(executable: impl Into<PathBuf>) -> Self {
+    pub(super) fn new(executable: impl Into<PathBuf>, memory_max: ChildMemoryMax) -> Self {
         Self {
             executable: executable.into(),
-            memory_max: ChildMemoryMax::default(),
+            memory_max,
         }
     }
 }
@@ -719,7 +722,7 @@ mod tests {
         let hung = RemoteSession::infer_reply(&mut child, &mut deadline, future::pending()).await;
 
         assert_matches!(hung, Err(InferenceError::DeadlineExceeded { limit }) => {
-            assert_eq!(limit, Duration::from_secs(1200));
+            assert_eq!(limit, Duration::from_mins(20));
         });
     }
 

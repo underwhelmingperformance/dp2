@@ -4,9 +4,11 @@
 
 use std::{fmt, str::FromStr};
 
-const DEFAULT_CHILD_MEMORY_MAX: u64 = 15 * 1024_u64.pow(3);
+const GIB: u64 = 1024_u64.pow(3);
 
 /// A systemd memory limit for each inference or model-variant child.
+/// Use [`Self::INFERENCE`] for inference. The [`Default`] is
+/// [`Self::VARIANT_WORKER`].
 ///
 /// # Examples
 ///
@@ -21,6 +23,21 @@ const DEFAULT_CHILD_MEMORY_MAX: u64 = 15 * 1024_u64.pow(3);
 pub struct ChildMemoryMax(u64);
 
 impl ChildMemoryMax {
+    /// The default limit for a child that runs inference.
+    pub const INFERENCE: Self = Self::for_peak(5_659_389_952);
+
+    /// The default limit for a worker that calibrates and converts models.
+    pub const VARIANT_WORKER: Self = Self::for_peak(7_841_517_568);
+
+    const fn for_peak(peak_bytes: u64) -> Self {
+        let floor = 4 * GIB;
+        let rounded = (2 * peak_bytes).next_multiple_of(GIB);
+        if rounded < floor {
+            return Self(floor);
+        }
+        Self(rounded)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) const fn systemd_value(self) -> u64 {
         self.0
@@ -29,7 +46,7 @@ impl ChildMemoryMax {
 
 impl Default for ChildMemoryMax {
     fn default() -> Self {
-        Self(DEFAULT_CHILD_MEMORY_MAX)
+        Self::VARIANT_WORKER
     }
 }
 

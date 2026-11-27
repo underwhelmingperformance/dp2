@@ -27,10 +27,13 @@
         "--provider-library"
         "${webgpuPackage}/${webgpuPackage.pluginPath}"
       ];
-    memoryArgs = lib.optionals (cfg.childMemoryMax != null) [
-      "--child-memory-max"
-      (toString cfg.childMemoryMax)
-    ];
+    memoryArgs = lib.concatLists (lib.mapAttrsToList
+      (flag: limit: lib.optionals (limit != null) ["--${flag}" (toString limit)])
+      {
+        child-memory-max = cfg.childMemoryMax;
+        inference-memory-max = cfg.inferenceMemoryMax;
+        variant-worker-memory-max = cfg.variantWorkerMemoryMax;
+      });
     ortLibName =
       if pkgs.stdenv.hostPlatform.isDarwin
       then "libonnxruntime.dylib"
@@ -39,6 +42,20 @@
     execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ memoryArgs ++ cfg.extraArgs);
     ortEnv = lib.optional (cfg.onnxruntimePackage != null) "ORT_DYLIB_PATH=${cfg.onnxruntimePackage}/lib/${ortLibName}";
   };
+
+  mkMemoryMaxOption = lib: description:
+    lib.mkOption {
+      type = lib.types.nullOr (lib.types.oneOf [
+        lib.types.ints.positive
+        (lib.types.strMatching "infinity|[0-9]*[1-9][0-9]*([KMGTPE](iB)?|B)?")
+      ]);
+      default = null;
+      example = "8G";
+      description = ''
+        ${description}
+        Use bytes, a binary unit such as 8G or 8GiB, or infinity.
+      '';
+    };
 
   mkOptions = {
     lib,
@@ -115,18 +132,18 @@
       webgpu.enable = lib.mkEnableOption "the WebGPU execution provider plugin";
     };
 
-    childMemoryMax = lib.mkOption {
-      type = lib.types.nullOr (lib.types.oneOf [
-        lib.types.ints.positive
-        (lib.types.strMatching "infinity|[0-9]*[1-9][0-9]*([KMGTPE](iB)?|B)?")
-      ]);
-      default = null;
-      example = "8G";
-      description = ''
-        Memory limit for each inference or model-variant child. Use bytes, a binary
-        unit such as 8G or 8GiB, or infinity. The daemon supplies the default.
-      '';
-    };
+    childMemoryMax = mkMemoryMaxOption lib ''
+      Override both child memory limits unless a specific limit is set.
+    '';
+
+    inferenceMemoryMax = mkMemoryMaxOption lib ''
+      Memory limit for each inference child. The daemon supplies the default.
+    '';
+
+    variantWorkerMemoryMax = mkMemoryMaxOption lib ''
+      Memory limit for each child that calibrates and converts models.
+      The daemon supplies the default.
+    '';
 
     onnxruntimePackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;

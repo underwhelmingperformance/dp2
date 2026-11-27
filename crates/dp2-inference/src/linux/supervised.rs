@@ -13,7 +13,7 @@ use ndarray::ArrayView4;
 use tracing::{info, warn};
 
 use super::{InferenceError, RemoteSession, remote::ChildSettings};
-use crate::{Backoff, OutcomeRecorder, ProviderFailure};
+use crate::{Backoff, ChildMemoryMax, OutcomeRecorder, ProviderFailure};
 
 /// A [`RemoteSession`] that starts its child again when the child or the
 /// connection fails. The frame that failed gets an error. Later frames also
@@ -77,7 +77,7 @@ impl SupervisedSession {
         recorder: OutcomeRecorder,
     ) -> Result<Self, InferenceError> {
         Self::start_with(
-            &ChildSettings::new(executable),
+            &ChildSettings::new(executable, ChildMemoryMax::INFERENCE),
             config,
             clock,
             restarts,

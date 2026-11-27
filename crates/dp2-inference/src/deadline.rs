@@ -115,7 +115,7 @@ mod tests {
 
     #[rstest]
     #[case::cpu(ExecutionProvider::Cpu, Duration::from_secs(300))]
-    #[case::migraphx(ExecutionProvider::Migraphx, Duration::from_secs(1200))]
+    #[case::migraphx(ExecutionProvider::Migraphx, Duration::from_mins(20))]
     fn only_the_first_call_gets_the_provider_limit(
         #[case] provider: ExecutionProvider,
         #[case] first: Duration,

@@ -39,7 +39,8 @@ struct Environment {
 /// the backend.
 #[derive(Debug, Clone)]
 pub struct ChildVariantMaker {
-    settings: ChildSettings,
+    inference: ChildSettings,
+    worker: ChildSettings,
 }
 
 impl ChildVariantMaker {
@@ -54,8 +55,10 @@ impl ChildVariantMaker {
     /// ```
     #[must_use]
     pub fn new(executable: impl Into<PathBuf>) -> Self {
+        let executable = executable.into();
         Self {
-            settings: ChildSettings::new(executable),
+            inference: ChildSettings::new(executable.clone(), ChildMemoryMax::INFERENCE),
+            worker: ChildSettings::new(executable, ChildMemoryMax::VARIANT_WORKER),
         }
     }
 
@@ -70,8 +73,29 @@ impl ChildVariantMaker {
     /// # Ok::<(), dp2_inference::InvalidChildMemoryMax>(())
     /// ```
     #[must_use]
-    pub fn with_memory_max(mut self, memory_max: ChildMemoryMax) -> Self {
-        self.settings.memory_max = memory_max;
+    pub fn with_memory_max(self, memory_max: ChildMemoryMax) -> Self {
+        self.with_memory_limits(memory_max, memory_max)
+    }
+
+    /// Sets separate limits for inference and for calibration and conversion.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_inference::{ChildMemoryMax, ChildVariantMaker};
+    ///
+    /// let _maker = ChildVariantMaker::new("/proc/self/exe")
+    ///     .with_memory_limits(ChildMemoryMax::INFERENCE, "16G".parse()?);
+    /// # Ok::<(), dp2_inference::InvalidChildMemoryMax>(())
+    /// ```
+    #[must_use]
+    pub fn with_memory_limits(
+        mut self,
+        inference_max: ChildMemoryMax,
+        worker_max: ChildMemoryMax,
+    ) -> Self {
+        self.inference.memory_max = inference_max;
+        self.worker.memory_max = worker_max;
         self
     }
 }
@@ -95,7 +119,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut reference =
-            RemoteSession::start_with(&self.settings, &reference_config).map_err(inference)?;
+            RemoteSession::start_with(&self.inference, &reference_config).map_err(inference)?;
         let spec = reference.graph_spec().clone();
         let dims = spec.input_dimensions;
         let focal_length_px = match spec.focal {
@@ -111,7 +135,7 @@ impl VariantMaker for ChildVariantMaker {
         let expected = depths(&mut reference, &views, focal_length_px).map_err(inference)?;
         drop(reference);
 
-        let mut worker = VariantWorker::start_with(&self.settings).map_err(inference)?;
+        let mut worker = VariantWorker::start_with(&self.worker).map_err(inference)?;
         let calibration = worker
             .calibrate(&reference_config, &views, focal_length_px)
             .map_err(inference)?;
@@ -127,7 +151,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut variant =
-            RemoteSession::start_with(&self.settings, &variant_config).map_err(inference)?;
+            RemoteSession::start_with(&self.inference, &variant_config).map_err(inference)?;
         let actual = depths(&mut variant, &views, focal_length_px).map_err(inference)?;
 
         let check = VariantCheck::compare(&expected, &actual);
@@ -145,7 +169,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut original =
-            RemoteSession::start_with(&self.settings, &original_config).map_err(inference)?;
+            RemoteSession::start_with(&self.inference, &original_config).map_err(inference)?;
         for frame in &views {
             original
                 .try_infer(frame, focal_length_px)
