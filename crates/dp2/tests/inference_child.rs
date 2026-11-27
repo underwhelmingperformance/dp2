@@ -116,6 +116,7 @@ fn a_session_can_be_dropped_inside_an_async_task() -> Result<(), Box<dyn std::er
 enum Outcome {
     Depth,
     Restarting,
+    DeadlineExceeded,
     Failed,
 }
 
@@ -123,14 +124,11 @@ impl From<Result<RawDepth, DepthError>> for Outcome {
     fn from(result: Result<RawDepth, DepthError>) -> Self {
         match result {
             Ok(_) => Self::Depth,
-            Err(DepthError::Inference(cause))
-                if matches!(
-                    cause.downcast_ref::<InferenceError>(),
-                    Some(InferenceError::Restarting)
-                ) =>
-            {
-                Self::Restarting
-            }
+            Err(DepthError::Inference(cause)) => match cause.downcast_ref::<InferenceError>() {
+                Some(InferenceError::Restarting) => Self::Restarting,
+                Some(InferenceError::DeadlineExceeded { .. }) => Self::DeadlineExceeded,
+                _ => Self::Failed,
+            },
             Err(_) => Self::Failed,
         }
     }
@@ -162,6 +160,47 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
         (
             true,
             [Outcome::Failed, Outcome::Restarting],
+            Outcome::Depth,
+            false
+        )
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_hung_child_is_killed_at_the_deadline() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = Arc::new(FakeClock::with_step(Duration::ZERO));
+    let mut session = SupervisedSession::start(&dp2_executable(), &child_config()?, clock.clone())?;
+    let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    let focal_length_px = Some(500.0);
+    let first = session.pid().ok_or("the first child has no process ID")?;
+
+    // The deadline ignores the first call and measures the second.
+    let measured = [
+        Outcome::from(session.infer(&pixels.view(), focal_length_px)),
+        Outcome::from(session.infer(&pixels.view(), focal_length_px)),
+    ];
+    let stopped = Command::new("kill")
+        .args(["-STOP", &first.to_string()])
+        .status()?;
+    let hung = Outcome::from(session.infer(&pixels.view(), focal_length_px));
+    clock.advance(Backoff::FIRST);
+    let restarted = Outcome::from(session.infer(&pixels.view(), focal_length_px));
+    let second = session.pid().ok_or("the second child has no process ID")?;
+
+    assert_eq!(
+        (
+            measured,
+            stopped.success(),
+            hung,
+            restarted,
+            first == second
+        ),
+        (
+            [Outcome::Depth, Outcome::Depth],
+            true,
+            Outcome::DeadlineExceeded,
             Outcome::Depth,
             false
         )

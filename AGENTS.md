@@ -47,9 +47,10 @@ Use British English for project-owned prose.
   the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
   daemon passes as `LISTEN_FDS`. `RemoteSession` implements `dp2-depth`'s
   `TensorSession` over that interface, and the tensors travel through sealed
-  memfds. `SupervisedSession` starts a new child when the child or its
-  connection fails, after a delay that `Backoff` doubles with each failure in a
-  row. It builds on Linux only.
+  memfds. `RemoteSession` kills a child that misses its `Deadline`, and
+  `SupervisedSession` starts a new child when the child or its connection fails,
+  after a delay that `Backoff` doubles with each failure in a row. It builds on
+  Linux only.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors

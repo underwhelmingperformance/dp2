@@ -10,6 +10,7 @@ use std::{
     },
     path::Path,
     process::{Child, Command},
+    time::{Duration, Instant},
 };
 
 use command_fds::{CommandFdExt, FdMapping};
@@ -23,7 +24,8 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 
 use super::{InferenceError, slot};
 use crate::{
-    Acknowledged, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply, LoadSettings,
+    Acknowledged, Deadline, FocalInfo, FocalReply, InferReply, InferenceServiceError, LoadReply,
+    LoadSettings,
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
@@ -85,6 +87,44 @@ impl Drop for ConnectionRuntime {
     }
 }
 
+/// The child process of a [`RemoteSession`]. Dropping it kills the child and
+/// reaps it on a thread of its own, because the daemon can drop a session
+/// inside an async task, where waiting for the child would block other tasks.
+struct ChildProcess(Option<Child>);
+
+impl ChildProcess {
+    fn id(&self) -> Option<u32> {
+        self.0.as_ref().map(Child::id)
+    }
+
+    /// Kills the child, which stays unreaped until the drop, so its process
+    /// ID cannot be reused in the meantime.
+    fn kill(&mut self) {
+        if let Some(child) = &mut self.0
+            && let Err(err) = child.kill()
+        {
+            warn!(error = %err, "could not kill the inference process");
+        }
+    }
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        let reaper = std::thread::Builder::new()
+            .name("dp2-infer-reaper".into())
+            .spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        if let Err(err) = reaper {
+            warn!(error = %err, "could not start a thread to stop the inference process");
+        }
+    }
+}
+
 /// A Depth Pro 2 model that runs in a child process. The child serves the
 /// inference interface on one end of a socket pair, and the tensors travel
 /// through sealed memfds that both processes read and write.
@@ -92,7 +132,8 @@ pub struct RemoteSession {
     // The connection drops before the runtime that drives it.
     connection: Connection<Stream>,
     runtime: ConnectionRuntime,
-    child: Option<Child>,
+    child: ChildProcess,
+    deadline: Deadline,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
@@ -139,7 +180,7 @@ impl RemoteSession {
                 child_fd: 3,
             }])
             .map_err(|_| InferenceError::NoSocket)?;
-        let child = command.spawn()?;
+        let mut child = ChildProcess(Some(command.spawn()?));
         // The command keeps the child's end open until it drops. Closing it
         // here lets this process see the connection close when the child
         // exits.
@@ -181,8 +222,17 @@ impl RemoteSession {
             gpu_address: config.gpu_address.map(|address| address.to_string()),
         };
         let loaded = runtime
-            .block_on(connection.load(&settings, fds))
-            .ok_or(InferenceError::Stopped)???;
+            .block_on(async {
+                tokio::time::timeout(Deadline::FIRST, connection.load(&settings, fds)).await
+            })
+            .ok_or(InferenceError::Stopped)?;
+        let Ok(loaded) = loaded else {
+            child.kill();
+            return Err(InferenceError::DeadlineExceeded {
+                limit: Deadline::FIRST,
+            });
+        };
+        let loaded = loaded??;
 
         let input_dimensions = Dimensions::new(loaded.input.width, loaded.input.height)?;
         let focal_model_input = loaded
@@ -205,7 +255,8 @@ impl RemoteSession {
         Ok(Self {
             connection,
             runtime,
-            child: Some(child),
+            child,
+            deadline: Deadline::default(),
             // The child keeps the graph's tensor names. The estimator needs
             // only the input size and how the graph handles the focal length.
             spec: GraphSpec {
@@ -248,7 +299,7 @@ impl RemoteSession {
     /// ```
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        self.child.id()
     }
 
     /// Runs the model on `pixels`, as [`TensorSession::infer`] does, and
@@ -258,7 +309,9 @@ impl RemoteSession {
     /// # Errors
     ///
     /// Returns [`InferenceError::Service`] when the child returns an error,
-    /// and another variant when the child or the connection fails.
+    /// and [`InferenceError::DeadlineExceeded`] when the child does not answer
+    /// within the session's [`Deadline`], after killing the child. Returns
+    /// another variant when the child or the connection fails.
     ///
     /// # Examples
     ///
@@ -283,16 +336,36 @@ impl RemoteSession {
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, InferenceError> {
         slot::write(self.input.as_fd(), &values(pixels))?;
+        let limit = self.deadline.limit();
+        let started = Instant::now();
+        let connection = &mut self.connection;
         let reply = self
             .runtime
-            .block_on(self.connection.infer(SESSION, focal_length_px))
-            .ok_or(InferenceError::Stopped)???;
+            .block_on(async move {
+                tokio::time::timeout(limit, connection.infer(SESSION, focal_length_px)).await
+            })
+            .ok_or(InferenceError::Stopped)?;
+        let Ok(reply) = reply else {
+            return Err(self.hung(limit));
+        };
+        let reply = reply??;
+        self.deadline.record(started.elapsed());
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
         slot::read(self.output.as_fd(), &mut values_meters, &mut self.bytes)?;
         Ok(RawDepth {
             values_meters,
             focal_length_px: reply.focal_length_px,
         })
+    }
+}
+
+impl RemoteSession {
+    /// Kills a child that did not answer within `limit`. Later calls fail
+    /// because the connection closes.
+    fn hung(&mut self, limit: Duration) -> InferenceError {
+        warn!(?limit, "the inference process did not answer in time");
+        self.child.kill();
+        InferenceError::DeadlineExceeded { limit }
     }
 }
 
@@ -352,24 +425,6 @@ impl TensorSession for RemoteSession {
             Some(Ok(Err(err))) => warn!(error = %err, "the inference process could not reset"),
             Some(Err(err)) => warn!(error = %err, "could not ask the inference process to reset"),
             None => warn!("the inference connection has shut down"),
-        }
-    }
-}
-
-impl Drop for RemoteSession {
-    /// Stops the child without waiting for it, because the daemon can drop a
-    /// session inside an async task, where blocking stalls other tasks.
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let reaper = std::thread::Builder::new()
-                .name("dp2-infer-reaper".into())
-                .spawn(move || {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                });
-            if let Err(err) = reaper {
-                warn!(error = %err, "could not start a thread to stop the inference process");
-            }
         }
     }
 }

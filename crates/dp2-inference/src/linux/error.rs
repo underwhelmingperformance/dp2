@@ -20,6 +20,13 @@ pub enum InferenceError {
     /// The child returned an error.
     #[error(transparent)]
     Service(#[from] InferenceServiceError),
+    /// The inference process did not answer a call within the session's
+    /// [`Deadline`](crate::Deadline), so the session killed it.
+    #[error("the inference process did not answer within {limit:?}")]
+    DeadlineExceeded {
+        /// The limit for the call.
+        limit: std::time::Duration,
+    },
     /// The inference process failed, and the next one has not started yet.
     #[error("the inference process is restarting")]
     Restarting,
