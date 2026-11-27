@@ -8,11 +8,13 @@
 //! Linux, `RemoteSession` runs a model in the child through that interface.
 
 mod backoff;
+mod deadline;
 mod interface;
 #[cfg(target_os = "linux")]
 mod linux;
 
 pub use backoff::Backoff;
+pub use deadline::Deadline;
 pub use interface::{
     Acknowledged, FocalInfo, FocalReply, INTERFACE_NAME, InferReply, InferenceServiceError,
     LoadReply, LoadSettings, ProviderInfo, SizeInfo,

@@ -16,8 +16,8 @@ use super::{InferenceError, RemoteSession};
 use crate::Backoff;
 
 /// A [`RemoteSession`] that starts its child again when the child or the
-/// connection fails. The frame that failed gets an error, and so does each
-/// frame until the [`Backoff`] allows a new child.
+/// connection fails. The frame that failed gets an error. Later frames also
+/// get errors until [`Backoff`] allows a new child to start.
 pub struct SupervisedSession {
     executable: PathBuf,
     config: DepthPro2Config,

@@ -41,10 +41,14 @@ learning, and IPC adapters through dependency-injection traits:
   and runs it through `dp2-depth`'s `TensorSession`. The tensors travel through
   sealed memfds, and the `inference-child` check compares the child's depth with
   the depth that the same model gives in-process. The daemon loads models
-  through `SupervisedSession`. When the child exits or its connection fails, the
-  frame gets an error and the session starts a new child on a later frame. The
-  delay starts at 0.5 s, doubles with each failure in a row up to 30 s, and
-  resets after a frame succeeds.
+  through `SupervisedSession`. When the child exits, its connection fails, or it
+  misses its deadline, the frame gets an error and the session starts a new
+  child on a later frame. A provider can compile the model during the first
+  call, so the deadline is 300 s until the session has measured a later frame.
+  After that, it is eight times the typical inference time and at least 2 s, and
+  the session kills a child that misses it. The wait before a new child starts
+  is 0.5 s at first, doubles with each failure in a row up to 30 s, and resets
+  after a frame succeeds.
 - `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
   `ash`. The first pass converts NV12 frames to the depth model's input tensor
   and produces the same tensor as the CPU path. Its tests run on lavapipe in the
