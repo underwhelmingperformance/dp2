@@ -16,6 +16,7 @@ mod effects;
 mod error;
 mod frame;
 mod jobs;
+mod output_memory;
 mod parameters;
 mod pci;
 mod pipeline;
@@ -59,6 +60,7 @@ pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
 };
+pub use output_memory::{OutputMemory, OutputMemoryAllocator, PendingWrite};
 pub use parameters::{Choice, EffectGroup, ParameterKind, ParameterSpec};
 pub use pci::{InvalidPciAddress, PciAddress};
 pub use pipeline::{
