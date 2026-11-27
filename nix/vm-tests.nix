@@ -58,6 +58,74 @@
       ln -s ${modelBase} "$out/depthpro2-b.onnx"
     '';
 
+    vmCameraSeatTest = pkgs.testers.runNixOSTest {
+      name = "dp2-pipewire-camera-seat";
+      globalTimeout = 180;
+
+      defaults = {config, ...}: {
+        imports = [self.nixosModules.default];
+        boot.extraModulePackages = [config.boot.kernelPackages.v4l2loopback];
+        boot.kernelModules = ["v4l2loopback"];
+        boot.extraModprobeConfig = "options v4l2loopback devices=1 card_label=dp2-pipewire-seat";
+
+        users.users.alice = {
+          isNormalUser = true;
+          uid = 1000;
+          linger = true;
+          extraGroups = ["video"];
+        };
+
+        services.pipewire = {
+          enable = true;
+          wireplumber.enable = true;
+        };
+        services.dp2 = {
+          enable = true;
+          installSettings = false;
+          extraArgs = ["--no-auto-download"];
+        };
+        systemd.user.services.dp2.wantedBy = ["default.target"];
+        environment.systemPackages = [dp2Await];
+      };
+
+      nodes.protected = {};
+      nodes.headless.services.dp2.allowCamerasWithoutActiveSeat = true;
+
+      testScript = ''
+        import json
+        import shlex
+        from typing import Any
+        from test_driver.machine import QemuMachine
+
+        def as_alice(node: QemuMachine, cmd: str) -> str:
+            return node.succeed("su - alice -c " + shlex.quote("export XDG_RUNTIME_DIR=/run/user/1000; " + cmd))
+
+        def await_dp2(node: QemuMachine, *args: str) -> Any:
+            return json.loads(as_alice(node, "dp2-await " + shlex.join(args)))
+
+        start_all()
+        for node in (protected, headless):
+            node.wait_for_unit("user@1000.service")
+            node.wait_for_file("/dev/video0")
+            node.wait_for_file("/run/user/1000/uk.org.orangesquash.dp2")
+            node.wait_for_unit("dp2.service", "alice")
+            node.wait_for_unit("wireplumber.service", "alice")
+            sessions = json.loads(node.succeed("loginctl list-sessions --json=short"))
+            assert not any(session["user"] == "alice" and session["seat"] for session in sessions), sessions
+
+        with subtest("a lingering user sees why camera discovery is unavailable"):
+            await_dp2(protected, "status", 'status.get("camera_discovery_issue") == "no_active_seat"')
+            assert json.loads(as_alice(protected, "dp2 list-sources")) == []
+
+        with subtest("opting out exposes a camera without an active seat"):
+            sources = await_dp2(headless, "sources", "len(sources) > 0")
+            assert [(s["description"].startswith("dp2-pipewire-seat"), s["is_imported_video"]) for s in sources] == [
+                (True, False)
+            ], sources
+            await_dp2(headless, "status", 'status.get("camera_discovery_issue") is None')
+      '';
+    };
+
     vmPipelineTest = pkgs.testers.runNixOSTest {
       name = "dp2-pipewire-pipeline";
       globalTimeout = 600;
@@ -1331,6 +1399,7 @@
     checks = lib.optionalAttrs isLinux {
       vm-dma-buf-capture = vmDmaBufCaptureTest;
       vm-pipeline = vmPipelineTest;
+      vm-camera-seat = vmCameraSeatTest;
       vm-gnome-extension = vmGnomeExtensionTest;
       vm-gnome-models = vmGnomeModelsTest;
     };

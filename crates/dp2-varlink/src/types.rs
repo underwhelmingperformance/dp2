@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, CaptureFormat, Choice, Colormap, ComputeDevice, DepthError, DepthMapConfig,
-    DepthMapEffect, DepthRange, Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor,
-    EffectError, EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd, JobKind, JobResult,
-    JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
-    PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage, SourceKind,
+    CameraDiscoveryIssue, CameraState, CaptureFormat, Choice, Colormap, ComputeDevice, DepthError,
+    DepthMapConfig, DepthMapEffect, DepthRange, Dimensions, DownloadPolicy, EffectConfig,
+    EffectDescriptor, EffectError, EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd,
+    JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind,
+    ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage, SourceKind,
     VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -594,11 +594,30 @@ impl From<PreviewFrame> for PreviewFrameInfo {
     }
 }
 
+/// Varlink wire representation of a [`CameraDiscoveryIssue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "CameraDiscoveryIssue", rename_all = "snake_case")]
+pub enum CameraDiscoveryIssueInfo {
+    /// The user has no active local seat session and no cameras are visible.
+    NoActiveSeat,
+}
+
+impl From<CameraDiscoveryIssue> for CameraDiscoveryIssueInfo {
+    fn from(value: CameraDiscoveryIssue) -> Self {
+        match value {
+            CameraDiscoveryIssue::NoActiveSeat => Self::NoActiveSeat,
+        }
+    }
+}
+
 /// Varlink wire representation of a [`PipelineStatus`] snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
 pub struct StatusSnapshot {
     /// What the camera is doing.
     pub state: CameraStateInfo,
+    /// A condition that can explain an empty camera list.
+    pub camera_discovery_issue: Option<CameraDiscoveryIssueInfo>,
     /// Input PipeWire node name, once a source has been selected and opened.
     pub source_name: Option<String>,
     /// Input PipeWire node description, once a source has been selected and
@@ -656,6 +675,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
     fn from(value: &PipelineStatus) -> Self {
         Self {
             state: value.state.into(),
+            camera_discovery_issue: value.camera_discovery_issue.map(Into::into),
             source_name: value.source.as_ref().map(|source| source.name.to_string()),
             source_description: value
                 .source

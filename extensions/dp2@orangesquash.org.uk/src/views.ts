@@ -17,6 +17,7 @@ import type { DaemonState, ModelsState } from "./state.js";
 export type ToggleSubtitle =
   | { kind: "off" }
   | { kind: "choose_input" }
+  | { kind: "no_active_seat" }
   | { kind: "waiting_for_model" }
   | { kind: "no_effect" }
   | { kind: "effect"; name: string };
@@ -30,6 +31,15 @@ export interface ToggleView {
 /** Returns the Depth Camera toggle's state. */
 export function toggleView(state: DaemonState): ToggleView {
   const camera = state.status?.state;
+  if (
+    state.status?.camera_discovery_issue === "no_active_seat" &&
+    (camera === "stopped" || camera === "waiting_for_source")
+  ) {
+    return {
+      checked: camera === "waiting_for_source",
+      subtitle: { kind: "no_active_seat" },
+    };
+  }
   if (camera === undefined || camera === "stopped" || camera === "exited") {
     return { checked: false, subtitle: { kind: "off" } };
   }

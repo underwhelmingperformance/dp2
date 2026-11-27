@@ -25,6 +25,16 @@ it.each([
     { checked: true, subtitle: { kind: "choose_input" } },
   ],
   [
+    "no cameras are visible and the user has no active seat",
+    {
+      status: status({
+        state: "waiting_for_source",
+        camera_discovery_issue: "no_active_seat",
+      }),
+    },
+    { checked: true, subtitle: { kind: "no_active_seat" } },
+  ],
+  [
     "an effect runs",
     {
       status: status({ active_effect: { id: "background-blur" } }),

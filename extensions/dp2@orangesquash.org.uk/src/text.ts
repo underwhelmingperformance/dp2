@@ -23,6 +23,8 @@ export function subtitleText(subtitle: ToggleSubtitle): string {
       return _("Off");
     case "choose_input":
       return _("Choose an input");
+    case "no_active_seat":
+      return _("No active local session");
     case "waiting_for_model":
       return _("Waiting for a model");
     case "no_effect":

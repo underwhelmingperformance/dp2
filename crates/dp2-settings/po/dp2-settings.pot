@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-11-27 19:40+0000\n"
+"POT-Creation-Date: 2026-11-27 20:30+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -122,7 +122,7 @@ msgstr ""
 msgid "Turn on Depth Camera to send video to apps."
 msgstr ""
 
-#: src/linux/pages/effects.rs:184 src/linux/pages/input.rs:124
+#: src/linux/pages/effects.rs:184 src/linux/pages/input.rs:147
 msgid "No Input Selected"
 msgstr ""
 
@@ -142,7 +142,7 @@ msgstr ""
 msgid "Starting"
 msgstr ""
 
-#: src/linux/pages/effects.rs:193 src/linux/pages/input.rs:121
+#: src/linux/pages/effects.rs:193 src/linux/pages/input.rs:144
 msgid "The first frame is on its way."
 msgstr ""
 
@@ -220,7 +220,7 @@ msgstr ""
 msgid "Camera"
 msgstr ""
 
-#: src/linux/pages/input.rs:41
+#: src/linux/pages/input.rs:41 src/linux/pages/input.rs:96
 msgid "No cameras found. Connect a camera, or use a video file."
 msgstr ""
 
@@ -236,15 +236,23 @@ msgstr ""
 msgid "Choose Video…"
 msgstr ""
 
-#: src/linux/pages/input.rs:99
+#: src/linux/pages/input.rs:92
+msgid "No active local session"
+msgstr ""
+
+#: src/linux/pages/input.rs:93
+msgid "WirePlumber may hide cameras until you sign in locally."
+msgstr ""
+
+#: src/linux/pages/input.rs:122
 msgid "Loops"
 msgstr ""
 
-#: src/linux/pages/input.rs:120
+#: src/linux/pages/input.rs:143
 msgid "Opening the Input"
 msgstr ""
 
-#: src/linux/pages/input.rs:125
+#: src/linux/pages/input.rs:148
 msgid "Choose a camera or a video file below."
 msgstr ""
 

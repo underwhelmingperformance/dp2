@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(target_os = "linux")]
+mod camera_seat;
+
 use std::{
     env,
     io::Write,
@@ -526,6 +529,9 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
 
+    #[cfg(target_os = "linux")]
+    let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
+
     let status = run_pipeline_and_serve(
         source,
         sink,
@@ -535,6 +541,8 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         VarlinkListener::SystemdOrPath(fallback_socket.as_deref()),
     )
     .await;
+    #[cfg(target_os = "linux")]
+    camera_seat_monitor.abort();
     manager_runner.abort();
     let status = status?;
 

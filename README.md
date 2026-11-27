@@ -216,6 +216,34 @@ Turning the toggle off releases your webcam and removes the virtual camera.
 quick. To stop `dp2` completely, run `dp2 shutdown`. The next request from Quick
 Settings, the settings application or the command line starts it again.
 
+WirePlumber 0.5.19 and later normally discover hardware cameras only while the
+user has an active local seat session. A lingering user service can start at
+boot before that session exists. If dp2 sees an empty camera list and logind
+reports no active local session, both UIs explain that camera discovery may
+require a local sign-in. Imported videos remain available.
+
+For a deliberate headless setup, set
+`services.dp2.allowCamerasWithoutActiveSeat = true` in either module. This sets
+WirePlumber's [camera seat monitoring][wireplumber-camera-seat] to `disabled`.
+The NixOS module sets this policy system-wide. The Home Manager module sets it
+for the configured user. Clients with the necessary permissions can reach
+hardware cameras without an active seat. The option leaves device permissions to
+the system.
+
+[wireplumber-camera-seat]:
+  https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/video.html#logind-integration
+
+On WirePlumber 0.5.14, a capture stream must specify `media.type=Video` to link
+to the virtual camera. The requirement applies whether the consumer selects the
+camera by `node.name` or by `object.serial`. For example, this pipeline reads
+three frames from the default dp2 output:
+
+```sh
+gst-launch-1.0 pipewiresrc target-object=dp2-depth num-buffers=3 \
+  stream-properties="props,media.type=Video,media.category=Capture,media.role=Camera" \
+  ! fakesink
+```
+
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
 `pkgs.onnxruntime.override { cudaSupport = true; }`). `dp2` detects CUDA,

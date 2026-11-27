@@ -64,11 +64,21 @@ pub enum EndOfStream {
     WaitForSource,
 }
 
+/// A condition that can prevent camera discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraDiscoveryIssue {
+    /// The user has no active local seat session and no cameras are visible.
+    NoActiveSeat,
+}
+
 /// Snapshot of the pipeline's runtime configuration and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStatus {
     /// What the camera is doing.
     pub state: CameraState,
+    /// A condition that can explain an empty camera list.
+    pub camera_discovery_issue: Option<CameraDiscoveryIssue>,
     /// The video source that the pipeline reads, or is about to read, once
     /// one has been selected and opened.
     pub source: Option<SourceInfo>,
@@ -469,6 +479,7 @@ impl PipelineBuilder {
         };
         let status = PipelineStatus {
             state: CameraState::WaitingForSource,
+            camera_discovery_issue: None,
             source: None,
             sink: self.sink,
             active_effect: self.initial_effect,
@@ -1376,6 +1387,34 @@ impl PipelineController {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Reports a change in the camera discovery issue.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     CameraDiscoveryIssue, EffectConfig, EffectRegistry, PipelineController, SinkInfo,
+    /// };
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let issue = Some(CameraDiscoveryIssue::NoActiveSeat);
+    /// controller.set_camera_discovery_issue(issue);
+    /// assert_eq!(controller.status().camera_discovery_issue, issue);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_camera_discovery_issue(&self, issue: Option<CameraDiscoveryIssue>) {
+        self.update_status(|status| {
+            std::mem::replace(&mut status.camera_discovery_issue, issue) != issue
+        });
     }
 
     /// Lists all effects registered in the pipeline's [`EffectRegistry`].
@@ -2764,6 +2803,7 @@ mod tests {
             controller.status(),
             PipelineStatus {
                 state: CameraState::Streaming,
+                camera_discovery_issue: None,
                 source: None,
                 sink: SinkInfo {
                     name: "dp2-out".into(),
