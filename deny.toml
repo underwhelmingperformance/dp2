@@ -24,6 +24,9 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+# jpeg-encoder's DCT comes from libjpeg. The FSF lists the IJG licence as
+# compatible with the GPL. Only the test camera and the tests encode JPEG.
+exceptions = [{ allow = ["IJG"], crate = "jpeg-encoder" }]
 
 [bans]
 multiple-versions = "allow"
