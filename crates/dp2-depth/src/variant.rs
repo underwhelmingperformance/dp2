@@ -18,7 +18,7 @@ pub const CONVERSION_VERSION: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VariantKind {
-    /// A half-precision copy with calibrated single-precision nodes.
+    /// A half-precision copy with selected single-precision nodes.
     HalfPrecision,
 }
 

@@ -67,6 +67,24 @@ value already rounded or overflowed. The tensor itself passes between them in
 single precision. For Depth Pro 2 Small this selects exactly the first block's
 `MatMul` and `Softmax`.
 
+### Measuring operators on the backend
+
+If the calibrated variant fails the depth comparison, the variant worker exposes
+activations from the original model on the CPU. It feeds them to independent
+half-precision operators on the target backend. Each operator receives the CPU
+reference inputs, so an error in one operator cannot change the inputs of
+another. The worker measures batches of operators to limit the memory for
+exposed tensors.
+
+For each output tensor, the worker divides the largest absolute error by the
+largest magnitude in the reference tensor. This detects localised errors without
+dividing by individual values close to zero. The worker takes the largest result
+across the calibration frames and the node's outputs. Each retry adds nodes
+above a lower threshold. The first threshold is 0.4%, about eight times the
+maximum relative error from rounding a normal value once to half precision. The
+threshold halves at each retry down to 0.05%. The end-to-end depth comparison
+decides whether the converted model is accurate enough.
+
 ### Validation
 
 Before a backend uses a variant, the inference process runs it on that backend
@@ -78,10 +96,11 @@ warm up, then nine more times to measure inference. The variant's median time
 per frame must be at least 10% lower than the original's. The margin allows for
 ordinary timing variation and requires a worthwhile speed gain.
 
-When either check fails, the cache records the reason and the backend keeps
-using the original model. The result applies to the source digest, conversion
-and validation version, provider, and versions of ONNX Runtime, the plugin and
-the driver. A change to any of those requires a new check.
+When the final accuracy check or the speed check fails, the cache records the
+reason and the backend keeps using the original model. The result applies to the
+source digest, conversion and validation version, provider, and versions of ONNX
+Runtime, the plugin and the driver. A change to any of those requires a new
+check.
 
 ### When variants are made
 
@@ -99,10 +118,11 @@ during inference.
 ### Storage
 
 Variants live in the model cache, next to the files that they come from, and the
-cache's manifest lists them. Removing a model removes its variants. A refresh
-that brings a new revision removes the variants of the old one, because their
-source digest no longer matches. Partial files follow the cache's existing
-rules, and the manifest records a variant only once its file is complete.
+cache's manifest lists them. Each backend has its own file and record of the
+nodes in single precision. Removing a model removes its variants. A refresh that
+brings a new revision removes the variants of the old one, because their source
+digest no longer matches. Partial files follow the cache's existing rules, and
+the manifest records a variant only once its file is complete.
 
 Compiled programs, such as MIGraphX's, stay in the separate compiled-model
 directory. Their providers key them by the model's contents, so a new variant

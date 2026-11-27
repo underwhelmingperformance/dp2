@@ -152,6 +152,24 @@ pub struct CalibrateReply {
     pub single_precision: Vec<String>,
 }
 
+#[cfg(target_os = "linux")]
+/// The largest relative peak error of a node on the target provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
+pub(crate) struct NodeError {
+    /// The node's name in the original graph.
+    pub(crate) node: String,
+    /// The measured error, or `None` for a non-finite error.
+    pub(crate) relative_peak: Option<f64>,
+}
+
+#[cfg(target_os = "linux")]
+/// The result of `Measure`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub(crate) struct MeasureReply {
+    /// The measured error of every probed node.
+    pub(crate) errors: Vec<NodeError>,
+}
+
 /// The result of `BindTensor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct TensorBinding {
@@ -219,6 +237,11 @@ pub enum InferenceServiceError {
         /// ONNX Runtime's, dp2-graph's or dp2's description of the failure.
         description: String,
     },
+    /// The target provider could not measure the operators.
+    MeasurementFailed {
+        /// The cause of the failed measurement.
+        description: String,
+    },
     /// A slot could not be read or written.
     SlotFailed {
         /// The operating system's description of the failure.
@@ -259,6 +282,9 @@ impl std::fmt::Display for InferenceServiceError {
             }
             Self::CalibrationFailed { description } => {
                 write!(f, "could not calibrate the model: {description}")
+            }
+            Self::MeasurementFailed { description } => {
+                write!(f, "could not measure operator precision: {description}")
             }
             Self::SlotFailed { description } => write!(f, "could not use a slot: {description}"),
         }

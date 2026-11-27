@@ -1479,7 +1479,7 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
 #[case::a_passing_variant_replaces_the_model(
     ExecutionProvider::Migraphx,
     VariantOutcome::Passed { single_precision: vec!["node_MatMul_250".to_owned()] },
-    &["depthpro2-s.onnx", "depthpro2-s.fp16.onnx"],
+    &["depthpro2-s.onnx", "depthpro2-s.fp16.migraphx.onnx"],
     1,
     true
 )]

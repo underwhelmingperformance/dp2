@@ -21,7 +21,7 @@ use super::{
     },
     slot,
 };
-use crate::ChildMemoryMax;
+use crate::{ChildMemoryMax, interface::NodeError};
 
 /// The result of [`VariantWorker::calibrate`].
 #[derive(Debug, Clone, PartialEq)]
@@ -155,13 +155,7 @@ impl VariantWorker {
         frames: &[ArrayView4<'_, f32>],
         focal_length_px: Option<f32>,
     ) -> Result<Calibration, InferenceError> {
-        let values: Vec<f32> = frames
-            .iter()
-            .flat_map(|frame| frame.iter().copied())
-            .collect();
-        let frame_slot = slot::create("dp2-calibration-frames", values.len())?;
-        slot::write(frame_slot.as_fd(), &values)?;
-        let fds: Vec<OwnedFd> = vec![File::open(&config.model_path)?.into(), frame_slot];
+        let fds = frame_fds(&config.model_path, frames)?;
         let settings = load_settings(config, false);
         // The child reads the number of frames that it is told, so a count
         // that does not fit fails there.
@@ -192,4 +186,35 @@ impl VariantWorker {
             single_precision: reply.single_precision,
         })
     }
+
+    pub(super) fn measure(
+        &mut self,
+        config: &DepthPro2Config,
+        frames: &[ArrayView4<'_, f32>],
+        focal_length_px: Option<f32>,
+        single_precision: &[String],
+    ) -> Result<Vec<NodeError>, InferenceError> {
+        let fds = frame_fds(&config.model_path, frames)?;
+        let settings = load_settings(config, false);
+        let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        let connection = &mut self.connection;
+        let reply = self.child.reply(self.runtime.block_on(connection.measure(
+            &settings,
+            count,
+            focal_length_px,
+            single_precision,
+            fds,
+        )))?;
+        Ok(reply.errors)
+    }
+}
+
+fn frame_fds(model: &Path, frames: &[ArrayView4<'_, f32>]) -> Result<Vec<OwnedFd>, InferenceError> {
+    let values: Vec<f32> = frames
+        .iter()
+        .flat_map(|frame| frame.iter().copied())
+        .collect();
+    let frame_slot = slot::create("dp2-calibration-frames", values.len())?;
+    slot::write(frame_slot.as_fd(), &values)?;
+    Ok(vec![File::open(model)?.into(), frame_slot])
 }
