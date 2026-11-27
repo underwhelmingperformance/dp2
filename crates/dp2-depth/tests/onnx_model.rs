@@ -7,13 +7,15 @@
 //! in `DP2_TEST_MODEL` and ONNX Runtime in `ORT_DYLIB_PATH`; the
 //! `depth-model` check provides both.
 
-use std::{env, path::PathBuf};
+use std::{collections::BTreeMap, env, path::PathBuf};
 
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, load_onnx_runtime,
+    DepthPro2Config, DepthSession, ExecutionProviderPreference, OnnxDepthPro2Estimator,
+    frame_to_nchw_f32, load_onnx_runtime,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
+use dp2_graph::Model;
 use pretty_assertions::assert_eq;
 
 /// A 640x480 frame whose red, green and blue channels vary across, down and
@@ -75,5 +77,42 @@ fn depth_pro_2_small_gives_the_recorded_depth() -> Result<(), Box<dyn std::error
 
     let grid = centimetre_grid(depth.values_meters());
     assert_eq!(grid, [67, 72, 77, 79, 68, 73, 77, 80, 69, 73, 78, 81]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+fn calibration_keeps_the_first_attention_block_in_single_precision()
+-> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model_path =
+        PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let model = Model::load(&model_path)?;
+    let floats: Vec<String> = model
+        .intermediate_tensors()?
+        .into_iter()
+        .filter(|tensor| tensor.element_type == "FLOAT")
+        .map(|tensor| tensor.name)
+        .collect();
+    let names: Vec<&str> = floats.iter().map(String::as_str).collect();
+    let dir = tempfile::tempdir()?;
+    let exposed = dir.path().join("exposed.onnx");
+    model.exposing(&names)?.save(&exposed)?;
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(exposed)
+    };
+    load_onnx_runtime(&config)?;
+    let mut session = DepthSession::load(&config)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), session.graph_spec().input_dimensions)?;
+
+    let mut magnitudes = BTreeMap::new();
+    session.calibrate(&pixels.view(), Some(500.0), &mut magnitudes)?;
+
+    assert_eq!(
+        model.single_precision_nodes(&magnitudes)?,
+        ["node_MatMul_250", "node_Softmax_251"]
+    );
     Ok(())
 }

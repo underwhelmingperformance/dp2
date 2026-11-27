@@ -33,6 +33,7 @@ crossbeam-channel = "0.5.15"
 derive_more = { version = "2.1.1", features = ["display", "from", "into"] }
 dp2-core = { path = "crates/dp2-core" }
 dp2-depth = { path = "crates/dp2-depth" }
+dp2-graph = { path = "crates/dp2-graph" }
 dp2-gpu = { path = "crates/dp2-gpu" }
 dp2-inference = { path = "crates/dp2-inference" }
 dp2-pipewire = { path = "crates/dp2-pipewire" }

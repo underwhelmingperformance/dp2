@@ -624,6 +624,7 @@ dependencies = [
  "bytes",
  "dp2-core",
  "dp2-gpu",
+ "dp2-graph",
  "dp2-test-hub",
  "futures-util",
  "half",
