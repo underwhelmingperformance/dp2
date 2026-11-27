@@ -768,8 +768,8 @@ mod tests {
     }
 
     impl VideoSource for ChannelSource {
-        fn info(&self) -> SourceInfo {
-            self.info.clone()
+        fn info(&self) -> Option<SourceInfo> {
+            Some(self.info.clone())
         }
 
         fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
@@ -824,7 +824,7 @@ mod tests {
         let (frame_tx, frame_rx) = mpsc::channel();
         let source = ChannelSource {
             info: SourceInfo {
-                name: "fake-cam".into(),
+                name: SourceName::new("fake-cam")?,
                 description: "Fake Camera".into(),
             },
             rx: frame_rx,

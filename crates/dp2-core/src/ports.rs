@@ -5,6 +5,7 @@
 use std::{
     borrow::Borrow,
     path::Path,
+    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -148,27 +149,31 @@ pub enum ModelState {
     Remote,
 }
 
-/// The PipeWire `node.name` of a video source, which dp2 uses to target it.
+/// The non-empty PipeWire `node.name` that dp2 uses to target a source.
 #[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Serialize, Deserialize,
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Display, Into, Serialize, Deserialize,
 )]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct SourceName(String);
 
 impl SourceName {
-    /// Creates a source name from any string-like value.
+    /// Creates a source name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSourceName`] if the string is empty.
     ///
     /// # Examples
     ///
     /// ```
     /// use dp2_core::SourceName;
     ///
-    /// let name = SourceName::new("cam0");
+    /// let name = SourceName::new("cam0")?;
     /// assert_eq!(name.as_str(), "cam0");
+    /// # Ok::<(), dp2_core::InvalidSourceName>(())
     /// ```
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidSourceName> {
+        Self::try_from(name.into())
     }
 
     /// Returns the name as a string slice.
@@ -178,7 +183,8 @@ impl SourceName {
     /// ```
     /// use dp2_core::SourceName;
     ///
-    /// assert_eq!(SourceName::new("cam0").as_str(), "cam0");
+    /// assert_eq!(SourceName::new("cam0")?.as_str(), "cam0");
+    /// # Ok::<(), dp2_core::InvalidSourceName>(())
     /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -186,11 +192,29 @@ impl SourceName {
     }
 }
 
-impl From<&str> for SourceName {
-    fn from(name: &str) -> Self {
+impl TryFrom<String> for SourceName {
+    type Error = InvalidSourceName;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.is_empty() {
+            return Err(InvalidSourceName);
+        }
+        Ok(Self(name))
+    }
+}
+
+impl FromStr for SourceName {
+    type Err = InvalidSourceName;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Self::new(name)
     }
 }
+
+/// An empty source name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a source name must not be empty")]
+pub struct InvalidSourceName;
 
 impl AsRef<str> for SourceName {
     fn as_ref(&self) -> &str {
@@ -237,19 +261,23 @@ pub enum SourceTarget {
 impl SourceTarget {
     /// Targets the source called `name`.
     ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSourceName`] if the name is empty.
+    ///
     /// # Examples
     ///
     /// ```
     /// use dp2_core::{SourceName, SourceTarget};
     ///
     /// assert_eq!(
-    ///     SourceTarget::named("cam0"),
-    ///     SourceTarget::Named(SourceName::new("cam0"))
+    ///     SourceTarget::named("cam0")?,
+    ///     SourceTarget::Named(SourceName::new("cam0")?)
     /// );
+    /// # Ok::<(), dp2_core::InvalidSourceName>(())
     /// ```
-    #[must_use]
-    pub fn named(name: impl Into<SourceName>) -> Self {
-        Self::Named(name.into())
+    pub fn named(name: impl Into<String>) -> Result<Self, InvalidSourceName> {
+        SourceName::new(name).map(Self::Named)
     }
 
     /// The name of the targeted source, or `None` for the default camera.
@@ -260,10 +288,11 @@ impl SourceTarget {
     /// use dp2_core::{SourceName, SourceTarget};
     ///
     /// assert_eq!(
-    ///     SourceTarget::named("cam0").name(),
-    ///     Some(&SourceName::new("cam0"))
+    ///     SourceTarget::named("cam0")?.name(),
+    ///     Some(&SourceName::new("cam0")?)
     /// );
     /// assert_eq!(SourceTarget::Default.name(), None);
+    /// # Ok::<(), dp2_core::InvalidSourceName>(())
     /// ```
     #[must_use]
     pub fn name(&self) -> Option<&SourceName> {
@@ -283,33 +312,13 @@ impl From<Option<SourceName>> for SourceTarget {
     /// use dp2_core::{SourceName, SourceTarget};
     ///
     /// assert_eq!(
-    ///     SourceTarget::from(Some(SourceName::new("cam0"))),
-    ///     SourceTarget::named("cam0")
+    ///     SourceTarget::from(Some(SourceName::new("cam0")?)),
+    ///     SourceTarget::named("cam0")?
     /// );
+    /// # Ok::<(), dp2_core::InvalidSourceName>(())
     /// ```
     fn from(name: Option<SourceName>) -> Self {
         name.map_or(Self::Default, Self::Named)
-    }
-}
-
-impl From<Option<String>> for SourceTarget {
-    /// Targets the named source, or the default camera when `name` is `None`,
-    /// which is how the command line and the Varlink interface specify a
-    /// source.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::SourceTarget;
-    ///
-    /// assert_eq!(SourceTarget::from(None::<String>), SourceTarget::Default);
-    /// assert_eq!(
-    ///     SourceTarget::from(Some("cam0".to_owned())),
-    ///     SourceTarget::named("cam0")
-    /// );
-    /// ```
-    fn from(name: Option<String>) -> Self {
-        name.map_or(Self::Default, Self::named)
     }
 }
 
@@ -337,8 +346,18 @@ pub struct SinkInfo {
 
 /// Supplies decoded input video frames to the pipeline.
 pub trait VideoSource: Send {
-    /// Returns identifying metadata for this video source.
-    fn info(&self) -> SourceInfo;
+    /// Returns identifying metadata if a source is selected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{SourceInfo, VideoSource};
+    ///
+    /// fn describe(source: &dyn VideoSource) -> Option<SourceInfo> {
+    ///     source.info()
+    /// }
+    /// ```
+    fn info(&self) -> Option<SourceInfo>;
 
     /// Returns the next available video frame, or `Ok(None)` when the source
     /// reaches end-of-stream.
@@ -649,5 +668,28 @@ impl SystemClock {
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
         self.origin.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::SourceName;
+
+    #[test]
+    fn deserialising_a_source_name_requires_a_name() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(serde_json::from_str::<SourceName>(r#""""#).is_err());
+        assert_eq!(SourceName::new(""), Err(super::InvalidSourceName));
+
+        let name = SourceName::new("cam0")?;
+        assert_eq!(
+            (
+                serde_json::from_str::<SourceName>(r#""cam0""#)?,
+                serde_json::to_value(&name)?
+            ),
+            (name, serde_json::json!("cam0"))
+        );
+        Ok(())
     }
 }

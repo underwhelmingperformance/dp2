@@ -278,7 +278,7 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
     wait_until(&changes, || camera_names(&consumer) == ["test-camera"]);
     let mut capture = consumer.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
         "test-camera",
-    )))?;
+    )?))?;
 
     let received = capture.next_frame()?;
     let rate = capture.frame_rate();
@@ -329,7 +329,7 @@ fn a_stop_request_wakes_a_capture_that_is_waiting_for_frames()
     let mut capture = consumer
         .open_capture(PipeWireSourceConfig::new(SourceTarget::named(
             "test-camera",
-        )))?
+        )?))?
         .with_stop(stop.clone());
 
     let (ended_tx, ended_rx) = mpsc::channel();
@@ -358,7 +358,7 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
     wait_until(&changes, || {
         camera_names(&watcher) == ["dp2-video-clip", "dp2-video-clip-2"]
     });
-    let mut capture = watcher.open_capture(PipeWireSourceConfig::new(SourceTarget::named(
+    let mut capture = watcher.open_capture(PipeWireSourceConfig::new(SourceTarget::Named(
         first.name.clone(),
     )))?;
     let received = capture.next_frame()?;
@@ -379,14 +379,14 @@ fn published_videos_loop_until_they_are_removed() -> Result<(), Box<dyn std::err
         ),
         (
             (
-                SourceName::new("dp2-video-clip"),
-                SourceName::new("dp2-video-clip-2"),
+                SourceName::new("dp2-video-clip")?,
+                SourceName::new("dp2-video-clip-2")?,
                 SourceKind::ImportedVideo {
                     path: "/tmp/clip.webm".into()
                 }
             ),
             Some(dimensions),
-            vec![SourceName::new("dp2-video-clip-2")],
+            vec![SourceName::new("dp2-video-clip-2")?],
         )
     );
     assert_matches!(unknown, Err(PipeWireError::UnknownVideo(name)) if name.as_str() == "dp2-video-clip");

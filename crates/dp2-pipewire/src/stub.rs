@@ -196,7 +196,7 @@ impl PipeWireConnection {
     /// use dp2_pipewire::PipeWireConnection;
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// connection.remove_video(&SourceName::new("dp2-video-clip"))?;
+    /// connection.remove_video(&SourceName::new("dp2-video-clip")?)?;
     /// # Ok::<(), dp2_pipewire::PipeWireError>(())
     /// ```
     pub fn remove_video(&self, _name: &SourceName) -> Result<(), PipeWireError> {
@@ -264,8 +264,8 @@ impl PipeWireVideoSource {
 }
 
 impl VideoSource for PipeWireVideoSource {
-    fn info(&self) -> SourceInfo {
-        self.info.clone()
+    fn info(&self) -> Option<SourceInfo> {
+        Some(self.info.clone())
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {

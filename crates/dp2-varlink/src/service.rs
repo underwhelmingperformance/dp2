@@ -11,7 +11,7 @@ use std::{
 
 use dp2_core::{
     EffectConfig, JobHandle, JobId, ModelControlError, ModelId, ModelJob, PipelineController,
-    PreviewStage, PreviewWidth,
+    PreviewStage, PreviewWidth, SourceName, SourceTarget,
 };
 use futures_util::{Stream, StreamExt, future, stream};
 use tracing::{debug, info};
@@ -324,9 +324,10 @@ impl Dp2Interface {
     }
 
     async fn set_source(&mut self, name: Option<String>) -> Result<SourceReply, Dp2ServiceError> {
+        let name = name.map(SourceName::try_from).transpose()?;
         let info = self
             .controller
-            .switch_source(&name.into())
+            .switch_source(&SourceTarget::from(name))
             .map_err(Dp2ServiceError::from)?;
         Ok(SourceReply {
             name: info.name.into(),
@@ -351,7 +352,7 @@ impl Dp2Interface {
 
     async fn remove_video(&mut self, name: String) -> Result<AckReply, Dp2ServiceError> {
         self.controller
-            .remove_video(&name.into())
+            .remove_video(&SourceName::try_from(name)?)
             .map_err(Dp2ServiceError::from)?;
         Ok(AckReply { ok: true })
     }
@@ -798,7 +799,9 @@ mod tests {
         )
         .sources(factory.clone())
         .build()?;
-        controller.switch_source(&dp2_core::SourceTarget::named("cam0"))?;
+        controller.switch_source(
+            &dp2_core::SourceTarget::named("cam0").expect("a test source has a name"),
+        )?;
         controller.stop();
         let request = |stage| PreviewRequest {
             stage,

@@ -60,6 +60,7 @@ enum Command {
     },
     PublishVideo {
         id: VideoId,
+        name: SourceName,
         config: PipeWireSinkConfig,
         path: PathBuf,
         playback: Playback,
@@ -247,7 +248,7 @@ impl PipeWireConnection {
     ) -> Result<PipeWireVideoSource, PipeWireError> {
         let info = match &config.target {
             SourceTarget::Default => SourceInfo {
-                name: SourceName::new(config.stream_name.clone()),
+                name: SourceName::new(config.stream_name.clone())?,
                 description: "Default PipeWire Camera".into(),
             },
             SourceTarget::Named(name) => SourceInfo {
@@ -351,6 +352,7 @@ impl PipeWireConnection {
         path: &Path,
         player: &dyn VideoPlayer,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
+        let name = config.node_name.parse()?;
         let id = VideoId(self.inner.next_video.fetch_add(1, Ordering::Relaxed));
         let commands = self.inner.commands.clone();
         let playback = player.play(
@@ -365,6 +367,7 @@ impl PipeWireConnection {
         let path = path.to_path_buf();
         self.request(|reply| Command::PublishVideo {
             id,
+            name,
             config,
             path,
             playback,
@@ -387,8 +390,8 @@ impl PipeWireConnection {
     /// use dp2_pipewire::PipeWireConnection;
     ///
     /// let connection = PipeWireConnection::connect(None)?;
-    /// connection.remove_video(&SourceName::new("dp2-video-clip"))?;
-    /// # Ok::<(), dp2_pipewire::PipeWireError>(())
+    /// connection.remove_video(&SourceName::new("dp2-video-clip")?)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove_video(&self, name: &SourceName) -> Result<(), PipeWireError> {
         let name = name.clone();
@@ -511,26 +514,29 @@ impl Streams {
 
     /// Returns `base`, or `base` with the first numeric suffix that no
     /// published video uses.
-    fn unique_video_name(&self, base: &str) -> SourceName {
-        if !self.videos.contains_key(base) {
-            return SourceName::new(base);
+    fn unique_video_name(&self, base: SourceName) -> SourceName {
+        if !self.videos.contains_key(&base) {
+            return base;
         }
         // There are fewer published videos than suffixes in this range, so one
         // of them is free.
         (2..=self.videos.len() + 2)
             .map(|index| format!("{base}-{index}"))
             .find(|candidate| !self.videos.contains_key(candidate.as_str()))
-            .map_or_else(|| SourceName::new(base), SourceName::new)
+            .map_or(base, |name| {
+                SourceName::new(name).expect("the generated name has a numeric suffix")
+            })
     }
 
     fn publish_video(
         &mut self,
         id: VideoId,
+        name: SourceName,
         mut config: PipeWireSinkConfig,
         path: &Path,
         playback: Playback,
     ) -> Result<VideoDeviceDescriptor, PipeWireError> {
-        let name = self.unique_video_name(&config.node_name);
+        let name = self.unique_video_name(name);
         config.node_name = name.to_string();
         self.sources.exclude(&config.node_name);
         let output = match output::open(
@@ -655,12 +661,13 @@ impl Streams {
             }
             Command::PublishVideo {
                 id,
+                name,
                 config,
                 path,
                 playback,
                 reply,
             } => {
-                let _ = reply.send(self.publish_video(id, config, &path, playback));
+                let _ = reply.send(self.publish_video(id, name, config, &path, playback));
             }
             Command::VideoEvent { id, event } => self.handle_video_event(id, event),
             Command::RemoveVideo { name, reply } => {

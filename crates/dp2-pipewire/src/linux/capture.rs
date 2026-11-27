@@ -144,8 +144,8 @@ impl PipeWireVideoSource {
 }
 
 impl VideoSource for PipeWireVideoSource {
-    fn info(&self) -> SourceInfo {
-        self.info.clone()
+    fn info(&self) -> Option<SourceInfo> {
+        Some(self.info.clone())
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {

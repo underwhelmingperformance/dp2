@@ -125,6 +125,10 @@ pub struct FakeVideoSource {
 impl FakeVideoSource {
     /// Creates an empty source that immediately signals end-of-stream.
     ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty.
+    ///
     /// # Examples
     ///
     /// ```
@@ -135,10 +139,10 @@ impl FakeVideoSource {
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
     #[must_use]
-    pub fn empty(name: impl Into<SourceName>, description: impl Into<String>) -> Self {
+    pub fn empty(name: impl AsRef<str>, description: impl Into<String>) -> Self {
         Self {
             info: SourceInfo {
-                name: name.into(),
+                name: SourceName::new(name.as_ref()).expect("a fake source has a name"),
                 description: description.into(),
             },
             items: VecDeque::new(),
@@ -149,6 +153,10 @@ impl FakeVideoSource {
 
     /// Creates a source that yields `frames` in order and then returns
     /// `Ok(None)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty.
     ///
     /// # Examples
     ///
@@ -163,13 +171,13 @@ impl FakeVideoSource {
     /// ```
     #[must_use]
     pub fn from_frames(
-        name: impl Into<SourceName>,
+        name: impl AsRef<str>,
         description: impl Into<String>,
         frames: Vec<VideoFrame>,
     ) -> Self {
         Self {
             info: SourceInfo {
-                name: name.into(),
+                name: SourceName::new(name.as_ref()).expect("a fake source has a name"),
                 description: description.into(),
             },
             items: frames.into_iter().map(Ok).collect(),
@@ -228,8 +236,8 @@ impl FakeVideoSource {
 }
 
 impl VideoSource for FakeVideoSource {
-    fn info(&self) -> SourceInfo {
-        self.info.clone()
+    fn info(&self) -> Option<SourceInfo> {
+        Some(self.info.clone())
     }
 
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, SourceError> {
@@ -721,7 +729,7 @@ struct CountedSource {
 }
 
 impl VideoSource for CountedSource {
-    fn info(&self) -> SourceInfo {
+    fn info(&self) -> Option<SourceInfo> {
         self.inner.info()
     }
 
@@ -763,6 +771,10 @@ impl FakeSourceFactory {
 
     /// Registers a fake camera source yielding `frames`.
     ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty.
+    ///
     /// # Examples
     ///
     /// ```
@@ -775,11 +787,11 @@ impl FakeSourceFactory {
     /// ```
     pub fn register_frames(
         &self,
-        name: impl Into<SourceName>,
+        name: impl AsRef<str>,
         description: impl Into<String>,
         frames: Vec<VideoFrame>,
     ) {
-        let name = name.into();
+        let name = SourceName::new(name.as_ref()).expect("a fake source has a name");
         let descriptor = VideoDeviceDescriptor {
             name: name.clone(),
             description: description.into(),
@@ -794,6 +806,10 @@ impl FakeSourceFactory {
 
     /// Registers a fake camera source that immediately reaches end-of-stream.
     ///
+    /// # Panics
+    ///
+    /// Panics if `name` is empty.
+    ///
     /// # Examples
     ///
     /// ```
@@ -804,7 +820,7 @@ impl FakeSourceFactory {
     /// assert_eq!(factory.list_sources()?.len(), 1);
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
-    pub fn register_empty(&self, name: impl Into<SourceName>, description: impl Into<String>) {
+    pub fn register_empty(&self, name: impl AsRef<str>, description: impl Into<String>) {
         self.register_frames(name, description, Vec::new());
     }
 
@@ -822,11 +838,11 @@ impl FakeSourceFactory {
     /// assert!(factory.list_sources()?.is_empty());
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
-    pub fn unregister(&self, name: impl Into<SourceName>) {
+    pub fn unregister(&self, name: impl AsRef<str>) {
         self.sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&name.into());
+            .remove(name.as_ref());
         self.changes.notify();
     }
 
@@ -839,7 +855,10 @@ impl FakeSourceFactory {
     ///
     /// let factory = FakeSourceFactory::new();
     /// factory.register_empty("cam0", "Camera");
-    /// let source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
+    /// let source = factory.open_source(
+    ///     &SourceTarget::named("cam0").expect("a test source has a name"),
+    ///     SourceStop::new(),
+    /// )?;
     /// assert_eq!(factory.open_sources(), 1);
     /// drop(source);
     /// assert_eq!(factory.open_sources(), 0);
@@ -859,7 +878,10 @@ impl FakeSourceFactory {
     ///
     /// let factory = FakeSourceFactory::new();
     /// factory.register_empty("cam0", "Camera");
-    /// let source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
+    /// let source = factory.open_source(
+    ///     &SourceTarget::named("cam0").expect("a test source has a name"),
+    ///     SourceStop::new(),
+    /// )?;
     /// drop(source);
     /// factory.wait_for_open_sources(0);
     /// # Ok::<(), dp2_core::SourceError>(())
@@ -896,7 +918,10 @@ impl FakeSourceFactory {
     /// let ran = Arc::new(AtomicBool::new(false));
     /// let flag = Arc::clone(&ran);
     /// factory.on_next_open(move || flag.store(true, Ordering::Release));
-    /// let _source = factory.open_source(&SourceTarget::named("cam0"), SourceStop::new())?;
+    /// let _source = factory.open_source(
+    ///     &SourceTarget::named("cam0").expect("a test source has a name"),
+    ///     SourceStop::new(),
+    /// )?;
     /// assert!(ran.load(Ordering::Acquire));
     /// # Ok::<(), dp2_core::SourceError>(())
     /// ```
@@ -961,7 +986,7 @@ impl SourceFactory for FakeSourceFactory {
 
     fn import_video(&self, path: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        let name = SourceName::new(format!("dp2-video-{stem}"));
+        let name = SourceName::new(format!("dp2-video-{stem}")).expect("the name has a prefix");
         let descriptor = VideoDeviceDescriptor {
             name: name.clone(),
             description: format!("Video: {stem}"),

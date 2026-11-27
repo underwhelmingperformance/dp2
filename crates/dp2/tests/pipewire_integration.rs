@@ -338,8 +338,8 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
     )?;
     assert_eq!(video.name.as_str(), SOURCE_NODE);
     let first_source_frame = {
-        let mut capture =
-            connection.open_capture(PipeWireSourceConfig::new(SourceTarget::named(SOURCE_NODE)))?;
+        let mut capture = connection
+            .open_capture(PipeWireSourceConfig::new(SourceTarget::named(SOURCE_NODE)?))?;
         capture
             .next_frame()?
             .expect("the published video ended before its first frame")
@@ -351,7 +351,7 @@ async fn pipewire_depth_pro_2_end_to_end_and_varlink_hot_swap()
     assert_varlink_introspection(&varlink_socket)?;
 
     let mut consumer =
-        connection.open_capture(PipeWireSourceConfig::new(SourceTarget::named(SINK_NODE)))?;
+        connection.open_capture(PipeWireSourceConfig::new(SourceTarget::named(SINK_NODE)?))?;
 
     verify_depth_and_hot_swap(&varlink_socket, &mut consumer, &first_source_frame, dims).await?;
 

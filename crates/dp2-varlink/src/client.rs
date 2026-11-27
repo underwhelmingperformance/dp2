@@ -1435,6 +1435,15 @@ mod tests {
         });
         let client_fut = async {
             let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            assert_matches!(
+                client.set_source(Some("")).await,
+                Err(VarlinkError::Service(Dp2ServiceError::InvalidSourceName))
+            );
+            assert_matches!(
+                client.remove_video("").await,
+                Err(VarlinkError::Service(Dp2ServiceError::InvalidSourceName))
+            );
+
             let names = |list: Option<Result<Vec<SourceDeviceInfo>, VarlinkError>>| {
                 list.and_then(Result::ok)
                     .map(|sources| sources.into_iter().map(|s| s.name).collect::<Vec<_>>())

@@ -254,6 +254,10 @@ pub enum SourceError {
     /// The default camera was requested, and there is no video source.
     #[error("no video source is available")]
     NoDefaultSource,
+
+    /// The source factory opened a source without identifying metadata.
+    #[error("the video source has no identifying metadata")]
+    MissingMetadata,
 }
 
 /// Errors returned when publishing frames to a video sink.

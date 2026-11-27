@@ -339,7 +339,10 @@ impl RunArgs {
     /// let Command::Run(args) = cli.command else {
     ///     panic!("expected run")
     /// };
-    /// assert_eq!(args.source_config().target, SourceTarget::named("cam0"));
+    /// assert_eq!(
+    ///     args.source_config().target,
+    ///     SourceTarget::named("cam0").expect("a test source has a name")
+    /// );
     /// # Ok::<(), clap::Error>(())
     /// ```
     #[must_use]
@@ -463,7 +466,7 @@ impl RunArgs {
     /// assert_eq!(source(&["dp2", "run", "--idle"])?, StartupSource::Idle);
     /// assert_eq!(
     ///     source(&["dp2", "run", "--source", "cam0"])?,
-    ///     StartupSource::Named(SourceName::new("cam0"))
+    ///     StartupSource::Named(SourceName::new("cam0").expect("a test source has a name"))
     /// );
     /// # Ok::<(), clap::Error>(())
     /// ```

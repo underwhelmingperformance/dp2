@@ -576,7 +576,11 @@ mod tests {
         slot.set_end_of_stream(end_of_stream);
         if newer_generation || queued {
             let (generation, _stop) = slot.reserve();
-            drop(slot.queue(source(), generation, "cam0".into()));
+            drop(slot.queue(
+                source(),
+                generation,
+                SourceName::new("cam0").expect("a test source has a name"),
+            ));
         }
         if newer_generation {
             let SourceStep::Switch(..) = slot.next_step(false) else {
@@ -616,7 +620,7 @@ mod tests {
     #[case::newer_source_queued(
         |slot: &SourceSlot| {
             let (newer, _stop) = slot.reserve();
-            drop(slot.queue(source(), newer, "cam2".into()));
+            drop(slot.queue(source(), newer, SourceName::new("cam2").expect("a test source has a name")));
         },
         false,
         "cam2"
@@ -630,7 +634,11 @@ mod tests {
         let (generation, _stop) = slot.reserve();
         meanwhile(&slot);
 
-        let queued = slot.queue(source(), generation, "cam1".into());
+        let queued = slot.queue(
+            source(),
+            generation,
+            SourceName::new("cam1").expect("a test source has a name"),
+        );
 
         let handed_back = match queued {
             Queued::Stopped(_) => Some(true),
@@ -639,7 +647,10 @@ mod tests {
         };
         assert_eq!(
             (handed_back, slot.selected()),
-            (Some(expect_stopped), Some(SourceName::new(selected)))
+            (
+                Some(expect_stopped),
+                Some(SourceName::new(selected).expect("a test source has a name"))
+            )
         );
     }
 
@@ -647,12 +658,20 @@ mod tests {
     fn stop_signals_are_requested_when_their_generation_is_out_of_date() {
         let slot = SourceSlot::default();
         let (first, first_stop) = slot.reserve();
-        drop(slot.queue(source(), first, "cam0".into()));
+        drop(slot.queue(
+            source(),
+            first,
+            SourceName::new("cam0").expect("a test source has a name"),
+        ));
         let (second, second_stop) = slot.reserve();
         let (_third, third_stop) = slot.reserve();
         let requested = || [&first_stop, &second_stop, &third_stop].map(SourceStop::is_requested);
 
-        drop(slot.queue(source(), second, "cam1".into()));
+        drop(slot.queue(
+            source(),
+            second,
+            SourceName::new("cam1").expect("a test source has a name"),
+        ));
         let after_switch = requested();
         drop(slot.stop());
         let after_stop = requested();
@@ -740,28 +759,40 @@ mod tests {
     fn a_replacement_is_not_lost_while_it_waits_for_its_first_frame() {
         let slot = SourceSlot::default();
         let (first, _stop) = slot.reserve();
-        let _ = slot.queue(source(), first, "cam0".into());
+        let _ = slot.queue(
+            source(),
+            first,
+            SourceName::new("cam0").expect("a test source has a name"),
+        );
         let _ = slot.next_step(false);
         slot.set_live();
         let _ = slot.ended(first);
         let after_ending = slot.lost();
 
         let (second, _stop) = slot.reserve();
-        let _ = slot.queue(source(), second, "cam0".into());
+        let _ = slot.queue(
+            source(),
+            second,
+            SourceName::new("cam0").expect("a test source has a name"),
+        );
         let while_queued = slot.lost();
         let _ = slot.next_step(false);
         let while_opening = slot.lost();
 
         assert_eq!(
             (after_ending, while_queued, while_opening),
-            (Some(SourceName::new("cam0")), None, None)
+            (
+                Some(SourceName::new("cam0").expect("a test source has a name")),
+                None,
+                None
+            )
         );
     }
 
     #[test]
     fn a_lease_on_a_stopped_camera_opens_the_selected_source_for_a_preview() {
         let slot = SourceSlot::default();
-        slot.select("cam0".into());
+        slot.select(SourceName::new("cam0").expect("a test source has a name"));
         let _ = slot.stop();
 
         let taken = slot.lease();
@@ -781,7 +812,7 @@ mod tests {
                 matches!(slot.next_step(false), SourceStep::Switch(..))
             ),
             (
-                Some(SourceName::new("cam0")),
+                Some(SourceName::new("cam0").expect("a test source has a name")),
                 true,
                 Phase::Stopped,
                 true,
