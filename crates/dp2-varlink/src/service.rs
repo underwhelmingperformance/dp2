@@ -28,14 +28,14 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings, DepthRangeInfo,
-    DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError, EffectGroupInfo, EffectInfo,
-    EffectParameterInfo, EffectReply, EffectSettings, EffectsReply, ExecutionProviderInfo,
-    InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo,
-    ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo,
-    ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo,
-    PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot, VarlinkError,
+    AckReply, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo, ComputeDeviceInfo,
+    DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError,
+    EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
+    ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
+    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
+    ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
+    PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
+    SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
     work::{self, DeferredDrop, WorkQueue},
 };
 
@@ -293,6 +293,7 @@ struct Dp2Interface {
         ModelStateInfo,
         ModelTierInfo,
         CameraStateInfo,
+        CameraDiscoveryIssueInfo,
         ComputeDeviceInfo,
         ExecutionProviderInfo,
         ParameterChoiceInfo,
@@ -936,8 +937,8 @@ mod tests {
     };
 
     use dp2_core::{
-        ChangeSubscription, EffectRegistry, SinkInfo, SourceError, SourceFactory, SourceName,
-        SourceStop, SourceTarget, VideoDeviceDescriptor, VideoSource,
+        CameraDiscoveryIssue, ChangeSubscription, EffectRegistry, SinkInfo, SourceError,
+        SourceFactory, SourceName, SourceStop, SourceTarget, VideoDeviceDescriptor, VideoSource,
         testing::{FakeModelControl, FakeSourceFactory},
     };
     use futures_util::FutureExt;
@@ -1078,6 +1079,41 @@ mod tests {
                 Some("passthrough".to_owned()),
                 false,
                 Some("depth-map".to_owned())
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watch_status_reports_when_the_camera_discovery_issue_appears_and_clears()
+    -> Result<(), dp2_core::EffectError> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let mut replies = status_stream(controller.clone(), true);
+        let issue_of = |reply: Option<Reply<StatusReply>>| {
+            reply
+                .and_then(Reply::into_parameters)
+                .map(|reply| reply.status.camera_discovery_issue)
+        };
+
+        let initial = issue_of(replies.next().await);
+        controller.set_camera_discovery_issue(Some(CameraDiscoveryIssue::NoActiveSeat));
+        let unavailable = issue_of(replies.next().now_or_never().flatten());
+        controller.set_camera_discovery_issue(None);
+        let cleared = issue_of(replies.next().now_or_never().flatten());
+
+        assert_eq!(
+            (initial, unavailable, cleared),
+            (
+                Some(None),
+                Some(Some(CameraDiscoveryIssueInfo::NoActiveSeat)),
+                Some(None)
             )
         );
         Ok(())

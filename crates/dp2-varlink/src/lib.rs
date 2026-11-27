@@ -18,12 +18,12 @@ pub use service::{
     serve_on_socket,
 };
 pub use types::{
-    AcceleratorInfo, AckReply, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings,
-    DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, EffectGroupInfo, EffectInfo,
-    EffectParameterInfo, EffectReply, EffectSettings, EffectsReply, ExecutionProviderInfo,
-    InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo, JobsReply, ModelInfo,
-    ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo,
-    ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo,
-    PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot,
+    AcceleratorInfo, AckReply, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo,
+    ComputeDeviceInfo, DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo,
+    EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
+    ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
+    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
+    ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
+    PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
+    SourceReply, SourcesReply, StatusReply, StatusSnapshot,
 };

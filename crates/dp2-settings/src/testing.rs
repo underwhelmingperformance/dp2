@@ -14,6 +14,7 @@ use dp2_varlink::{
 pub(crate) fn status() -> StatusSnapshot {
     StatusSnapshot {
         state: CameraStateInfo::Stopped,
+        camera_discovery_issue: None,
         source_name: None,
         source_description: None,
         sink_name: "dp2-depth".into(),

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use adw::prelude::*;
 use dp2_core::PreviewStage;
-use dp2_varlink::SourceDeviceInfo;
+use dp2_varlink::{CameraDiscoveryIssueInfo, SourceDeviceInfo};
 
 use crate::{
     Change, SettingsState,
@@ -71,11 +71,34 @@ impl InputPage {
         match change {
             Change::Connection | Change::Sources => {
                 self.build_sources(state.sources());
+                self.render_camera_discovery(state);
                 self.render_preview(state);
             }
-            Change::Status | Change::Preview(PreviewStage::Input) => self.render_preview(state),
+            Change::Status => {
+                self.render_camera_discovery(state);
+                self.render_preview(state);
+            }
+            Change::Preview(PreviewStage::Input) => self.render_preview(state),
             Change::Models | Change::Preview(PreviewStage::Output) | Change::Failed(_) => {}
         }
+    }
+
+    fn render_camera_discovery(&self, state: &SettingsState) {
+        let (title, subtitle) = match state
+            .status()
+            .and_then(|status| status.camera_discovery_issue)
+        {
+            Some(CameraDiscoveryIssueInfo::NoActiveSeat) => (
+                gettext("No active local session"),
+                gettext("WirePlumber may hide cameras until you sign in locally."),
+            ),
+            None => (
+                gettext("No cameras found. Connect a camera, or use a video file."),
+                String::new(),
+            ),
+        };
+        self.no_cameras.set_title(&title);
+        self.no_cameras.set_subtitle(&subtitle);
     }
 
     fn build_sources(&self, sources: &[SourceDeviceInfo]) {
@@ -125,5 +148,53 @@ impl InputPage {
                 &gettext("Choose a camera or a video file below."),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::{Event, testing::status};
+
+    #[gtk::test]
+    #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
+    fn the_empty_camera_list_shows_the_seat_status() {
+        adw::init().expect("libadwaita initialises");
+        let page = InputPage::new();
+        let mut state = SettingsState::default();
+        let mut snapshot = status();
+        snapshot.camera_discovery_issue = Some(CameraDiscoveryIssueInfo::NoActiveSeat);
+        let change = state.apply(Event::Status(Box::new(snapshot)));
+        page.render(&state, &change);
+        let without_seat = (
+            page.no_cameras.title().to_string(),
+            page.no_cameras.subtitle().map(|text| text.to_string()),
+        );
+
+        let change = state.apply(Event::Status(Box::new(status())));
+        page.render(&state, &change);
+        let with_seat = (
+            page.no_cameras.title().to_string(),
+            page.no_cameras
+                .subtitle()
+                .filter(|text| !text.is_empty())
+                .map(|text| text.to_string()),
+        );
+
+        assert_eq!(
+            (without_seat, with_seat),
+            (
+                (
+                    "No active local session".to_owned(),
+                    Some("WirePlumber may hide cameras until you sign in locally.".to_owned()),
+                ),
+                (
+                    "No cameras found. Connect a camera, or use a video file.".to_owned(),
+                    None,
+                ),
+            ),
+        );
     }
 }

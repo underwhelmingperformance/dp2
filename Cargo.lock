@@ -619,6 +619,7 @@ dependencies = [
  "dp2-pipewire",
  "dp2-vaapi",
  "dp2-varlink",
+ "futures-util",
  "half",
  "ndarray",
  "ort",
@@ -632,6 +633,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

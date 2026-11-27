@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 {self, ...}: let
+  cameraSeatConfig."wireplumber.profiles".main."monitor.camera.seat-monitoring" = "disabled";
+
   mkServiceArgs = {
     cfg,
     lib,
@@ -60,6 +62,15 @@
       description = installGnomeDesc;
     };
 
+    allowCamerasWithoutActiveSeat = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Allow WirePlumber to discover cameras without an active local session.
+        Clients with camera permissions can then reach cameras without an active seat.
+      '';
+    };
+
     modelDir = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -104,6 +115,9 @@ in {
       };
 
       config = lib.mkIf cfg.enable {
+        services.pipewire.wireplumber.extraConfig."90-dp2-camera-seat" =
+          lib.mkIf cfg.allowCamerasWithoutActiveSeat cameraSeatConfig;
+
         environment.systemPackages =
           [
             cfg.package
@@ -157,6 +171,10 @@ in {
       };
 
       config = lib.mkIf cfg.enable {
+        xdg.configFile."wireplumber/wireplumber.conf.d/90-dp2-camera-seat.conf" = lib.mkIf cfg.allowCamerasWithoutActiveSeat {
+          text = builtins.toJSON cameraSeatConfig;
+        };
+
         home.packages =
           [
             cfg.package
