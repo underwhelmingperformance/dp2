@@ -41,4 +41,11 @@ pub enum GraphError {
     /// A tensor's data is stored outside the model file.
     #[error("tensor {0} is stored outside the model file")]
     ExternalData(String),
+    /// A node that writes or reads `tensor` must stay single precision, and
+    /// has no name to select it by.
+    #[error("a node that uses tensor {tensor} must stay single precision and has no name")]
+    UnnamedNode {
+        /// The tensor at risk.
+        tensor: String,
+    },
 }

@@ -5,11 +5,13 @@
 //! Inspects and transforms the ONNX graphs of dp2's depth models, so a model
 //! can be prepared for the runtime that will run it without Python tooling.
 
+mod calibration;
 mod error;
 mod extract;
 mod float16;
 mod model;
 mod proto;
 
+pub use calibration::{CALIBRATION_LIMIT, HALF_MAX};
 pub use error::GraphError;
 pub use model::{Model, NodeSummary, TensorSummary};
