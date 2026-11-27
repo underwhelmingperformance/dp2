@@ -39,12 +39,13 @@ Use British English for project-owned prose.
   The only other `unsafe` code is one function in `dp2-pipewire`'s capture
   stream, which borrows a dequeued buffer's DMA-BUF file descriptor, four
   functions in its output stream, which fill the raw buffers that the stream
-  allocates and keep them dequeued until the GPU has written them, one function
-  in `dp2-depth`, which reads a device's PCI address from ONNX Runtime's device
-  metadata because `ort` has no accessor for it, and the test-only
-  `dp2-test-camera`. The tests compare each pass with the CPU code that it
-  replaces; they need a Vulkan device, and the `gpu-passes` check runs them on
-  lavapipe.
+  allocates and keep them dequeued until the GPU has written them, two functions
+  in `dp2-depth`, one of which reads a device's PCI address from ONNX Runtime's
+  device metadata because `ort` has no accessor for it, while the other builds a
+  tensor over device memory for a caller that vouches for the pointer, and the
+  test-only `dp2-test-camera`. The tests compare each pass with the CPU code
+  that it replaces; they need a Vulkan device, and the `gpu-passes` check runs
+  them on lavapipe.
 - `dp2-inference` runs the depth model in a child process, as
   `docs/inference-process.md` describes. The child is `dp2 infer`, which serves
   the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the

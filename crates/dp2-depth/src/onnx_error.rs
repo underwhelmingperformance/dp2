@@ -72,6 +72,24 @@ pub enum OnnxError {
         provider: ExecutionProvider,
     },
 
+    /// The session cannot read a tensor in device memory, because dp2 does
+    /// not know how its provider describes that memory.
+    #[error("the {provider} execution provider cannot read a tensor in device memory")]
+    NoDeviceMemory {
+        /// The provider that runs the session.
+        provider: ExecutionProvider,
+    },
+
+    /// A tensor in device memory has a different number of values from the
+    /// model's input.
+    #[error("the device tensor has {actual} values, not {expected}")]
+    DeviceTensorLength {
+        /// The number of values in the model's input.
+        expected: usize,
+        /// The number of values in the device tensor.
+        actual: usize,
+    },
+
     /// An input or state tensor could not be created.
     #[error("could not create the {tensor} tensor")]
     Tensor {
