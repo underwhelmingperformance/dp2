@@ -35,17 +35,8 @@ Use British English for project-owned prose.
 - `dp2-gpu` contains the Vulkan compute passes of the GPU frame path
   (`docs/gpu-frame-path.md`), written with `ash`. Its shaders are WGSL, which
   `build.rs` compiles to SPIR-V with `naga`. Most of the workspace's `unsafe`
-  code is here, and each Vulkan module states why with `#[expect(unsafe_code)]`.
-  The only other `unsafe` code is one function in `dp2-pipewire`'s capture
-  stream, which borrows a dequeued buffer's DMA-BUF file descriptor, four
-  functions in its output stream, which fill the raw buffers that the stream
-  allocates and keep them dequeued until the GPU has written them, two functions
-  in `dp2-depth`, one of which reads a device's PCI address from ONNX Runtime's
-  device metadata because `ort` has no accessor for it, while the other builds a
-  tensor over device memory for a caller that vouches for the pointer, and the
-  test-only `dp2-test-camera`. The tests compare each pass with the CPU code
-  that it replaces; they need a Vulkan device, and the `gpu-passes` check runs
-  them on lavapipe.
+  code is here. The tests compare each pass with the CPU code that it replaces;
+  they need a Vulkan device, and the `gpu-passes` check runs them on lavapipe.
 - `dp2-inference` runs the depth model in a child process, as
   `docs/inference-process.md` describes. The child is `dp2 infer`, which serves
   the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
@@ -98,9 +89,7 @@ Use British English for project-owned prose.
   allocates its buffers as memfds, turns them into DMA-BUFs with `/dev/udmabuf`,
   and shows colour bars, as raw BGRA or, with `--format mjpeg`, as JPEG images.
   lavapipe imports a DMA-BUF by mapping it for writing, so it cannot import the
-  read-only DMA-BUFs that PipeWire exports from V4L2 cameras. The camera's
-  `unsafe` code fills PipeWire's raw buffer structures and makes the
-  `UDMABUF_CREATE` ioctl.
+  read-only DMA-BUFs that PipeWire exports from V4L2 cameras.
 
 ## Licensing and provenance
 
@@ -121,6 +110,23 @@ Use British English for project-owned prose.
 - Declare every dependency once in `[workspace.dependencies]` and reference it
   with `workspace = true` in member crates.
 - Use `thiserror` with `#[from]` for error types.
+
+## Unsafe code
+
+- `unsafe_code` is denied across the workspace. `unsafe` code is for what no
+  maintained crate offers through a safe API: Vulkan through `ash`, PipeWire's
+  raw buffers, ONNX Runtime and HIP interfaces that `ort` does not wrap, and
+  kernel interfaces such as `mmap` and ioctls. When a crate covers the use
+  safely, as `memmap2` and `zerocopy` do, use the crate.
+- Agree new `unsafe` code with the maintainer before adding it.
+- Each module or function that contains `unsafe` code says why with
+  `#[expect(unsafe_code, reason = "...")]`. Each `unsafe` block has a
+  `// SAFETY:` comment that states what it relies on, and each `unsafe fn`
+  documents its contract under `# Safety`. To find every site, search for
+  `expect(unsafe_code`.
+- Keep `unsafe` code behind small safe types that establish its invariants, and
+  test each path against a safe reference, as the GPU passes are tested against
+  the CPU code.
 
 ## Testing
 
