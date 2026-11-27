@@ -1139,18 +1139,27 @@ impl<S: ModelSource> Inner<S> {
             };
         };
         let environment = support.maker.environment(&self.catalog.config_for(source));
-        let path = match cache.variant(model, kind, provider, &environment) {
-            Some(path) => path,
-            None => match self
+        let path = if let Some(path) = cache.variant(model, kind, provider, &environment) {
+            path
+        } else {
+            if let Some(check) = cache.variant_rejection(model, kind, provider, &environment) {
+                debug!(%model, %provider, ?check, "the backend already rejected the variant");
+                return JobEnd::Done;
+            }
+            match self
                 .build_variant(model, kind, provider, &environment, support, cache)
                 .await
             {
                 Ok(path) => path,
                 Err(end) => return end,
-            },
+            }
         };
 
-        let loaded = match self.load(model, self.catalog.config_for(path), sink).await {
+        let variant_config = DepthPro2Config {
+            execution_provider: provider.into(),
+            ..self.catalog.config_for(path)
+        };
+        let loaded = match self.load(model, variant_config, sink).await {
             Ok(loaded) => loaded,
             Err(err) => {
                 return JobEnd::Failed {
@@ -1197,7 +1206,10 @@ impl<S: ModelSource> Inner<S> {
         let staging = cache
             .variant_staging_path(model, kind)
             .ok_or_else(|| failed(format!("the cache does not know model '{model}'")))?;
-        let config = self.catalog.config_for(source);
+        let config = DepthPro2Config {
+            execution_provider: provider.into(),
+            ..self.catalog.config_for(source)
+        };
         let maker = Arc::clone(&support.maker);
         let output = staging.clone();
         let outcome =
@@ -1213,6 +1225,9 @@ impl<S: ModelSource> Inner<S> {
                 if let Err(err) = std::fs::remove_file(&staging) {
                     debug!(error = %err, "could not remove a rejected variant");
                 }
+                cache
+                    .reject_variant(model, kind, provider, environment, check)
+                    .map_err(|err| failed(err.to_string()))?;
                 Err(failed(format!(
                     "the variant failed its check on {provider}: {check:?}"
                 )))

@@ -11,6 +11,7 @@ use std::{
         unix::net::UnixStream as StdUnixStream,
     },
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
@@ -283,6 +284,7 @@ impl InferenceInterface {
             })?;
         let dims = child.session.graph_spec().input_dimensions;
         let (width, height) = (dims.width() as usize, dims.height() as usize);
+        let started = Instant::now();
         let depth = if device_input {
             let tensor = child
                 .imported
@@ -308,9 +310,11 @@ impl InferenceInterface {
         .map_err(|err| InferenceServiceError::InferFailed {
             description: describe(&err),
         })?;
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         slot::write(slots.output.as_fd(), &depth.values_meters).map_err(slot_failed)?;
         Ok(InferReply {
             focal_length_px: depth.focal_length_px,
+            elapsed_ns,
         })
     }
 

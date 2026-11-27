@@ -23,7 +23,7 @@ use super::{
     StagingStorage, is_disk_full_error,
 };
 use crate::{
-    CheckEnvironment, RemoteRevision, StagingMode, VariantKind,
+    CheckEnvironment, RemoteRevision, StagingMode, VariantCheck, VariantKind,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
@@ -596,6 +596,42 @@ async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
             staging.exists()
         ),
         (Some(installed.clone()), None, None, None, false, false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_speed_rejection_applies_to_the_model_and_backend_that_were_timed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+    let id = ModelId::new("s");
+    let kind = VariantKind::HalfPrecision;
+    let checked = CheckEnvironment("driver 3".to_owned());
+    let updated = CheckEnvironment("driver 4".to_owned());
+    let rejection = VariantCheck::TooSlow {
+        original_median: Duration::from_millis(100),
+        variant_median: Duration::from_millis(101),
+    };
+    cache.ensure_model(&id, &no_progress).await?;
+    cache.reject_variant(&id, kind, ExecutionProvider::WebGpu, &checked, rejection)?;
+
+    let lookup = |provider, environment| cache.variant_rejection(&id, kind, provider, environment);
+    let same_backend = lookup(ExecutionProvider::WebGpu, &checked);
+    let other_backend = lookup(ExecutionProvider::Cuda, &checked);
+    let new_driver = lookup(ExecutionProvider::WebGpu, &updated);
+    source.set(Remote::serving(b"new model", "c2"));
+    cache.refresh_model(&id, &no_progress).await?;
+
+    assert_eq!(
+        (
+            same_backend,
+            other_backend,
+            new_driver,
+            lookup(ExecutionProvider::WebGpu, &checked)
+        ),
+        (Some(rejection), None, None, None)
     );
     Ok(())
 }

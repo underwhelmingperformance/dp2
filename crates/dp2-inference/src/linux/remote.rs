@@ -383,6 +383,15 @@ impl RemoteSession {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, InferenceError> {
+        self.timed_infer(pixels, focal_length_px)
+            .map(|(depth, _)| depth)
+    }
+
+    pub(super) fn timed_infer(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+    ) -> Result<(RawDepth, Duration), InferenceError> {
         write_pixels(self.input.as_fd(), pixels)?;
         self.run(focal_length_px, false)
     }
@@ -435,7 +444,7 @@ impl RemoteSession {
                 self.device_input = DeviceInput::Declined;
                 self.try_infer(pixels, focal_length_px)
             }
-            result => result,
+            result => result.map(|(depth, _)| depth),
         }
     }
 }
@@ -475,7 +484,7 @@ impl RemoteSession {
         &mut self,
         focal_length_px: Option<f32>,
         device_input: bool,
-    ) -> Result<RawDepth, InferenceError> {
+    ) -> Result<(RawDepth, Duration), InferenceError> {
         let limit = self.deadline.limit();
         let started = Instant::now();
         let connection = &mut self.connection;
@@ -496,10 +505,13 @@ impl RemoteSession {
         self.deadline.record(started.elapsed());
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
         slot::read(self.output.as_fd(), &mut values_meters)?;
-        Ok(RawDepth {
-            values_meters,
-            focal_length_px: reply.focal_length_px,
-        })
+        Ok((
+            RawDepth {
+                values_meters,
+                focal_length_px: reply.focal_length_px,
+            },
+            Duration::from_nanos(reply.elapsed_ns),
+        ))
     }
 }
 

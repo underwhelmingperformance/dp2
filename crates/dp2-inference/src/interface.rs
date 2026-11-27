@@ -121,6 +121,8 @@ pub struct InferReply {
     /// The focal length in pixels at the model's input size, when the graph
     /// estimates it.
     pub focal_length_px: Option<f32>,
+    /// Nanoseconds from reading the input tensor to producing the depth.
+    pub elapsed_ns: u64,
 }
 
 /// The result of `EstimateFocalLength`.

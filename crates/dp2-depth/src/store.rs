@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::{
     CONVERSION_VERSION, CheckEnvironment, Commit, Download, ModelMetadata, ModelSource,
-    RemoteError, RemoteFile, RemoteRevision, Sha256Digest, VariantKind,
+    RemoteError, RemoteFile, RemoteRevision, Sha256Digest, VariantCheck, VariantKind,
 };
 
 /// A partial download is kept so the next attempt can resume it. One that
@@ -473,6 +473,18 @@ struct CacheManifest {
     models: BTreeMap<ModelId, CachedModelMetadata>,
     #[serde(default)]
     variants: BTreeMap<ModelId, Vec<CachedVariant>>,
+    #[serde(default)]
+    variant_rejections: BTreeMap<ModelId, Vec<CachedRejection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CachedRejection {
+    kind: VariantKind,
+    source_sha256: Sha256Digest,
+    conversion: u32,
+    provider: ExecutionProvider,
+    environment: CheckEnvironment,
+    check: VariantCheck,
 }
 
 /// A variant of a model, recorded once its file is complete.
@@ -718,7 +730,8 @@ impl<S> ModelCache<S> {
             let variants = manifest.variants.remove(id).unwrap_or_default();
             let had_variants = !variants.is_empty();
             self.remove_variant_files(variants, |_| false);
-            manifest.models.remove(id).is_some() || had_variants
+            let had_rejections = manifest.variant_rejections.remove(id).is_some();
+            manifest.models.remove(id).is_some() || had_variants || had_rejections
         })?;
         self.remove_partials(spec, None);
         info!(model = %id, path = %target.display(), "removed Depth Pro 2 model from cache");
@@ -912,6 +925,58 @@ impl<S> ModelCache<S> {
         path.is_file().then_some(path)
     }
 
+    pub(crate) fn variant_rejection(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+        environment: &CheckEnvironment,
+    ) -> Option<VariantCheck> {
+        let manifest = self.load_manifest();
+        let source = manifest.models.get(id)?;
+        manifest
+            .variant_rejections
+            .get(id)?
+            .iter()
+            .find_map(|rejection| {
+                (rejection.kind == kind
+                    && rejection.source_sha256 == source.sha256
+                    && rejection.conversion == CONVERSION_VERSION
+                    && rejection.provider == provider
+                    && &rejection.environment == environment)
+                    .then_some(rejection.check)
+            })
+    }
+
+    pub(crate) fn reject_variant(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+        environment: &CheckEnvironment,
+        check: VariantCheck,
+    ) -> Result<(), ModelStoreError> {
+        let source_sha256 = self
+            .load_manifest()
+            .models
+            .get(id)
+            .map(|entry| entry.sha256)
+            .ok_or_else(|| ModelStoreError::NotRecorded(id.clone()))?;
+        self.update_manifest(|manifest| {
+            let rejections = manifest.variant_rejections.entry(id.clone()).or_default();
+            rejections.retain(|rejection| rejection.kind != kind || rejection.provider != provider);
+            rejections.push(CachedRejection {
+                kind,
+                source_sha256,
+                conversion: CONVERSION_VERSION,
+                provider,
+                environment: environment.clone(),
+                check,
+            });
+            true
+        })
+    }
+
     /// Removes the files of the variants that `keep` rejects, and returns the
     /// variants that remain.
     fn remove_variant_files(
@@ -936,6 +1001,12 @@ impl<S> ModelCache<S> {
     /// Records `entry` as the current file of `id` in `manifest`, and removes
     /// the variants that came from another file.
     fn record_model(&self, manifest: &mut CacheManifest, id: &ModelId, entry: CachedModelMetadata) {
+        if let Some(rejections) = manifest.variant_rejections.get_mut(id) {
+            rejections.retain(|rejection| rejection.source_sha256 == entry.sha256);
+            if rejections.is_empty() {
+                manifest.variant_rejections.remove(id);
+            }
+        }
         if let Some(variants) = manifest.variants.remove(id) {
             let kept = self
                 .remove_variant_files(variants, |variant| variant.source_sha256 == entry.sha256);

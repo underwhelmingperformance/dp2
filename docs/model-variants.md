@@ -46,8 +46,8 @@ single-precision nodes. A variant records:
 
 - the model and the revision that it comes from, by the source file's SHA-256;
 - the kind of variant and its parameters, such as the single-precision nodes;
-- the version of the conversion, so a change to `dp2-graph` invalidates old
-  variants;
+- the version of the conversion and validation, so a change to either
+  invalidates old results;
 - the result of its validation on each backend where it was checked.
 
 ### Calibration
@@ -72,10 +72,16 @@ single precision. For Depth Pro 2 Small this selects exactly the first block's
 Before a backend uses a variant, the inference process runs it on that backend
 over the calibration frames and compares the depth with the single-precision
 result on the CPU. The variant passes if no pixel is infinite or NaN and the
-mean relative difference stays below 1%. A variant that fails is recorded as
-failed for that backend, with the versions of ONNX Runtime, the provider and the
-driver, and the backend uses the single-precision model. A newer provider or
-driver gets a new check.
+mean relative difference stays below 1%. The inference process also runs both
+models on the same backend. Each model runs the same sequence of frames twice to
+warm up, then nine more times to measure inference. The variant's median time
+per frame must be at least 10% lower than the original's. The margin allows for
+ordinary timing variation and requires a worthwhile speed gain.
+
+When either check fails, the cache records the reason and the backend keeps
+using the original model. The result applies to the source digest, conversion
+and validation version, provider, and versions of ONNX Runtime, the plugin and
+the driver. A change to any of those requires a new check.
 
 ### When variants are made
 
@@ -113,9 +119,8 @@ backend that is not in the list uses the single-precision model.
 
 - On machines where a GPU backend validates the half-precision variant, depth
   runs several times faster after a one-off conversion.
-- A backend never uses a variant that it has not run accurately enough, so a
-  less precise half-precision path, as on WebGPU today, costs only the time of
-  the check.
+- A failed accuracy or speed check costs one attempt for each model and software
+  combination. The backend keeps using the original model.
 - The model cache gains derived files, which removal, refreshes and the manifest
   must cover.
 - The inference process gains conversion, calibration and validation, which use

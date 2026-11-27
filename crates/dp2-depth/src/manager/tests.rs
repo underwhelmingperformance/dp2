@@ -20,8 +20,8 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 use super::{
-    CacheFiles, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, RestartObserver,
-    VariantSupport,
+    CacheFiles, CancelHandle, EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask,
+    RestartObserver, VariantSupport,
 };
 use crate::{
     CheckEnvironment, DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage,
@@ -1420,6 +1420,15 @@ async fn a_backend_that_uses_variants_gets_one_made(
 
     manager.select_model(&id)?;
     task.run_pending(sink.clone()).await;
+
+    if made > 0 && !cached {
+        let sink: Arc<dyn EstimatorSink> = sink;
+        let after_reselection = manager
+            .inner
+            .make_variant(&id, &CancelHandle::default(), &sink)
+            .await;
+        assert_eq!(after_reselection, JobEnd::Done);
+    }
 
     let cache = ModelCache::new(
         dir.path(),

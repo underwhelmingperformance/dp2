@@ -2,17 +2,16 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use dp2_core::{DepthError, ExecutionProvider, VideoFrame};
 use serde::{Deserialize, Serialize};
 
 use crate::DepthPro2Config;
 
-/// The version of dp2's conversion of models to variants. A change to the
-/// conversion in dp2-graph increases it, and variants that an older version
-/// made are made again.
-pub const CONVERSION_VERSION: u32 = 1;
+/// The version of dp2's conversion and validation of model variants.
+/// A different version requires a new conversion and check.
+pub const CONVERSION_VERSION: u32 = 2;
 
 /// A kind of file that dp2 derives from a model for a kind of backend, as
 /// `docs/model-variants.md` describes.
@@ -69,9 +68,9 @@ impl VariantKind {
     }
 }
 
-/// How the depth from a model variant compares with the depth from the
-/// single-precision model on the CPU, over the same frames.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How a variant compares with the original model for accuracy and speed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VariantCheck {
     /// Every pixel is finite, and the mean relative difference is below
     /// [`VariantCheck::LIMIT`].
@@ -95,6 +94,13 @@ pub enum VariantCheck {
         reference: usize,
         /// The number of pixels from the variant.
         variant: usize,
+    },
+    /// The variant's median inference time exceeds 90% of the original's.
+    TooSlow {
+        /// The original model's median inference time on the backend.
+        original_median: Duration,
+        /// The variant's median inference time on the same backend.
+        variant_median: Duration,
     },
 }
 
@@ -121,7 +127,11 @@ impl VariantCheck {
                 variant: variant.len(),
             };
         }
-        let pixels = variant.iter().filter(|depth| !depth.is_finite()).count();
+        let pixels = reference
+            .iter()
+            .zip(variant)
+            .filter(|(expected, actual)| !expected.is_finite() || !actual.is_finite())
+            .count();
         if pixels > 0 {
             return Self::NonFinite { pixels };
         }
@@ -148,7 +158,40 @@ impl VariantCheck {
         }
     }
 
-    /// Whether a backend may use the variant.
+    /// Requires a reduction of at least 10% in median inference time after
+    /// an accuracy check passes. Both timings must come from the same provider.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2_depth::VariantCheck;
+    ///
+    /// let check = VariantCheck::compare(&[4.0], &[4.0]);
+    /// assert!(
+    ///     check
+    ///         .requiring_speed(Duration::from_millis(100), Duration::from_millis(90))
+    ///         .passed()
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn requiring_speed(
+        self,
+        original_median: Duration,
+        variant_median: Duration,
+    ) -> Self {
+        let original = original_median.as_nanos();
+        if self.passed() && (original == 0 || variant_median.as_nanos() * 10 > original * 9) {
+            return Self::TooSlow {
+                original_median,
+                variant_median,
+            };
+        }
+        self
+    }
+
+    /// Whether the checks performed so far passed.
     ///
     /// # Examples
     ///
@@ -189,9 +232,9 @@ pub enum VariantOutcome {
 pub trait VariantMaker: Send + Sync + 'static {
     /// Makes the variant of `kind` of the model that `config` describes,
     /// calibrated on `frames` from the current input, writes it to `output`,
-    /// and checks it with `config`'s execution provider against the model on
-    /// the CPU. This takes seconds, so the manager calls it on a blocking
-    /// thread.
+    /// and checks it with `config`'s execution provider. The maker compares
+    /// depth with the original on the CPU and speed with the original on the
+    /// chosen provider. The manager calls it on a blocking thread.
     ///
     /// # Errors
     ///
@@ -210,6 +253,8 @@ pub trait VariantMaker: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use dp2_core::ExecutionProvider;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
@@ -243,6 +288,7 @@ mod tests {
         VariantCheck::TooDifferent { mean_relative_difference: 0.015_625 }
     )]
     #[case::not_finite(&[4.0, 4.0, 4.0], &[f32::NAN, f32::INFINITY, 4.0], VariantCheck::NonFinite { pixels: 2 })]
+    #[case::reference_not_finite(&[f32::INFINITY, f32::NAN, 4.0], &[4.0, 4.0, 4.0], VariantCheck::NonFinite { pixels: 2 })]
     #[case::different_sizes(&[4.0, 4.0], &[4.0], VariantCheck::SizeMismatch { reference: 2, variant: 1 })]
     fn a_variant_must_stay_finite_and_close(
         #[case] reference: &[f32],
@@ -250,5 +296,33 @@ mod tests {
         #[case] check: VariantCheck,
     ) {
         assert_eq!(VariantCheck::compare(reference, variant), check);
+    }
+
+    #[rstest]
+    #[case::margin(90, true)]
+    #[case::below_margin(91, false)]
+    #[case::equal(100, false)]
+    #[case::slower(110, false)]
+    fn a_variant_must_reduce_median_time_by_at_least_ten_percent(
+        #[case] variant_ms: u64,
+        #[case] passes: bool,
+    ) {
+        let accuracy = VariantCheck::Passed {
+            mean_relative_difference: 0.0,
+        };
+        let original_median = Duration::from_millis(100);
+        let variant_median = Duration::from_millis(variant_ms);
+        let expected = if passes {
+            accuracy
+        } else {
+            VariantCheck::TooSlow {
+                original_median,
+                variant_median,
+            }
+        };
+        assert_eq!(
+            accuracy.requiring_speed(original_median, variant_median),
+            expected
+        );
     }
 }
