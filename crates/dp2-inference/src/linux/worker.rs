@@ -21,6 +21,7 @@ use super::{
     },
     slot,
 };
+use crate::ChildMemoryMax;
 
 /// The result of [`VariantWorker::calibrate`].
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +61,10 @@ impl VariantWorker {
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn start(executable: &Path) -> Result<Self, InferenceError> {
-        Self::start_with(&ChildSettings::new(executable))
+        Self::start_with(&ChildSettings::new(
+            executable,
+            ChildMemoryMax::VARIANT_WORKER,
+        ))
     }
 
     pub(super) fn start_with(settings: &ChildSettings) -> Result<Self, InferenceError> {

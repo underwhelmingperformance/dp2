@@ -248,11 +248,22 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_COMPILED_MODEL_DIR")]
     pub compiled_model_dir: Option<PathBuf>,
 
-    /// Memory limit per inference or model-variant child under a systemd user
-    /// service. Accepts bytes, a binary unit such as 8G, or infinity.
+    /// Override both child memory limits unless a specific limit is set.
     #[cfg(target_os = "linux")]
-    #[arg(long, default_value_t)]
-    pub child_memory_max: ChildMemoryMax,
+    #[arg(long)]
+    child_memory_max: Option<ChildMemoryMax>,
+
+    /// Memory limit per inference child under systemd (11 GiB by default).
+    /// Accepts bytes, a binary unit such as 8G, or infinity.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    inference_memory_max: Option<ChildMemoryMax>,
+
+    /// Memory limit per model-variant worker under systemd (15 GiB by default).
+    /// Accepts bytes, a binary unit such as 8G, or infinity.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    variant_worker_memory_max: Option<ChildMemoryMax>,
 
     /// Disable downloading and refreshing Depth Pro 2 models, and stop clients
     /// from turning downloads on. Models already in the cache directory remain
@@ -335,6 +346,20 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inference_memory_max(&self) -> ChildMemoryMax {
+        self.inference_memory_max
+            .or(self.child_memory_max)
+            .unwrap_or(ChildMemoryMax::INFERENCE)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn variant_worker_memory_max(&self) -> ChildMemoryMax {
+        self.variant_worker_memory_max
+            .or(self.child_memory_max)
+            .unwrap_or(ChildMemoryMax::VARIANT_WORKER)
+    }
+
     /// Builds the [`PipeWireSourceConfig`] corresponding to these CLI flags.
     ///
     /// # Examples
@@ -1038,6 +1063,37 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[case::defaults(&[], ("11811160064", "16106127360"))]
+    #[case::legacy(&["--child-memory-max", "8G"], ("8589934592", "8589934592"))]
+    #[case::separate(
+        &["--inference-memory-max", "2G", "--variant-worker-memory-max", "infinity"],
+        ("2147483648", "infinity")
+    )]
+    #[case::specific_overrides_legacy(
+        &["--variant-worker-memory-max", "16GiB", "--child-memory-max", "infinity"],
+        ("infinity", "17179869184")
+    )]
+    fn selects_limits_for_both_kinds_of_child(
+        #[case] flags: &[&str],
+        #[case] expected: (&str, &str),
+    ) -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from(["dp2", "run"].into_iter().chain(flags.iter().copied()))?;
+        let Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+
+        assert_eq!(
+            (
+                args.inference_memory_max().to_string(),
+                args.variant_worker_memory_max().to_string()
+            ),
+            (expected.0.to_owned(), expected.1.to_owned())
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::on("on", DownloadsArg::On)]

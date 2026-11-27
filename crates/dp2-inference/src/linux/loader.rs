@@ -39,7 +39,7 @@ impl ChildEstimatorLoader {
     #[must_use]
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
-            settings: ChildSettings::new(executable),
+            settings: ChildSettings::new(executable, ChildMemoryMax::INFERENCE),
             outcomes: None,
         }
     }

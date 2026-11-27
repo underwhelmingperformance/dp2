@@ -156,7 +156,9 @@
           enable = true;
           package = config.packages.dp2;
           inherit modelDir;
-          childMemoryMax = "2G";
+          childMemoryMax = "infinity";
+          inferenceMemoryMax = "2G";
+          variantWorkerMemoryMax = "16G";
           executionProvider = "cpu";
           extraArgs = ["--no-auto-download"];
         };
@@ -260,6 +262,12 @@
             nodes = pipewire_nodes()
             assert "dp2-video-flower" in nodes, nodes
             assert "dp2-depth" in nodes, nodes
+
+        with subtest("the module passes the common and specific limits to the daemon"):
+            exec_start = as_alice("systemctl --user show -p ExecStart --value dp2.service")
+            args = shlex.split(exec_start.split("argv[]=", 1)[1].split(" ; ", 1)[0])
+            flags = ("--child-memory-max", "--inference-memory-max", "--variant-worker-memory-max")
+            assert tuple(args[args.index(flag) + 1] for flag in flags) == ("infinity", "2G", "16G"), args
 
         with subtest("the inference process runs in a scope of its own"):
             scope = inference_scope()
