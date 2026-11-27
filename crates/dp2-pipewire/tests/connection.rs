@@ -10,12 +10,14 @@
 mod support;
 
 use std::{
+    cell::{Cell, OnceCell},
     fs::File,
     os::{
         fd::{AsFd, BorrowedFd},
         unix::fs::FileExt,
     },
     path::Path,
+    rc::Rc,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
@@ -31,8 +33,9 @@ use dp2_pipewire::{
     PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, Playback,
     PlaybackCallback, PlaybackEvent, VideoPlayer,
 };
+use pipewire as pw;
 use pretty_assertions::assert_eq;
-use support::{start_pipewire, wait_for_running_node};
+use support::start_pipewire;
 
 const REMOTE_NAME: &str = "pipewire-dp2-connection-test";
 
@@ -210,6 +213,68 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
         Err(SourceError::Disconnected | SourceError::Backend(_))
     );
     Ok(())
+}
+
+/// Waits for a node to enter the running state on the isolated graph.
+fn wait_for_running_node(
+    remote: &str,
+    node_name: &str,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let props = pw::properties::properties! { *pw::keys::REMOTE_NAME => remote };
+    let core = context.connect_rc(Some(props))?;
+    let registry = core.get_registry_rc()?;
+    let running = Rc::new(Cell::new(false));
+    let _listener = registry
+        .add_listener_local()
+        .global({
+            let registry = registry.clone();
+            let mainloop = mainloop.clone();
+            let running = Rc::clone(&running);
+            let name = node_name.to_owned();
+            let observed = OnceCell::new();
+            move |global| {
+                if observed.get().is_some()
+                    || global.type_ != pw::types::ObjectType::Node
+                    || global
+                        .props
+                        .and_then(|props| props.get(*pw::keys::NODE_NAME))
+                        != Some(name.as_str())
+                {
+                    return;
+                }
+                let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
+                    return;
+                };
+                let listener = node
+                    .add_listener_local()
+                    .info({
+                        let mainloop = mainloop.clone();
+                        let running = Rc::clone(&running);
+                        move |info| {
+                            if matches!(info.state(), pw::node::NodeState::Running) {
+                                running.set(true);
+                                mainloop.quit();
+                            }
+                        }
+                    })
+                    .register();
+                let _ = observed.set((listener, node));
+            }
+        })
+        .register();
+    let timer = mainloop.loop_().add_timer({
+        let mainloop = mainloop.clone();
+        move |_| mainloop.quit()
+    });
+    timer.update_timer(Some(timeout), None).into_sync_result()?;
+    mainloop.run();
+    if running.get() {
+        return Ok(());
+    }
+    Err(format!("PipeWire node {node_name} did not start").into())
 }
 
 #[derive(Clone)]
