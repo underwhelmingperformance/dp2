@@ -83,7 +83,11 @@ struct FakeDecoder {
 
 #[cfg(target_os = "linux")]
 impl HardwareJpegDecoder for FakeDecoder {
-    fn decode(&self, _jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
+    fn decode(
+        &self,
+        _jpeg: &[u8],
+        _dimensions: Dimensions,
+    ) -> Result<DecodedJpeg, HardwareDecodeError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         (self.decode)()
     }
@@ -261,8 +265,12 @@ struct RecordingDecoder {
 
 #[cfg(target_os = "linux")]
 impl HardwareJpegDecoder for RecordingDecoder {
-    fn decode(&self, jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
-        let decoded = self.decoder.decode(jpeg);
+    fn decode(
+        &self,
+        jpeg: &[u8],
+        dimensions: Dimensions,
+    ) -> Result<DecodedJpeg, HardwareDecodeError> {
+        let decoded = self.decoder.decode(jpeg, dimensions);
         self.outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

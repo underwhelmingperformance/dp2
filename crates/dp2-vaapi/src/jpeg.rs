@@ -145,7 +145,7 @@ impl JpegHeaders {
                         huffman,
                         scan: Scan {
                             components,
-                            data: offset..scan_end(bytes, offset),
+                            data: offset..scan_end(bytes, offset)?,
                         },
                         restart_interval,
                     });
@@ -298,6 +298,12 @@ impl Frame {
                     table: quantisation_table,
                 });
             }
+            if components
+                .iter()
+                .any(|component: &FrameComponent| component.id == id)
+            {
+                return Err(JpegError::DuplicateComponent { component: id });
+            }
             components.push(FrameComponent {
                 id,
                 horizontal_sampling,
@@ -367,8 +373,24 @@ impl<const N: usize> HuffmanTable<N> {
         if count > N {
             return Err(JpegError::HuffmanValues { class, count });
         }
+        // Each extra bit doubles the codes that are still free, and the codes
+        // of each length use some of them.
+        let mut free: i32 = 1;
+        for &length_count in &counts {
+            free = free * 2 - i32::from(length_count);
+            if free < 0 {
+                return Err(JpegError::HuffmanCodes { class });
+            }
+        }
         let mut values = [0; N];
         values[..count].copy_from_slice(reader.take(count)?);
+        let invalid = values[..count].iter().find(|&&value| match class {
+            HuffmanClass::Dc => value > 11,
+            HuffmanClass::Ac => value & 0x0f > 10,
+        });
+        if let Some(&value) = invalid {
+            return Err(JpegError::HuffmanValue { class, value });
+        }
         Ok(Self { counts, values })
     }
 
@@ -417,13 +439,22 @@ fn parse_scan(segment: &Segment<'_>, frame: &Frame) -> Result<Vec<ScanComponent>
     if components.len() != frame.components.len() {
         return Err(JpegError::PartialScan);
     }
+    let in_frame_order = components
+        .iter()
+        .zip(&frame.components)
+        .all(|(scan, frame)| scan.id == frame.id);
+    if !in_frame_order {
+        return Err(JpegError::ScanOrder);
+    }
     Ok(components)
 }
 
-/// Finds the end of the entropy-coded data that starts at `start`: the first
-/// marker other than a restart marker, or the end of `bytes`. A `0xff` in the
-/// data is followed by a zero byte, and fill bytes may precede a marker.
-fn scan_end(bytes: &[u8], start: usize) -> usize {
+/// Finds the end of the entropy-coded data that starts at `start`, which is
+/// the end-of-image marker. A `0xff` in the data is followed by a zero byte or
+/// a restart marker's code, and fill bytes may precede a marker. Any other
+/// marker, or the end of `bytes`, means that the image has another scan or is
+/// cut short.
+fn scan_end(bytes: &[u8], start: usize) -> Result<usize, JpegError> {
     let mut offset = start;
     while let Some(position) = bytes[offset..].iter().position(|&byte| byte == 0xff) {
         let marker = offset + position;
@@ -431,15 +462,13 @@ fn scan_end(bytes: &[u8], start: usize) -> usize {
         while bytes.get(next) == Some(&0xff) {
             next += 1;
         }
-        let Some(&byte) = bytes.get(next) else {
-            return marker;
-        };
-        if byte != 0x00 && !RESTART.contains(&byte) {
-            return marker;
+        match bytes.get(next) {
+            Some(&EOI) => return Ok(marker),
+            Some(&byte) if byte == 0x00 || RESTART.contains(&byte) => offset = next + 1,
+            _ => return Err(JpegError::MissingEnd),
         }
-        offset = next + 1;
     }
-    bytes.len()
+    Err(JpegError::MissingEnd)
 }
 
 impl HuffmanTables {
@@ -702,31 +731,28 @@ mod tests {
         Ok(())
     }
 
-    /// A frame cut short anywhere in its headers is an error, and one cut
-    /// short in its entropy-coded data still has headers.
+    /// A frame cut short anywhere is an error. The hardware decoder writes
+    /// into a surface that it reuses, so a short scan would leave part of an
+    /// earlier frame in the decoded image.
     #[test]
-    fn truncated_images_fail_only_inside_the_headers() -> Result<(), JpegError> {
+    fn only_whole_images_parse() {
         let encoded = encode(32, 16);
-        let scan_start = JpegHeaders::parse(&encoded)?.scan.data.start;
 
         let parsed: Vec<bool> = (0..=encoded.len())
             .map(|length| JpegHeaders::parse(&encoded[..length]).is_ok())
             .collect();
         let expected: Vec<bool> = (0..=encoded.len())
-            .map(|length| length >= scan_start)
+            .map(|length| length == encoded.len())
             .collect();
 
         assert_eq!(parsed, expected);
-        Ok(())
     }
 
     #[rstest]
     #[case::fill_bytes_before_the_end(&[0x12, 0xff, 0xff, 0xff, 0xd9], 1)]
     #[case::restart_markers(&[0xff, 0xd7, 0x12, 0xff, 0xd0, 0xff, 0xd9], 5)]
     #[case::stuffed_bytes(&[0xff, 0x00, 0xff, 0x00, 0xff, 0xd9], 4)]
-    #[case::no_end_marker(&[0x12, 0x34], 2)]
-    #[case::another_marker(&[0x12, 0xff, 0xdc, 0x00, 0x04, 0, 16, 0xff, 0xd9], 1)]
-    fn the_scan_ends_at_the_next_marker(
+    fn the_scan_ends_at_the_end_of_image_marker(
         #[case] entropy: &[u8],
         #[case] length: usize,
     ) -> Result<(), JpegError> {
@@ -845,6 +871,38 @@ mod tests {
     #[case::scan_length(
         baseline_with(6, segment(0xda, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63])),
         JpegError::SegmentLength { offset: SOI.len() + baseline_segments()[..6].concat().len() }
+    )]
+    #[case::no_end_marker(
+        [&SOI[..], &baseline_segments().concat(), &[0x12, 0x34]].concat(),
+        JpegError::MissingEnd
+    )]
+    #[case::another_marker_after_the_scan(
+        [&SOI[..], &baseline_segments().concat(), &[0x12, 0xff, 0xdc, 0x00, 0x04, 0, 16], &EOI].concat(),
+        JpegError::MissingEnd
+    )]
+    #[case::duplicate_component(
+        baseline_with(3, segment(0xc0, &[8, 0, 16, 0, 32, 3, 1, 0x21, 0, 1, 0x11, 1, 3, 0x11, 1])),
+        JpegError::DuplicateComponent { component: 1 }
+    )]
+    #[case::scan_order(
+        baseline_with(6, segment(0xda, &[3, 2, 0x11, 1, 0x00, 3, 0x11, 0, 63, 0])),
+        JpegError::ScanOrder
+    )]
+    #[case::repeated_scan_component(
+        baseline_with(6, segment(0xda, &[3, 1, 0x00, 1, 0x00, 3, 0x11, 0, 63, 0])),
+        JpegError::ScanOrder
+    )]
+    #[case::too_many_short_codes(
+        baseline_with(4, segment(0xc4, &[&[0x00, 3][..], &[0; 15], &[0, 1, 2]].concat())),
+        JpegError::HuffmanCodes { class: HuffmanClass::Dc }
+    )]
+    #[case::dc_category(
+        baseline_with(4, segment(0xc4, &[&[0x00, 1][..], &[0; 15], &[12]].concat())),
+        JpegError::HuffmanValue { class: HuffmanClass::Dc, value: 12 }
+    )]
+    #[case::ac_size(
+        baseline_with(4, segment(0xc4, &[&[0x10, 1][..], &[0; 15], &[0x0b]].concat())),
+        JpegError::HuffmanValue { class: HuffmanClass::Ac, value: 0x0b }
     )]
     fn rejects_images_that_are_not_baseline(#[case] bytes: Vec<u8>, #[case] error: JpegError) {
         assert_eq!(JpegHeaders::parse(&bytes), Err(error));

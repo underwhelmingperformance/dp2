@@ -24,7 +24,7 @@ use tracing::{debug, info};
 use crate::{
     error::VaapiError,
     jpeg::JpegHeaders,
-    layout::{ExportedLayer, ExportedObject, Sampling, SurfaceLayout, check_export},
+    layout::{ExportedLayer, ExportedObject, Sampling, SurfaceKey, SurfaceLayout, check_export},
 };
 
 /// Decodes baseline JPEG images with VA-API, into surfaces that the GPU
@@ -42,9 +42,11 @@ pub struct VaapiJpegDecoder {
     worker: Option<JoinHandle<()>>,
 }
 
-/// An image for the decoder's thread and where to send the result.
+/// An image of the size `dimensions` for the decoder's thread, and where to
+/// send the result.
 struct Request {
     jpeg: Vec<u8>,
+    dimensions: Dimensions,
     reply: mpsc::SyncSender<Result<DecodedJpeg, VaapiError>>,
 }
 
@@ -83,7 +85,8 @@ impl VaapiJpegDecoder {
                     }
                 };
                 for request in std::iter::once(first).chain(received) {
-                    let _ = request.reply.send(worker.decode(&request.jpeg));
+                    let decoded = worker.decode(&request.jpeg, request.dimensions);
+                    let _ = request.reply.send(decoded);
                 }
             })?;
         Ok(Self {
@@ -92,11 +95,17 @@ impl VaapiJpegDecoder {
         })
     }
 
-    /// Sends `jpeg` to the decoder's thread and waits for the result.
-    fn decode_on_worker(&self, jpeg: &[u8]) -> Result<DecodedJpeg, VaapiError> {
+    /// Sends `jpeg`, an image of the size `dimensions`, to the decoder's
+    /// thread and waits for the result.
+    fn decode_on_worker(
+        &self,
+        jpeg: &[u8],
+        dimensions: Dimensions,
+    ) -> Result<DecodedJpeg, VaapiError> {
         let (reply, result) = mpsc::sync_channel(1);
         let request = Request {
             jpeg: jpeg.to_vec(),
+            dimensions,
             reply,
         };
         self.requests
@@ -108,8 +117,12 @@ impl VaapiJpegDecoder {
 }
 
 impl HardwareJpegDecoder for VaapiJpegDecoder {
-    fn decode(&self, jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
-        Ok(self.decode_on_worker(jpeg)?)
+    fn decode(
+        &self,
+        jpeg: &[u8],
+        dimensions: Dimensions,
+    ) -> Result<DecodedJpeg, HardwareDecodeError> {
+        Ok(self.decode_on_worker(jpeg, dimensions)?)
     }
 }
 
@@ -130,18 +143,10 @@ struct Worker {
     display: Rc<Display>,
 }
 
-/// What identifies the surface that an image needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionKey {
-    width: u16,
-    height: u16,
-    sampling: Sampling,
-}
-
 /// A decoding context and its surface for images of one size and
 /// subsampling.
 struct Session {
-    key: SessionKey,
+    key: SurfaceKey,
     // Fields drop in this order: the context before the surface and the
     // configuration that it uses.
     context: Rc<Context>,
@@ -171,13 +176,9 @@ impl Worker {
         })
     }
 
-    fn decode(&mut self, jpeg: &[u8]) -> Result<DecodedJpeg, VaapiError> {
+    fn decode(&mut self, jpeg: &[u8], dimensions: Dimensions) -> Result<DecodedJpeg, VaapiError> {
         let headers = JpegHeaders::parse(jpeg)?;
-        let key = SessionKey {
-            width: headers.frame.width,
-            height: headers.frame.height,
-            sampling: Sampling::of(&headers.frame)?,
-        };
+        let key = SurfaceKey::new(&headers.frame, dimensions)?;
         if self.session.as_ref().map(|session| session.key) != Some(key) {
             self.session = None;
             self.session = Some(Session::new(&self.display, key)?);
@@ -197,7 +198,7 @@ impl Worker {
         Ok(DecodedJpeg::new(
             session.exported.try_clone()?,
             key.sampling.capture_format(),
-            Dimensions::new(u32::from(key.width), u32::from(key.height))?,
+            key.dimensions,
             session.layout.stride,
             session.layout.len,
         ))
@@ -205,12 +206,12 @@ impl Worker {
 }
 
 impl Session {
-    fn new(display: &Rc<Display>, key: SessionKey) -> Result<Self, VaapiError> {
+    fn new(display: &Rc<Display>, key: SurfaceKey) -> Result<Self, VaapiError> {
         let (rt_format, fourcc) = match key.sampling {
             Sampling::Yuv422 => (VA_RT_FORMAT_YUV422, VA_FOURCC_YUY2),
             Sampling::Yuv420 => (VA_RT_FORMAT_YUV420, VA_FOURCC_NV12),
         };
-        let (width, height) = (u32::from(key.width), u32::from(key.height));
+        let (width, height) = (key.dimensions.width(), key.dimensions.height());
         let config = display.create_config(
             vec![VAConfigAttrib {
                 type_: VAConfigAttribType::VAConfigAttribRTFormat,

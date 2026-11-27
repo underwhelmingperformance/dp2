@@ -123,12 +123,17 @@ pub enum HardwareDecodeError {
 
 /// Decodes JPEG images in hardware.
 pub trait HardwareJpegDecoder: Send + Sync {
-    /// Decodes the JPEG image in `jpeg`.
+    /// Decodes the JPEG image in `jpeg`, which must have the size
+    /// `dimensions` that the camera negotiated.
     ///
     /// # Errors
     ///
-    /// Returns [`HardwareDecodeError::Unsupported`] for images that the
-    /// decoder cannot decode, and [`HardwareDecodeError::Failed`] when the
-    /// decoder fails.
-    fn decode(&self, jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError>;
+    /// Returns [`HardwareDecodeError::Unsupported`] for images of another
+    /// size and images that the decoder cannot decode, and
+    /// [`HardwareDecodeError::Failed`] when the decoder fails.
+    fn decode(
+        &self,
+        jpeg: &[u8],
+        dimensions: Dimensions,
+    ) -> Result<DecodedJpeg, HardwareDecodeError>;
 }

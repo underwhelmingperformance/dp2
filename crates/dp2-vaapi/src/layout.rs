@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::CaptureFormat;
+use dp2_core::{CaptureFormat, Dimensions};
 
 use crate::{error::VaapiError, jpeg::Frame};
 
@@ -57,6 +57,33 @@ impl Sampling {
             Self::Yuv422 => 2,
             Self::Yuv420 => 1,
         }
+    }
+}
+
+/// What identifies the surface that a frame needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceKey {
+    pub(crate) dimensions: Dimensions,
+    pub(crate) sampling: Sampling,
+}
+
+impl SurfaceKey {
+    /// The surface for `frame`, which must have the `expected` size that the
+    /// camera negotiated. The check keeps a frame's header from choosing the
+    /// size of the surface that the decoder allocates.
+    pub(crate) fn new(frame: &Frame, expected: Dimensions) -> Result<Self, VaapiError> {
+        let (width, height) = (frame.width, frame.height);
+        if (u32::from(width), u32::from(height)) != (expected.width(), expected.height()) {
+            return Err(VaapiError::WrongSize {
+                expected,
+                width,
+                height,
+            });
+        }
+        Ok(Self {
+            dimensions: expected,
+            sampling: Sampling::of(frame)?,
+        })
     }
 }
 
@@ -193,6 +220,32 @@ mod tests {
             Sampling::of(&frame(factors)),
             Err(VaapiError::UnsupportedSampling { factors: actual }) if actual == factors
         );
+    }
+
+    #[test]
+    fn a_frame_of_the_expected_size_has_a_surface() -> Result<(), Box<dyn std::error::Error>> {
+        let key = SurfaceKey::new(&frame(&[(2, 1), (1, 1), (1, 1)]), Dimensions::new(64, 32)?)?;
+
+        assert_eq!(
+            key,
+            SurfaceKey {
+                dimensions: Dimensions::new(64, 32)?,
+                sampling: Sampling::Yuv422,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_frames_of_another_size() -> Result<(), Box<dyn std::error::Error>> {
+        let expected = Dimensions::new(640, 480)?;
+
+        assert_matches!(
+            SurfaceKey::new(&frame(&[(2, 1), (1, 1), (1, 1)]), expected),
+            Err(VaapiError::WrongSize { expected: actual_expected, width: 64, height: 32 })
+                if actual_expected == expected
+        );
+        Ok(())
     }
 
     fn yuy2_layer(pitch: u32) -> ExportedLayer {
