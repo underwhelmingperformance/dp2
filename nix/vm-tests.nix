@@ -33,9 +33,11 @@
         pkgs.gst_all_1.gst-plugins-base
         pkgs.pipewire
       ]}
+      output=$1
+      shift
       exec ${pkgs.gst_all_1.gstreamer.bin}/bin/gst-launch-1.0 -q \
-        pipewiresrc target-object=dp2-depth num-buffers=3 ! \
-        videoconvert ! video/x-raw,format=RGBA ! filesink location="$1"
+        pipewiresrc num-buffers=3 "$@" ! \
+        videoconvert ! video/x-raw,format=RGBA ! filesink location="$output"
     '';
 
     shellAwait = let
@@ -261,7 +263,7 @@
             }, (properties, daemon_slice)
 
         with subtest("a consumer that maps memory receives the virtual camera's frames"):
-            as_alice("dp2-consume /tmp/dp2-frames.rgba")
+            as_alice("dp2-consume /tmp/dp2-frames.rgba target-object=dp2-depth")
             frames = machine.succeed("base64 -w0 /tmp/dp2-frames.rgba")
             data = base64.b64decode(frames)
             assert len(data) > 0 and len(data) % 3 == 0, len(data)
@@ -269,6 +271,23 @@
             log = as_alice("journalctl --user -u dp2.service --no-pager")
             for failure in ("could not allocate an output buffer", "failed to encode a frame"):
                 assert failure not in log, failure
+
+        with subtest("dp2 advertises video streams and consumers can target the camera by serial"):
+            nodes = [
+                obj["info"]["props"]
+                for obj in json.loads(as_alice("pw-dump"))
+                if obj.get("type") == "PipeWire:Interface:Node"
+            ]
+            capture = next(node for node in nodes if node.get("media.name") == "dp2-capture")
+            output = next(node for node in nodes if node.get("node.name") == "dp2-depth")
+            keys = ("media.type", "media.category", "media.role")
+            assert [tuple(node.get(key) for key in keys) for node in (capture, output)] == [
+                ("Video", "Capture", "Camera"),
+                ("Video", "Source", "Camera"),
+            ]
+            serial = int(output["object.serial"])
+            props = "props,media.type=Video,media.category=Capture,media.role=Camera"
+            as_alice(f'dp2-consume /dev/null target-object={serial} stream-properties="{props}"')
 
         with subtest("hot-swap effects and models over Varlink at runtime"):
             as_alice("dp2 set-effect depth-map --colormap grayscale")
