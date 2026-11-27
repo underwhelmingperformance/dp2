@@ -66,10 +66,10 @@ pub use pipeline::{
     StateObserver, StepOutcome,
 };
 pub use ports::{
-    Clock, DepthEstimator, EstimatorSink, ModelControl, ModelDescriptor, ModelId, ModelJobOutcome,
-    ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, OutputDevice,
-    SettingsStore, SinkInfo, SourceFactory, SourceInfo, SourceKind, SourceName, SourceTarget,
-    SystemClock, UserSettings, VideoDeviceDescriptor, VideoSink, VideoSource,
+    Clock, DepthEstimator, EstimatorSink, InputFrames, ModelControl, ModelDescriptor, ModelId,
+    ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier,
+    OutputDevice, SettingsStore, SinkInfo, SourceFactory, SourceInfo, SourceKind, SourceName,
+    SourceTarget, SystemClock, UserSettings, VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{
     InvalidPreviewWidth, PreviewFrame, PreviewStage, PreviewWidth, downsample_preview,
