@@ -65,6 +65,9 @@ impl VariantMaker for ChildVariantMaker {
         frames: &[Arc<VideoFrame>],
         output: &Path,
     ) -> Result<VariantOutcome, DepthError> {
+        match kind {
+            VariantKind::HalfPrecision => {}
+        }
         let reference_config = DepthPro2Config {
             execution_provider: ExecutionProviderPreference::Cpu,
             ..config.clone()
@@ -87,19 +90,13 @@ impl VariantMaker for ChildVariantMaker {
         drop(reference);
 
         let mut worker = VariantWorker::start(&self.executable).map_err(inference)?;
-        let mut single_precision = worker
+        let calibration = worker
             .calibrate(&reference_config, &views, focal_length_px)
-            .map_err(inference)?
-            .single_precision;
-        single_precision.extend(
-            kind.single_precision_operators()
-                .iter()
-                .map(|&operator| operator.to_owned()),
-        );
+            .map_err(inference)?;
         let file =
             File::create(output).map_err(|err| DepthError::Inference(ErrorCause::new(err)))?;
         worker
-            .convert(&config.model_path, file, &single_precision)
+            .convert(&config.model_path, file, &calibration.single_precision)
             .map_err(inference)?;
         drop(worker);
 
@@ -115,7 +112,9 @@ impl VariantMaker for ChildVariantMaker {
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
-        Ok(VariantOutcome::Passed { single_precision })
+        Ok(VariantOutcome::Passed {
+            single_precision: calibration.single_precision,
+        })
     }
 
     fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment {
