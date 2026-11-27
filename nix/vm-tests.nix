@@ -159,10 +159,7 @@
       name = "dp2-pipewire-pipeline";
       globalTimeout = 600;
 
-      nodes.machine = {
-        pkgs,
-        ...
-      }: {
+      nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
 
         virtualisation = {

@@ -154,11 +154,11 @@ objects that the fence keeps.
 
 ### Shutdown
 
-The PipeWire thread can close the stream as soon as it stops sending frames.
-The waiter keeps each pending write and its buffer alive after the stream
-closes. It releases them when the write finishes and exits once it has
-processed all pending writes. Each write keeps a reference to the
-`GpuContext`, so the device also stays alive until the write finishes.
+The PipeWire thread can close the stream as soon as it stops sending frames. The
+waiter keeps each pending write and its buffer alive after the stream closes. It
+releases them when the write finishes and exits once it has processed all
+pending writes. Each write keeps a reference to the `GpuContext`, so the device
+also stays alive until the write finishes.
 
 ### Preview
 
@@ -186,8 +186,8 @@ own thread, so a consumer never waits for it.
   Unit tests on every platform cover a buffer removed while its frame is in
   flight, a buffer removed and replaced before completion, a stalled fence, an
   already signalled fence and a failed fence. The PipeWire integration test
-  closes a stream before releasing a pending write's fence and checks that
-  the waiter releases the buffer afterwards.
+  closes a stream before releasing a pending write's fence and checks that the
+  waiter releases the buffer afterwards.
 - The `gpu-passes` check runs the passes under the validation layers with
   synchronisation validation. Its tests include consecutive frames through one
   pass and an effect whose imported input frame is dropped before the GPU has
