@@ -57,13 +57,42 @@ trait InferenceProxy {
 /// which hosts only that session.
 const SESSION: &str = "depth";
 
+/// The runtime that drives a [`RemoteSession`]'s connection. The daemon can
+/// drop a session inside an async task, where dropping a Tokio runtime
+/// panics, so this shuts the runtime down in the background instead.
+struct ConnectionRuntime(Option<tokio::runtime::Runtime>);
+
+impl ConnectionRuntime {
+    fn new() -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self(Some(runtime)))
+    }
+
+    /// Runs `future` to completion, or returns `None` once the runtime has
+    /// shut down.
+    fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
+        self.0.as_ref().map(|runtime| runtime.block_on(future))
+    }
+}
+
+impl Drop for ConnectionRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// A Depth Pro 2 model that runs in a child process. The child serves the
 /// inference interface on one end of a socket pair, and the tensors travel
 /// through sealed memfds that both processes read and write.
 pub struct RemoteSession {
-    runtime: tokio::runtime::Runtime,
+    // The connection drops before the runtime that drives it.
     connection: Connection<Stream>,
-    child: Child,
+    runtime: ConnectionRuntime,
+    child: Option<Child>,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
@@ -116,14 +145,14 @@ impl RemoteSession {
         // exits.
         drop(command);
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = ConnectionRuntime::new()?;
         ours.set_nonblocking(true)?;
-        let mut connection = runtime.block_on(async {
-            let stream = tokio::net::UnixStream::from_std(ours)?;
-            Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
-        })?;
+        let mut connection = runtime
+            .block_on(async {
+                let stream = tokio::net::UnixStream::from_std(ours)?;
+                Ok::<_, InferenceError>(Connection::new(stream.try_into()?))
+            })
+            .ok_or(InferenceError::Stopped)??;
 
         let mut fds: Vec<OwnedFd> = vec![File::open(&config.model_path)?.into()];
         if let FocalLengthPolicy::EstimateWithModel(path) = &config.focal_length {
@@ -151,7 +180,9 @@ impl RemoteSession {
             focal_model: fds.len() == 2,
             gpu_address: config.gpu_address.map(|address| address.to_string()),
         };
-        let loaded = runtime.block_on(connection.load(&settings, fds))??;
+        let loaded = runtime
+            .block_on(connection.load(&settings, fds))
+            .ok_or(InferenceError::Stopped)???;
 
         let input_dimensions = Dimensions::new(loaded.input.width, loaded.input.height)?;
         let focal_model_input = loaded
@@ -167,12 +198,14 @@ impl RemoteSession {
         if let Some(focal_input) = &focal_input {
             bound.push(focal_input.try_clone()?);
         }
-        runtime.block_on(connection.bind(SESSION, bound))??;
+        runtime
+            .block_on(connection.bind(SESSION, bound))
+            .ok_or(InferenceError::Stopped)???;
 
         Ok(Self {
-            runtime,
             connection,
-            child,
+            runtime,
+            child: Some(child),
             // The child keeps the graph's tensor names. The estimator needs
             // only the input size and how the graph handles the focal length.
             spec: GraphSpec {
@@ -228,6 +261,8 @@ impl TensorSession for RemoteSession {
         let reply = self
             .runtime
             .block_on(self.connection.infer(SESSION, focal_length_px))
+            .ok_or(InferenceError::Stopped)
+            .map_err(depth_error)?
             .map_err(depth_error)?
             .map_err(depth_error)?;
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
@@ -250,6 +285,8 @@ impl TensorSession for RemoteSession {
         let reply = self
             .runtime
             .block_on(self.connection.estimate_focal_length(SESSION))
+            .ok_or(InferenceError::Stopped)
+            .map_err(depth_error)?
             .map_err(depth_error)?
             .map_err(depth_error)?;
         Ok(reply.focal_length_px)
@@ -257,16 +294,28 @@ impl TensorSession for RemoteSession {
 
     fn reset(&mut self) {
         match self.runtime.block_on(self.connection.reset(SESSION)) {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => warn!(error = %err, "the inference process could not reset"),
-            Err(err) => warn!(error = %err, "could not ask the inference process to reset"),
+            Some(Ok(Ok(_))) => {}
+            Some(Ok(Err(err))) => warn!(error = %err, "the inference process could not reset"),
+            Some(Err(err)) => warn!(error = %err, "could not ask the inference process to reset"),
+            None => warn!("the inference connection has shut down"),
         }
     }
 }
 
 impl Drop for RemoteSession {
+    /// Stops the child without waiting for it, because the daemon can drop a
+    /// session inside an async task, where blocking stalls other tasks.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let reaper = std::thread::Builder::new()
+                .name("dp2-infer-reaper".into())
+                .spawn(move || {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                });
+            if let Err(err) = reaper {
+                warn!(error = %err, "could not start a thread to stop the inference process");
+            }
+        }
     }
 }

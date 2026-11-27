@@ -16,4 +16,4 @@ pub use interface::{
     LoadReply, LoadSettings, ProviderInfo, SizeInfo,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{InferenceError, RemoteSession, serve_child};
+pub use linux::{ChildEstimatorLoader, InferenceError, RemoteSession, serve_child};

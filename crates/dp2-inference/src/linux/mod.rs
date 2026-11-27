@@ -4,9 +4,11 @@
 
 mod child;
 mod error;
+mod loader;
 mod remote;
 mod slot;
 
 pub use child::serve_child;
 pub use error::InferenceError;
+pub use loader::ChildEstimatorLoader;
 pub use remote::RemoteSession;

@@ -20,9 +20,10 @@ use dp2_core::{
     UserSettings, VideoSink, VideoSource,
 };
 use dp2_depth::{
-    ModelManager, OnnxEstimatorLoader, default_compiled_model_dir, default_model_cache_dir,
-    load_onnx_runtime,
+    EstimatorLoader, ModelManager, default_compiled_model_dir, default_model_cache_dir,
 };
+#[cfg(not(target_os = "linux"))]
+use dp2_depth::{OnnxEstimatorLoader, load_onnx_runtime};
 use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
@@ -352,16 +353,32 @@ async fn run_control_command<W: Write>(
     }
 }
 
-async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
-    let mut args = args.clone();
-    args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
-    let args = &args;
-    LazyGpuContext::set_shared_policy(args.gpu.into());
+/// Loads each model in a `dp2 infer` child process, as
+/// `docs/inference-process.md` describes, so the daemon never loads ONNX
+/// Runtime.
+#[cfg(target_os = "linux")]
+fn estimator_loader(_args: &RunArgs) -> Arc<dyn EstimatorLoader> {
+    Arc::new(dp2_inference::ChildEstimatorLoader::new("/proc/self/exe"))
+}
+
+/// Loads each model in the daemon's process, where memfds and pidfds do not
+/// exist for a child process.
+#[cfg(not(target_os = "linux"))]
+fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
     // Vulkan can load an older libstdc++ than ONNX Runtime needs, so ONNX
     // Runtime loads before anything opens the GPU.
     if let Err(err) = load_onnx_runtime(&args.depth_template()) {
         warn!(error = %err, "could not load ONNX Runtime, so depth models will not load");
     }
+    Arc::new(OnnxEstimatorLoader)
+}
+
+async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
+    let mut args = args.clone();
+    args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
+    let args = &args;
+    LazyGpuContext::set_shared_policy(args.gpu.into());
+    let loader = estimator_loader(args);
     let fallback_socket =
         default_varlink_socket(args.varlink_socket.as_deref(), xdg_runtime_dir).ok();
     let sink_cfg = args.sink_config()?;
@@ -386,13 +403,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
 
     let (downloads, settings) = download_settings(args.no_auto_download || cache.is_none());
-    let (manager, manager_task) = ModelManager::new(
-        catalog,
-        cache,
-        downloads,
-        settings,
-        Arc::new(OnnxEstimatorLoader),
-    );
+    let (manager, manager_task) = ModelManager::new(catalog, cache, downloads, settings, loader);
     let controller =
         PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
             .sources(source_manager)

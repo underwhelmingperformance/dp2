@@ -670,6 +670,7 @@ dependencies = [
  "command-fds",
  "dp2-core",
  "dp2-depth",
+ "dp2-gpu",
  "listenfd",
  "ndarray",
  "rustix",

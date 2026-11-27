@@ -20,6 +20,9 @@ pub enum InferenceError {
     /// The child returned an error.
     #[error(transparent)]
     Service(#[from] InferenceServiceError),
+    /// The runtime that drives the connection has shut down.
+    #[error("the connection to the inference process has shut down")]
+    Stopped,
     /// The daemon did not pass the child a connected Unix socket.
     #[error("the inference process was not given a connected Unix socket")]
     NoSocket,
