@@ -7,12 +7,12 @@
 //! in `DP2_TEST_MODEL` and ONNX Runtime in `ORT_DYLIB_PATH`; the
 //! `depth-model` check provides both.
 
-use std::{collections::BTreeMap, env, path::PathBuf};
+use std::{collections::BTreeMap, env, path::PathBuf, ptr::NonNull};
 
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
-    DepthPro2Config, DepthSession, ExecutionProviderPreference, OnnxDepthPro2Estimator,
-    frame_to_nchw_f32, load_onnx_runtime,
+    DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
+    OnnxDepthPro2Estimator, frame_to_nchw_f32, load_onnx_runtime,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
@@ -77,6 +77,39 @@ fn depth_pro_2_small_gives_the_recorded_depth() -> Result<(), Box<dyn std::error
 
     let grid = centimetre_grid(depth.values_meters());
     assert_eq!(grid, [67, 72, 77, 79, 68, 73, 77, 80, 69, 73, 78, 81]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+#[expect(
+    unsafe_code,
+    reason = "a device tensor describes memory that only its creator can vouch for"
+)]
+fn a_tensor_in_device_memory_gives_the_same_depth() -> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(model)
+    };
+    load_onnx_runtime(&config)?;
+    let mut session = DepthSession::load(&config)?;
+    let mut pixels = frame_to_nchw_f32(&synthetic_frame(), session.graph_spec().input_dimensions)?;
+    let from_host = session.infer(&pixels.view(), Some(500.0))?;
+
+    let len = pixels.len();
+    let values = pixels
+        .as_slice_mut()
+        .ok_or("the tensor is not contiguous")?;
+    let pointer = NonNull::new(values.as_mut_ptr().cast()).ok_or("null pointer")?;
+    // SAFETY: the session runs on the CPU provider, whose device memory is
+    // host memory, and nothing writes the tensor while the session runs.
+    let tensor = unsafe { DeviceTensor::new(pointer, len) };
+    let from_device = session.infer_in_device_memory(&tensor, Some(500.0))?;
+
+    assert_eq!(from_device, from_host);
     Ok(())
 }
 

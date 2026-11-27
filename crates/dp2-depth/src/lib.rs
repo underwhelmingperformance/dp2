@@ -8,6 +8,7 @@
 
 mod catalog;
 mod config;
+mod device_tensor;
 #[cfg(test)]
 mod fakes;
 mod manager;
@@ -26,6 +27,7 @@ pub use config::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     UnknownExecutionProvider, default_ort_dylib_name,
 };
+pub use device_tensor::DeviceTensor;
 pub use manager::{
     EstimatorLoader, LoadedEstimator, ModelManager, ModelManagerTask, OnnxEstimatorLoader,
     RestartObserver, VariantSupport,

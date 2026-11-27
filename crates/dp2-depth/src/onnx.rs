@@ -20,15 +20,17 @@ use ort::{
     AsPointer,
     device::Device,
     environment::Environment,
-    memory::DeviceType,
+    memory::{DeviceType, MemoryInfo},
     session::{Session, SessionInputValue, builder::GraphOptimizationLevel},
     value::{DynValue, Tensor, TensorElementType, TensorRef, ValueType},
 };
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    DEFAULT_FOV_DEGREES, DepthPro2Config, FocalLengthPolicy, OnnxError, OnnxModel,
-    default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, DeviceTensor, FocalLengthPolicy, OnnxError, OnnxModel,
+    default_ort_dylib_name,
+    device_tensor::DeviceMemory,
+    focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
     provider_library::{
         choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
@@ -292,6 +294,7 @@ pub struct DepthSession {
     session: Session,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
+    device_memory: DeviceMemory,
     focal_model: Option<FocalSession>,
     state: BTreeMap<String, DynValue>,
 }
@@ -401,7 +404,8 @@ impl DepthSession {
     /// ```
     pub fn load(config: &DepthPro2Config) -> Result<Self, DepthError> {
         let env = shared_ort_environment(ort_dylib_path(config), &config.provider_libraries)?;
-        let (session, execution_provider) = build_session(&env, &config.model_path, config)?;
+        let (session, execution_provider, device_memory) =
+            build_session(&env, &config.model_path, config)?;
         let spec = parse_session_spec(&session)?;
         let focal_model = match &config.focal_length {
             FocalLengthPolicy::EstimateWithModel(path) => {
@@ -426,6 +430,7 @@ impl DepthSession {
             session,
             spec,
             execution_provider,
+            device_memory,
             focal_model,
             state,
         })
@@ -511,25 +516,95 @@ impl DepthSession {
         self.run(pixels, focal_length_px, |_, _| {})
     }
 
-    /// Runs the model, passes each output with its name to `each_output`,
-    /// and returns the depth.
+    /// Runs the model on `pixels`, a tensor of the model's input size in the
+    /// memory of the device that runs the session, as [`DepthSession::infer`]
+    /// does. The provider reads the tensor where it is, without a copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnnxError::NoDeviceMemory`] for a session on a built-in GPU
+    /// provider, [`OnnxError::DeviceTensorLength`] when `pixels` does not
+    /// have the input's size, and a [`DepthError`] when the model cannot run.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::ptr::NonNull;
+    ///
+    /// use dp2_depth::{DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference};
+    ///
+    /// let config = DepthPro2Config {
+    ///     execution_provider: ExecutionProviderPreference::Cpu,
+    ///     ..DepthPro2Config::new("model.onnx")
+    /// };
+    /// let mut session = DepthSession::load(&config)?;
+    /// let mut pixels = vec![0.0f32; 3 * 480 * 640];
+    /// let pointer = NonNull::new(pixels.as_mut_ptr().cast()).ok_or("null pointer")?;
+    /// // SAFETY: host memory for a session on the CPU provider, which nothing
+    /// // writes while the session runs.
+    /// let tensor = unsafe { DeviceTensor::new(pointer, pixels.len()) };
+    /// let depth = session.infer_in_device_memory(&tensor, Some(500.0))?;
+    /// assert_eq!(depth.values_meters.len(), 640 * 480);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn infer_in_device_memory(
+        &mut self,
+        pixels: &DeviceTensor,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        let memory = self.device_memory.info().ok_or(OnnxError::NoDeviceMemory {
+            provider: self.execution_provider,
+        })?;
+        let dims = self.spec.input_dimensions;
+        let expected = 3 * dims.pixel_count();
+        if pixels.len() != expected {
+            return Err(OnnxError::DeviceTensorLength {
+                expected,
+                actual: pixels.len(),
+            }
+            .into());
+        }
+        let shape = [1, 3, i64::from(dims.height()), i64::from(dims.width())];
+        let tensor = pixels
+            .as_input(&memory, shape)
+            .map_err(|source| OnnxError::Tensor {
+                tensor: "pixel_values".into(),
+                source,
+            })?;
+        self.run_input(SessionInputValue::from(tensor), focal_length_px, |_, _| {})
+    }
+
+    /// Runs the model on `pixels` in host memory, passes each output with its
+    /// name to `each_output`, and returns the depth.
     fn run(
         &mut self,
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
-        mut each_output: impl FnMut(&str, &DynValue),
+        each_output: impl FnMut(&str, &DynValue),
     ) -> Result<RawDepth, DepthError> {
         let pixel_tensor =
             TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
                 tensor: "pixel_values".into(),
                 source,
             })?;
+        self.run_input(
+            SessionInputValue::from(pixel_tensor),
+            focal_length_px,
+            each_output,
+        )
+    }
+
+    /// Runs the model with `pixel_input` as its `pixel_values`, passes each
+    /// output with its name to `each_output`, and returns the depth.
+    fn run_input(
+        &mut self,
+        pixel_input: SessionInputValue<'_>,
+        focal_length_px: Option<f32>,
+        mut each_output: impl FnMut(&str, &DynValue),
+    ) -> Result<RawDepth, DepthError> {
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
-        inputs.push((
-            "pixel_values".to_string(),
-            SessionInputValue::from(pixel_tensor),
-        ));
+        inputs.push(("pixel_values".to_string(), pixel_input));
 
         if self.spec.focal == GraphFocal::Input
             && let Some(f_px_model) = focal_length_px
@@ -1072,9 +1147,10 @@ fn reported_pci_address(device: &Device<'_>) -> Option<PciAddress> {
     value.to_str().ok()?.parse().ok()
 }
 
-/// Whether a session builder took a plugin's device.
+/// Whether a session builder took a plugin's device, and the memory
+/// information that the device reports when it did.
 enum PluginDevice {
-    Used(ort::session::builder::SessionBuilder),
+    Used(ort::session::builder::SessionBuilder, MemoryInfo<'static>),
     Unused(ort::session::builder::SessionBuilder),
 }
 
@@ -1093,10 +1169,11 @@ fn with_plugin_device(
     }
     let ep_name = device.ep().unwrap_or_default().to_owned();
     let options = plugin_options(provider, &ep_name, compiled_model_dir);
+    let memory = device.memory_info(false).to_owned();
     match builder.with_devices([device], Some(&options)) {
         Ok(builder) => {
             info!(execution_provider = %provider, "using a device from an execution provider plugin");
-            PluginDevice::Used(builder)
+            PluginDevice::Used(builder, memory)
         }
         Err(err) => {
             debug!(
@@ -1192,19 +1269,23 @@ fn cpu_provider() -> ort::ep::ExecutionProviderDispatch {
 }
 
 /// Adds the execution providers for `provider`, which the user chose
-/// explicitly, to `builder`. The provider comes from a plugin when one offers a
-/// device for it, and otherwise from ONNX Runtime's built-in providers.
+/// explicitly, to `builder`, and returns how the session will describe its
+/// device's memory. The provider comes from a plugin when one offers a device
+/// for it, and otherwise from ONNX Runtime's built-in providers.
 fn configure_named_provider(
     mut builder: ort::session::builder::SessionBuilder,
     env: &Environment,
     provider: ExecutionProvider,
     compiled_model_dir: Option<&Path>,
     vulkan: Option<PciAddress>,
-) -> Result<ort::session::builder::SessionBuilder, DepthError> {
+) -> Result<(ort::session::builder::SessionBuilder, DeviceMemory), DepthError> {
     use ort::ep;
 
     let built_in = match provider {
-        ExecutionProvider::Cpu => return with_providers(builder, provider, [cpu_provider()]),
+        ExecutionProvider::Cpu => {
+            let builder = with_providers(builder, provider, [cpu_provider()])?;
+            return Ok((builder, DeviceMemory::Host));
+        }
         ExecutionProvider::Cuda => ep::CUDA::default().build(),
         ExecutionProvider::Migraphx => ep::MIGraphX::default().build(),
         ExecutionProvider::OpenVino => ep::OpenVINO::default().build(),
@@ -1213,37 +1294,49 @@ fn configure_named_provider(
     };
     if let Some(device) = plugin_device(env, provider, vulkan) {
         match with_plugin_device(builder, provider, device, compiled_model_dir) {
-            PluginDevice::Used(with_device) => return Ok(with_device),
+            PluginDevice::Used(with_device, memory) => {
+                return Ok((with_device, DeviceMemory::Plugin(memory)));
+            }
             PluginDevice::Unused(unchanged) => builder = unchanged,
         }
     }
-    with_providers(
+    let builder = with_providers(
         builder,
         provider,
         [built_in.error_on_failure(), cpu_provider()],
-    )
+    )?;
+    Ok((builder, DeviceMemory::Unknown))
 }
 
-/// Adds the execution providers for one `Auto` candidate to `builder`.
+/// Adds the execution providers for one `Auto` candidate to `builder`, and
+/// returns how the session will describe its device's memory.
 fn configure_auto_candidate(
     builder: ort::session::builder::SessionBuilder,
     provider: ExecutionProvider,
     candidate: AutoCandidate<'_>,
     compiled_model_dir: Option<&Path>,
-) -> Result<ort::session::builder::SessionBuilder, DepthError> {
+) -> Result<(ort::session::builder::SessionBuilder, DeviceMemory), DepthError> {
     match candidate {
         AutoCandidate::Plugin(device) => {
             match with_plugin_device(builder, provider, device, compiled_model_dir) {
-                PluginDevice::Used(with_device) => Ok(with_device),
+                PluginDevice::Used(with_device, memory) => {
+                    Ok((with_device, DeviceMemory::Plugin(memory)))
+                }
                 PluginDevice::Unused(_) => Err(OnnxError::PluginDevice { provider }.into()),
             }
         }
-        AutoCandidate::BuiltIn(dispatch) => with_providers(
-            builder,
-            provider,
-            [dispatch.error_on_failure(), cpu_provider()],
-        ),
-        AutoCandidate::Cpu => with_providers(builder, provider, [cpu_provider()]),
+        AutoCandidate::BuiltIn(dispatch) => {
+            let builder = with_providers(
+                builder,
+                provider,
+                [dispatch.error_on_failure(), cpu_provider()],
+            )?;
+            Ok((builder, DeviceMemory::Unknown))
+        }
+        AutoCandidate::Cpu => {
+            let builder = with_providers(builder, provider, [cpu_provider()])?;
+            Ok((builder, DeviceMemory::Host))
+        }
     }
 }
 
@@ -1297,14 +1390,15 @@ fn commit(
         })
 }
 
-/// Creates the session for `model_path`. A provider that the user chose
+/// Creates the session for `model_path`, and returns it with its provider and
+/// how it describes its device's memory. A provider that the user chose
 /// explicitly must create it. With `Auto`, a candidate that cannot create the
 /// session gives way to the next, ending with the CPU.
 fn build_session(
     env: &Environment,
     model_path: &Path,
     config: &DepthPro2Config,
-) -> Result<(Session, ExecutionProvider), DepthError> {
+) -> Result<(Session, ExecutionProvider, DeviceMemory), DepthError> {
     let vulkan = config.gpu_address.or_else(|| {
         LazyGpuContext::shared()
             .get()
@@ -1313,34 +1407,36 @@ fn build_session(
     let compiled_model_dir = config.compiled_model_dir.as_deref();
 
     if let Some(provider) = config.execution_provider.named() {
-        let builder = configure_named_provider(
+        let (builder, memory) = configure_named_provider(
             session_builder(env, config)?,
             env,
             provider,
             compiled_model_dir,
             vulkan,
         )?;
-        return Ok((commit(builder, model_path)?, provider));
+        return Ok((commit(builder, model_path)?, provider, memory));
     }
 
     let candidates = auto_candidates(env, vulkan, &config.excluded_providers);
     let created = first_success(candidates, |provider, candidate| {
-        let builder = configure_auto_candidate(
+        let (builder, memory) = configure_auto_candidate(
             session_builder(env, config)?,
             provider,
             candidate,
             compiled_model_dir,
         )?;
-        commit(builder, model_path).inspect_err(|err| {
-            warn!(
-                execution_provider = %provider,
-                error = %err,
-                "the execution provider could not create a session, trying the next one"
-            );
-        })
+        commit(builder, model_path)
+            .map(|session| (session, memory))
+            .inspect_err(|err| {
+                warn!(
+                    execution_provider = %provider,
+                    error = %err,
+                    "the execution provider could not create a session, trying the next one"
+                );
+            })
     });
     match created {
-        Ok((provider, session)) => Ok((session, provider)),
+        Ok((provider, (session, memory))) => Ok((session, provider, memory)),
         Err(mut failures) => Err(failures
             .pop()
             .map_or(DepthError::NoModelLoaded, |(_, err)| err)),
@@ -1385,7 +1481,7 @@ fn load_focal_session(
     path: &Path,
     config: &DepthPro2Config,
 ) -> Result<FocalSession, DepthError> {
-    let (session, _) = build_session(env, path, config)?;
+    let (session, _, _) = build_session(env, path, config)?;
     let spec = parse_session_spec(&session)?;
     let output_name = match spec.focal {
         GraphFocal::Output(name) => name,
