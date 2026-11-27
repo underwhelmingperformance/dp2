@@ -206,8 +206,11 @@ async fn follow(
         }
     }
 
+    let (submit, requests) = mpsc::unbounded_channel();
+    let mut dispatcher = std::pin::pin!(dispatch(control, requests, events));
     loop {
         tokio::select! {
+            () = &mut dispatcher => return Ok(()),
             update = updates.next() => match update {
                 Some(Ok(event)) => {
                     if events.send(event).await.is_err() {
@@ -231,15 +234,27 @@ async fn follow(
                 }
                 Some(Command::Reconnect) => {}
                 Some(command) => {
-                    if let Err(err) = execute(&mut control, command).await {
-                        warn!(error = %err, "a request failed");
-                        let message = err.to_string();
-                        if events.send(Event::Failed { message }).await.is_err() {
-                            return Ok(());
-                        }
+                    if submit.send(command).is_err() {
+                        return Ok(());
                     }
                 }
             },
+        }
+    }
+}
+
+async fn dispatch(
+    mut client: Dp2VarlinkClient,
+    mut requests: mpsc::UnboundedReceiver<Command>,
+    events: &async_channel::Sender<Event>,
+) {
+    while let Some(command) = requests.recv().await {
+        if let Err(err) = execute(&mut client, command).await {
+            warn!(error = %err, "a request failed");
+            let message = err.to_string();
+            if events.send(Event::Failed { message }).await.is_err() {
+                return;
+            }
         }
     }
 }

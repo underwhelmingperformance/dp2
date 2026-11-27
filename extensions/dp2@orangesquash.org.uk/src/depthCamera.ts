@@ -59,7 +59,7 @@ export class DepthCamera {
     this.toggle.setHandlers({
       setCamera: (on) =>
         this.request(on ? "start_camera" : "stop_camera", () =>
-          this.client.call(on ? "Start" : "Stop", {}, this.cancellable),
+          this.client.call(on ? "Start" : "Stop", {}, this.cancellable, null),
         ),
       selectEffect: (id) =>
         this.request("change_effect", () =>
@@ -67,6 +67,7 @@ export class DepthCamera {
             "SetEffect",
             { effect: { id, depth_map: null, parameters: null } },
             this.cancellable,
+            null,
           ),
         ),
       download: (model) =>
