@@ -28,7 +28,7 @@ use tracing::{debug, info, info_span, warn};
 
 use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, DeviceTensor, FocalLengthPolicy, OnnxError, OnnxModel,
-    default_ort_dylib_name,
+    SharedTensor, default_ort_dylib_name,
     device_tensor::DeviceMemory,
     focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
@@ -324,6 +324,29 @@ pub trait TensorSession: Send {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError>;
+
+    /// Whether the session can read its input from a [`SharedTensor`]. When
+    /// it can, the estimator preprocesses into a DMA-BUF.
+    fn reads_shared_tensors(&self) -> bool {
+        false
+    }
+
+    /// Runs the model as [`TensorSession::infer`] does. `shared`, when the
+    /// estimator has one, is a DMA-BUF that contains the same values as
+    /// `pixels`, and a session that reads shared tensors may read it instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DepthError`] when the model cannot run.
+    fn infer_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        focal_length_px: Option<f32>,
+    ) -> Result<RawDepth, DepthError> {
+        let _ = shared;
+        self.infer(pixels, focal_length_px)
+    }
 
     /// Runs the focal length model on `pixels`, a tensor at
     /// [`TensorSession::focal_model_input`], and returns the focal length at
@@ -960,8 +983,11 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
         let model_f_px =
             input_f_px.map(|f_px| scale_focal_length(f_px, input_dims.width(), model_dims.width()));
 
-        let pixel_values = self.preprocessing.pixel_values(frame, model_dims)?;
-        let raw = self.session.infer(&pixel_values.view(), model_f_px)?;
+        let shared = self.session.reads_shared_tensors();
+        let pixel_values = self.preprocessing.pixel_values(frame, model_dims, shared)?;
+        let raw =
+            self.session
+                .infer_shared(&pixel_values.view(), pixel_values.shared(), model_f_px)?;
 
         let resolved_focal_px = match (input_f_px, raw.focal_length_px) {
             (Some(f_px), _) => f_px,
@@ -1572,10 +1598,108 @@ fn extract_scalar_f32(value: &DynValue, model: OnnxModel) -> Result<f32, DepthEr
 
 #[cfg(test)]
 mod tests {
+    use dp2_core::PixelFormat;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
     use super::*;
+
+    /// A session that records how the estimator runs it: by name, and
+    /// whether the estimator passed a shared tensor.
+    struct RecordingSession {
+        spec: GraphSpec,
+        reads_shared: bool,
+        calls: Vec<(&'static str, bool)>,
+    }
+
+    impl RecordingSession {
+        fn depth(&self) -> RawDepth {
+            RawDepth {
+                values_meters: vec![1.0; self.spec.input_dimensions.pixel_count()],
+                focal_length_px: None,
+            }
+        }
+    }
+
+    impl TensorSession for RecordingSession {
+        fn graph_spec(&self) -> &GraphSpec {
+            &self.spec
+        }
+
+        fn execution_provider(&self) -> ExecutionProvider {
+            ExecutionProvider::Cpu
+        }
+
+        fn focal_model_input(&self) -> Option<Dimensions> {
+            None
+        }
+
+        fn infer(
+            &mut self,
+            _pixels: &ArrayView4<'_, f32>,
+            _focal_length_px: Option<f32>,
+        ) -> Result<RawDepth, DepthError> {
+            self.calls.push(("infer", false));
+            Ok(self.depth())
+        }
+
+        fn reads_shared_tensors(&self) -> bool {
+            self.reads_shared
+        }
+
+        fn infer_shared(
+            &mut self,
+            _pixels: &ArrayView4<'_, f32>,
+            shared: Option<SharedTensor<'_>>,
+            _focal_length_px: Option<f32>,
+        ) -> Result<RawDepth, DepthError> {
+            self.calls.push(("infer_shared", shared.is_some()));
+            Ok(self.depth())
+        }
+
+        fn estimate_focal_length(
+            &mut self,
+            _pixels: &ArrayView4<'_, f32>,
+        ) -> Result<Option<f32>, DepthError> {
+            Ok(None)
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// Preprocessing on the CPU makes no DMA-BUF, so the session gets the
+    /// tensor in host memory whether or not it reads shared tensors.
+    #[rstest]
+    #[case::reads_shared_tensors(true)]
+    #[case::reads_host_tensors(false)]
+    fn the_estimator_offers_the_session_a_shared_tensor(
+        #[case] reads_shared: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
+        let inputs = vec![
+            (
+                "pixel_values".to_string(),
+                vec![1, 3, 2, 4],
+                Some(StateDtype::F32),
+            ),
+            ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
+        ];
+        let spec = GraphSpec::from_signatures(&inputs, &["depth_meters".to_string()])?;
+        let session = RecordingSession {
+            spec,
+            reads_shared,
+            calls: Vec::new(),
+        };
+        let mut estimator =
+            OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
+        let frame =
+            VideoFrame::packed(Dimensions::new(4, 2)?, PixelFormat::Rgb8, 0, 0, vec![0; 24])?;
+
+        estimator.estimate(&frame)?;
+
+        assert_eq!(estimator.session.calls, [("infer_shared", false)]);
+        Ok(())
+    }
 
     #[test]
     fn graph_spec_parses_streaming_fp16_signature() -> Result<(), Box<dyn std::error::Error>> {
