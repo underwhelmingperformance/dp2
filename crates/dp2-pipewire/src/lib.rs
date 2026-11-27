@@ -10,6 +10,8 @@ mod format;
 #[cfg(target_os = "linux")]
 mod linux;
 mod manager;
+#[cfg(any(target_os = "linux", test))]
+mod output_buffers;
 #[cfg(not(target_os = "linux"))]
 mod stub;
 mod video_import;

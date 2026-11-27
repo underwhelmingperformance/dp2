@@ -31,6 +31,19 @@
       flakeIgnore = ["E501"];
     } (builtins.readFile ./dp2-await.py);
 
+    # Records three frames from the virtual camera as RGBA, as a consumer that
+    # maps memory does.
+    dp2Consume = pkgs.writeShellScriptBin "dp2-consume" ''
+      export GST_PLUGIN_SYSTEM_PATH_1_0=${lib.makeSearchPath "lib/gstreamer-1.0" [
+        pkgs.gst_all_1.gstreamer.out
+        pkgs.gst_all_1.gst-plugins-base
+        pkgs.pipewire
+      ]}
+      exec ${pkgs.gst_all_1.gstreamer.bin}/bin/gst-launch-1.0 -q \
+        pipewiresrc target-object=dp2-depth num-buffers=3 ! \
+        videoconvert ! video/x-raw,format=RGBA ! filesink location="$1"
+    '';
+
     shellAwait = let
       python = pkgs.python3.withPackages (ps: [ps.pygobject3]);
       typelibs = lib.makeSearchPath "lib/girepository-1.0" [
@@ -84,6 +97,7 @@
 
         environment.systemPackages = [
           dp2Await
+          dp2Consume
           pkgs.jq
           pkgs.pipewire
         ];
@@ -177,6 +191,16 @@
                 "OOMPolicy": "continue",
                 "CollectMode": "inactive-or-failed",
             }, (properties, daemon_slice)
+
+        with subtest("a consumer that maps memory receives the virtual camera's frames"):
+            as_alice("dp2-consume /tmp/dp2-frames.rgba")
+            frames = machine.succeed("base64 -w0 /tmp/dp2-frames.rgba")
+            data = base64.b64decode(frames)
+            assert len(data) > 0 and len(data) % 3 == 0, len(data)
+            assert len(set(data)) > 16, "expected varied frames from the virtual camera"
+            log = as_alice("journalctl --user -u dp2.service --no-pager")
+            for failure in ("could not allocate an output buffer", "failed to encode a frame"):
+                assert failure not in log, failure
 
         with subtest("hot-swap effects and models over Varlink at runtime"):
             as_alice("dp2 set-effect depth-map --colormap grayscale")

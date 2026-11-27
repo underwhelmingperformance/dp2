@@ -4,14 +4,21 @@
 
 use std::{
     cell::RefCell,
+    os::fd::AsRawFd,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
-use dp2_core::{Dimensions, PixelFormat, SinkError, SinkInfo, VideoFrame, VideoSink};
+use crossbeam_channel::Sender;
+use dp2_core::{
+    Dimensions, OutputKind, OutputMemory, OutputMemoryAllocator, PendingWrite, PixelFormat,
+    SinkError, SinkInfo, VideoFrame, VideoSink,
+};
 use pipewire as pw;
 use pw::{
     properties::PropertiesBox,
@@ -34,7 +41,100 @@ use super::{
     connection::{PipeWireConnection, StreamId},
     pods::{build_buffers_pod, build_sink_format_pod},
 };
-use crate::{PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame};
+use crate::{
+    PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame,
+    output_buffers::{Completion, Fence, FenceStatus, OutputBuffers, STALL},
+};
+
+/// A device write into an output buffer, as the buffer table's fence. The
+/// table and the stream's waiter thread share it.
+struct WriteFence(Arc<dyn PendingWrite>);
+
+impl Fence for WriteFence {
+    fn status(&self) -> FenceStatus {
+        self.wait(Duration::ZERO)
+    }
+
+    fn wait(&self, timeout: Duration) -> FenceStatus {
+        match self.0.wait(timeout) {
+            Ok(true) => FenceStatus::Signalled,
+            Ok(false) => FenceStatus::Pending,
+            Err(err) => {
+                warn!(error = %err, "a GPU write into an output buffer failed");
+                FenceStatus::Failed
+            }
+        }
+    }
+}
+
+/// The buffers that the stream allocates itself, and the thread that waits
+/// for the device writes into them.
+struct Allocated {
+    allocator: Arc<dyn OutputMemoryAllocator>,
+    buffers: OutputBuffers<Box<dyn OutputMemory>, WriteFence>,
+    waiter: Option<Waiter>,
+    started: Instant,
+}
+
+impl Drop for Allocated {
+    /// Waits for the frames in flight before their buffers' memory goes, as
+    /// when the stream closes.
+    fn drop(&mut self) {
+        self.buffers.shutdown();
+    }
+}
+
+/// A thread that waits for each device write in turn and then calls the
+/// stream's `ready` notifier, which wakes the PipeWire thread to queue the
+/// finished buffers. Device writes on one queue finish in order.
+struct Waiter {
+    writes: Option<Sender<Arc<dyn PendingWrite>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Waiter {
+    fn spawn(ready: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let (writes, pending) = crossbeam_channel::unbounded::<Arc<dyn PendingWrite>>();
+        let thread = std::thread::Builder::new()
+            .name("dp2-output-wait".into())
+            .spawn(move || {
+                for write in pending {
+                    loop {
+                        match write.wait(STALL) {
+                            Ok(true) | Err(_) => break,
+                            Ok(false) => warn!("a GPU write into an output buffer is late"),
+                        }
+                    }
+                    ready();
+                }
+            });
+        match thread {
+            Ok(thread) => Some(Self {
+                writes: Some(writes),
+                thread: Some(thread),
+            }),
+            Err(err) => {
+                warn!(error = %err, "could not start the output stream's waiter");
+                None
+            }
+        }
+    }
+
+    fn wait_for(&self, write: Arc<dyn PendingWrite>) {
+        if let Some(writes) = &self.writes {
+            let _ = writes.send(write);
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.writes = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// PipeWire virtual camera adapter implementing [`VideoSink`].
 ///
@@ -90,6 +190,16 @@ struct OutputState {
     dimensions: Dimensions,
     format: PixelFormat,
     streaming: bool,
+    /// The stream's own buffers, when it allocates them.
+    allocated: Option<Allocated>,
+}
+
+impl OutputState {
+    /// The stride and size of a frame in the negotiated format.
+    fn frame_layout(&self) -> (usize, usize) {
+        let stride = self.dimensions.width() as usize * self.format.bytes_per_pixel();
+        (stride, stride * self.dimensions.height() as usize)
+    }
 }
 
 /// A virtual camera stream on the PipeWire thread.
@@ -111,6 +221,18 @@ impl Output {
         !self.alive.load(Ordering::Acquire)
     }
 
+    /// Queues the buffers whose device writes have finished.
+    pub(super) fn complete_writes(&self) {
+        let completions = {
+            let mut state = self.state.borrow_mut();
+            let Some(allocated) = state.allocated.as_mut() else {
+                return;
+            };
+            allocated.buffers.poll()
+        };
+        queue_completed(&self.stream, &completions);
+    }
+
     /// Makes `frame` the frame that the stream sends next.
     pub(super) fn publish(&self, frame: Rc<VideoFrame>) {
         let streaming = {
@@ -125,11 +247,15 @@ impl Output {
 }
 
 /// Creates a virtual camera stream for `config`. `alive` becomes false when
-/// the stream fails or disconnects.
+/// the stream fails or disconnects. With an `allocator`, the stream allocates
+/// its own buffers, as DMA-BUFs where the consumer accepts them, and `ready`
+/// wakes the PipeWire thread when a device write into one has finished.
 pub(super) fn open(
     core: &pw::core::CoreRc,
     config: &PipeWireSinkConfig,
     alive: Arc<AtomicBool>,
+    allocator: Option<Arc<dyn OutputMemoryAllocator>>,
+    ready: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Output, PipeWireError> {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
@@ -147,11 +273,19 @@ pub(super) fn open(
     let stream =
         StreamRc::new(core.clone(), &config.node_name, props).map_err(PipeWireError::Stream)?;
 
+    let allocated = allocator.map(|allocator| Allocated {
+        allocator,
+        buffers: OutputBuffers::new(),
+        waiter: Waiter::spawn(ready),
+        started: Instant::now(),
+    });
+    let owns_buffers = allocated.is_some();
     let state = Rc::new(RefCell::new(OutputState {
         latest_frame: None,
         dimensions: config.dimensions,
         format: config.format,
         streaming: false,
+        allocated,
     }));
 
     let listener = stream
@@ -165,6 +299,18 @@ pub(super) fn open(
             let state = Rc::clone(&state);
             move |stream, (), id, param| handle_param_changed(stream, &state, id, param)
         })
+        .add_buffer({
+            let state = Rc::clone(&state);
+            move |_, (), buffer| handle_add_buffer(&state, buffer)
+        })
+        .remove_buffer({
+            let state = Rc::clone(&state);
+            move |_, (), buffer| {
+                if let Some(allocated) = state.borrow_mut().allocated.as_mut() {
+                    allocated.buffers.remove(buffer as usize);
+                }
+            }
+        })
         .process({
             let state = Rc::clone(&state);
             move |stream, ()| handle_process(stream, &state)
@@ -176,13 +322,13 @@ pub(super) fn open(
     let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
     let mut params = [pod];
 
+    let flags = if owns_buffers {
+        pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::ALLOC_BUFFERS
+    } else {
+        pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::MAP_BUFFERS
+    };
     stream
-        .connect(
-            Direction::Output,
-            None,
-            pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
-        )
+        .connect(Direction::Output, None, flags, &mut params)
         .map_err(PipeWireError::Stream)?;
 
     Ok(Output {
@@ -256,18 +402,19 @@ fn handle_param_changed(
     let format = SpaVideoFormat::try_from(info.format())
         .and_then(PixelFormat::try_from)
         .unwrap_or(PixelFormat::Rgba8);
-    {
+    let allocates = {
         let mut state = state.borrow_mut();
         state.dimensions = dimensions;
         state.format = format;
-    }
+        state.allocated.is_some()
+    };
     info!(
         width = dimensions.width(),
         height = dimensions.height(),
         ?format,
         "negotiated PipeWire virtual camera format"
     );
-    if let Ok(buf_bytes) = build_buffers_pod(dimensions, format)
+    if let Ok(buf_bytes) = build_buffers_pod(dimensions, format, allocates)
         && let Some(pod) = Pod::from_bytes(&buf_bytes)
     {
         let mut params = [pod];
@@ -278,6 +425,10 @@ fn handle_param_changed(
 }
 
 fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
+    if state.borrow().allocated.is_some() {
+        process_allocated(stream, state);
+        return;
+    }
     let state = state.borrow();
     let Some(ref frame) = state.latest_frame else {
         return;
@@ -302,5 +453,190 @@ fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
         Err(err) => {
             warn!(error = %err, "failed to encode frame into PipeWire output buffer");
         }
+    }
+}
+
+/// Allocates the memory for a buffer that PipeWire has just added to a stream
+/// that allocates its own buffers, and fills the buffer's data with it: a
+/// DMA-BUF when the consumer accepts one, and a memfd otherwise.
+#[expect(
+    unsafe_code,
+    reason = "PipeWire hands the stream a raw buffer whose data the stream fills"
+)]
+fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buffer) {
+    let mut state = state.borrow_mut();
+    let (_, size) = state.frame_layout();
+    let Some(allocated) = state.allocated.as_mut() else {
+        return;
+    };
+    // SAFETY: PipeWire passes a valid buffer, and the buffers param asks for
+    // one data plane, whose type field contains the data types that the
+    // consumer accepts.
+    let accepted = unsafe {
+        let spa_buffer = (*buffer).buffer;
+        if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 {
+            return;
+        }
+        (*(*spa_buffer).datas).type_
+    };
+    let dma_buf = accepted & (1 << spa::sys::SPA_DATA_DmaBuf) != 0;
+    let memory = dma_buf
+        .then(|| {
+            allocated
+                .allocator
+                .allocate(OutputKind::DmaBuf, "dp2-output", size)
+        })
+        .flatten()
+        .or_else(|| {
+            allocated
+                .allocator
+                .allocate(OutputKind::MemFd, "dp2-output", size)
+        });
+    let Some(memory) = memory else {
+        warn!("could not allocate an output buffer");
+        return;
+    };
+    let Ok(maxsize) = u32::try_from(memory.len()) else {
+        return;
+    };
+    let data_type = match memory.kind() {
+        OutputKind::DmaBuf => spa::sys::SPA_DATA_DmaBuf,
+        OutputKind::MemFd => spa::sys::SPA_DATA_MemFd,
+    };
+    // SAFETY: as above; the memory outlives the buffer, because the table
+    // keeps it until PipeWire removes the buffer and every frame in flight
+    // keeps it until its write finishes.
+    unsafe {
+        let data = &mut *(*(*buffer).buffer).datas;
+        data.type_ = data_type;
+        data.flags = spa::sys::SPA_DATA_FLAG_READWRITE | spa::sys::SPA_DATA_FLAG_MAPPABLE;
+        data.fd = i64::from(memory.fd().as_raw_fd());
+        data.mapoffset = 0;
+        data.maxsize = maxsize;
+        data.data = std::ptr::null_mut();
+    }
+    allocated.buffers.add(buffer as usize, memory);
+}
+
+/// Writes the latest frame into a buffer that the stream allocated: on the
+/// device when the memory can take the frame there, and on the CPU otherwise.
+/// A CPU write queues the buffer at once; a device write queues it when the
+/// waiter reports that it has finished.
+#[expect(
+    unsafe_code,
+    reason = "the stream keeps raw buffers dequeued until their device writes finish"
+)]
+fn process_allocated(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
+    let mut state = state.borrow_mut();
+    let Some(frame) = state.latest_frame.clone() else {
+        return;
+    };
+    let (format, dimensions) = (state.format, state.dimensions);
+    let (stride, size) = state.frame_layout();
+    let Some(allocated) = state.allocated.as_mut() else {
+        return;
+    };
+    // SAFETY: the stream is connected and allocates its own buffers.
+    let raw = unsafe { stream.dequeue_raw_buffer() };
+    if raw.is_null() {
+        return;
+    }
+    let now = allocated.started.elapsed();
+    let Some((key, memory)) = allocated.buffers.lease(raw as usize, now) else {
+        // SAFETY: the buffer was dequeued above, so giving it back is valid.
+        unsafe {
+            set_chunk(raw, 0, 0, true);
+            stream.queue_raw_buffer(raw);
+        }
+        return;
+    };
+
+    let device_write = memory
+        .write_on_device(&frame, format, stride)
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "a GPU write into an output buffer could not start");
+            None
+        });
+    if let Some(write) = device_write {
+        let write: Arc<dyn PendingWrite> = Arc::from(write);
+        // SAFETY: the buffer is dequeued and belongs to this stream.
+        unsafe { set_chunk(raw, stride, size, false) };
+        let completions = allocated.buffers.submit(
+            key,
+            WriteFence(Arc::clone(&write)),
+            memory,
+            Box::new(()),
+            now,
+        );
+        if completions.is_empty()
+            && let Some(waiter) = &allocated.waiter
+        {
+            waiter.wait_for(write);
+        }
+        drop(state);
+        queue_completed(stream, &completions);
+        return;
+    }
+
+    let mut encoded = None;
+    memory.write_with(
+        &mut |bytes| match encode_spa_frame(&frame, format, dimensions, bytes) {
+            Ok(done) => encoded = Some((done.stride, done.size)),
+            Err(err) => {
+                warn!(error = %err, "failed to encode a frame into an output buffer");
+            }
+        },
+    );
+    let (stride, size) = encoded.unwrap_or((0, 0));
+    // SAFETY: the buffer is dequeued and belongs to this stream.
+    unsafe {
+        set_chunk(raw, stride, size, encoded.is_none());
+        stream.queue_raw_buffer(raw);
+    }
+}
+
+/// Queues the buffers whose device writes completed. A buffer whose write
+/// failed goes back marked as corrupted, so the consumer can skip it.
+#[expect(
+    unsafe_code,
+    reason = "completed buffers are raw buffers that the stream dequeued"
+)]
+fn queue_completed(stream: &pw::stream::Stream, completions: &[Completion]) {
+    for completion in completions {
+        let raw = match completion {
+            Completion::Queue(id) => *id as *mut pw::sys::pw_buffer,
+            Completion::Failed(key) => {
+                let raw = key.id as *mut pw::sys::pw_buffer;
+                // SAFETY: the buffer is still dequeued, because its write was
+                // in flight, and PipeWire has not removed it.
+                unsafe { set_chunk(raw, 0, 0, true) };
+                raw
+            }
+            Completion::Removed(_) => continue,
+        };
+        // SAFETY: the stream dequeued the buffer and has not queued it since.
+        unsafe { stream.queue_raw_buffer(raw) };
+    }
+}
+
+/// Describes the frame in a dequeued buffer's only data plane.
+///
+/// # Safety
+///
+/// `raw` must be a buffer that the stream has dequeued and not yet queued.
+#[expect(unsafe_code, reason = "the chunk belongs to a raw PipeWire buffer")]
+unsafe fn set_chunk(raw: *mut pw::sys::pw_buffer, stride: usize, size: usize, corrupted: bool) {
+    // SAFETY: the caller guarantees that the buffer is valid and dequeued,
+    // and every buffer of this stream has one data plane with a chunk.
+    unsafe {
+        let chunk = &mut *(*(*(*raw).buffer).datas).chunk;
+        chunk.offset = 0;
+        chunk.stride = i32::try_from(stride).unwrap_or(0);
+        chunk.size = u32::try_from(size).unwrap_or(0);
+        chunk.flags = if corrupted {
+            spa::sys::SPA_CHUNK_FLAG_CORRUPTED.cast_signed()
+        } else {
+            0
+        };
     }
 }

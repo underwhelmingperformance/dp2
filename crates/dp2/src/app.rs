@@ -394,6 +394,25 @@ impl InputFrames for PipelineInput {
     }
 }
 
+/// Allocates the virtual camera's buffers on the GPU, so a GPU frame reaches
+/// the consumer without a copy through the CPU. The memory exists only on
+/// Linux.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "other platforms have no GPU output memory and return None"
+)]
+fn output_allocator() -> Option<Arc<dyn dp2_core::OutputMemoryAllocator>> {
+    Some(Arc::new(dp2_gpu::GpuOutputAllocator::new(
+        LazyGpuContext::shared(),
+    )))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn output_allocator() -> Option<Arc<dyn dp2_core::OutputMemoryAllocator>> {
+    None
+}
+
 /// Makes model variants in `dp2 infer` children, which exist only on Linux.
 #[cfg(target_os = "linux")]
 #[expect(
@@ -426,9 +445,10 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         name: sink_cfg.node_name.clone(),
         description: sink_cfg.node_description.clone(),
     };
-    let connection = PipeWireConnection::connect_with(
+    let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
         Arc::new(GpuImporter::new(LazyGpuContext::shared())),
+        output_allocator(),
     )?;
     let sink_connection = connection.clone();
     let sink = DeferredVideoSink::new(sink_info, move || {
