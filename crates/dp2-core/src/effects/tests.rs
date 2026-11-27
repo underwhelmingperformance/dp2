@@ -17,7 +17,7 @@ use crate::{
     DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig, EffectDescriptor,
     EffectError, EffectGroup, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
     PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
-    auto_subject_depth_meters,
+    auto_subject_depth_meters, box_blur_rgb8,
 };
 
 fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
@@ -44,6 +44,24 @@ fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
     let frame = VideoFrame::from_rgb8(dims, PixelFormat::Rgba8, 100, 7, &rgb)?;
     let depth = DepthMap::new(dims, depth_vals, 500.0)?;
     Ok((frame, depth))
+}
+
+#[rstest]
+#[case::neighbours(1, &[53, 88, 127, 58, 90, 109, 86, 94, 113, 94, 101, 101, 119, 101, 99, 129, 112, 92])]
+#[case::beyond_edges(4, &[84, 104, 106, 85, 105, 105, 88, 105, 105, 88, 106, 103, 92, 106, 103, 92, 107, 102])]
+fn box_blur_repeats_edge_pixels(
+    #[case] radius: usize,
+    #[case] expected: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pixels = [
+        0, 80, 255, 20, 100, 0, 70, 95, 150, 120, 50, 80, 100, 20, 85, 230, 240, 70,
+    ];
+
+    assert_eq!(
+        box_blur_rgb8(&pixels, Dimensions::new(2, 3)?, radius),
+        expected
+    );
+    Ok(())
 }
 
 #[test]

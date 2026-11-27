@@ -433,32 +433,22 @@ fn blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) 
     let half = window / 2;
     let max_y = h - 1;
     let row_stride = w * 3;
+    let source_row = |y| &src[y * row_stride..][..row_stride];
+    let mut sums = vec![0_usize; row_stride];
 
-    for x in 0..w {
-        let col_offset = x * 3;
-        let mut sum = [0_usize; 3];
-
-        for dy in 0..window {
-            let sy = dy.saturating_sub(radius).min(max_y);
-            let idx = sy * row_stride + col_offset;
-            sum[0] += usize::from(src[idx]);
-            sum[1] += usize::from(src[idx + 1]);
-            sum[2] += usize::from(src[idx + 2]);
+    for dy in 0..window {
+        let row = source_row(dy.saturating_sub(radius).min(max_y));
+        for (sum, &byte) in sums.iter_mut().zip(row) {
+            *sum += usize::from(byte);
         }
+    }
 
-        for y in 0..h {
-            let out_idx = y * row_stride + col_offset;
-            dst[out_idx] = ((sum[0] + half) / window) as u8;
-            dst[out_idx + 1] = ((sum[1] + half) / window) as u8;
-            dst[out_idx + 2] = ((sum[2] + half) / window) as u8;
-
-            let old_y = y.saturating_sub(radius);
-            let new_y = (y + radius + 1).min(max_y);
-            let old_idx = old_y * row_stride + col_offset;
-            let new_idx = new_y * row_stride + col_offset;
-            sum[0] = sum[0] + usize::from(src[new_idx]) - usize::from(src[old_idx]);
-            sum[1] = sum[1] + usize::from(src[new_idx + 1]) - usize::from(src[old_idx + 1]);
-            sum[2] = sum[2] + usize::from(src[new_idx + 2]) - usize::from(src[old_idx + 2]);
+    for (y, output) in dst.chunks_exact_mut(row_stride).take(h).enumerate() {
+        let leaving = source_row(y.saturating_sub(radius));
+        let entering = source_row((y + radius + 1).min(max_y));
+        for (((sum, byte), &old), &new) in sums.iter_mut().zip(output).zip(leaving).zip(entering) {
+            *byte = ((*sum + half) / window) as u8;
+            *sum = *sum + usize::from(new) - usize::from(old);
         }
     }
 }
