@@ -258,6 +258,16 @@ impl ExportedMemory {
     }
 
     /// The start of the host mapping of the memory.
+    /// The memory as `f32` values, for a buffer that the GPU writes as
+    /// floats.
+    pub(crate) fn floats(&self) -> &[f32] {
+        // SAFETY: the mapping covers `size` bytes, which `new` rounds up to
+        // whole words, and Vulkan aligns a mapping to at least 64 bytes. The
+        // GPU does not write the buffer while `&self` is borrowed, because
+        // the pass that writes it needs `&mut` and waits for its fence.
+        unsafe { std::slice::from_raw_parts(self.mapping.as_ptr().cast::<f32>(), self.size / 4) }
+    }
+
     pub(crate) const fn mapping_ptr(&self) -> *mut u8 {
         self.mapping.as_ptr().cast::<u8>()
     }
