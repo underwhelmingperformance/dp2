@@ -326,6 +326,15 @@ where
     }
 }
 
+impl<K, F> Drop for DeferredVideoSink<K, F> {
+    fn drop(&mut self) {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disable();
+    }
+}
+
 impl<K, F> VideoSink for DeferredVideoSink<K, F>
 where
     K: VideoSink + 'static,

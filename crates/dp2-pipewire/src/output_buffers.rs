@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Whether the GPU has finished a submission.
@@ -54,7 +54,7 @@ pub(crate) enum Completion {
 /// leasing buffers.
 pub(crate) const STALL: Duration = Duration::from_secs(1);
 
-/// How long shutdown waits for each frame's fence.
+/// How long shutdown waits for all frames in flight.
 pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 struct InFlight<B, F> {
@@ -165,12 +165,14 @@ impl<B, F: Fence> OutputBuffers<B, F> {
         completed
     }
 
-    /// Waits for every frame in flight, for at most [`SHUTDOWN_WAIT`] each,
-    /// and drops it. A frame whose write is still pending is leaked, so its
+    /// Waits at most [`SHUTDOWN_WAIT`] for the frames in flight and drops
+    /// them. A frame whose write is still pending is leaked, so its
     /// buffer's memory stays valid while the GPU may still write into it.
     pub(crate) fn shutdown(&mut self) {
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
         for frame in self.in_flight.drain(..) {
-            if frame.fence.wait(SHUTDOWN_WAIT) == FenceStatus::Pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if frame.fence.wait(remaining) == FenceStatus::Pending {
                 tracing::warn!(
                     buffer = frame.key.id,
                     "a GPU write did not finish before the stream closed, so its buffer is leaked"

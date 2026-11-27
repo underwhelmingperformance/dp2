@@ -4,7 +4,7 @@
 
 use std::{io, path::PathBuf, sync::Arc};
 
-use dp2_core::{DepthError, ErrorCause, SystemClock};
+use dp2_core::{DepthError, ErrorCause, SourceStop, SystemClock};
 use dp2_depth::{
     DepthPro2Config, EstimatorLoader, ExecutionProviderPreference, LoadedEstimator,
     OnnxDepthPro2Estimator, RestartObserver, TensorSession,
@@ -57,6 +57,22 @@ impl ChildEstimatorLoader {
     #[must_use]
     pub fn with_memory_max(mut self, memory_max: ChildMemoryMax) -> Self {
         self.settings.memory_max = memory_max;
+        self
+    }
+
+    /// Cancels child calls and stops the child when the daemon shuts down.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::SourceStop;
+    /// use dp2_inference::ChildEstimatorLoader;
+    ///
+    /// let _worker = ChildEstimatorLoader::new("/proc/self/exe").with_shutdown(SourceStop::new());
+    /// ```
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: SourceStop) -> Self {
+        self.settings.shutdown = shutdown;
         self
     }
 

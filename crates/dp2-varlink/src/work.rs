@@ -4,7 +4,11 @@
 
 use std::future::Future;
 
-use tokio::sync::{mpsc, oneshot};
+use dp2_core::SourceStop;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinError,
+};
 use tracing::{Span, error};
 
 use crate::Dp2ServiceError;
@@ -64,12 +68,38 @@ impl<T: Send + 'static> Drop for DeferredDrop<T> {
 }
 
 impl Worker {
-    pub(crate) async fn run(mut self) {
-        while let Some(work) = self.0.recv().await {
-            if let Err(err) = tokio::task::spawn_blocking(work).await {
-                error!(error = %err, "control operation stopped");
+    pub(crate) async fn run(mut self, shutdown: &SourceStop) {
+        let unfinished = loop {
+            let work = tokio::select! {
+                biased;
+                () = shutdown.requested() => break None,
+                work = self.0.recv() => match work {
+                    Some(work) => work,
+                    None => break None,
+                },
+            };
+            let stop = shutdown.clone();
+            let mut operation = tokio::task::spawn_blocking(move || {
+                if !stop.is_requested() {
+                    work();
+                }
+            });
+            tokio::select! {
+                biased;
+                () = shutdown.requested() => break Some(operation),
+                result = &mut operation => report(result),
             }
+        };
+        drop(self);
+        if let Some(operation) = unfinished {
+            report(operation.await);
         }
+    }
+}
+
+fn report(result: Result<(), JoinError>) {
+    if let Err(err) = result {
+        error!(error = %err, "control operation stopped");
     }
 }
 
@@ -83,4 +113,54 @@ pub(crate) async fn read<T: Send + 'static>(
             error!(error = %err, "control read stopped");
             Dp2ServiceError::ControlWorkerStopped
         })?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc as sync_mpsc, time::Duration};
+
+    use futures_util::FutureExt;
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_discards_queued_operations_and_joins_the_active_operation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (queue, worker) = WorkQueue::new();
+        let shutdown = SourceStop::new();
+        let (started, running) = oneshot::channel();
+        let (release, gate) = sync_mpsc::channel();
+        let (finished, mut drained) = oneshot::channel();
+        let active = queue.submit(move || {
+            let _ = started.send(());
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| Dp2ServiceError::ControlWorkerStopped)?;
+            Ok(1)
+        });
+        let queued = queue.submit(|| Ok(2));
+        let worker = async {
+            worker.run(&shutdown).await;
+            let _ = finished.send(());
+        };
+        let stop = async {
+            running.await?;
+            shutdown.request();
+            assert_eq!(queued.await, Err(Dp2ServiceError::ControlWorkerStopped));
+            assert_eq!(
+                queue.submit(|| Ok(3)).await,
+                Err(Dp2ServiceError::ControlWorkerStopped)
+            );
+            assert_eq!(drained.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            release.send(())?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let ((), stop) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(worker, stop) })
+                .await?;
+        stop?;
+        drained.await?;
+        assert_eq!(active.now_or_never(), Some(Ok(1)));
+        Ok(())
+    }
 }

@@ -27,6 +27,7 @@ clap = { workspace = true, optional = true }
 derive_more.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 zune-jpeg.workspace = true
 

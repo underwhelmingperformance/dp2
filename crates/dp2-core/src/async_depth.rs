@@ -116,12 +116,14 @@ enum Request {
         generation: u64,
     },
     Reset,
+    Stop,
 }
 
 /// Runs a [`DepthEstimator`] on a thread of its own, one frame at a time.
 pub struct ThreadedDepth {
     requests: mpsc::Sender<Request>,
     results: mpsc::Receiver<(u64, CompletedDepth)>,
+    worker: Option<thread::JoinHandle<()>>,
     /// Increases at every reset. A result from an earlier generation is
     /// discarded.
     generation: u64,
@@ -148,7 +150,7 @@ impl ThreadedDepth {
     pub fn spawn<E: DepthEstimator + 'static>(mut estimator: E) -> std::io::Result<Self> {
         let (requests, received) = mpsc::channel::<Request>();
         let (finished, results) = mpsc::channel();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("dp2-depth".into())
             .spawn(move || {
                 for request in received {
@@ -166,12 +168,14 @@ impl ThreadedDepth {
                             }
                         }
                         Request::Reset => estimator.reset(),
+                        Request::Stop => return,
                     }
                 }
             })?;
         Ok(Self {
             requests,
             results,
+            worker: Some(worker),
             generation: 0,
             in_flight: None,
             stopped: false,
@@ -228,6 +232,15 @@ impl ThreadedDepth {
             }
         }
         None
+    }
+}
+
+impl Drop for ThreadedDepth {
+    fn drop(&mut self) {
+        let _ = self.requests.send(Request::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::sync::{
     Condvar, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use crate::{EndOfStream, SourceName, SourceStop, VideoSource};
@@ -145,20 +145,22 @@ pub(crate) enum Phase {
 
 /// The pipeline's source state and the condition variable that the pipeline
 /// loop waits on.
-///
-/// `current` and `shutdown` are atomics because a source's stop predicate
-/// reads them every few milliseconds, but they change only while the state
-/// lock is held, so a waiter that checks them under the lock cannot miss a
-/// change.
 #[derive(Default)]
 pub(crate) struct SourceSlot {
     state: Mutex<SourceState>,
     changed: Condvar,
     current: AtomicU64,
-    shutdown: AtomicBool,
+    pub(crate) shutdown: SourceStop,
 }
 
 impl SourceSlot {
+    pub(crate) fn with_shutdown(shutdown: SourceStop) -> Self {
+        Self {
+            shutdown,
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, SourceState> {
         self.state
             .lock()
@@ -191,12 +193,12 @@ impl SourceSlot {
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        self.shutdown.is_requested()
     }
 
     pub(crate) fn request_shutdown(&self) {
+        self.shutdown.request();
         let mut state = self.lock();
-        self.shutdown.store(true, Ordering::Release);
         for (_, stop) in state.stops.drain(..) {
             stop.request();
         }

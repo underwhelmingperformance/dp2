@@ -79,4 +79,4 @@ pub use ports::{
 pub use preview::{
     InvalidPreviewWidth, PreviewFrame, PreviewStage, PreviewWidth, downsample_preview,
 };
-pub use source_stop::SourceStop;
+pub use source_stop::{SourceStop, StopRegistration};

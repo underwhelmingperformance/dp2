@@ -106,6 +106,7 @@ tokio = { version = "1.51.1", features = [
   "sync",
   "time",
 ] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = { version = "1.2.2", default-features = false, features = ["parse", "serde", "display"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [

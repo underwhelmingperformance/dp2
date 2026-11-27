@@ -12,7 +12,7 @@ use dp2_core::{
     ActiveModel, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, ExecutionProvider,
     InputFrames, JobEnd, JobHandle, JobId, JobPhase, JobProgress, JobSubscription, JobTarget,
     ModelControl, ModelControlError, ModelId, ModelJob, ModelJobOutcome, ModelOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, UserSettings, VideoFrame,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, SourceStop, UserSettings, VideoFrame,
     testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
@@ -394,9 +394,14 @@ async fn a_newer_selection_cancels_a_waiting_one() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[rstest]
+#[case::cancel_job(false, "cancelled on request")]
+#[case::shutdown(true, "the daemon is shutting down")]
 #[tokio::test]
-async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
--> Result<(), Box<dyn std::error::Error>> {
+async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming(
+    #[case] stop_daemon: bool,
+    #[case] reason: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let body = b"stalled-model-bytes".to_vec();
     let source = FakeSource::new(Remote::Stalls {
@@ -408,18 +413,28 @@ async fn cancelling_a_running_download_keeps_the_partial_file_for_resuming()
         body,
     });
     let h = harness(dir.path(), &source, &["s"], true);
-    let runner = tokio::spawn(h.task.run(h.sink.clone()));
+    let shutdown = SourceStop::new();
+    let runner = tokio::spawn(h.task.run_until_shutdown(h.sink.clone(), shutdown.clone()));
 
     let JobHandle { job, mut updates } = h.manager.select_model(&ModelId::new("s"))?;
     wait_for(&mut updates, |j| {
         j.phase.progress().is_some_and(|p| p.received_bytes > 0)
     })
     .await;
-    h.manager.cancel_job(job.id)?;
-    let ended = wait_for(&mut updates, ModelJob::is_finished).await;
-    runner.abort();
+    if stop_daemon {
+        shutdown.request();
+    } else {
+        h.manager.cancel_job(job.id)?;
+    }
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for(&mut updates, ModelJob::is_finished),
+    )
+    .await?;
+    shutdown.request();
+    tokio::time::timeout(std::time::Duration::from_secs(5), runner).await??;
 
-    assert_eq!(ended, finished(&job, canceled("cancelled on request")));
+    assert_eq!(ended, finished(&job, canceled(reason)));
     assert_eq!(staging_files(dir.path()), vec![".tmp-s@c1.part".to_owned()]);
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
     Ok(())
@@ -1341,6 +1356,94 @@ impl VariantMaker for FakeVariantMaker {
     fn environment(&self, _config: &DepthPro2Config) -> CheckEnvironment {
         CheckEnvironment("fake".to_owned())
     }
+}
+
+struct GatedVariantMaker {
+    started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    shutdown: SourceStop,
+}
+
+impl VariantMaker for GatedVariantMaker {
+    fn make(
+        &self,
+        _config: &DepthPro2Config,
+        _kind: VariantKind,
+        _frames: &[Arc<VideoFrame>],
+        output: &Path,
+    ) -> Result<VariantOutcome, DepthError> {
+        std::fs::write(output, b"incomplete variant")
+            .map_err(|err| DepthError::Inference(dp2_core::ErrorCause::new(err)))?;
+        let (wake, requested) = mpsc::channel();
+        let _registration = self.shutdown.register(move || {
+            let _ = wake.send(());
+        });
+        if let Some(started) = self.started.lock().expect("variant gate").take() {
+            let _ = started.send(());
+        }
+        requested
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|err| DepthError::Inference(dp2_core::ErrorCause::new(err)))?;
+        Err(DepthError::EstimatorStopped)
+    }
+
+    fn environment(&self, _config: &DepthPro2Config) -> CheckEnvironment {
+        CheckEnvironment("fake".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_removes_an_incomplete_variant_and_finishes_the_job()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = Arc::new(FakeLoader {
+        execution_provider: ExecutionProvider::Migraphx,
+        ..FakeLoader::default()
+    });
+    let shutdown = SourceStop::new();
+    let (started, converting) = tokio::sync::oneshot::channel();
+    let (manager, task, sink) = manager_with_variants(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader,
+        Some(VariantSupport {
+            maker: Arc::new(GatedVariantMaker {
+                started: Mutex::new(Some(started)),
+                shutdown: shutdown.clone(),
+            }),
+            frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
+        }),
+    );
+
+    let runner = tokio::spawn(task.run_until_shutdown(sink.clone(), shutdown.clone()));
+    let id = ModelId::new("s");
+    manager.select_model(&id)?;
+    let (job, ended) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        converting.await?;
+        let jobs = manager.snapshot().jobs;
+        let variant = jobs
+            .iter()
+            .find(|job| job.target == JobTarget::MakeVariant(id.clone()))
+            .ok_or("no variant job is running")?;
+        let mut watched = manager.watch_job(variant.id)?.updates;
+        shutdown.request();
+        runner.await?;
+        let ended = wait_for(&mut watched, ModelJob::is_finished).await;
+        Ok::<_, Box<dyn std::error::Error>>((variant.clone(), ended))
+    })
+    .await??;
+
+    assert_eq!(
+        (ended, staging_files(dir.path()), sink.installed()),
+        (
+            finished(&job, canceled("the daemon is shutting down")),
+            Vec::new(),
+            vec![id]
+        )
+    );
+    Ok(())
 }
 
 /// [`InputFrames`] with one frame.

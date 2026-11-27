@@ -11,7 +11,7 @@ use std::{
     os::unix::net::UnixListener as StdUnixListener,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -19,8 +19,8 @@ use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, Clock, DeferredVideoSink, DownloadPolicy, DynamicDepthEstimator,
     DynamicVideoSource, EffectRegistry, InputFrames, JobId, ModelId, Pipeline, PipelineController,
-    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceTarget, SystemClock, ThreadedDepth,
-    UserSettings, VideoFrame, VideoSink, VideoSource,
+    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock,
+    ThreadedDepth, UserSettings, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
     EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
@@ -40,6 +40,7 @@ use tracing::{error, info, warn};
 use crate::{
     AppError, Cli, Command, RefreshFailure, RunArgs, StartupSource, default_varlink_socket,
     init_tracing,
+    lifecycle::Lifecycle,
     settings::{FileSettingsStore, NoSettingsDirectory, startup_download_policy},
 };
 
@@ -70,8 +71,13 @@ pub fn entry() -> ExitCode {
         }
     };
 
+    let daemon = matches!(cli.command, Command::Run(_));
     let mut stdout = std::io::stdout().lock();
-    match runtime.block_on(run_command(cli, xdg_runtime_dir.as_deref(), &mut stdout)) {
+    let result = runtime.block_on(run_command(cli, xdg_runtime_dir.as_deref(), &mut stdout));
+    if daemon {
+        runtime.shutdown_background();
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "command failed");
@@ -361,9 +367,10 @@ async fn run_control_command<W: Write>(
 /// `docs/inference-process.md` describes, so the daemon never loads ONNX
 /// Runtime.
 #[cfg(target_os = "linux")]
-fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
+fn estimator_loader(args: &RunArgs, shutdown: &SourceStop) -> Arc<dyn EstimatorLoader> {
     let loader = dp2_inference::ChildEstimatorLoader::new("/proc/self/exe")
-        .with_memory_max(args.inference_memory_max());
+        .with_memory_max(args.inference_memory_max())
+        .with_shutdown(shutdown.clone());
     let xdg_state = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let home = env::var_os("HOME").map(PathBuf::from);
     let Some(path) =
@@ -377,7 +384,7 @@ fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
 /// Loads each model in the daemon's process, where memfds and pidfds do not
 /// exist for a child process.
 #[cfg(not(target_os = "linux"))]
-fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
+fn estimator_loader(args: &RunArgs, _shutdown: &SourceStop) -> Arc<dyn EstimatorLoader> {
     // Vulkan can load an older libstdc++ than ONNX Runtime needs, so ONNX
     // Runtime loads before anything opens the GPU.
     if let Err(err) = load_onnx_runtime(&args.depth_template()) {
@@ -390,11 +397,24 @@ fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
 /// on. The manager is built before the controller that contains it, so the
 /// controller arrives afterwards, and until then there are no frames.
 #[derive(Default)]
-struct PipelineInput(OnceLock<PipelineController>);
+struct PipelineInput(Mutex<Option<PipelineController>>);
+
+impl PipelineInput {
+    fn set(&self, controller: Option<PipelineController>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+    }
+}
 
 impl InputFrames for PipelineInput {
     fn latest_input(&self) -> Option<Arc<VideoFrame>> {
-        self.0.get()?.latest_input()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .latest_input()
     }
 }
 
@@ -423,20 +443,30 @@ fn output_allocator() -> Option<Arc<dyn dp2_core::OutputMemoryAllocator>> {
     clippy::unnecessary_wraps,
     reason = "other platforms have no child maker and return None"
 )]
-fn variant_support(args: &RunArgs, input: Arc<PipelineInput>) -> Option<VariantSupport> {
+fn variant_support(
+    args: &RunArgs,
+    input: Arc<PipelineInput>,
+    shutdown: &SourceStop,
+) -> Option<VariantSupport> {
     Some(VariantSupport {
         maker: Arc::new(
-            dp2_inference::ChildVariantMaker::new("/proc/self/exe").with_memory_limits(
-                args.inference_memory_max(),
-                args.variant_worker_memory_max(),
-            ),
+            dp2_inference::ChildVariantMaker::new("/proc/self/exe")
+                .with_memory_limits(
+                    args.inference_memory_max(),
+                    args.variant_worker_memory_max(),
+                )
+                .with_shutdown(shutdown.clone()),
         ),
         frames: input,
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn variant_support(_args: &RunArgs, _input: Arc<PipelineInput>) -> Option<VariantSupport> {
+fn variant_support(
+    _args: &RunArgs,
+    _input: Arc<PipelineInput>,
+    _shutdown: &SourceStop,
+) -> Option<VariantSupport> {
     None
 }
 
@@ -460,11 +490,23 @@ fn frame_importer() -> GpuImporter {
 }
 
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
+    let (lifecycle, ready) = Lifecycle::start()?;
+    let result = run_daemon_until_shutdown(args, xdg_runtime_dir, &lifecycle.shutdown, ready).await;
+    lifecycle.finish().await;
+    result
+}
+
+async fn run_daemon_until_shutdown(
+    args: &RunArgs,
+    xdg_runtime_dir: Option<&Path>,
+    shutdown: &SourceStop,
+    ready: oneshot::Sender<()>,
+) -> Result<(), AppError> {
     let mut args = args.clone();
     args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
     let args = &args;
     LazyGpuContext::set_shared_policy(args.gpu.into());
-    let loader = estimator_loader(args);
+    let loader = estimator_loader(args, shutdown);
     let fallback_socket =
         default_varlink_socket(args.varlink_socket.as_deref(), xdg_runtime_dir).ok();
     let sink_cfg = args.sink_config()?;
@@ -483,7 +525,8 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         Ok(sink_connection.open_output(sink_cfg.clone())?)
     });
 
-    let source_manager = Arc::new(PipeWireSourceManager::new(connection, sink_dims));
+    let source_manager =
+        Arc::new(PipeWireSourceManager::new(connection, sink_dims).with_shutdown(shutdown.clone()));
 
     let default_cache = user_cache_dir();
     let cache = args.model_cache(default_cache.as_deref())?;
@@ -497,7 +540,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         downloads,
         settings,
         loader,
-        variant_support(args, Arc::clone(&input)),
+        variant_support(args, Arc::clone(&input), shutdown),
     );
     let controller =
         PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
@@ -505,19 +548,8 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
             .output_device(sink.device())
             .models(Arc::new(manager))
             .end_of_stream(args.end_of_stream())
+            .with_shutdown(shutdown.clone())
             .build()?;
-    if input.0.set(controller.clone()).is_err() {
-        warn!("the model manager already has the pipeline's input");
-    }
-    let manager_runner = tokio::spawn(manager_task.run(Arc::new(controller.clone())));
-    if let Some(id) = primary_model_id {
-        if let Err(err) = controller.select_model(&id) {
-            warn!(model = %id, error = %err, "could not queue the initial model");
-        }
-    } else {
-        warn!("starting without a Depth Pro 2 model; select one via Varlink");
-    }
-
     match args.startup_source() {
         StartupSource::Idle => {}
         StartupSource::Default => {
@@ -535,6 +567,18 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
 
+    input.set(Some(controller.clone()));
+    let manager_runner = tokio::spawn(
+        manager_task.run_until_shutdown(Arc::new(controller.clone()), shutdown.clone()),
+    );
+    if let Some(id) = primary_model_id {
+        if let Err(err) = controller.select_model(&id) {
+            warn!(model = %id, error = %err, "could not queue the initial model");
+        }
+    } else {
+        warn!("starting without a Depth Pro 2 model; select one via Varlink");
+    }
+
     #[cfg(target_os = "linux")]
     let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
 
@@ -544,12 +588,15 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         estimator,
         SystemClock::new(),
         controller,
-        VarlinkListener::SystemdOrPath(fallback_socket.as_deref()),
+        VarlinkListener::SystemdOrPath(fallback_socket.as_deref(), ready),
     )
     .await;
+    shutdown.request();
+    let manager_result = manager_runner.await;
+    input.set(None);
     #[cfg(target_os = "linux")]
-    camera_seat_monitor.abort();
-    manager_runner.abort();
+    camera_seat_monitor.await?;
+    manager_result?;
     let status = status?;
 
     info!(frames = status.frames_processed, "pipeline stopped cleanly");
@@ -627,7 +674,7 @@ where
 enum VarlinkListener<'a> {
     /// The socket that systemd passes in, or else a new socket bound at the
     /// path.
-    SystemdOrPath(Option<&'a Path>),
+    SystemdOrPath(Option<&'a Path>, oneshot::Sender<()>),
     /// A socket that the caller has already bound.
     Bound(StdUnixListener),
 }
@@ -646,50 +693,69 @@ where
     D: AsyncDepthEstimator + 'static,
     C: Clock + 'static,
 {
-    let (done_tx, done_rx) = oneshot::channel::<Result<PipelineStatus, dp2_core::PipelineError>>();
+    let (done_tx, mut done_rx) = oneshot::channel();
     let pipeline_controller = controller.clone();
-
+    let shutdown = controller.shutdown_signal();
     let worker = thread::Builder::new()
         .name("dp2-pipeline".into())
         .spawn(move || {
-            let mut pipeline = Pipeline::new(source, sink, estimator, clock, pipeline_controller);
-            let _ = done_tx.send(pipeline.run());
+            let result = {
+                let mut pipeline =
+                    Pipeline::new(source, sink, estimator, clock, pipeline_controller.clone());
+                let result = pipeline.run();
+                pipeline_controller.request_shutdown();
+                result
+            };
+            let _ = done_tx.send(result);
         })?;
 
     let reopener = tokio::spawn(reopen_lost_sources(controller.clone()));
-    let ctrl_c_controller = controller.clone();
-    let mut done_rx = done_rx;
-    let mut pipeline_result: Option<Result<PipelineStatus, dp2_core::PipelineError>> = None;
-
+    let mut pipeline_result = None;
+    let (ready, listener) = match listener {
+        VarlinkListener::SystemdOrPath(path, ready) => (Some(ready), Err(path)),
+        VarlinkListener::Bound(listener) => (None, Ok(listener)),
+    };
+    let injected = ready.is_none();
     let shutdown_signal = async {
+        if !shutdown.is_requested()
+            && let Some(ready) = ready
+        {
+            let _ = ready.send(());
+        }
         tokio::select! {
-            res = &mut done_rx => {
-                pipeline_result = res.ok();
+            () = shutdown.requested() => {}
+            result = &mut done_rx => pipeline_result = Some(result),
+            _ = tokio::signal::ctrl_c(), if injected => {}
+        }
+        shutdown.request();
+    };
+
+    let server = async {
+        let result = match listener {
+            Ok(listener) => serve_on_listener(listener, controller.clone(), shutdown_signal).await,
+            Err(path) => {
+                serve_from_systemd_or_socket(path, controller.clone(), shutdown_signal).await
             }
-            _ = tokio::signal::ctrl_c() => {
-                info!("received interrupt signal, stopping pipeline");
-                ctrl_c_controller.request_shutdown();
-            }
-        }
+        };
+        shutdown.request();
+        result
     };
-
-    let server_result = match listener {
-        VarlinkListener::SystemdOrPath(path) => {
-            serve_from_systemd_or_socket(path, controller, shutdown_signal).await
-        }
-        VarlinkListener::Bound(listener) => {
-            serve_on_listener(listener, controller, shutdown_signal).await
-        }
+    let stop_pipeline = async {
+        shutdown.requested().await;
+        let controller = controller.clone();
+        tokio::task::spawn_blocking(move || controller.request_shutdown()).await
     };
+    let (server_result, stop_result) = tokio::join!(server, stop_pipeline);
 
-    let status = if let Some(res) = pipeline_result {
-        res?
-    } else {
-        done_rx.await.map_err(|_| AppError::PipelinePanicked)??
+    let result = match pipeline_result {
+        Some(result) => result,
+        None => done_rx.await,
     };
-
-    reopener.abort();
+    let source_result = reopener.await;
     worker.join().map_err(|_| AppError::PipelinePanicked)?;
+    source_result?;
+    stop_result?;
+    let status = result.map_err(|_| AppError::PipelinePanicked)??;
     server_result?;
     Ok(status)
 }
@@ -698,8 +764,13 @@ where
 /// it was lost, as when its camera is unplugged and plugged in again.
 async fn reopen_lost_sources(controller: PipelineController) {
     let mut changes = controller.subscribe_sources();
+    let shutdown = controller.shutdown_signal();
     loop {
-        changes.changed().await;
+        tokio::select! {
+            biased;
+            () = shutdown.requested() => return,
+            () = changes.changed() => {}
+        }
         let controller = controller.clone();
         match tokio::task::spawn_blocking(move || controller.reopen_lost_source()).await {
             Ok(Ok(_)) => {}
@@ -731,7 +802,8 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use dp2_core::{
-        Dimensions, EffectConfig, PixelFormat, SourceError, SourceInfo, VideoFrame, VideoSource,
+        ChangeNotifier, ChangeSubscription, Dimensions, EffectConfig, PixelFormat, SourceError,
+        SourceFactory, SourceInfo, VideoDeviceDescriptor, VideoFrame, VideoSource,
         testing::{FakeClock, FakeDepthEstimator, SpyVideoSink},
     };
     use pretty_assertions::assert_eq;
@@ -827,6 +899,161 @@ mod tests {
             kept_cached.map_err(|err| err.to_string()),
             Err("could not refresh every model: s (offline)".to_owned())
         );
+    }
+
+    struct PendingImport {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        stopped: Mutex<Option<oneshot::Sender<bool>>>,
+        shutdown: SourceStop,
+    }
+
+    impl SourceFactory for PendingImport {
+        fn list_sources(&self) -> Result<Vec<VideoDeviceDescriptor>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn subscribe(&self) -> ChangeSubscription {
+            ChangeNotifier::new().subscribe()
+        }
+
+        fn open_source(
+            &self,
+            _: &SourceTarget,
+            _: SourceStop,
+        ) -> Result<Box<dyn VideoSource>, SourceError> {
+            Err(SourceError::NoDefaultSource)
+        }
+
+        fn import_video(&self, _: &Path) -> Result<VideoDeviceDescriptor, SourceError> {
+            let (wake, requested) = mpsc::channel();
+            let _registration = self.shutdown.register(move || {
+                let _ = wake.send(());
+            });
+            if let Some(started) = self.started.lock().expect("import start signal").take() {
+                let _ = started.send(());
+            }
+            let cancelled = requested.recv_timeout(Duration::from_secs(2)).is_ok();
+            if let Some(stopped) = self.stopped.lock().expect("import stop signal").take() {
+                let _ = stopped.send(cancelled);
+            }
+            Err(SourceError::Disconnected)
+        }
+
+        fn remove_video(&self, _: &SourceName) -> Result<(), SourceError> {
+            Err(SourceError::NotConfigured)
+        }
+    }
+
+    #[tokio::test]
+    async fn varlink_shutdown_cancels_an_import_on_another_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp2-import-test.sock");
+        let sink = SpyVideoSink::new("dp2-depth", "Depth Camera");
+        let shutdown = SourceStop::new();
+        let (started, importing) = oneshot::channel();
+        let (stopped, cancelled) = oneshot::channel();
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )
+        .with_shutdown(shutdown.clone())
+        .sources(Arc::new(PendingImport {
+            started: Mutex::new(Some(started)),
+            stopped: Mutex::new(Some(stopped)),
+            shutdown,
+        }))
+        .build()?;
+        let daemon = run_pipeline_with_varlink(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::horizontal_gradient(1.0, 4.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(2)),
+            controller,
+            StdUnixListener::bind(&path)?,
+        );
+        let (status, did_cancel, requested, imported) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    daemon,
+                    cancelled,
+                    async {
+                        importing.await?;
+                        Dp2VarlinkClient::connect(&path).await?.shutdown().await?;
+                        Ok::<(), Box<dyn std::error::Error>>(())
+                    },
+                    async {
+                        Dp2VarlinkClient::connect(&path)
+                            .await?
+                            .import_video("video.webm", true)
+                            .await
+                    }
+                )
+            })
+            .await?;
+
+        requested?;
+        assert_eq!(
+            (status?.state, did_cancel?),
+            (dp2_core::CameraState::Exited, true)
+        );
+        assert_matches::assert_matches!(imported, Err(dp2_varlink::VarlinkError::Transport(_)));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::status("WatchStatus")]
+    #[case::preview("WatchPreview")]
+    #[tokio::test]
+    async fn shutdown_acknowledges_the_request_and_closes_open_streams(
+        #[case] method: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp2-shutdown-test.sock");
+        let sink = SpyVideoSink::new("dp2-depth", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            sink.info(),
+        )?;
+        let daemon = run_pipeline_with_varlink(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::horizontal_gradient(1.0, 4.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(2)),
+            controller,
+            StdUnixListener::bind(&path)?,
+        );
+        let driver = async {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+            let mut watch =
+                tokio::io::BufReader::new(tokio::net::UnixStream::connect(&path).await?);
+            let mut call = serde_json::to_vec(&serde_json::json!({
+                "method": format!("uk.org.orangesquash.dp2.{method}"),
+                "more": true,
+            }))?;
+            call.push(0);
+            watch.get_mut().write_all(&call).await?;
+            let mut reply = Vec::new();
+            watch.read_until(0, &mut reply).await?;
+            let reply: serde_json::Value = serde_json::from_slice(&reply[..reply.len() - 1])?;
+            assert_eq!(reply["continues"], true);
+
+            let mut client = Dp2VarlinkClient::connect(&path).await?;
+            client.shutdown().await?;
+            watch.read_to_end(&mut Vec::new()).await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+
+        let (status, requested) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(daemon, driver)
+        })
+        .await?;
+        requested?;
+        assert_eq!(status?.state, dp2_core::CameraState::Exited);
+        Ok(())
     }
 
     #[tokio::test]

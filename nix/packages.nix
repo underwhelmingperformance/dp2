@@ -75,7 +75,7 @@ _: {
           Wants=pipewire.service
 
           [Service]
-          Type=simple
+          Type=notify
           ExecStart=$out/bin/dp2 run --idle --model-dir %h/.local/share/dp2/models
           Restart=on-failure
           RestartSec=2s

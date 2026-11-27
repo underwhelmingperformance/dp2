@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod error;
+mod lifecycle;
 mod observability;
 #[cfg(target_os = "linux")]
 mod outcomes;

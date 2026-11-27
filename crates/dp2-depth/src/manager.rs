@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 use dp2_core::{
@@ -13,7 +13,7 @@ use dp2_core::{
     ErrorCause, EstimatorSink, ExecutionProvider, InputFrames, JobBoard, JobEnd, JobHandle, JobId,
     JobKind, JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor,
     ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus,
-    ModelState, ModelsSnapshot, SettingsStore, UserSettings,
+    ModelState, ModelsSnapshot, SettingsStore, SourceStop, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -325,7 +325,7 @@ struct ModelRestarts {
     model: ModelId,
     state: Arc<Mutex<State>>,
     changes: ChangeNotifier,
-    sink: Arc<dyn EstimatorSink>,
+    sink: Weak<dyn EstimatorSink>,
 }
 
 impl ModelRestarts {
@@ -374,8 +374,9 @@ impl RestartObserver for ModelRestarts {
                 state.installed_provider = Some(execution_provider);
             }
         }
-        self.sink
-            .set_execution_provider(&self.model, execution_provider);
+        if let Some(sink) = self.sink.upgrade() {
+            sink.set_execution_provider(&self.model, execution_provider);
+        }
         self.finish(JobEnd::Done);
     }
 
@@ -799,10 +800,52 @@ impl<S: ModelSource> ModelManagerTask<S> {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn run(mut self, sink: Arc<dyn EstimatorSink>) {
-        while let Some(job) = self.commands.recv().await {
-            self.inner.run(job, &sink).await;
+    pub async fn run(self, sink: Arc<dyn EstimatorSink>) {
+        self.run_until_shutdown(sink, SourceStop::new()).await;
+    }
+
+    /// Runs model jobs until shutdown, then cancels the queue and waits for
+    /// the active job to finish cancelling.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{EstimatorSink, SourceStop};
+    /// use dp2_depth::{ModelManagerTask, ModelSource};
+    ///
+    /// # async fn example<S: ModelSource>(task: ModelManagerTask<S>, sink: Arc<dyn EstimatorSink>) {
+    /// let shutdown = SourceStop::new();
+    /// shutdown.request();
+    /// task.run_until_shutdown(sink, shutdown).await;
+    /// # }
+    /// ```
+    pub async fn run_until_shutdown(mut self, sink: Arc<dyn EstimatorSink>, shutdown: SourceStop) {
+        loop {
+            let job = tokio::select! {
+                biased;
+                () = shutdown.requested() => break,
+                job = self.commands.recv() => job,
+            };
+            let Some(job) = job else {
+                return;
+            };
+            let run = self.inner.run(job, &sink);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                () = shutdown.requested() => {
+                    self.commands.close();
+                    self.inner.cancel_all();
+                    run.await;
+                    return;
+                }
+                () = &mut run => {}
+            }
         }
+        self.commands.close();
+        self.inner.cancel_all();
     }
 
     /// Runs every job queued so far and returns once the queue is empty.
@@ -852,6 +895,13 @@ impl<S> Inner<S> {
             models,
             jobs: state.board.jobs(),
             downloads: state.downloads,
+        }
+    }
+
+    fn cancel_all(&self) {
+        let mut state = self.change();
+        for job in state.board.jobs() {
+            state.cancel(job.id, "the daemon is shutting down");
         }
     }
 
@@ -937,7 +987,7 @@ impl<S> Inner<S> {
             model: model.clone(),
             state: Arc::clone(&self.state),
             changes: self.changes.clone(),
-            sink: Arc::clone(sink),
+            sink: Arc::downgrade(sink),
         });
         Ok(tokio::task::spawn_blocking(move || loader.load(&config, restarts)).await??)
     }
@@ -965,6 +1015,9 @@ impl<S: ModelSource> Inner<S> {
             JobTarget::RestartModel(_) => return,
             JobTarget::MakeVariant(model) => self.make_variant(model, &cancel, sink).await,
         };
+        let end = cancel
+            .reason()
+            .map_or(end, |reason| JobEnd::Canceled { reason });
         self.finish(id, end);
     }
 
@@ -1147,7 +1200,7 @@ impl<S: ModelSource> Inner<S> {
                 return JobEnd::Done;
             }
             match self
-                .build_variant(model, kind, provider, &environment, support, cache)
+                .build_variant(model, kind, provider, &environment, cancel)
                 .await
             {
                 Ok(path) => path,
@@ -1193,9 +1246,11 @@ impl<S: ModelSource> Inner<S> {
         kind: VariantKind,
         provider: ExecutionProvider,
         environment: &CheckEnvironment,
-        support: &VariantSupport,
-        cache: &ModelCache<S>,
+        cancel: &CancelHandle,
     ) -> Result<PathBuf, JobEnd> {
+        let (Some(support), Some(cache)) = (&self.variants, &self.cache) else {
+            return Err(JobEnd::Done);
+        };
         let failed = |message: String| JobEnd::Failed { message };
         let frame = support.frames.latest_input().ok_or_else(|| {
             failed("no input frame is available to calibrate the variant on".into())
@@ -1213,26 +1268,31 @@ impl<S: ModelSource> Inner<S> {
         let maker = Arc::clone(&support.maker);
         let output = staging.clone();
         let outcome =
-            tokio::task::spawn_blocking(move || maker.make(&config, kind, &[frame], &output))
-                .await
-                .map_err(|err| failed(err.to_string()))?
-                .map_err(|err| failed(err.to_string()))?;
-        match outcome {
-            VariantOutcome::Passed { single_precision } => cache
-                .install_variant(model, kind, &single_precision, provider, environment)
-                .map_err(|err| failed(err.to_string())),
-            VariantOutcome::Rejected(check) => {
-                if let Err(err) = std::fs::remove_file(&staging) {
-                    debug!(error = %err, "could not remove a rejected variant");
-                }
-                cache
-                    .reject_variant(model, kind, provider, environment, check)
-                    .map_err(|err| failed(err.to_string()))?;
-                Err(failed(format!(
-                    "the variant failed its check on {provider}: {check:?}"
-                )))
+            tokio::task::spawn_blocking(move || maker.make(&config, kind, &[frame], &output)).await;
+        let failure = match outcome {
+            _ if let Some(reason) = cancel.reason() => JobEnd::Canceled { reason },
+            Ok(Ok(VariantOutcome::Passed { single_precision })) => {
+                return cache
+                    .install_variant(model, kind, &single_precision, provider, environment)
+                    .map_err(|err| failed(err.to_string()));
             }
+            Ok(Ok(VariantOutcome::Rejected(check))) => {
+                match cache.reject_variant(model, kind, provider, environment, check) {
+                    Ok(()) => failed(format!(
+                        "the variant failed its check on {provider}: {check:?}"
+                    )),
+                    Err(err) => failed(err.to_string()),
+                }
+            }
+            Ok(Err(err)) => failed(err.to_string()),
+            Err(err) => failed(err.to_string()),
+        };
+        if let Err(err) = std::fs::remove_file(&staging)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(error = %err, "could not remove the incomplete variant");
         }
+        Err(failure)
     }
 
     async fn refresh(
