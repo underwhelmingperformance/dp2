@@ -12,8 +12,8 @@
 use std::{sync::Arc, time::Duration};
 
 use dp2_core::{
-    CaptureFormat, CapturedFrame, Dimensions, FrameImporter, OutputMemory, OutputMemoryAllocator,
-    PixelFormat, VideoFrame,
+    CaptureFormat, CapturedFrame, Dimensions, FrameImporter, OutputKind, OutputMemory,
+    OutputMemoryAllocator, PixelFormat, VideoFrame,
 };
 use dp2_gpu::{
     ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
@@ -66,7 +66,7 @@ fn dma_buf_export_receives_a_gpu_frame_on_the_device() -> Result<(), Box<dyn std
         .write_on_device(&cpu_frame, PixelFormat::Rgba8, 4 * 4)?
         .is_none();
     let allocated = GpuOutputAllocator::new(lazy)
-        .allocate("dp2-test-output", 64)
+        .allocate(OutputKind::DmaBuf, "dp2-test-output", 64)
         .is_some();
 
     assert_eq!(

@@ -11,15 +11,15 @@ use std::{os::fd::BorrowedFd, sync::Arc, time::Duration};
 
 use ash::vk;
 use dp2_core::{
-    DeviceFrame, ErrorCause, OutputMemory, OutputMemoryAllocator, PendingWrite, PixelFormat,
-    VideoFrame,
+    DeviceFrame, ErrorCause, OutputKind, OutputMemory, OutputMemoryAllocator, PendingWrite,
+    PixelFormat, VideoFrame,
 };
 use tracing::warn;
 
-use crate::{ExportedMemory, GpuFrame, GpuWork, LazyGpuContext};
+use crate::{ExportedMemory, GpuFrame, GpuWork, LazyGpuContext, MappedMemfd};
 
 /// An [`OutputMemoryAllocator`] that creates [`ExportedMemory`] on the shared
-/// GPU, when the GPU can export DMA-BUFs and fences.
+/// GPU, when the GPU can export DMA-BUFs and fences, and [`MappedMemfd`]s.
 pub struct GpuOutputAllocator {
     context: Arc<LazyGpuContext>,
 }
@@ -41,12 +41,20 @@ impl GpuOutputAllocator {
 }
 
 impl OutputMemoryAllocator for GpuOutputAllocator {
-    fn allocate(&self, name: &str, len: usize) -> Option<Box<dyn OutputMemory>> {
+    fn allocate(&self, kind: OutputKind, name: &str, len: usize) -> Option<Box<dyn OutputMemory>> {
+        if kind == OutputKind::MemFd {
+            return match MappedMemfd::new(name, len) {
+                Ok(memfd) => Some(Box::new(memfd)),
+                Err(err) => {
+                    warn!(error = %err, "could not create a memfd output buffer");
+                    None
+                }
+            };
+        }
         let context = self.context.get()?;
         if !(context.can_export_dma_buf() && context.can_export_fences()) {
             return None;
         }
-        let _ = name;
         match ExportedMemory::new(context, len) {
             Ok(memory) => Some(Box::new(memory)),
             Err(err) => {
@@ -78,6 +86,17 @@ impl PendingWrite for DeviceWrite {
 impl OutputMemory for ExportedMemory {
     fn fd(&self) -> BorrowedFd<'_> {
         self.dma_buf()
+    }
+
+    fn kind(&self) -> OutputKind {
+        OutputKind::DmaBuf
+    }
+
+    fn write_with(&self, write: &mut dyn FnMut(&mut [u8])) {
+        // SAFETY: the mapping covers the buffer, and the caller guarantees
+        // that no device write is pending and no consumer has the buffer.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(self.mapping_ptr(), Self::len(self)) };
+        write(bytes);
     }
 
     fn len(&self) -> usize {
