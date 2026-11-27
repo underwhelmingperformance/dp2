@@ -127,6 +127,9 @@ pub enum GpuError {
     /// A DMA-BUF's file descriptor could not be duplicated.
     #[error("could not duplicate a DMA-BUF's file descriptor")]
     Duplicate(#[from] std::io::Error),
+    /// A memfd could not be mapped.
+    #[error("could not map a memfd")]
+    Map(#[source] std::io::Error),
     /// The compiled shader is not a whole number of SPIR-V words.
     #[error("the compiled shader is not valid SPIR-V")]
     Shader(#[source] std::io::Error),
