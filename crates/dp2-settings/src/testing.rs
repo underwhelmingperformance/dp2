@@ -29,6 +29,7 @@ pub(crate) fn status() -> StatusSnapshot {
         frames_dropped: 0,
         current_fps: None,
         input_fps: None,
+        input_format: None,
         last_inference_ms: None,
         depth_age_ms: None,
         last_effect_ms: None,

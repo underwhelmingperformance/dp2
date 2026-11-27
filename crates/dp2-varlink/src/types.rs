@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dp2_core::{
-    CameraState, Choice, Colormap, ComputeDevice, DepthError, DepthMapConfig, DepthMapEffect,
-    DepthRange, Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor, EffectError,
-    EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd, JobKind, JobResult, JobState,
-    ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    CameraState, CaptureFormat, Choice, Colormap, ComputeDevice, DepthError, DepthMapConfig,
+    DepthMapEffect, DepthRange, Dimensions, DownloadPolicy, EffectConfig, EffectDescriptor,
+    EffectError, EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd, JobKind, JobResult,
+    JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
     ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind, ParameterSpec,
     PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage, SourceKind,
     VideoDeviceDescriptor,
@@ -623,6 +623,9 @@ pub struct StatusSnapshot {
     /// The source's nominal frame rate in frames per second, while frames
     /// arrive and once the source knows it.
     pub input_fps: Option<f64>,
+    /// The format in which the source receives its frames, while frames
+    /// arrive and once the source knows it.
+    pub input_format: Option<InputFormatInfo>,
     /// Most recent depth inference duration in milliseconds.
     pub last_inference_ms: Option<f64>,
     /// The age in milliseconds of the depth map for the most recent frame,
@@ -669,6 +672,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
             input_fps: value.input_frame_rate.map(FrameRate::per_second),
+            input_format: value.input_format.map(InputFormatInfo::from),
             last_inference_ms: value.last_inference_ms,
             depth_age_ms: value.depth_age_ms,
             last_effect_ms: value.last_effect_ms,
@@ -715,6 +719,50 @@ pub struct SourceReply {
     pub name: String,
     /// Human-readable description of the source.
     pub description: String,
+}
+
+/// Varlink wire representation of a [`CaptureFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "InputFormat", rename_all = "snake_case")]
+pub enum InputFormatInfo {
+    /// Red, green, blue and alpha bytes.
+    Rgba,
+    /// Red, green and blue bytes and an unused byte.
+    Rgbx,
+    /// Blue, green, red and alpha bytes.
+    Bgra,
+    /// Blue, green and red bytes and an unused byte.
+    Bgrx,
+    /// Red, green and blue bytes.
+    Rgb,
+    /// Blue, green and red bytes.
+    Bgr,
+    /// Packed YUV 4:2:2.
+    Yuy2,
+    /// Planar YUV 4:2:0.
+    I420,
+    /// Semi-planar YUV 4:2:0.
+    Nv12,
+    /// One JPEG image for each frame.
+    Mjpeg,
+}
+
+impl From<CaptureFormat> for InputFormatInfo {
+    fn from(value: CaptureFormat) -> Self {
+        match value {
+            CaptureFormat::Rgba => Self::Rgba,
+            CaptureFormat::Rgbx => Self::Rgbx,
+            CaptureFormat::Bgra => Self::Bgra,
+            CaptureFormat::Bgrx => Self::Bgrx,
+            CaptureFormat::Rgb => Self::Rgb,
+            CaptureFormat::Bgr => Self::Bgr,
+            CaptureFormat::Yuy2 => Self::Yuy2,
+            CaptureFormat::I420 => Self::I420,
+            CaptureFormat::Nv12 => Self::Nv12,
+            CaptureFormat::Mjpeg => Self::Mjpeg,
+        }
+    }
 }
 
 /// Varlink wire representation of a [`DownloadPolicy`].
@@ -1326,6 +1374,7 @@ mod tests {
                 execution_provider: ExecutionProvider::Migraphx,
             }),
             input_frame_rate: FrameRate::new(25, 1),
+            input_format: Some(CaptureFormat::Mjpeg),
             ..controller.status()
         };
 
@@ -1335,7 +1384,8 @@ mod tests {
             (
                 snapshot.active_model,
                 snapshot.accelerator,
-                snapshot.input_fps
+                snapshot.input_fps,
+                snapshot.input_format
             ),
             (
                 Some("b".to_owned()),
@@ -1343,7 +1393,8 @@ mod tests {
                     provider: ExecutionProviderInfo::Migraphx,
                     device: ComputeDeviceInfo::Gpu,
                 }),
-                Some(25.0)
+                Some(25.0),
+                Some(InputFormatInfo::Mjpeg)
             )
         );
         Ok(())

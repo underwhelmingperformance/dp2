@@ -13,9 +13,9 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActiveModel, ChangeSubscription, DepthError, DepthMap, ErrorCause, ExecutionProvider,
-    FrameRate, JobEnd, JobHandle, JobId, ModelControlError, ModelsSnapshot, SinkError, SourceError,
-    SourceStop, VideoFrame,
+    ActiveModel, CaptureFormat, ChangeSubscription, DepthError, DepthMap, ErrorCause,
+    ExecutionProvider, FrameRate, JobEnd, JobHandle, JobId, ModelControlError, ModelsSnapshot,
+    SinkError, SourceError, SourceStop, VideoFrame,
 };
 
 /// Stable string identifier for a Depth Pro 2 model variant (for example `"s"`
@@ -353,6 +353,13 @@ pub trait VideoSource: Send {
     /// camera's rate is known once its format is negotiated, and a camera
     /// with a variable rate has none.
     fn frame_rate(&self) -> Option<FrameRate>;
+
+    /// Returns the format in which the source receives its frames, once the
+    /// source knows it, such as a camera's negotiated format. A source that
+    /// does not capture frames has none.
+    fn capture_format(&self) -> Option<CaptureFormat> {
+        None
+    }
 }
 
 /// Publishes processed video frames to downstream consumers.

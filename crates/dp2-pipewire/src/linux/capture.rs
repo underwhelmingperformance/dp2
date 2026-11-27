@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use dp2_core::{
-    CapturedFrame, Dimensions, DmaBufPlane, FrameImporter, FrameRate, SourceError, SourceInfo,
+    CaptureFormat, CapturedFrame, DmaBufPlane, FrameImporter, FrameRate, SourceError, SourceInfo,
     SourceStop, VideoFrame, VideoSource,
 };
 use pipewire as pw;
@@ -20,24 +20,16 @@ use pw::{
     spa,
     stream::{StreamListener, StreamRc, StreamState},
 };
-use spa::{
-    buffer::DataType,
-    param::{
-        ParamType,
-        format::{MediaSubtype, MediaType},
-        format_utils::parse_format,
-        video::VideoInfoRaw,
-    },
-    pod::Pod,
-    utils::Direction,
-};
+use spa::{buffer::DataType, param::ParamType, pod::Pod, utils::Direction};
 use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::{build_capture_buffers_pod, build_capture_format_pod},
+    pods::{
+        CaptureVideo, build_capture_buffers_pod, build_capture_format_pods, parse_capture_format,
+    },
 };
-use crate::{PipeWireError, PipeWireSourceConfig, SpaVideoFormat};
+use crate::{PipeWireError, PipeWireSourceConfig};
 
 /// A captured frame, or the error that ended the capture stream.
 type FrameMessage = Result<VideoFrame, PipeWireError>;
@@ -45,33 +37,33 @@ type FrameMessage = Result<VideoFrame, PipeWireError>;
 /// The PipeWire thread's end of a capture's channels.
 pub(super) struct CaptureSender {
     queue: FrameQueue,
-    rates: Latest<Option<FrameRate>>,
+    formats: Latest<CaptureVideo>,
 }
 
 /// The handle's end of a capture's channels.
 pub(super) struct CaptureReceiver {
     frames: Receiver<FrameMessage>,
-    rates: Receiver<Option<FrameRate>>,
+    formats: Receiver<CaptureVideo>,
 }
 
 /// Creates the channels of a capture whose frame queue keeps `capacity`
 /// frames.
 pub(super) fn channels(capacity: usize) -> (CaptureSender, CaptureReceiver) {
     let (frames, frames_rx) = bounded(capacity.max(1));
-    let (rates, rates_rx) = bounded(1);
+    let (formats, formats_rx) = bounded(1);
     let sender = CaptureSender {
         queue: FrameQueue {
             frames,
             oldest: frames_rx.clone(),
         },
-        rates: Latest {
-            sender: rates,
-            oldest: rates_rx.clone(),
+        formats: Latest {
+            sender: formats,
+            oldest: formats_rx.clone(),
         },
     };
     let receiver = CaptureReceiver {
         frames: frames_rx,
-        rates: rates_rx,
+        formats: formats_rx,
     };
     (sender, receiver)
 }
@@ -84,10 +76,10 @@ pub struct PipeWireVideoSource {
     info: SourceInfo,
     id: StreamId,
     frames: Receiver<FrameMessage>,
-    /// Receives the frame rate when PipeWire negotiates a format. Each format
-    /// arrives before the frames that use it.
-    rates: Receiver<Option<FrameRate>>,
-    frame_rate: Option<FrameRate>,
+    /// Receives each format that PipeWire negotiates, before the frames that
+    /// use it.
+    formats: Receiver<CaptureVideo>,
+    format: Option<CaptureVideo>,
     stop: SourceStop,
     /// Receives a message when `stop` is requested, which wakes a wait for
     /// frames.
@@ -106,18 +98,18 @@ impl PipeWireVideoSource {
             info,
             id,
             frames: channels.frames,
-            rates: channels.rates,
-            frame_rate: None,
+            formats: channels.formats,
+            format: None,
             stop: SourceStop::new(),
             stop_requested: never(),
             connection,
         }
     }
 
-    /// Records the newest negotiated frame rate and returns `frame`.
+    /// Records the newest negotiated format and returns `frame`.
     fn received(&mut self, frame: VideoFrame) -> VideoFrame {
-        while let Ok(rate) = self.rates.try_recv() {
-            self.frame_rate = rate;
+        while let Ok(format) = self.formats.try_recv() {
+            self.format = Some(format);
         }
         frame
     }
@@ -171,7 +163,11 @@ impl VideoSource for PipeWireVideoSource {
     }
 
     fn frame_rate(&self) -> Option<FrameRate> {
-        self.frame_rate
+        self.format.and_then(|format| format.rate)
+    }
+
+    fn capture_format(&self) -> Option<CaptureFormat> {
+        self.format.map(|format| format.format)
     }
 }
 
@@ -230,10 +226,10 @@ struct CaptureData {
     importer: Arc<dyn FrameImporter>,
     /// Whether the importer reads DMA-BUFs, so the stream asks for them.
     dma_buf: bool,
-    format: Option<VideoInfoRaw>,
+    format: Option<CaptureVideo>,
     sequence: u64,
     queue: SharedQueue,
-    rates: Latest<Option<FrameRate>>,
+    formats: Latest<CaptureVideo>,
 }
 
 /// A capture stream on the PipeWire thread.
@@ -268,7 +264,7 @@ impl Capture {
 }
 
 /// Creates a capture stream for `config` that gives each buffer to
-/// `importer` and delivers the frames and frame rates to `channels`.
+/// `importer` and delivers the frames and negotiated formats to `channels`.
 pub(super) fn open(
     core: &pw::core::CoreRc,
     config: &PipeWireSourceConfig,
@@ -293,7 +289,7 @@ pub(super) fn open(
         format: None,
         sequence: 0,
         queue: Rc::clone(&queue),
-        rates: channels.rates,
+        formats: channels.formats,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -303,9 +299,11 @@ pub(super) fn open(
         .register()
         .map_err(PipeWireError::Stream)?;
 
-    let pod_bytes = build_capture_format_pod()?;
-    let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
-    let mut params = [pod];
+    let pod_bytes = build_capture_format_pods()?;
+    let mut params = pod_bytes
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).ok_or(PipeWireError::InvalidPod))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let numeric_target = config
         .target
@@ -358,27 +356,18 @@ fn handle_param_changed(
     if id != ParamType::Format.as_raw() {
         return;
     }
-    let Ok((media_type, media_subtype)) = parse_format(param) else {
+    let Some(format) = parse_capture_format(param.as_bytes()) else {
+        warn!("PipeWire negotiated a capture format that dp2 did not offer");
         return;
     };
-    if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-        return;
-    }
-    let mut format = VideoInfoRaw::default();
-    if format.parse(param).is_err() {
-        return;
-    }
-    let size = format.size();
-    let framerate = format.framerate();
-    let rate = FrameRate::new(framerate.num, framerate.denom);
     info!(
-        width = size.width,
-        height = size.height,
-        format = ?format.format(),
-        framerate = rate.map(FrameRate::per_second),
+        width = format.dimensions.width(),
+        height = format.dimensions.height(),
+        format = %format.format,
+        framerate = format.rate.map(FrameRate::per_second),
         "negotiated PipeWire capture video format"
     );
-    data.rates.replace(rate);
+    data.formats.replace(format);
     data.format = Some(format);
 
     match build_capture_buffers_pod(data.dma_buf) {
@@ -399,20 +388,14 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
         return;
     };
     let queue = data.queue.borrow();
-    let (Some(format), Some(queue)) = (&data.format, queue.as_ref()) else {
+    let (Some(format), Some(queue)) = (data.format, queue.as_ref()) else {
         return;
     };
-    let video_size = format.size();
-    let Ok(dimensions) = Dimensions::new(video_size.width, video_size.height) else {
-        return;
-    };
-    let spa_format = match SpaVideoFormat::try_from(format.format()) {
-        Ok(spa_format) => spa_format,
-        Err(err) => {
-            warn!(error = %err, "cannot decode the PipeWire capture format");
-            return;
-        }
-    };
+    let CaptureVideo {
+        format: capture_format,
+        dimensions,
+        ..
+    } = format;
     let datas = buffer.datas_mut();
     let Some(plane) = datas.first_mut() else {
         return;
@@ -433,7 +416,7 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
             .saturating_add(offset);
         let captured = CapturedFrame::from_dma_buf(
             dimensions,
-            spa_format.into(),
+            capture_format,
             DmaBufPlane::new(fd, start, size),
             stride,
             0,
@@ -449,7 +432,7 @@ fn handle_process(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let Some(valid) = slice.get(offset..offset.saturating_add(size)) else {
         return;
     };
-    let captured = CapturedFrame::new(dimensions, spa_format.into(), valid, stride, 0, sequence);
+    let captured = CapturedFrame::new(dimensions, capture_format, valid, stride, 0, sequence);
     queue.push(data.importer.import(&captured).map_err(PipeWireError::from));
 }
 

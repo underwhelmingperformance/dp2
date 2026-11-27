@@ -16,14 +16,14 @@ use std::{
 };
 
 use crate::{
-    ActiveModel, ChangeNotifier, ChangeSubscription, Clock, DepthError, DepthEstimator, DepthMap,
-    DeviceFrame, Dimensions, DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider,
-    FrameRate, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress, JobTarget, ModelControl,
-    ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelRefreshReport, ModelRefreshStatus,
-    ModelState, ModelTier, ModelsSnapshot, PipelineStatus, PixelFormat, SettingsStore, SinkError,
-    SinkInfo, SourceError, SourceFactory, SourceInfo, SourceKind, SourceName, SourceStop,
-    SourceTarget, StateObserver, UserSettings, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource,
+    ActiveModel, CaptureFormat, ChangeNotifier, ChangeSubscription, Clock, DepthError,
+    DepthEstimator, DepthMap, DeviceFrame, Dimensions, DownloadPolicy, ErrorCause, EstimatorSink,
+    ExecutionProvider, FrameRate, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress,
+    JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
+    PixelFormat, SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
+    SourceKind, SourceName, SourceStop, SourceTarget, StateObserver, UserSettings,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 /// [`SettingsStore`] that records each save, or fails every save.
@@ -119,6 +119,7 @@ pub struct FakeVideoSource {
     info: SourceInfo,
     items: VecDeque<Result<VideoFrame, SourceError>>,
     frame_rate: Option<FrameRate>,
+    capture_format: Option<CaptureFormat>,
 }
 
 impl FakeVideoSource {
@@ -142,6 +143,7 @@ impl FakeVideoSource {
             },
             items: VecDeque::new(),
             frame_rate: None,
+            capture_format: None,
         }
     }
 
@@ -172,6 +174,7 @@ impl FakeVideoSource {
             },
             items: frames.into_iter().map(Ok).collect(),
             frame_rate: None,
+            capture_format: None,
         }
     }
 
@@ -189,6 +192,22 @@ impl FakeVideoSource {
     #[must_use]
     pub const fn with_frame_rate(mut self, rate: Option<FrameRate>) -> Self {
         self.frame_rate = rate;
+        self
+    }
+
+    /// Makes the source report `format` as its capture format.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CaptureFormat, VideoSource, testing::FakeVideoSource};
+    ///
+    /// let source = FakeVideoSource::empty("cam0", "Camera").with_capture_format(CaptureFormat::Mjpeg);
+    /// assert_eq!(source.capture_format(), Some(CaptureFormat::Mjpeg));
+    /// ```
+    #[must_use]
+    pub const fn with_capture_format(mut self, format: CaptureFormat) -> Self {
+        self.capture_format = Some(format);
         self
     }
 
@@ -223,6 +242,10 @@ impl VideoSource for FakeVideoSource {
 
     fn frame_rate(&self) -> Option<FrameRate> {
         self.frame_rate
+    }
+
+    fn capture_format(&self) -> Option<CaptureFormat> {
+        self.capture_format
     }
 }
 
@@ -708,6 +731,10 @@ impl VideoSource for CountedSource {
 
     fn frame_rate(&self) -> Option<FrameRate> {
         self.inner.frame_rate()
+    }
+
+    fn capture_format(&self) -> Option<CaptureFormat> {
+        self.inner.capture_format()
     }
 }
 

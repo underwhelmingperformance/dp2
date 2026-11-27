@@ -20,6 +20,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+jpeg-encoder.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -31,3 +32,4 @@ rustix = { workspace = true, features = ["fs", "mm", "param"] }
 [dev-dependencies]
 pretty_assertions.workspace = true
 rstest.workspace = true
+zune-jpeg.workspace = true

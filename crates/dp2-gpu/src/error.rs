@@ -5,7 +5,7 @@
 use std::fmt;
 
 use ash::vk;
-use dp2_core::Dimensions;
+use dp2_core::{CaptureFormat, Dimensions};
 
 use crate::FrameLayout;
 
@@ -94,6 +94,10 @@ pub enum GpuError {
     /// A pass cannot read frames laid out as the frame is.
     #[error("the pass cannot read frames laid out as {0:?}")]
     UnsupportedLayout(FrameLayout),
+    /// The importer's shader cannot convert buffers of a capture format,
+    /// such as a compressed format.
+    #[error("the GPU cannot convert {0} buffers")]
+    UnsupportedCapture(CaptureFormat),
     /// A depth map has a different number of values than a pass was built
     /// for.
     #[error("the depth map has {actual} values but the pass expects {expected}")]

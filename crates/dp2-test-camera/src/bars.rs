@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use jpeg_encoder::{ColorType, Encoder};
+
+use crate::CameraError;
+
 /// Eight vertical bars of equal width, in tightly packed BGRA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColourBars {
@@ -130,6 +134,36 @@ impl ColourBars {
             }
         }
     }
+
+    /// One frame as a JPEG, encoded at quality 95.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CameraError::FrameTooLarge`] when a side is longer than a
+    /// JPEG allows, and [`CameraError::Jpeg`] when the encoder fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_test_camera::ColourBars;
+    ///
+    /// let jpeg = ColourBars::new(16, 8).jpeg()?;
+    /// assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    /// # Ok::<(), dp2_test_camera::CameraError>(())
+    /// ```
+    pub fn jpeg(&self) -> Result<Vec<u8>, CameraError> {
+        let too_large = |_| CameraError::FrameTooLarge {
+            width: self.width,
+            height: self.height,
+        };
+        let width = u16::try_from(self.width).map_err(too_large)?;
+        let height = u16::try_from(self.height).map_err(too_large)?;
+        let mut bgra = vec![0; self.len()];
+        self.fill_bgra(&mut bgra);
+        let mut jpeg = Vec::new();
+        Encoder::new(&mut jpeg, 95).encode(&bgra, width, height, ColorType::Bgra)?;
+        Ok(jpeg)
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +213,39 @@ mod tests {
         bars.fill_bgra(&mut frame);
 
         assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn encodes_the_bars_as_a_jpeg() -> Result<(), Box<dyn std::error::Error>> {
+        let bars = ColourBars::new(320, 16);
+
+        let jpeg = bars.jpeg()?;
+        let mut decoder =
+            zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(&jpeg));
+        let rgb = decoder.decode()?;
+        // The middle pixel of each bar in the middle row, with the largest
+        // difference from the bar's colour in any channel.
+        let row = 8 * 320 * 3;
+        let middles: Vec<([u8; 3], bool)> = (20..320)
+            .step_by(40)
+            .zip(ColourBars::COLOURS)
+            .map(|(x, colour)| {
+                let pixel = [rgb[row + x * 3], rgb[row + x * 3 + 1], rgb[row + x * 3 + 2]];
+                let close = colour
+                    .iter()
+                    .zip(pixel)
+                    .all(|(expected, actual)| expected.abs_diff(actual) <= 8);
+                (colour, close)
+            })
+            .collect();
+
+        assert_eq!(
+            (decoder.dimensions(), middles),
+            (
+                Some((320, 16)),
+                ColourBars::COLOURS.map(|colour| (colour, true)).to_vec()
+            )
+        );
+        Ok(())
     }
 }

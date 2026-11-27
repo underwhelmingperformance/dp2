@@ -71,6 +71,18 @@ the decoded surface is exported with `vaExportSurfaceHandle` as `DRM_PRIME_2`.
 It is then imported like any other DMA-BUF. Vulkan Video has no JPEG decoder.
 Other machines decode MJPEG on the CPU.
 
+So far `dp2` decodes MJPEG on the CPU everywhere, with `zune-jpeg`, and the GPU
+importer uploads the decoded RGBA frame. Two findings on bonington (radeonsi,
+Mesa 26.1.8) affect the VA-API path:
+
+- `cros-libva` 0.0.13 has no JPEG buffer types, so the VA-API path needs its own
+  libva calls, which means new `unsafe` code, or a contribution to `cros-libva`.
+- GStreamer's `vajpegdec` decodes the cameras' 4:2:2 JPEGs into NV12 surfaces
+  with an AMD tiling modifier (`0x0200000008401b04`), and `vapostproc` cannot
+  produce linear NV12 or RGBA DMA-BUFs. Importing the decoded surfaces therefore
+  needs Vulkan images with `VK_EXT_image_drm_format_modifier`, which the
+  importer does not use yet.
+
 [pw-dmabuf]:
   https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/1.6.6/doc/dox/internals/dma-buf.dox
 

@@ -88,10 +88,11 @@ Use British English for project-owned prose.
   binary.
 - `dp2-test-camera` is a PipeWire camera for the DMA-BUF capture VM test. It
   allocates its buffers as memfds, turns them into DMA-BUFs with `/dev/udmabuf`,
-  and shows colour bars. lavapipe imports a DMA-BUF by mapping it for writing,
-  so it cannot import the read-only DMA-BUFs that PipeWire exports from V4L2
-  cameras. The camera's `unsafe` code fills PipeWire's raw buffer structures and
-  makes the `UDMABUF_CREATE` ioctl.
+  and shows colour bars, as raw BGRA or, with `--format mjpeg`, as JPEG images.
+  lavapipe imports a DMA-BUF by mapping it for writing, so it cannot import the
+  read-only DMA-BUFs that PipeWire exports from V4L2 cameras. The camera's
+  `unsafe` code fills PipeWire's raw buffer structures and makes the
+  `UDMABUF_CREATE` ioctl.
 
 ## Licensing and provenance
 
