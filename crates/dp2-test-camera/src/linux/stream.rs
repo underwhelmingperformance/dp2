@@ -17,6 +17,7 @@ use std::{
 
 use pipewire::{
     self as pw,
+    loop_::Signal,
     properties::PropertiesBox,
     spa::{self, param::ParamType, pod::Pod, utils::Direction},
     stream::{StreamFlags, StreamRc, StreamState},
@@ -27,7 +28,7 @@ use super::{
     pods::{self, Frame},
     udmabuf::Udmabuf,
 };
-use crate::{CameraConfig, CameraError};
+use crate::{CameraConfig, CameraError, privacy::Shutter};
 
 /// The DMA-BUFs behind the stream's buffers, by the address of PipeWire's
 /// `pw_buffer`.
@@ -59,6 +60,18 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
     pw::init();
     let device = Rc::new(super::udmabuf::open_device()?);
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let shutter = Rc::new(RefCell::new(Shutter::new(config.frames_per_second)));
+    // The loop blocks the signal only in this thread, so register it before
+    // the context starts threads that would otherwise inherit the default
+    // action and end the process.
+    let _toggle = mainloop.loop_().add_signal_local(Signal::USR1, {
+        let shutter = Rc::clone(&shutter);
+        move || {
+            let mut shutter = shutter.borrow_mut();
+            shutter.toggle();
+            info!(closed = shutter.is_closed(), "toggled the privacy shutter");
+        }
+    });
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
 
@@ -127,8 +140,11 @@ pub fn run(config: &CameraConfig) -> Result<(), CameraError> {
 
     let timer = mainloop.loop_().add_timer({
         let stream = stream.clone();
+        let shutter = Rc::clone(&shutter);
         move |_| {
-            let _ = stream.trigger_process();
+            if shutter.borrow_mut().tick() {
+                let _ = stream.trigger_process();
+            }
         }
     });
     let interval = Duration::from_secs(1) / config.frames_per_second.get();
