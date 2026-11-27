@@ -20,6 +20,8 @@ pub enum MemoryPurpose {
     Readback,
     /// Memory that imports a DMA-BUF.
     DmaBuf,
+    /// Memory that imports a mapping of a memfd.
+    HostMemory,
 }
 
 impl fmt::Display for MemoryPurpose {
@@ -29,6 +31,7 @@ impl fmt::Display for MemoryPurpose {
             Self::Image => "images",
             Self::Readback => "readback",
             Self::DmaBuf => "DMA-BUF imports",
+            Self::HostMemory => "host memory imports",
         })
     }
 }
@@ -45,6 +48,14 @@ pub enum GpuError {
     /// No Vulkan device has a queue that runs compute shaders.
     #[error("no Vulkan device can run compute shaders")]
     NoComputeDevice,
+    /// The device cannot import host memory with
+    /// `VK_EXT_external_memory_host`.
+    #[error("the Vulkan device cannot import host memory")]
+    NoHostMemoryImport,
+    /// The device cannot export fences as `sync_file`s with
+    /// `VK_KHR_external_fence_fd`.
+    #[error("the Vulkan device cannot export fences")]
+    NoFenceExport,
     /// The device has no memory type that suits `purpose`.
     #[error("the Vulkan device has no memory type for {purpose}")]
     NoMemoryType {

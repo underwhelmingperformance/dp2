@@ -16,6 +16,8 @@ mod error;
 mod frame;
 mod gpu_effect;
 mod gpu_frame;
+#[cfg(target_os = "linux")]
+mod host_memory;
 mod importer;
 mod lazy_context;
 mod pass;
@@ -33,6 +35,8 @@ pub use error::{GpuError, MemoryPurpose};
 pub use frame::{Frame, FrameLayout};
 pub use gpu_effect::GpuEffect;
 pub use gpu_frame::{GpuFrame, PassInput};
+#[cfg(target_os = "linux")]
+pub use host_memory::{GpuWork, HostMemory};
 pub use importer::GpuImporter;
 pub use lazy_context::{GpuPolicy, LazyGpuContext};
 pub use preprocess::Preprocessor;
