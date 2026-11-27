@@ -23,6 +23,6 @@ pub use interface::{
 #[cfg(target_os = "linux")]
 pub use linux::{
     ChildEstimatorLoader, InferenceError, RemoteSession, SupervisedSession, VariantWorker,
-    serve_child,
+    serve_child, validate_variant,
 };
 pub use outcomes::{FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes};

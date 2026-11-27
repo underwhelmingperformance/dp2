@@ -49,4 +49,4 @@ pub use store::{
     StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_compiled_model_dir,
     default_model_cache_dir, is_disk_full_error,
 };
-pub use variant::VariantCheck;
+pub use variant::{VariantCheck, VariantKind};

@@ -30,6 +30,7 @@ use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
 use dp2_inference::{
     Backoff, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession, VariantWorker,
+    validate_variant,
 };
 use ndarray::Array4;
 use pretty_assertions::assert_eq;
@@ -306,20 +307,14 @@ fn a_calibrated_half_precision_variant_passes_its_check_on_the_cpu()
         std::fs::File::create(&variant)?,
         &model.single_precision_nodes(&magnitudes)?,
     )?;
-    let reference =
-        RemoteSession::start(&dp2_executable(), &config)?.try_infer(&pixels.view(), Some(500.0))?;
-    let converted = RemoteSession::start(
+    let check = validate_variant(
         &dp2_executable(),
-        &DepthPro2Config {
-            model_path: variant,
-            ..config.clone()
-        },
-    )?
-    .try_infer(&pixels.view(), Some(500.0))?;
+        &config,
+        &variant,
+        &[pixels.view()],
+        Some(500.0),
+    )?;
 
-    assert_matches!(
-        VariantCheck::compare(&reference.values_meters, &converted.values_meters),
-        VariantCheck::Passed { .. }
-    );
+    assert_matches!(check, VariantCheck::Passed { .. });
     Ok(())
 }

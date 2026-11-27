@@ -2,6 +2,46 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use dp2_core::ExecutionProvider;
+
+/// A kind of file that dp2 derives from a model for a kind of backend, as
+/// `docs/model-variants.md` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VariantKind {
+    /// A half-precision copy with calibrated single-precision nodes.
+    HalfPrecision,
+}
+
+impl VariantKind {
+    /// The kind of variant that `provider` runs faster than the
+    /// single-precision model, or `None` when the provider gains nothing from
+    /// one, as the CPU providers do.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ExecutionProvider;
+    /// use dp2_depth::VariantKind;
+    ///
+    /// assert_eq!(
+    ///     VariantKind::for_provider(ExecutionProvider::Migraphx),
+    ///     Some(VariantKind::HalfPrecision)
+    /// );
+    /// assert_eq!(VariantKind::for_provider(ExecutionProvider::Cpu), None);
+    /// ```
+    #[must_use]
+    pub const fn for_provider(provider: ExecutionProvider) -> Option<Self> {
+        match provider {
+            ExecutionProvider::Cuda | ExecutionProvider::Migraphx | ExecutionProvider::WebGpu => {
+                Some(Self::HalfPrecision)
+            }
+            ExecutionProvider::Cpu | ExecutionProvider::OpenVino | ExecutionProvider::CoreMl => {
+                None
+            }
+        }
+    }
+}
+
 /// How the depth from a model variant compares with the depth from the
 /// single-precision model on the CPU, over the same frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,10 +138,25 @@ impl VariantCheck {
 
 #[cfg(test)]
 mod tests {
+    use dp2_core::ExecutionProvider;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::VariantCheck;
+    use super::{VariantCheck, VariantKind};
+
+    #[rstest]
+    #[case::cuda(ExecutionProvider::Cuda, Some(VariantKind::HalfPrecision))]
+    #[case::migraphx(ExecutionProvider::Migraphx, Some(VariantKind::HalfPrecision))]
+    #[case::webgpu(ExecutionProvider::WebGpu, Some(VariantKind::HalfPrecision))]
+    #[case::cpu(ExecutionProvider::Cpu, None)]
+    #[case::openvino(ExecutionProvider::OpenVino, None)]
+    #[case::coreml(ExecutionProvider::CoreMl, None)]
+    fn gpu_providers_use_the_half_precision_variant(
+        #[case] provider: ExecutionProvider,
+        #[case] kind: Option<VariantKind>,
+    ) {
+        assert_eq!(VariantKind::for_provider(provider), kind);
+    }
 
     #[rstest]
     #[case::identical(&[4.0, 2.0], &[4.0, 2.0], VariantCheck::Passed { mean_relative_difference: 0.0 })]
