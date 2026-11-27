@@ -281,11 +281,15 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
     let pixels = frame_to_nchw_f32(&synthetic_frame(), Dimensions::new(640, 480)?)?;
     let mut worker = VariantWorker::start(&dp2_executable())?;
 
-    let magnitudes = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
+    let calibration = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
 
+    let expected = vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()];
     assert_eq!(
-        model.single_precision_nodes(&magnitudes)?,
-        ["node_MatMul_250", "node_Softmax_251"]
+        (
+            model.single_precision_nodes(&calibration.magnitudes)?,
+            calibration.single_precision
+        ),
+        (expected.clone(), expected)
     );
     Ok(())
 }
@@ -295,17 +299,16 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
 fn a_calibrated_half_precision_variant_passes_its_check_on_the_cpu()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = child_config()?;
-    let model = Model::load(&config.model_path)?;
     let pixels = frame_to_nchw_f32(&synthetic_frame(), Dimensions::new(640, 480)?)?;
     let mut worker = VariantWorker::start(&dp2_executable())?;
-    let magnitudes = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
+    let calibration = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
     let dir = tempfile::tempdir()?;
     let variant = dir.path().join("variant.onnx");
 
     worker.convert(
         &config.model_path,
         std::fs::File::create(&variant)?,
-        &model.single_precision_nodes(&magnitudes)?,
+        &calibration.single_precision,
     )?;
     let check = validate_variant(
         &dp2_executable(),

@@ -357,8 +357,17 @@ impl InferenceInterface {
                 .calibrate(&view, focal_length_px, &mut magnitudes)
                 .map_err(calibration_failed)?;
         }
-        info!(tensors = magnitudes.len(), frames, "calibrated a model");
+        let single_precision = model
+            .single_precision_nodes(&magnitudes)
+            .map_err(calibration_failed)?;
+        info!(
+            tensors = magnitudes.len(),
+            frames,
+            ?single_precision,
+            "calibrated a model"
+        );
         Ok(CalibrateReply {
+            single_precision,
             magnitudes: magnitudes
                 .into_iter()
                 .map(|(tensor, magnitude)| TensorMagnitude {

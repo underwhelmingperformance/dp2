@@ -145,6 +145,9 @@ pub struct TensorMagnitude {
 pub struct CalibrateReply {
     /// Each float tensor of the model and its largest magnitude.
     pub magnitudes: Vec<TensorMagnitude>,
+    /// The nodes that a half-precision variant must keep in single
+    /// precision, as `dp2-graph` selects them from the magnitudes.
+    pub single_precision: Vec<String>,
 }
 
 /// The reply to a call that returns nothing else.
