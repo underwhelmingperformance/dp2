@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    fs,
     num::NonZeroU32,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     thread::{self, JoinHandle},
 };
 
@@ -26,11 +27,8 @@ const FALLBACK_FRAME_RATE: FrameRate =
 /// The name of the message that stops a playback's bus thread.
 const STOP_MESSAGE: &str = "dp2-stop";
 
-/// Plays video files with GStreamer. `playbin3` decodes the file, with a
-/// hardware decoder where GStreamer has one, and an `appsink` that is
-/// synchronised to the pipeline's clock receives each frame, scaled to the
-/// import size, when the frame is due. A segment seek back to the start
-/// loops the video without a gap.
+/// Plays local video containers with GStreamer. An `appsink` receives each
+/// scaled frame when it is due, and a segment seek loops the file.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GstVideoPlayer;
 
@@ -46,6 +44,12 @@ impl VideoPlayer for GstVideoPlayer {
             path: path.to_path_buf(),
             source,
         };
+        if !fs::metadata(path)
+            .map_err(|err| play_error(ErrorCause::new(err)))?
+            .is_file()
+        {
+            return Err(play_error(ErrorCause::new(NotRegularFile)).into());
+        }
         let uri = gst::glib::filename_to_uri(path, None)
             .map_err(|err| play_error(ErrorCause::new(err)))?;
 
@@ -60,18 +64,7 @@ impl VideoPlayer for GstVideoPlayer {
             .property("add-borders", false)
             .build()
             .map_err(setup)?;
-        let bin = gst::Bin::new();
-        bin.add_many([&scale, sink.upcast_ref()]).map_err(setup)?;
-        scale.link(&sink).map_err(setup)?;
-        let target = scale.static_pad("sink").ok_or_else(|| setup(MissingPad))?;
-        bin.add_pad(&gst::GhostPad::with_target(&target).map_err(setup)?)
-            .map_err(setup)?;
-        let playbin = gst::ElementFactory::make("playbin3")
-            .property("uri", uri.as_str())
-            .property("video-sink", &bin)
-            .build()
-            .map_err(setup)?;
-        playbin.set_property_from_str("flags", "video");
+        let (pipeline, container_accepted) = file_pipeline(&uri, &scale, &sink)?;
 
         let on_event = Arc::new(Mutex::new(on_event));
         let mut sequence = 0_u64;
@@ -91,14 +84,20 @@ impl VideoPlayer for GstVideoPlayer {
                 .build(),
         );
 
-        let bus = playbin.bus().ok_or_else(|| setup(MissingBus))?;
+        let bus = pipeline.bus().ok_or_else(|| setup(MissingBus))?;
         let mut stop = PlaybackStop {
-            playbin: playbin.clone(),
+            pipeline: pipeline.clone(),
             bus_thread: None,
         };
-        if playbin.set_state(gst::State::Paused).is_err()
-            || playbin.state(gst::ClockTime::from_seconds(30)).0.is_err()
-        {
+        let prerolled = pipeline.set_state(gst::State::Paused).is_ok()
+            && pipeline.state(gst::ClockTime::from_seconds(30)).0.is_ok();
+        if container_accepted.get() != Some(&true) {
+            return Err(VideoDecodeError::UnsupportedContainer {
+                path: path.to_path_buf(),
+            }
+            .into());
+        }
+        if !prerolled {
             return Err(play_error(bus_error(&bus)).into());
         }
         let frame_rate = sink
@@ -113,8 +112,8 @@ impl VideoPlayer for GstVideoPlayer {
                 )
             })
             .unwrap_or(FALLBACK_FRAME_RATE);
-        if seek_to_start(&playbin, gst::SeekFlags::FLUSH).is_err()
-            || playbin.set_state(gst::State::Playing).is_err()
+        if seek_to_start(&pipeline, gst::SeekFlags::FLUSH).is_err()
+            || pipeline.set_state(gst::State::Playing).is_err()
         {
             return Err(play_error(bus_error(&bus)).into());
         }
@@ -122,8 +121,8 @@ impl VideoPlayer for GstVideoPlayer {
         let bus_thread = thread::Builder::new()
             .name("dp2-video".into())
             .spawn({
-                let playbin = playbin.clone();
-                move || follow_bus(&playbin, &bus, &on_event)
+                let pipeline = pipeline.clone();
+                move || follow_bus(&pipeline, &bus, &on_event)
             })
             .map_err(setup)?;
         stop.bus_thread = Some(bus_thread);
@@ -131,12 +130,126 @@ impl VideoPlayer for GstVideoPlayer {
     }
 }
 
-/// A playbin's element has no `sink` pad.
+fn file_pipeline(
+    uri: &str,
+    scale: &gst::Element,
+    sink: &gst_app::AppSink,
+) -> Result<(gst::Pipeline, Arc<OnceLock<bool>>), VideoDecodeError> {
+    // URI playback can follow redirects from container metadata. Only this
+    // filesrc opens a URI, and decodebin receives its bytes through pads.
+    let source = gst::ElementFactory::make("filesrc")
+        .build()
+        .map_err(setup)?;
+    source
+        .dynamic_cast_ref::<gst::URIHandler>()
+        .ok_or_else(|| setup(MissingFileHandler))?
+        .set_uri(uri)
+        .map_err(setup)?;
+    let containers: gst::Caps = concat!(
+        "video/webm; video/x-matroska; video/quicktime; video/x-msvideo; ",
+        "application/ogg; video/ogg; video/mpegts; video/mpeg, systemstream=(boolean)true"
+    )
+    .parse()
+    .map_err(setup)?;
+    let decoder = gst::ElementFactory::make("decodebin")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw").any_features().build(),
+        )
+        .property("expose-all-streams", false)
+        .build()
+        .map_err(setup)?;
+
+    let container_accepted = Arc::new(OnceLock::new());
+    decoder.connect("autoplug-continue", false, {
+        let container_accepted = Arc::clone(&container_accepted);
+        move |args| {
+            // The first caps come from decodebin's input typefinder, before
+            // it adds any demuxer or decoder.
+            let accepted = container_accepted.get_or_init(|| {
+                args[2]
+                    .get::<gst::Caps>()
+                    .is_ok_and(|caps| caps.is_subset(&containers))
+            });
+            Some(accepted.to_value())
+        }
+    });
+    decoder.connect("autoplug-sort", false, |args| {
+        let mut allowed = gst::glib::ValueArray::new(std::iter::empty::<gst::ElementFactory>());
+        if let Ok(factories) = args[3].get::<gst::glib::ValueArray>() {
+            for value in factories.as_slice() {
+                if value
+                    .get::<gst::ElementFactory>()
+                    .is_ok_and(|factory| local_factory(&factory))
+                {
+                    allowed.append_value(value);
+                }
+            }
+        }
+        Some(allowed.to_value())
+    });
+    let target = scale.static_pad("sink").ok_or_else(|| setup(MissingPad))?;
+    let linked = target.clone();
+    decoder.connect_pad_added({
+        let container_accepted = Arc::clone(&container_accepted);
+        move |_, pad| {
+            if container_accepted.get() == Some(&true) && !target.is_linked() {
+                let _ = pad.link(&target);
+            }
+        }
+    });
+    decoder.connect_no_more_pads(move |decoder| {
+        if !linked.is_linked() {
+            gst::element_error!(
+                decoder,
+                gst::StreamError::WrongType,
+                ("the container has no decodable video")
+            );
+        }
+    });
+
+    let pipeline = gst::Pipeline::new();
+    pipeline
+        .add_many([&source, &decoder, scale, sink.upcast_ref()])
+        .map_err(setup)?;
+    source.link(&decoder).map_err(setup)?;
+    scale.link(sink).map_err(setup)?;
+    Ok((pipeline, container_accepted))
+}
+
+fn local_factory(factory: &gst::ElementFactory) -> bool {
+    use gst::ElementFactoryType as Kind;
+
+    if factory.uri_type() == gst::URIType::Src
+        || factory.has_type(Kind::SRC)
+        || factory.klass().split('/').any(|class| class == "Bin")
+    {
+        return false;
+    }
+
+    if factory.has_type(Kind::DEMUXER) {
+        return matches!(
+            factory.name().as_str(),
+            "matroskademux" | "qtdemux" | "avidemux" | "oggdemux" | "tsdemux" | "mpegpsdemux"
+        );
+    }
+    factory.has_type(Kind::DECODER) || factory.has_type(Kind::PARSER)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the path does not refer to a regular file")]
+struct NotRegularFile;
+
+#[derive(Debug, thiserror::Error)]
+#[error("filesrc cannot open a file URI")]
+struct MissingFileHandler;
+
+/// The scaler has no `sink` pad.
 #[derive(Debug, thiserror::Error)]
 #[error("videoconvertscale has no sink pad")]
 struct MissingPad;
 
-/// A playbin has no bus.
+/// The pipeline has no bus.
 #[derive(Debug, thiserror::Error)]
 #[error("the GStreamer pipeline has no bus")]
 struct MissingBus;
@@ -174,14 +287,14 @@ fn bus_error(bus: &gst::Bus) -> ErrorCause {
         .unwrap_or_else(|| ErrorCause::new(NoErrorReported))
 }
 
-/// Seeks `playbin` back to the start of the file. After a segment seek, the
+/// Seeks `pipeline` back to the start of the file. After a segment seek, the
 /// pipeline posts a segment-done message at the end of the file and keeps the
 /// stream open, so the next seek continues without a gap.
 fn seek_to_start(
-    playbin: &gst::Element,
+    pipeline: &gst::Pipeline,
     flags: gst::SeekFlags,
 ) -> Result<(), gst::glib::BoolError> {
-    playbin.seek(
+    pipeline.seek(
         1.0,
         flags | gst::SeekFlags::SEGMENT,
         gst::SeekType::Set,
@@ -199,16 +312,16 @@ fn send(on_event: &Mutex<PlaybackCallback>, event: PlaybackEvent) {
 
 /// Loops the video, and reports the end of playback on an error, until the
 /// stop message arrives.
-fn follow_bus(playbin: &gst::Element, bus: &gst::Bus, on_event: &Mutex<PlaybackCallback>) {
+fn follow_bus(pipeline: &gst::Pipeline, bus: &gst::Bus, on_event: &Mutex<PlaybackCallback>) {
     while let Some(message) = bus.timed_pop(gst::ClockTime::NONE) {
         match message.view() {
             gst::MessageView::SegmentDone(_) => {
-                if seek_to_start(playbin, gst::SeekFlags::empty()).is_err() {
+                if seek_to_start(pipeline, gst::SeekFlags::empty()).is_err() {
                     warn!("could not loop a published video");
                 }
             }
             gst::MessageView::Eos(_) => {
-                if seek_to_start(playbin, gst::SeekFlags::FLUSH).is_err() {
+                if seek_to_start(pipeline, gst::SeekFlags::FLUSH).is_err() {
                     warn!("could not restart a published video");
                 }
             }
@@ -254,7 +367,7 @@ fn frame(sample: &gst::Sample, sequence: u64) -> Option<VideoFrame> {
 
 /// Stops a playback when it drops.
 struct PlaybackStop {
-    playbin: gst::Element,
+    pipeline: gst::Pipeline,
     bus_thread: Option<JoinHandle<()>>,
 }
 
@@ -264,9 +377,102 @@ impl Drop for PlaybackStop {
         // so the bus thread is stopped first.
         if let Some(bus_thread) = self.bus_thread.take() {
             let stop = gst::message::Application::new(gst::Structure::new_empty(STOP_MESSAGE));
-            let _ = self.playbin.post_message(stop);
+            let _ = self.pipeline.post_message(stop);
             let _ = bus_thread.join();
         }
-        let _ = self.playbin.set_state(gst::State::Null);
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use assert_matches::assert_matches;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::m3u(b"#EXTM3U\n#EXTINF:1,Clip\nclip.webm\n")]
+    #[case::hls(b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nclip.ts\n#EXT-X-ENDLIST\n")]
+    #[case::dash(b"<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"></MPD>")]
+    fn manifests_are_rejected_even_with_a_video_extension(
+        #[case] bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("manifest.webm");
+        fs::write(&path, bytes)?;
+
+        assert_matches!(
+            GstVideoPlayer.play(&path, Dimensions::new(64, 48)?, Box::new(|_| {})).err(),
+            Some(PipeWireError::Decode(VideoDecodeError::UnsupportedContainer { path: rejected }))
+                if rejected == path
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::webm("vp8enc ! webmmux")]
+    #[case::quicktime("jpegenc ! qtmux")]
+    fn local_video_plays_and_loops_without_a_video_extension(
+        #[case] mux: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        gst::init()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip");
+        let dimensions = Dimensions::new(64, 48)?;
+        let encoder = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=2 ! video/x-raw,width=64,height=48,framerate=30/1 ! {mux} ! filesink name=output"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .expect("the fixture uses several elements");
+        encoder
+            .by_name("output")
+            .expect("the fixture has a file sink")
+            .set_property(
+                "location",
+                path.to_str().expect("the temporary path is UTF-8"),
+            );
+        let bus = encoder.bus().expect("a pipeline has a bus");
+        encoder.set_state(gst::State::Playing)?;
+        let complete = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        encoder.set_state(gst::State::Null)?;
+        let result = complete.as_ref().map(|message| message.view());
+        assert_matches!(result, Some(gst::MessageView::Eos(_)));
+
+        let (send, receive) = mpsc::channel();
+        let playback = GstVideoPlayer.play(
+            &path,
+            dimensions,
+            Box::new(move |event| {
+                let _ = send.send(event);
+            }),
+        )?;
+        let frames = (0..3)
+            .map(|_| {
+                let PlaybackEvent::Frame(frame) = receive.recv_timeout(Duration::from_secs(5))?
+                else {
+                    panic!("the video ended while it should have been looping");
+                };
+                Ok((frame.sequence(), frame.dimensions(), frame.format()))
+            })
+            .collect::<Result<Vec<_>, mpsc::RecvTimeoutError>>()?;
+        assert_eq!(
+            (playback.frame_rate(), frames),
+            (
+                FrameRate::new(30, 1).expect("30 fps is valid"),
+                vec![
+                    (1, dimensions, PixelFormat::Rgba8),
+                    (2, dimensions, PixelFormat::Rgba8),
+                    (3, dimensions, PixelFormat::Rgba8)
+                ]
+            )
+        );
+        Ok(())
     }
 }
