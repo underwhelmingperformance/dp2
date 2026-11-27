@@ -2,13 +2,18 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{io, process, time::Duration};
+use std::{
+    io, process,
+    sync::mpsc,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use dp2_core::SourceStop;
 use tokio::{
+    runtime::{Builder, Runtime},
     signal::unix::{Signal, SignalKind, signal},
     sync::oneshot,
-    task::JoinHandle,
 };
 use tracing::{error, info, warn};
 
@@ -22,18 +27,29 @@ pub(crate) struct Lifecycle {
 
 impl Lifecycle {
     pub(crate) fn start() -> io::Result<(Self, oneshot::Sender<()>)> {
-        let interrupt = signal(SignalKind::interrupt())?;
-        let terminate = signal(SignalKind::terminate())?;
         let shutdown = SourceStop::new();
         let (ready, readiness) = oneshot::channel();
         let (finished, drained) = oneshot::channel();
-        let monitor = tokio::spawn(monitor(
-            shutdown.clone(),
-            interrupt,
-            terminate,
-            readiness,
-            drained,
-        ));
+        let (started, initialised) = mpsc::sync_channel(1);
+        let monitor_shutdown = shutdown.clone();
+        let monitor = thread::Builder::new()
+            .name("dp2-shutdown".into())
+            .spawn(move || match signal_runtime() {
+                Ok((runtime, interrupt, terminate)) => {
+                    let _ = started.send(Ok(()));
+                    runtime.block_on(monitor(
+                        monitor_shutdown,
+                        interrupt,
+                        terminate,
+                        readiness,
+                        drained,
+                    ));
+                }
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                }
+            })?;
+        initialised.recv().map_err(io::Error::other)??;
         Ok((
             Self {
                 shutdown,
@@ -44,10 +60,24 @@ impl Lifecycle {
         ))
     }
 
-    pub(crate) async fn finish(self) {
+    pub(crate) fn finish(self) -> io::Result<()> {
         let _ = self.finished.send(());
-        let _ = self.monitor.await;
+        self.monitor
+            .join()
+            .map_err(|_| io::Error::other("the shutdown monitor terminated unexpectedly"))
     }
+}
+
+fn signal_runtime() -> io::Result<(Runtime, Signal, Signal)> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let (interrupt, terminate) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    Ok((runtime, interrupt, terminate))
 }
 
 async fn monitor(
@@ -76,14 +106,21 @@ async fn monitor(
     let deadline = tokio::time::sleep(SHUTDOWN_LIMIT);
     notify(b"STOPPING=1");
     info!("stopping the daemon");
-    shutdown.request();
+    // Stop callbacks can call into the same drivers as the daemon.
+    let request = tokio::task::spawn_blocking(move || shutdown.request());
+    let cleanup = async {
+        let (_, requested) = tokio::join!(drained, request);
+        if let Err(err) = requested {
+            error!(error = %err, "a shutdown callback failed");
+        }
+    };
 
     tokio::select! {
         biased;
         _ = interrupt.recv() => warn!("received another shutdown signal"),
         _ = terminate.recv() => warn!("received another shutdown signal"),
         () = deadline => error!(?SHUTDOWN_LIMIT, "the daemon exceeded its shutdown deadline"),
-        _ = drained => return,
+        () = cleanup => return,
     }
     process::exit(0);
 }

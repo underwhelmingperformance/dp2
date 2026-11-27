@@ -492,7 +492,7 @@ fn frame_importer() -> GpuImporter {
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
     let (lifecycle, ready) = Lifecycle::start()?;
     let result = run_daemon_until_shutdown(args, xdg_runtime_dir, &lifecycle.shutdown, ready).await;
-    lifecycle.finish().await;
+    lifecycle.finish()?;
     result
 }
 
