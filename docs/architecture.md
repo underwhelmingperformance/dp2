@@ -148,7 +148,8 @@ treats it as ended: `state` becomes `waiting_for_source`, and `source_error`
 reports the reason until a source delivers a frame again. dp2 notices that a
 camera has gone when PipeWire removes the camera's node, because PipeWire and
 WirePlumber leave a stream whose camera has gone unlinked and paused without
-reporting an error.
+reporting an error. When the lost source appears in the source list again while
+the camera is on, the daemon opens it again.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame, so while the camera waits for a model, no application can receive the

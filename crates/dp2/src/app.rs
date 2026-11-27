@@ -623,6 +623,7 @@ where
             let _ = done_tx.send(pipeline.run());
         })?;
 
+    let reopener = tokio::spawn(reopen_lost_sources(controller.clone()));
     let ctrl_c_controller = controller.clone();
     let mut done_rx = done_rx;
     let mut pipeline_result: Option<Result<PipelineStatus, dp2_core::PipelineError>> = None;
@@ -654,9 +655,25 @@ where
         done_rx.await.map_err(|_| AppError::PipelinePanicked)??
     };
 
+    reopener.abort();
     worker.join().map_err(|_| AppError::PipelinePanicked)?;
     server_result?;
     Ok(status)
+}
+
+/// Each time the list of sources changes, opens the selected source again if
+/// it was lost, as when its camera is unplugged and plugged in again.
+async fn reopen_lost_sources(controller: PipelineController) {
+    let mut changes = controller.subscribe_sources();
+    loop {
+        changes.changed().await;
+        let controller = controller.clone();
+        match tokio::task::spawn_blocking(move || controller.reopen_lost_source()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(error = %err, "could not open the lost video source again"),
+            Err(err) => warn!(error = %err, "the task that reopens lost video sources failed"),
+        }
+    }
 }
 
 fn write_json_line<W: Write, T: serde::Serialize>(

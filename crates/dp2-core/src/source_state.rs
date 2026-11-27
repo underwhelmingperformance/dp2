@@ -24,8 +24,11 @@ impl SourceGeneration {
 /// Whether the pipeline receives frames from its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Feed {
+    /// No frame has arrived from the source yet.
     Waiting,
     Live,
+    /// The source ended or failed, as when its camera is unplugged.
+    Ended,
 }
 
 /// An opened source that the pipeline loop has not taken yet.
@@ -209,7 +212,7 @@ impl SourceSlot {
             | Activity::Stopping
             | Activity::Stopped => Phase::Stopped,
             Activity::Running {
-                feed: Feed::Waiting,
+                feed: Feed::Waiting | Feed::Ended,
                 ..
             } => Phase::WaitingForSource,
             Activity::Running {
@@ -322,7 +325,7 @@ impl SourceSlot {
                 feed: Feed::Live, ..
             } => Activity::Stopping,
             Activity::Running {
-                feed: Feed::Waiting,
+                feed: Feed::Waiting | Feed::Ended,
                 ..
             } => Activity::Stopped,
             Activity::Stopping | Activity::Stopped | Activity::Exited => return None,
@@ -462,8 +465,9 @@ impl SourceSlot {
                 Activity::Stopping | Activity::Stopped if has_current => {
                     return SourceStep::Release;
                 }
-                Activity::Running { queued, .. } => {
+                Activity::Running { queued, feed, .. } => {
                     if let Some(QueuedSource { source, generation }) = queued.take() {
+                        *feed = Feed::Waiting;
                         return SourceStep::Switch(source, generation);
                     }
                     if has_current {
@@ -482,7 +486,25 @@ impl SourceSlot {
         let Activity::Running { feed, .. } = &mut state.activity else {
             return false;
         };
-        std::mem::replace(feed, Feed::Live) == Feed::Waiting
+        std::mem::replace(feed, Feed::Live) != Feed::Live
+    }
+
+    /// The selected source, when the camera is on, that source ended, and no
+    /// replacement is queued.
+    pub(crate) fn lost(&self) -> Option<SourceName> {
+        let state = self.lock();
+        let lost = matches!(
+            state.activity,
+            Activity::Running {
+                feed: Feed::Ended,
+                queued: None,
+                camera: Camera::On,
+            }
+        );
+        if !lost {
+            return None;
+        }
+        state.selected.clone()
     }
 
     /// Records that the pipeline loop no longer holds a source, because the
@@ -509,8 +531,11 @@ impl SourceSlot {
     pub(crate) fn ended(&self, generation: SourceGeneration) -> bool {
         let mut state = self.lock();
         Self::drop_feed(&mut state);
-        let queued = match &state.activity {
-            Activity::Running { queued, .. } => queued.is_some(),
+        let queued = match &mut state.activity {
+            Activity::Running { queued, feed, .. } => {
+                *feed = Feed::Ended;
+                queued.is_some()
+            }
             Activity::Stopping | Activity::Stopped | Activity::Exited => return true,
         };
         queued
@@ -708,6 +733,28 @@ mod tests {
         assert_eq!(
             (resumed, slot.is_stopped(), step_with_source(&slot)),
             (true, false, "read")
+        );
+    }
+
+    #[test]
+    fn a_replacement_is_not_lost_while_it_waits_for_its_first_frame() {
+        let slot = SourceSlot::default();
+        let (first, _stop) = slot.reserve();
+        let _ = slot.queue(source(), first, "cam0".into());
+        let _ = slot.next_step(false);
+        slot.set_live();
+        let _ = slot.ended(first);
+        let after_ending = slot.lost();
+
+        let (second, _stop) = slot.reserve();
+        let _ = slot.queue(source(), second, "cam0".into());
+        let while_queued = slot.lost();
+        let _ = slot.next_step(false);
+        let while_opening = slot.lost();
+
+        assert_eq!(
+            (after_ending, while_queued, while_opening),
+            (Some(SourceName::new("cam0")), None, None)
         );
     }
 
