@@ -37,6 +37,20 @@ pub enum VaapiError {
         /// The horizontal and vertical sampling factors of each component.
         factors: Vec<(u8, u8)>,
     },
+    /// The image's size is not the size that the camera negotiated.
+    #[error(
+        "the JPEG image is {width}x{height}, not {}x{}",
+        expected.width(),
+        expected.height()
+    )]
+    WrongSize {
+        /// The negotiated size.
+        expected: dp2_core::Dimensions,
+        /// The image's width.
+        width: u16,
+        /// The image's height.
+        height: u16,
+    },
     /// The driver's surfaces do not have the layout that the importer reads:
     /// one linear memory object with the frame's planes in one layer.
     #[error(
@@ -50,9 +64,6 @@ pub enum VaapiError {
         /// The DRM format modifier of the first object.
         modifier: u64,
     },
-    /// The image's size is not a frame size.
-    #[error("the JPEG image's size is not a frame size")]
-    Dimensions(#[from] dp2_core::FrameError),
     /// The image is larger than VA-API's buffers can describe.
     #[error("the JPEG image is too large for VA-API")]
     TooLarge,
@@ -77,9 +88,10 @@ pub enum VaapiError {
 impl From<VaapiError> for HardwareDecodeError {
     fn from(error: VaapiError) -> Self {
         match error {
-            VaapiError::Jpeg(_) | VaapiError::UnsupportedSampling { .. } | VaapiError::TooLarge => {
-                Self::Unsupported(ErrorCause::new(error))
-            }
+            VaapiError::Jpeg(_)
+            | VaapiError::UnsupportedSampling { .. }
+            | VaapiError::WrongSize { .. }
+            | VaapiError::TooLarge => Self::Unsupported(ErrorCause::new(error)),
             _ => Self::Failed(ErrorCause::new(error)),
         }
     }
@@ -199,6 +211,36 @@ pub enum JpegError {
         /// The component identifier in the scan.
         component: u8,
     },
+    /// Two components of the frame have the same identifier.
+    #[error("the frame has two components with identifier {component}")]
+    DuplicateComponent {
+        /// The repeated identifier.
+        component: u8,
+    },
+    /// The scan's components are not the frame's components in the frame's
+    /// order.
+    #[error("the scan's components are not in the frame's order")]
+    ScanOrder,
+    /// A Huffman table has more codes of some length than codes of that
+    /// length can number.
+    #[error("a {class} Huffman table has more codes than its code lengths allow")]
+    HuffmanCodes {
+        /// The table's class.
+        class: HuffmanClass,
+    },
+    /// A Huffman table has a value that baseline JPEG does not use: a DC
+    /// category above 11, or an AC coefficient size above 10.
+    #[error("a {class} Huffman table has value {value:#04x}")]
+    HuffmanValue {
+        /// The table's class.
+        class: HuffmanClass,
+        /// The value.
+        value: u8,
+    },
+    /// The scan does not end with an end-of-image marker, so the image is
+    /// cut short or has more than one scan.
+    #[error("the scan does not end with an end-of-image marker")]
+    MissingEnd,
     /// The first scan does not contain every component of the frame, so the
     /// image has several scans.
     #[error("the first scan does not contain every component")]

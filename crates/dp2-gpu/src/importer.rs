@@ -91,13 +91,17 @@ impl GpuImporter {
     /// ```
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::{DecodedJpeg, ErrorCause, HardwareDecodeError, HardwareJpegDecoder};
+    /// use dp2_core::{DecodedJpeg, Dimensions, ErrorCause, HardwareDecodeError, HardwareJpegDecoder};
     /// use dp2_gpu::{GpuImporter, LazyGpuContext};
     ///
     /// struct NoDecoder;
     ///
     /// impl HardwareJpegDecoder for NoDecoder {
-    ///     fn decode(&self, _jpeg: &[u8]) -> Result<DecodedJpeg, HardwareDecodeError> {
+    ///     fn decode(
+    ///         &self,
+    ///         _jpeg: &[u8],
+    ///         _dimensions: Dimensions,
+    ///     ) -> Result<DecodedJpeg, HardwareDecodeError> {
     ///         Err(HardwareDecodeError::Failed(ErrorCause::new(
     ///             std::io::Error::other("no hardware"),
     ///         )))
@@ -121,7 +125,8 @@ impl GpuImporter {
         if self.hardware_jpeg_failed.load(Ordering::Relaxed) || !self.accepts_dma_buf() {
             return None;
         }
-        let image = match with_bytes(frame, len, |jpeg| decoder.decode(jpeg)) {
+        let decode = |jpeg: &[u8]| decoder.decode(jpeg, frame.dimensions());
+        let image = match with_bytes(frame, len, decode) {
             Ok(Ok(image)) => image,
             Ok(Err(HardwareDecodeError::Unsupported(err))) => {
                 debug!(error = %err, "decoding a JPEG frame on the CPU");
