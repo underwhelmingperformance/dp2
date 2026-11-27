@@ -180,26 +180,29 @@ polling. It detects these failures:
   `WatchdogSec=` follows the same idea for services. A child that is blocked in
   a driver may take time to die, and its GPU memory stays allocated until it
   does, so the replacement may fail to allocate at first.
-- **Out of memory.** The child runs in a transient scope of its own (below), so
-  the kernel or systemd-oomd kills only the child, which has the model in memory
-  and is the likely victim. The scope's `OOMPolicy=continue` keeps the kill from
-  stopping anything else, and the daemon sees the child exit.
+- **Out of memory.** Each child has a memory limit in its own transient scope.
+  The kernel can kill the child when the scope runs out of memory. The scope's
+  parent slice keeps the kernel's OOM kill count after systemd removes the
+  scope. The daemon reports the OOM kill and restarts a running model with
+  backoff. An OOM kill does not count as a provider failure.
 
 ### Transient scopes
 
 Under systemd, the daemon asks the user's service manager to put each child in a
-transient scope unit, such as `dp2-infer-webgpu-1.scope`, with
-`StartTransientUnit` on D-Bus. It passes the child's pidfd (`PIDFDs`), the slice
-of its own service, `OOMPolicy=continue`, a `MemoryMax=` for the child, and
-`CollectMode=inactive-or-failed`. This is the arrangement that systemd
-recommends for a manager that starts its own processes
-([CGROUP_DELEGATION][delegation]): a scope manages processes that something else
-starts, and the process that started them remains their parent and collects
-their exit status ([systemd.scope][scope]). The child therefore appears in
-`systemctl --user status`, its log lines and core dumps are attributed to its
-scope, and an administrator can set resource limits for it. GNOME starts
-applications in transient `app-*.scope` units the same way. The daemon never
-writes to the cgroup file system, and its own unit needs no delegation.
+transient scope unit, such as `dp2-infer-1234.scope`, with `StartTransientUnit`
+on D-Bus. The scope uses a dedicated child slice beneath the daemon's service
+slice. The daemon passes the child's pidfd (`PIDFDs`), `OOMPolicy=continue`,
+`MemoryMax=` and `CollectMode=inactive-or-failed`. `dp2 run --child-memory-max`
+and `services.dp2.childMemoryMax` accept a positive size such as `8G` or
+`infinity`. This is the arrangement that systemd recommends for a manager that
+starts its own processes ([CGROUP_DELEGATION][delegation]): a scope manages
+processes that something else starts, and the process that started them remains
+their parent and collects their exit status ([systemd.scope][scope]). The child
+therefore appears in `systemctl --user status`, its log lines and core dumps are
+attributed to its scope, and an administrator can set resource limits for it.
+GNOME starts applications in transient `app-*.scope` units the same way. The
+daemon never writes to the cgroup file system, and its own unit needs no
+delegation.
 
 The child waits for its first `Load` call before doing any work, so the daemon
 creates the scope before it sends that call. Outside systemd, as with `dp2 run`

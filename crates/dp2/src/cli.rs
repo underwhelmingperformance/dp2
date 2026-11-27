@@ -21,6 +21,8 @@ use dp2_depth::{
     Url, builtin_model_specs,
 };
 use dp2_gpu::GpuPolicy;
+#[cfg(target_os = "linux")]
+use dp2_inference::ChildMemoryMax;
 use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
 use dp2_varlink::INTERFACE_NAME;
 
@@ -245,6 +247,12 @@ pub struct RunArgs {
     /// to `$XDG_CACHE_HOME/dp2/compiled`.
     #[arg(long, env = "DP2_COMPILED_MODEL_DIR")]
     pub compiled_model_dir: Option<PathBuf>,
+
+    /// Memory limit per inference or model-variant child under a systemd user
+    /// service. Accepts bytes, a binary unit such as 8G, or infinity.
+    #[cfg(target_os = "linux")]
+    #[arg(long, default_value_t)]
+    pub child_memory_max: ChildMemoryMax,
 
     /// Disable downloading and refreshing Depth Pro 2 models, and stop clients
     /// from turning downloads on. Models already in the cache directory remain

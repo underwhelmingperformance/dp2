@@ -18,8 +18,8 @@ use dp2_gpu::LazyGpuContext;
 use ndarray::{Array4, ArrayView4};
 use serde::Serialize;
 
-use super::{InferenceError, RemoteSession, VariantWorker};
-use crate::FileVersion;
+use super::{InferenceError, RemoteSession, VariantWorker, remote::ChildSettings};
+use crate::{ChildMemoryMax, FileVersion};
 
 /// The software that a variant's check depends on. A file that cannot be read
 /// counts as absent.
@@ -36,7 +36,7 @@ struct Environment {
 /// the backend.
 #[derive(Debug, Clone)]
 pub struct ChildVariantMaker {
-    executable: PathBuf,
+    settings: ChildSettings,
 }
 
 impl ChildVariantMaker {
@@ -52,8 +52,24 @@ impl ChildVariantMaker {
     #[must_use]
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
-            executable: executable.into(),
+            settings: ChildSettings::new(executable),
         }
+    }
+
+    /// Sets the memory limit for the children that prepare and check variants.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_inference::ChildVariantMaker;
+    ///
+    /// let _maker = ChildVariantMaker::new("/proc/self/exe").with_memory_max("8G".parse()?);
+    /// # Ok::<(), dp2_inference::InvalidChildMemoryMax>(())
+    /// ```
+    #[must_use]
+    pub fn with_memory_max(mut self, memory_max: ChildMemoryMax) -> Self {
+        self.settings.memory_max = memory_max;
+        self
     }
 }
 
@@ -73,7 +89,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut reference =
-            RemoteSession::start(&self.executable, &reference_config).map_err(inference)?;
+            RemoteSession::start_with(&self.settings, &reference_config).map_err(inference)?;
         let spec = reference.graph_spec().clone();
         let dims = spec.input_dimensions;
         let focal_length_px = match spec.focal {
@@ -89,7 +105,7 @@ impl VariantMaker for ChildVariantMaker {
         let expected = depths(&mut reference, &views, focal_length_px).map_err(inference)?;
         drop(reference);
 
-        let mut worker = VariantWorker::start(&self.executable).map_err(inference)?;
+        let mut worker = VariantWorker::start_with(&self.settings).map_err(inference)?;
         let calibration = worker
             .calibrate(&reference_config, &views, focal_length_px)
             .map_err(inference)?;
@@ -105,7 +121,7 @@ impl VariantMaker for ChildVariantMaker {
             ..config.clone()
         };
         let mut variant =
-            RemoteSession::start(&self.executable, &variant_config).map_err(inference)?;
+            RemoteSession::start_with(&self.settings, &variant_config).map_err(inference)?;
         let actual = depths(&mut variant, &views, focal_length_px).map_err(inference)?;
 
         let check = VariantCheck::compare(&expected, &actual);

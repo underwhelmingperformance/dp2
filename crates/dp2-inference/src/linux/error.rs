@@ -17,6 +17,9 @@ pub enum InferenceError {
     /// The Varlink connection failed.
     #[error("the connection to the inference process failed")]
     Varlink(#[from] zlink::Error),
+    /// The kernel killed the child because it ran out of memory.
+    #[error("the inference process was killed by the kernel's out-of-memory killer")]
+    OutOfMemory,
     /// The child returned an error.
     #[error(transparent)]
     Service(#[from] InferenceServiceError),
@@ -63,7 +66,7 @@ impl InferenceError {
     pub const fn is_child_failure(&self) -> bool {
         matches!(
             self,
-            Self::Varlink(_) | Self::DeadlineExceeded { .. } | Self::Stopped
+            Self::Varlink(_) | Self::DeadlineExceeded { .. } | Self::Stopped | Self::OutOfMemory
         )
     }
 }

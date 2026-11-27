@@ -16,7 +16,9 @@ use zlink::{Connection, tokio::unix::Stream};
 
 use super::{
     InferenceError,
-    remote::{ChildProcess, ConnectionRuntime, InferenceProxy, load_settings, spawn_child},
+    remote::{
+        ChildProcess, ChildSettings, ConnectionRuntime, InferenceProxy, load_settings, spawn_child,
+    },
     slot,
 };
 
@@ -37,7 +39,7 @@ pub struct VariantWorker {
     // The connection drops before the runtime that drives it.
     connection: Connection<Stream>,
     runtime: ConnectionRuntime,
-    _child: ChildProcess,
+    child: ChildProcess,
 }
 
 impl VariantWorker {
@@ -58,11 +60,15 @@ impl VariantWorker {
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn start(executable: &Path) -> Result<Self, InferenceError> {
-        let (child, runtime, connection) = spawn_child(executable)?;
+        Self::start_with(&ChildSettings::new(executable))
+    }
+
+    pub(super) fn start_with(settings: &ChildSettings) -> Result<Self, InferenceError> {
+        let (child, runtime, connection) = spawn_child(settings)?;
         Ok(Self {
             connection,
             runtime,
-            _child: child,
+            child,
         })
     }
 
@@ -102,9 +108,10 @@ impl VariantWorker {
         output.set_len(0)?;
         let fds: Vec<OwnedFd> = vec![File::open(model)?.into(), output.into()];
         let connection = &mut self.connection;
-        self.runtime
-            .block_on(connection.convert(single_precision, fds))
-            .ok_or(InferenceError::Stopped)???;
+        self.child.reply(
+            self.runtime
+                .block_on(connection.convert(single_precision, fds)),
+        )?;
         Ok(())
     }
 
@@ -157,9 +164,13 @@ impl VariantWorker {
         let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
         let connection = &mut self.connection;
         let reply = self
-            .runtime
-            .block_on(connection.calibrate(&settings, count, focal_length_px, fds))
-            .ok_or(InferenceError::Stopped)???;
+            .child
+            .reply(self.runtime.block_on(connection.calibrate(
+                &settings,
+                count,
+                focal_length_px,
+                fds,
+            )))?;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the child computed each magnitude in single precision"

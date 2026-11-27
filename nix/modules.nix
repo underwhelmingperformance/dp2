@@ -27,12 +27,16 @@
         "--provider-library"
         "${webgpuPackage}/${webgpuPackage.pluginPath}"
       ];
+    memoryArgs = lib.optionals (cfg.childMemoryMax != null) [
+      "--child-memory-max"
+      (toString cfg.childMemoryMax)
+    ];
     ortLibName =
       if pkgs.stdenv.hostPlatform.isDarwin
       then "libonnxruntime.dylib"
       else "libonnxruntime.so";
   in {
-    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ cfg.extraArgs);
+    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ memoryArgs ++ cfg.extraArgs);
     ortEnv = lib.optional (cfg.onnxruntimePackage != null) "ORT_DYLIB_PATH=${cfg.onnxruntimePackage}/lib/${ortLibName}";
   };
 
@@ -109,6 +113,19 @@
         }
         // migraphxOptions;
       webgpu.enable = lib.mkEnableOption "the WebGPU execution provider plugin";
+    };
+
+    childMemoryMax = lib.mkOption {
+      type = lib.types.nullOr (lib.types.oneOf [
+        lib.types.ints.positive
+        (lib.types.strMatching "infinity|[0-9]*[1-9][0-9]*([KMGTPE](iB)?|B)?")
+      ]);
+      default = null;
+      example = "8G";
+      description = ''
+        Memory limit for each inference or model-variant child. Use bytes, a binary
+        unit such as 8G or 8GiB, or infinity. The daemon supplies the default.
+      '';
     };
 
     onnxruntimePackage = lib.mkOption {

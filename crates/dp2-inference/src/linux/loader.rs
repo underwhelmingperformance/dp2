@@ -12,15 +12,17 @@ use dp2_depth::{
 use dp2_gpu::LazyGpuContext;
 use tracing::warn;
 
-use super::{InferenceError, SupervisedSession};
-use crate::{FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes};
+use super::{InferenceError, SupervisedSession, remote::ChildSettings};
+use crate::{
+    ChildMemoryMax, FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes,
+};
 
 /// An [`EstimatorLoader`] that loads each model in a child process started
 /// from `executable`, which is the daemon's own executable. A
 /// [`SupervisedSession`] starts the child again when it fails.
 #[derive(Clone)]
 pub struct ChildEstimatorLoader {
-    executable: PathBuf,
+    settings: ChildSettings,
     outcomes: Option<Arc<dyn ProviderOutcomes>>,
 }
 
@@ -37,9 +39,25 @@ impl ChildEstimatorLoader {
     #[must_use]
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
-            executable: executable.into(),
+            settings: ChildSettings::new(executable),
             outcomes: None,
         }
+    }
+
+    /// Sets the memory limit for the inference children, including restarts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_inference::ChildEstimatorLoader;
+    ///
+    /// let _loader = ChildEstimatorLoader::new("/proc/self/exe").with_memory_max("8G".parse()?);
+    /// # Ok::<(), dp2_inference::InvalidChildMemoryMax>(())
+    /// ```
+    #[must_use]
+    pub fn with_memory_max(mut self, memory_max: ChildMemoryMax) -> Self {
+        self.settings.memory_max = memory_max;
+        self
     }
 
     /// Remembers the failures of execution providers in `outcomes`, and
@@ -115,8 +133,8 @@ impl EstimatorLoader for ChildEstimatorLoader {
         let session = start_with_fallback(
             &config,
             |config| {
-                SupervisedSession::start(
-                    &self.executable,
+                SupervisedSession::start_with(
+                    &self.settings,
                     config,
                     Arc::new(SystemClock::default()),
                     Arc::clone(&restarts),
@@ -152,7 +170,8 @@ fn start_with_fallback<T>(
     match start(config) {
         Err(err)
             if config.execution_provider == ExecutionProviderPreference::Auto
-                && err.is_child_failure() =>
+                && err.is_child_failure()
+                && !matches!(err, InferenceError::OutOfMemory) =>
         {
             crashed();
             warn!(
@@ -206,6 +225,10 @@ mod tests {
         })
     }
 
+    fn out_of_memory() -> InferenceError {
+        InferenceError::OutOfMemory
+    }
+
     /// Which providers the loader tries, and whether it ends with a session,
     /// when the first start fails as `first` says.
     #[rstest]
@@ -219,6 +242,12 @@ mod tests {
     #[case::auto_is_refused(
         ExecutionProviderPreference::Auto,
         Some(refused as fn() -> InferenceError),
+        &[ExecutionProviderPreference::Auto],
+        false
+    )]
+    #[case::auto_runs_out_of_memory(
+        ExecutionProviderPreference::Auto,
+        Some(out_of_memory as fn() -> InferenceError),
         &[ExecutionProviderPreference::Auto],
         false
     )]

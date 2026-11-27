@@ -12,6 +12,7 @@ mod deadline;
 mod interface;
 #[cfg(target_os = "linux")]
 mod linux;
+mod memory_max;
 mod outcomes;
 
 pub use backoff::Backoff;
@@ -26,4 +27,5 @@ pub use linux::{
     Calibration, ChildEstimatorLoader, ChildVariantMaker, InferenceError, RemoteSession,
     SupervisedSession, VariantWorker, serve_child,
 };
+pub use memory_max::{ChildMemoryMax, InvalidChildMemoryMax};
 pub use outcomes::{FileVersion, OutcomeKey, OutcomeRecorder, ProviderFailure, ProviderOutcomes};
