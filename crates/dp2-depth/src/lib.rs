@@ -19,6 +19,7 @@ mod preprocess;
 mod provider_library;
 mod remote;
 mod revision;
+mod shared_tensor;
 mod store;
 mod variant;
 
@@ -46,6 +47,7 @@ pub use remote::{
 };
 pub use reqwest::Url;
 pub use revision::{Commit, InvalidCommit, InvalidDigest, Sha256Digest};
+pub use shared_tensor::SharedTensor;
 pub use store::{
     KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, ProgressFn, RefreshOutcome,
     StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_compiled_model_dir,
