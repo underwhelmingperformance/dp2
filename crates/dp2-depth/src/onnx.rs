@@ -27,8 +27,8 @@ use ort::{
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
-    OnnxError, OnnxModel, default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, FocalLengthPolicy, OnnxError, OnnxModel,
+    default_ort_dylib_name, focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
     provider_library::{
         choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
@@ -1051,10 +1051,23 @@ fn with_plugin_device(
     }
 }
 
-fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) -> ExecutionProvider {
+/// What `Auto` tries in turn until a session is created: a plugin's GPU
+/// device, each built-in GPU provider that ONNX Runtime reports as available,
+/// and the CPU. `OpenVINO` counts as available on machines where it can only
+/// use the CPU.
+enum AutoCandidate<'e> {
+    Plugin(Device<'e>),
+    BuiltIn(ort::ep::ExecutionProviderDispatch),
+    Cpu,
+}
+
+fn auto_candidates(
+    env: &Environment,
+    vulkan: Option<PciAddress>,
+) -> Vec<(ExecutionProvider, AutoCandidate<'_>)> {
     use ort::ep::{self, ExecutionProvider as _};
 
-    let candidates: [(ExecutionProvider, bool, ep::ExecutionProviderDispatch); 5] = [
+    let built_in = [
         (
             ExecutionProvider::Cuda,
             ep::CUDA::is_available().unwrap_or(false),
@@ -1081,99 +1094,96 @@ fn try_register_auto_gpu(builder: &mut ort::session::builder::SessionBuilder) ->
             ep::CoreML::default().build(),
         ),
     ];
-
-    first_registered(candidates, |dispatch| dispatch.register(builder))
-        .unwrap_or(ExecutionProvider::Cpu)
+    plugin_gpu(env, vulkan)
+        .map(|(provider, device)| (provider, AutoCandidate::Plugin(device)))
+        .into_iter()
+        .chain(
+            built_in
+                .into_iter()
+                .filter(|(_, available, _)| *available)
+                .map(|(provider, _, dispatch)| (provider, AutoCandidate::BuiltIn(dispatch))),
+        )
+        .chain([(ExecutionProvider::Cpu, AutoCandidate::Cpu)])
+        .collect()
 }
 
-/// Returns the label of the first available candidate that `register`
-/// accepts, trying candidates in order, or `None` when none is accepted.
-fn first_registered<L, C, E>(
-    candidates: impl IntoIterator<Item = (L, bool, C)>,
-    mut register: impl FnMut(C) -> Result<(), E>,
-) -> Option<L>
+/// Tries `attempt` on each candidate in order and returns the first success
+/// with its label, or every failure with its label when no attempt succeeds.
+fn first_success<L, C, T, E>(
+    candidates: impl IntoIterator<Item = (L, C)>,
+    mut attempt: impl FnMut(L, C) -> Result<T, E>,
+) -> Result<(L, T), Vec<(L, E)>>
 where
-    L: Copy + std::fmt::Display,
-    E: std::fmt::Display,
+    L: Copy,
 {
-    for (label, available, candidate) in candidates {
-        if !available {
-            continue;
-        }
-        match register(candidate) {
-            Ok(()) => {
-                info!(
-                    execution_provider = %label,
-                    "registered GPU execution provider"
-                );
-                return Some(label);
-            }
-            Err(err) => {
-                debug!(
-                    execution_provider = %label,
-                    error = %err,
-                    "GPU execution provider unavailable, trying next candidate"
-                );
-            }
+    let mut failures = Vec::new();
+    for (label, candidate) in candidates {
+        match attempt(label, candidate) {
+            Ok(value) => return Ok((label, value)),
+            Err(err) => failures.push((label, err)),
         }
     }
-
-    None
+    Err(failures)
 }
 
-fn configure_execution_providers(
+fn cpu_provider() -> ort::ep::ExecutionProviderDispatch {
+    ort::ep::CPU::default().with_arena_allocator(true).build()
+}
+
+/// Adds the execution providers for `provider`, which the user named, to
+/// `builder`. The provider comes from a plugin when one offers a device for
+/// it, and otherwise from ONNX Runtime's built-in providers.
+fn configure_named_provider(
     mut builder: ort::session::builder::SessionBuilder,
     env: &Environment,
-    preference: ExecutionProviderPreference,
+    provider: ExecutionProvider,
     compiled_model_dir: Option<&Path>,
     vulkan: Option<PciAddress>,
-) -> Result<(ort::session::builder::SessionBuilder, ExecutionProvider), DepthError> {
+) -> Result<ort::session::builder::SessionBuilder, DepthError> {
     use ort::ep;
 
-    let cpu = ep::CPU::default().with_arena_allocator(true).build();
-    let (provider, built_in) = match preference {
-        ExecutionProviderPreference::Auto => {
-            // A plugin's GPU device comes first. OpenVINO counts as available
-            // on machines where it can only use the CPU.
-            if let Some((provider, device)) = plugin_gpu(env, vulkan) {
-                match with_plugin_device(builder, provider, device, compiled_model_dir) {
-                    PluginDevice::Used(with_device) => return Ok((with_device, provider)),
-                    PluginDevice::Unused(unchanged) => builder = unchanged,
-                }
-            }
-            let gpu = try_register_auto_gpu(&mut builder);
-            let builder = with_providers(builder, ExecutionProvider::Cpu, [cpu])?;
-            return Ok((builder, gpu));
-        }
-        ExecutionProviderPreference::Cpu => {
-            let builder = with_providers(builder, ExecutionProvider::Cpu, [cpu])?;
-            return Ok((builder, ExecutionProvider::Cpu));
-        }
-        ExecutionProviderPreference::Cuda => (ExecutionProvider::Cuda, ep::CUDA::default().build()),
-        ExecutionProviderPreference::Migraphx => {
-            (ExecutionProvider::Migraphx, ep::MIGraphX::default().build())
-        }
-        ExecutionProviderPreference::OpenVino => {
-            (ExecutionProvider::OpenVino, ep::OpenVINO::default().build())
-        }
-        ExecutionProviderPreference::WebGpu => {
-            (ExecutionProvider::WebGpu, ep::WebGPU::default().build())
-        }
-        ExecutionProviderPreference::CoreMl => {
-            (ExecutionProvider::CoreMl, ep::CoreML::default().build())
-        }
+    let built_in = match provider {
+        ExecutionProvider::Cpu => return with_providers(builder, provider, [cpu_provider()]),
+        ExecutionProvider::Cuda => ep::CUDA::default().build(),
+        ExecutionProvider::Migraphx => ep::MIGraphX::default().build(),
+        ExecutionProvider::OpenVino => ep::OpenVINO::default().build(),
+        ExecutionProvider::WebGpu => ep::WebGPU::default().build(),
+        ExecutionProvider::CoreMl => ep::CoreML::default().build(),
     };
-
-    // A provider that the user names comes from a plugin when one offers a
-    // device for it, and otherwise from ONNX Runtime's built-in providers.
     if let Some(device) = plugin_device(env, provider, vulkan) {
         match with_plugin_device(builder, provider, device, compiled_model_dir) {
-            PluginDevice::Used(with_device) => return Ok((with_device, provider)),
+            PluginDevice::Used(with_device) => return Ok(with_device),
             PluginDevice::Unused(unchanged) => builder = unchanged,
         }
     }
-    let builder = with_providers(builder, provider, [built_in.error_on_failure(), cpu])?;
-    Ok((builder, provider))
+    with_providers(
+        builder,
+        provider,
+        [built_in.error_on_failure(), cpu_provider()],
+    )
+}
+
+/// Adds the execution providers for one `Auto` candidate to `builder`.
+fn configure_auto_candidate(
+    builder: ort::session::builder::SessionBuilder,
+    provider: ExecutionProvider,
+    candidate: AutoCandidate<'_>,
+    compiled_model_dir: Option<&Path>,
+) -> Result<ort::session::builder::SessionBuilder, DepthError> {
+    match candidate {
+        AutoCandidate::Plugin(device) => {
+            match with_plugin_device(builder, provider, device, compiled_model_dir) {
+                PluginDevice::Used(with_device) => Ok(with_device),
+                PluginDevice::Unused(_) => Err(OnnxError::PluginDevice { provider }.into()),
+            }
+        }
+        AutoCandidate::BuiltIn(dispatch) => with_providers(
+            builder,
+            provider,
+            [dispatch.error_on_failure(), cpu_provider()],
+        ),
+        AutoCandidate::Cpu => with_providers(builder, provider, [cpu_provider()]),
+    }
 }
 
 /// Registers `providers` on `builder`, attributing a failure to `provider`.
@@ -1191,32 +1201,18 @@ fn with_providers<const N: usize>(
     })
 }
 
-fn build_session(
+/// A session builder with dp2's options and no execution providers.
+fn session_builder(
     env: &Environment,
-    model_path: &Path,
     config: &DepthPro2Config,
-) -> Result<(Session, ExecutionProvider), DepthError> {
-    let builder = Session::builder(env)
+) -> Result<ort::session::builder::SessionBuilder, DepthError> {
+    let mut builder = Session::builder(env)
         .map_err(OnnxError::SessionBuilder)?
         .with_optimization_level(GraphOptimizationLevel::All)
         .map_err(|err| OnnxError::SessionOption {
             option: "optimisation level",
             source: err.into(),
         })?;
-
-    let vulkan = config.gpu_address.or_else(|| {
-        LazyGpuContext::shared()
-            .get()
-            .and_then(|context| context.pci_address())
-    });
-    let (mut builder, active_provider) = configure_execution_providers(
-        builder,
-        env,
-        config.execution_provider,
-        config.compiled_model_dir.as_deref(),
-        vulkan,
-    )?;
-
     if let Some(threads) = config.intra_threads {
         builder = builder
             .with_intra_threads(threads)
@@ -1225,14 +1221,68 @@ fn build_session(
                 source: err.into(),
             })?;
     }
+    Ok(builder)
+}
 
-    let session = builder
+fn commit(
+    mut builder: ort::session::builder::SessionBuilder,
+    model_path: &Path,
+) -> Result<Session, DepthError> {
+    builder
         .commit_from_file(model_path)
         .map_err(|err| DepthError::LoadFailed {
             path: model_path.to_path_buf(),
             source: ErrorCause::new(err),
-        })?;
-    Ok((session, active_provider))
+        })
+}
+
+/// Creates the session for `model_path`. A provider that the user named must
+/// create it. With `Auto`, a candidate that cannot create the session gives
+/// way to the next, ending with the CPU.
+fn build_session(
+    env: &Environment,
+    model_path: &Path,
+    config: &DepthPro2Config,
+) -> Result<(Session, ExecutionProvider), DepthError> {
+    let vulkan = config.gpu_address.or_else(|| {
+        LazyGpuContext::shared()
+            .get()
+            .and_then(|context| context.pci_address())
+    });
+    let compiled_model_dir = config.compiled_model_dir.as_deref();
+
+    if let Some(provider) = config.execution_provider.named() {
+        let builder = configure_named_provider(
+            session_builder(env, config)?,
+            env,
+            provider,
+            compiled_model_dir,
+            vulkan,
+        )?;
+        return Ok((commit(builder, model_path)?, provider));
+    }
+
+    let created = first_success(auto_candidates(env, vulkan), |provider, candidate| {
+        let builder = configure_auto_candidate(
+            session_builder(env, config)?,
+            provider,
+            candidate,
+            compiled_model_dir,
+        )?;
+        commit(builder, model_path).inspect_err(|err| {
+            warn!(
+                execution_provider = %provider,
+                error = %err,
+                "the execution provider could not create a session, trying the next one"
+            );
+        })
+    });
+    match created {
+        Ok((provider, session)) => Ok((session, provider)),
+        Err(mut failures) => Err(failures
+            .pop()
+            .map_or(DepthError::NoModelLoaded, |(_, err)| err)),
+    }
 }
 
 fn parse_session_spec(session: &Session) -> Result<GraphSpec, DepthError> {
@@ -1432,49 +1482,35 @@ mod tests {
         Ok(())
     }
 
+    /// Which candidates are tried, and what the search returns, when each
+    /// candidate succeeds or fails as listed.
     #[rstest]
-    #[case::first_available(
-        &[("CUDA", true, true), ("MIGraphX", true, true)],
-        &["CUDA"],
-        Some("CUDA")
+    #[case::the_first_succeeds(&[("MIGraphX", true), ("CPU", true)], &["MIGraphX"], Ok("MIGraphX"))]
+    #[case::a_failure_falls_through(
+        &[("MIGraphX", false), ("WebGPU", false), ("CPU", true)],
+        &["MIGraphX", "WebGPU", "CPU"],
+        Ok("CPU")
     )]
-    #[case::skips_unavailable(
-        &[("CUDA", false, true), ("MIGraphX", true, true)],
-        &["MIGraphX"],
-        Some("MIGraphX")
+    #[case::every_candidate_fails(
+        &[("MIGraphX", false), ("CPU", false)],
+        &["MIGraphX", "CPU"],
+        Err(vec!["MIGraphX", "CPU"])
     )]
-    #[case::falls_through_failed_registration(
-        &[("CUDA", true, false), ("MIGraphX", false, true), ("CoreML", true, true)],
-        &["CUDA", "CoreML"],
-        Some("CoreML")
-    )]
-    #[case::cpu_when_none_registers(
-        &[("CUDA", true, false), ("MIGraphX", false, true)],
-        &["CUDA"],
-        None
-    )]
-    fn auto_selection_uses_first_registered_provider(
-        #[case] candidates: &[(&'static str, bool, bool)],
+    fn auto_selection_falls_back_until_a_session_is_created(
+        #[case] candidates: &[(&'static str, bool)],
         #[case] expected_attempts: &[&str],
-        #[case] expected: Option<&str>,
+        #[case] expected: Result<&str, Vec<&str>>,
     ) {
         let mut attempted = Vec::new();
-        let chosen = first_registered(
-            candidates
-                .iter()
-                .map(|&(label, available, accepts)| (label, available, (label, accepts))),
-            |(label, accepts)| {
-                attempted.push(label);
-                if accepts {
-                    Ok(())
-                } else {
-                    Err(std::fmt::Error)
-                }
-            },
-        );
+        let outcome = first_success(candidates.iter().copied(), |label, succeeds| {
+            attempted.push(label);
+            if succeeds { Ok(()) } else { Err(()) }
+        })
+        .map(|(label, ())| label)
+        .map_err(|failures| failures.into_iter().map(|(label, ())| label).collect());
 
         assert_eq!(
-            (chosen, attempted.as_slice()),
+            (outcome, attempted.as_slice()),
             (expected, expected_attempts)
         );
     }
