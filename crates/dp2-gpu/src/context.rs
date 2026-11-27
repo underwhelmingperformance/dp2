@@ -31,9 +31,8 @@ pub struct GpuContext {
     pci_address: Option<PciAddress>,
     /// The functions that import DMA-BUFs, when the device can.
     external_memory: Option<ash::khr::external_memory_fd::Device>,
-    /// The functions that import host memory, with the alignment that an
-    /// imported pointer and size need, when the device can.
-    host_memory: Option<(ash::ext::external_memory_host::Device, u64)>,
+    /// The functions that export memory as DMA-BUFs, when the device can.
+    dma_buf_export: Option<ash::khr::external_memory_fd::Device>,
     /// The functions that export fences as `sync_file`s, when the device can.
     fence_fd: Option<ash::khr::external_fence_fd::Device>,
 }
@@ -47,10 +46,17 @@ struct OpenedDevice {
     driver_version: u32,
     hardware: bool,
     pci_address: Option<PciAddress>,
-    dma_buf: bool,
-    /// The alignment for imported host memory, when the device has
-    /// `VK_EXT_external_memory_host`.
-    host_alignment: Option<u64>,
+    external: ExternalSupport,
+}
+
+/// What the device can share with other processes.
+#[derive(Clone, Copy)]
+struct ExternalSupport {
+    /// Whether the device can import a DMA-BUF as a storage buffer.
+    dma_buf_import: bool,
+    /// Whether the device can export a storage buffer's memory as a DMA-BUF.
+    dma_buf_export: bool,
+    /// Whether the device can export fences as `sync_file`s.
     fence_fd: bool,
 }
 
@@ -90,23 +96,23 @@ impl GpuContext {
                 // SAFETY: the device was created with one queue in this family.
                 let queue = unsafe { opened.device.get_device_queue(opened.queue_family, 0) };
                 let external_memory = opened
-                    .dma_buf
+                    .external
+                    .dma_buf_import
                     .then(|| ash::khr::external_memory_fd::Device::new(&instance, &opened.device));
-                let host_memory = opened.host_alignment.map(|alignment| {
-                    (
-                        ash::ext::external_memory_host::Device::new(&instance, &opened.device),
-                        alignment,
-                    )
-                });
+                let dma_buf_export = opened
+                    .external
+                    .dma_buf_export
+                    .then(|| ash::khr::external_memory_fd::Device::new(&instance, &opened.device));
                 let fence_fd = opened
+                    .external
                     .fence_fd
                     .then(|| ash::khr::external_fence_fd::Device::new(&instance, &opened.device));
                 info!(
                     device = %opened.name,
                     pci_address = opened.pci_address.map(|address| address.to_string()),
-                    dma_buf = opened.dma_buf,
-                    host_memory = opened.host_alignment.is_some(),
-                    fence_fd = opened.fence_fd,
+                    dma_buf = opened.external.dma_buf_import,
+                    dma_buf_export = opened.external.dma_buf_export,
+                    fence_fd = opened.external.fence_fd,
                     "opened a Vulkan compute device"
                 );
                 Ok(Arc::new(Self {
@@ -121,7 +127,7 @@ impl GpuContext {
                     hardware: opened.hardware,
                     pci_address: opened.pci_address,
                     external_memory,
-                    host_memory,
+                    dma_buf_export,
                     fence_fd,
                 }))
             }
@@ -239,9 +245,8 @@ impl GpuContext {
         unsafe { self.device.queue_wait_idle(*queue) }
     }
 
-    /// Whether the device can import a memfd's mapping with
-    /// `VK_EXT_external_memory_host`, which output buffers need to receive the
-    /// GPU's writes without a copy.
+    /// Whether the device can export a storage buffer's memory as a DMA-BUF,
+    /// which output buffers need to receive the GPU's writes without a copy.
     ///
     /// # Examples
     ///
@@ -249,12 +254,12 @@ impl GpuContext {
     /// use dp2_gpu::GpuContext;
     ///
     /// let context = GpuContext::new()?;
-    /// println!("host memory import: {}", context.can_import_host_memory());
+    /// println!("DMA-BUF export: {}", context.can_export_dma_buf());
     /// # Ok::<(), dp2_gpu::GpuError>(())
     /// ```
     #[must_use]
-    pub const fn can_import_host_memory(&self) -> bool {
-        self.host_memory.is_some()
+    pub const fn can_export_dma_buf(&self) -> bool {
+        self.dma_buf_export.is_some()
     }
 
     /// Whether the device can export fences as `sync_file`s with
@@ -274,14 +279,11 @@ impl GpuContext {
         self.fence_fd.is_some()
     }
 
-    /// The functions that import host memory and the alignment that an
-    /// imported pointer and size need, or `None` when the device lacks
-    /// `VK_EXT_external_memory_host`.
+    /// The functions that export memory as DMA-BUFs, or `None` when the
+    /// device cannot export a storage buffer's memory as one.
     #[cfg(target_os = "linux")]
-    pub(crate) const fn host_memory(
-        &self,
-    ) -> Option<&(ash::ext::external_memory_host::Device, u64)> {
-        self.host_memory.as_ref()
+    pub(crate) const fn dma_buf_export(&self) -> Option<&ash::khr::external_memory_fd::Device> {
+        self.dma_buf_export.as_ref()
     }
 
     /// The functions that export fences as `sync_file`s, or `None` when the
@@ -341,6 +343,23 @@ fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
 
 /// Whether the device can import a DMA-BUF as a storage buffer, as
 /// `vkGetPhysicalDeviceExternalBufferProperties` reports it.
+/// Whether `physical` can export a storage buffer's memory as a DMA-BUF.
+fn exports_dma_buf_storage(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let info = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut properties = vk::ExternalBufferProperties::default();
+    // SAFETY: `physical` came from this instance, and the structures outlive
+    // the call.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &info, &mut properties);
+    }
+    properties
+        .external_memory_properties
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+}
+
 fn imports_dma_buf_storage(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     let info = vk::PhysicalDeviceExternalBufferInfo::default()
         .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
@@ -393,11 +412,13 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
         ash::ext::external_memory_dma_buf::NAME,
         ash::ext::queue_family_foreign::NAME,
     ];
-    let dma_buf = dma_buf_extensions.iter().all(|wanted| {
+    let dma_buf_available = dma_buf_extensions.iter().all(|wanted| {
         available
             .iter()
             .any(|extension| extension.extension_name_as_c_str() == Ok(*wanted))
-    }) && imports_dma_buf_storage(instance, physical);
+    });
+    let dma_buf = dma_buf_available && imports_dma_buf_storage(instance, physical);
+    let dma_buf_export = dma_buf_available && exports_dma_buf_storage(instance, physical);
     let pci_address = available
         .iter()
         .any(|extension| extension.extension_name_as_c_str() == Ok(ash::ext::pci_bus_info::NAME))
@@ -412,15 +433,10 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
             .iter()
             .any(|extension| extension.extension_name_as_c_str() == Ok(wanted))
     };
-    let host_alignment = has(ash::ext::external_memory_host::NAME)
-        .then(|| host_pointer_alignment(instance, physical));
     let fence_fd = has(ash::khr::external_fence_fd::NAME);
     let mut extensions: Vec<*const std::ffi::c_char> = Vec::new();
-    if dma_buf {
+    if dma_buf || dma_buf_export {
         extensions.extend(dma_buf_extensions.iter().map(|name| name.as_ptr()));
-    }
-    if host_alignment.is_some() {
-        extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
     }
     if fence_fd {
         extensions.push(ash::khr::external_fence_fd::NAME.as_ptr());
@@ -448,21 +464,12 @@ fn open_device(instance: &ash::Instance) -> Result<OpenedDevice, GpuError> {
         driver_version: properties.driver_version,
         hardware,
         pci_address,
-        dma_buf,
-        host_alignment,
-        fence_fd,
+        external: ExternalSupport {
+            dma_buf_import: dma_buf,
+            dma_buf_export,
+            fence_fd,
+        },
     })
-}
-
-/// The alignment that `physical` needs for an imported host pointer and
-/// size. `physical` supports `VK_EXT_external_memory_host`.
-fn host_pointer_alignment(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u64 {
-    let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
-    // SAFETY: `physical` came from this instance and supports the extension,
-    // and the structures outlive the call.
-    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-    host.min_imported_host_pointer_alignment
 }
 
 /// The PCI address of `physical`, which supports `VK_EXT_pci_bus_info`, or

@@ -13,17 +13,21 @@ mod depth_map;
 mod dma_buf;
 mod effect_pass;
 mod error;
+#[cfg(target_os = "linux")]
+mod exported_memory;
 mod frame;
 mod gpu_effect;
 mod gpu_frame;
-#[cfg(target_os = "linux")]
-mod host_memory;
 mod importer;
 mod lazy_context;
+#[cfg(target_os = "linux")]
+mod output_memory;
 mod pass;
 mod preprocess;
 mod resources;
 mod subject_depth;
+#[cfg(target_os = "linux")]
+mod work;
 
 pub use context::GpuContext;
 pub use depth_map::DepthMapPass;
@@ -32,12 +36,16 @@ pub use effect_pass::{
     DepthOfFieldPass, FogPass, RelightPass, SplitViewPass,
 };
 pub use error::{GpuError, MemoryPurpose};
+#[cfg(target_os = "linux")]
+pub use exported_memory::ExportedMemory;
 pub use frame::{Frame, FrameLayout};
 pub use gpu_effect::GpuEffect;
 pub use gpu_frame::{GpuFrame, PassInput};
-#[cfg(target_os = "linux")]
-pub use host_memory::{GpuWork, HostMemory};
 pub use importer::GpuImporter;
 pub use lazy_context::{GpuPolicy, LazyGpuContext};
+#[cfg(target_os = "linux")]
+pub use output_memory::GpuOutputAllocator;
 pub use preprocess::Preprocessor;
 pub use subject_depth::SubjectDepthPass;
+#[cfg(target_os = "linux")]
+pub use work::GpuWork;

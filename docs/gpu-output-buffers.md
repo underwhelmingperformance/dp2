@@ -167,9 +167,10 @@ that a consumer has.
   frame is in flight, a buffer removed and replaced before completion, an empty
   ring, an already signalled fence, a failed fence and shutdown with frames in
   flight.
-- The `gpu-passes` check exports a DMA-BUF on lavapipe under the validation
-  layers, writes a frame into it, and compares the DMA-BUF's contents with the
-  frame.
+- lavapipe cannot export DMA-BUFs, so tests on hardware cover the export: they
+  write a frame into an exported DMA-BUF and compare its contents with the
+  frame. The `gpu-passes` check skips them, and the VM test covers the memfd
+  fallback.
 - The NixOS VM test's memory-only consumer reads the output and compares it with
   the CPU effects.
 - bonington covers RADV, real fence timing and consumers such as OBS and GNOME
@@ -180,8 +181,6 @@ that a consumer has.
 - Whether lavapipe's fences export a pending `sync_file`. lavapipe in Mesa
   26.1.8 has `VK_KHR_external_fence_fd`, but it exports `-1` for semaphores. The
   design handles `-1`, but the VM test would then not cover a pending fence.
-- Whether lavapipe exports host-visible memory as a DMA-BUF that a consumer can
-  map, so the VM test can cover the DMA-BUF path.
 - Which consumers, such as OBS, browsers and GNOME Snapshot, accept a linear
   DMA-BUF from a virtual camera, and which fall back to memfds.
 - Whether PipeWire can call `remove_buffer` for a buffer that dp2 has dequeued
