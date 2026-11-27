@@ -431,6 +431,25 @@ fn variant_support(_input: Arc<PipelineInput>) -> Option<VariantSupport> {
     None
 }
 
+/// The importer of camera frames, which decodes Motion JPEG with VA-API
+/// when the decoder's thread starts.
+#[cfg(target_os = "linux")]
+fn frame_importer() -> GpuImporter {
+    let importer = GpuImporter::new(LazyGpuContext::shared());
+    match dp2_vaapi::VaapiJpegDecoder::new() {
+        Ok(decoder) => importer.with_jpeg_decoder(Arc::new(decoder)),
+        Err(err) => {
+            warn!(error = %err, "decoding Motion JPEG on the CPU");
+            importer
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn frame_importer() -> GpuImporter {
+    GpuImporter::new(LazyGpuContext::shared())
+}
+
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
     let mut args = args.clone();
     args.compiled_model_dir = args.compiled_model_dir.or_else(user_compiled_model_dir);
@@ -447,7 +466,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     };
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
-        Arc::new(GpuImporter::new(LazyGpuContext::shared())),
+        Arc::new(frame_importer()),
         output_allocator(),
     )?;
     let sink_connection = connection.clone();

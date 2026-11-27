@@ -123,30 +123,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     time_mjpeg_imports()
 }
 
-/// Times importing Motion JPEG frames of camera sizes on the CPU, and on the
-/// GPU importer, which decodes them on the CPU and uploads the result.
+/// An importer and its name in the report.
+type NamedImporter = (&'static str, Box<dyn FrameImporter>);
+
+/// Times importing Motion JPEG frames of camera sizes on the CPU, on the GPU
+/// importer, which decodes them on the CPU and uploads the result, and on
+/// Linux on the GPU importer with the VA-API decoder.
 fn time_mjpeg_imports() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)));
+    let importers: Vec<NamedImporter> = vec![
+        ("CPU", Box::new(CpuImporter)),
+        ("GPU, decoded on the CPU", Box::new(gpu)),
+        #[cfg(target_os = "linux")]
+        vaapi_importer()?,
+    ];
     for (width, height) in [(1280_u16, 720_u16), (1920, 1080)] {
         let dimensions = Dimensions::new(u32::from(width), u32::from(height))?;
         let jpeg = camera_like_jpeg(width, height)?;
         let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 0, 0);
-        let cpu_time = mean(|| {
-            std::hint::black_box(CpuImporter.import(&captured)?);
-            Ok(())
-        })?;
-        let gpu_time = mean(|| {
-            std::hint::black_box(gpu.import(&captured)?);
-            Ok(())
-        })?;
-        println!(
-            "{width}x{height} Motion JPEG of {} KiB: CPU import {:.2} ms, GPU import {:.2} ms",
-            jpeg.len() / 1024,
-            cpu_time.as_secs_f64() * 1000.0,
-            gpu_time.as_secs_f64() * 1000.0
-        );
+        for (name, importer) in &importers {
+            let (wall, cpu) = mean_and_cpu(|| {
+                std::hint::black_box(importer.import(&captured)?);
+                Ok(())
+            })?;
+            let cpu = cpu.map_or_else(String::new, |cpu| {
+                format!(
+                    ", {:.2} ms of the process's CPU time",
+                    cpu.as_secs_f64() * 1000.0
+                )
+            });
+            println!(
+                "{width}x{height} Motion JPEG of {} KiB, {name}: {:.2} ms{cpu}",
+                jpeg.len() / 1024,
+                wall.as_secs_f64() * 1000.0
+            );
+        }
     }
     Ok(())
+}
+
+/// The GPU importer with the VA-API decoder, on Linux.
+#[cfg(target_os = "linux")]
+fn vaapi_importer() -> Result<NamedImporter, dp2_vaapi::VaapiError> {
+    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)))
+        .with_jpeg_decoder(Arc::new(dp2_vaapi::VaapiJpegDecoder::new()?));
+    Ok(("GPU, decoded with VA-API", Box::new(importer)))
+}
+
+/// Runs `run` as [`mean`] does, and returns the mean wall time and, where
+/// the kernel reports it, the mean CPU time of the whole process. The VA-API
+/// decoder and the drivers do some of the work on threads of their own.
+fn mean_and_cpu(
+    mut run: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(Duration, Option<Duration>), Box<dyn std::error::Error>> {
+    for _ in 0..WARM_UP {
+        run()?;
+    }
+    let cpu_start = process_cpu();
+    let start = Instant::now();
+    for _ in 0..RUNS {
+        run()?;
+    }
+    let wall = start.elapsed() / RUNS;
+    let cpu = cpu_start
+        .zip(process_cpu())
+        .map(|(start, end)| end.saturating_sub(start) / RUNS);
+    Ok((wall, cpu))
+}
+
+/// The CPU time of the process's threads so far. Linux reports each
+/// thread's time in nanoseconds as the first field of its `schedstat` file.
+fn process_cpu() -> Option<Duration> {
+    let mut nanoseconds: u64 = 0;
+    for task in std::fs::read_dir("/proc/self/task").ok()? {
+        let schedstat = std::fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
+        nanoseconds += schedstat.split_whitespace().next()?.parse::<u64>().ok()?;
+    }
+    Some(Duration::from_nanos(nanoseconds))
 }
 
 /// A 4:2:2 JPEG at quality 90 with smooth gradients and a little noise, which

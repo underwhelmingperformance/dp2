@@ -20,11 +20,12 @@ Use British English for project-owned prose.
 
 - `dp2-core` contains the domain model, the dependency-injection traits
   (`VideoSource`, `VideoSink`, `OutputDevice`, `SourceFactory`, `FrameImporter`,
-  `DepthEstimator`, `EstimatorSink`, `ModelControl`, `FrameEffect`,
-  `EffectFactory`, `Clock`), the `CpuImporter` of captured buffers, the
-  `EffectRegistry` of built-in effects, the `JobBoard` of model jobs, and the
-  pipeline engine with its `PipelineController`. It has no OS, PipeWire, ONNX,
-  or IPC dependencies, and all unit tests run without side effects.
+  `HardwareJpegDecoder`, `DepthEstimator`, `EstimatorSink`, `ModelControl`,
+  `FrameEffect`, `EffectFactory`, `Clock`), the `CpuImporter` of captured
+  buffers, the `EffectRegistry` of built-in effects, the `JobBoard` of model
+  jobs, and the pipeline engine with its `PipelineController`. It has no OS,
+  PipeWire, ONNX, or IPC dependencies, and all unit tests run without side
+  effects.
 - `dp2-depth` implements `DepthEstimator` with Depth Pro 2 ONNX models via `ort`
   dynamic loading. Preprocessing and postprocessing are pure functions with unit
   tests that require no model files. The crate also contains the model
@@ -60,6 +61,12 @@ Use British English for project-owned prose.
   as outputs, and converts models to half precision with chosen operators or
   nodes kept in single precision. Its `dp2-graph` binary offers the same
   operations.
+- `dp2-vaapi` implements `HardwareJpegDecoder` with VA-API through `cros-libva`,
+  which is a git dependency because its JPEG buffer types are not yet released.
+  It reads baseline JPEG headers in safe Rust and decodes on a thread of its own
+  into linear surfaces, which the GPU importer reads as DMA-BUFs. The header
+  parser and the checks of the surface layout have unit tests on every platform;
+  the decoder builds on Linux only.
 - `dp2-pipewire` implements `VideoSource` and `VideoSink` on Linux via
   `pipewire`. Non-Linux platforms compile the shared types and format helpers
   and return `PipeWireError::UnsupportedPlatform` at runtime.

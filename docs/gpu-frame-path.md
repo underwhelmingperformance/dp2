@@ -66,22 +66,29 @@ If a buffer cannot be imported, or the machine has no GPU, `dp2` maps the
 buffer, brackets its reads with `DMA_BUF_IOCTL_SYNC`, and uploads or processes
 it on the CPU.
 
-MJPEG is decoded with VA-API where the GPU offers `VAProfileJPEGBaseline`, and
-the decoded surface is exported with `vaExportSurfaceHandle` as `DRM_PRIME_2`.
-It is then imported like any other DMA-BUF. Vulkan Video has no JPEG decoder.
-Other machines decode MJPEG on the CPU.
+MJPEG is decoded with VA-API where the GPU offers `VAProfileJPEGBaseline`.
+Vulkan Video has no JPEG decoder. `dp2-vaapi` reads each frame's headers (frame,
+quantisation and Huffman tables, restart interval and scan) and passes them to
+libva through `cros-libva`, whose JPEG buffer types are on its main branch. The
+decoded surface is exported once with `vaExportSurfaceHandle` as `DRM_PRIME_2`,
+and the GPU importer reads it like a camera's DMA-BUF, with the JPEG's
+full-range YCbCr. A thread of the decoder's own keeps libva's objects, which
+cannot move between threads, and opens the device when the first frame arrives.
 
-So far `dp2` decodes MJPEG on the CPU everywhere, with `zune-jpeg`, and the GPU
-importer uploads the decoded RGBA frame. Two findings on bonington (radeonsi,
-Mesa 26.1.8) affect the VA-API path:
+The decoder chooses the surface from the JPEG's chroma subsampling: YUY2 for
+4:2:2, which cameras send, and NV12 for 4:2:0. AMD's JPEG engine writes the
+image's own subsampling and does not convert it, so a 4:2:2 image decoded into
+an NV12 surface overruns the chroma plane. On bonington this reset the GPU. The
+decoder also checks that the export is one linear memory object with the planes
+that the importer reads. radeonsi's surfaces are linear, so the importer needs
+no tiled-image import.
 
-- `cros-libva` 0.0.13 has no JPEG buffer types, so the VA-API path needs its own
-  libva calls, which means new `unsafe` code, or a contribution to `cros-libva`.
-- GStreamer's `vajpegdec` decodes the cameras' 4:2:2 JPEGs into NV12 surfaces
-  with an AMD tiling modifier (`0x0200000008401b04`), and `vapostproc` cannot
-  produce linear NV12 or RGBA DMA-BUFs. Importing the decoded surfaces therefore
-  needs Vulkan images with `VK_EXT_image_drm_format_modifier`, which the
-  importer does not use yet.
+Frames with other subsampling, and every frame after the decoder fails, are
+decoded on the CPU with `zune-jpeg`, and the GPU importer uploads the RGBA
+result. On bonington (radeonsi, Mesa 26.1.8), VA-API takes 0.2 to 0.5 ms of the
+process's CPU time per frame at 720p and 1080p, against 5.5 ms or more for the
+CPU decoder. A frame takes 3.7 ms at 720p and 8.2 ms at 1080p from start to
+finish, most of it waiting for the decoder.
 
 [pw-dmabuf]:
   https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/1.6.6/doc/dox/internals/dma-buf.dox

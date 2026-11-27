@@ -35,6 +35,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dp2-inference.workspace = true
+dp2-vaapi.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true

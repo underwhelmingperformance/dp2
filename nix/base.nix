@@ -97,6 +97,7 @@
       pkgs.gst_all_1.gstreamer
       pkgs.gtk4
       pkgs.libadwaita
+      pkgs.libva
       pkgs.pipewire
     ];
 
