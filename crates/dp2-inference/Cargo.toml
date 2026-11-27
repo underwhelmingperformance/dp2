@@ -33,3 +33,7 @@ listenfd.workspace = true
 ndarray.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
 tokio.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+rstest.workspace = true

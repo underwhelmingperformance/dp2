@@ -7,13 +7,17 @@
 //! Varlink interface on a socket that the daemon passes to it, and, on
 //! Linux, `RemoteSession` runs a model in the child through that interface.
 
+mod backoff;
 mod interface;
 #[cfg(target_os = "linux")]
 mod linux;
 
+pub use backoff::Backoff;
 pub use interface::{
     Acknowledged, FocalInfo, FocalReply, INTERFACE_NAME, InferReply, InferenceServiceError,
     LoadReply, LoadSettings, ProviderInfo, SizeInfo,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{ChildEstimatorLoader, InferenceError, RemoteSession, serve_child};
+pub use linux::{
+    ChildEstimatorLoader, InferenceError, RemoteSession, SupervisedSession, serve_child,
+};
