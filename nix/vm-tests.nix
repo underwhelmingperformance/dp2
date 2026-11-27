@@ -133,7 +133,6 @@
         echo entered > "$XDG_RUNTIME_DIR/dp2-lifecycle-entered"
         read -r release < "$XDG_RUNTIME_DIR/dp2-lifecycle-release"
       fi
-      exec "$@"
     '';
 
     blockingOrt = pkgs.runCommandCC "dp2-lifecycle-ort" {} ''
@@ -161,7 +160,6 @@
       globalTimeout = 600;
 
       nodes.machine = {
-        lib,
         pkgs,
         ...
       }: {
@@ -195,19 +193,7 @@
           extraArgs = ["--no-auto-download"];
         };
 
-        systemd.user.services.dp2.serviceConfig.ExecStart = lib.mkForce (lib.escapeShellArgs [
-          (toString startupGate)
-          (lib.getExe config.packages.dp2)
-          "run"
-          "--idle"
-          "--model-dir"
-          (toString modelDir)
-          "--no-auto-download"
-          "--execution-provider"
-          "cpu"
-          "--child-memory-max"
-          "2G"
-        ]);
+        systemd.user.services.dp2.serviceConfig.ExecStartPre = [(toString startupGate)];
 
         environment.systemPackages = [
           dp2Await
