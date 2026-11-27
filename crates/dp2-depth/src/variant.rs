@@ -3,16 +3,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_core::ExecutionProvider;
+use serde::{Deserialize, Serialize};
+
+/// The version of dp2's conversion of models to variants. A change to the
+/// conversion in dp2-graph increases it, and variants that an older version
+/// made are made again.
+pub const CONVERSION_VERSION: u32 = 1;
 
 /// A kind of file that dp2 derives from a model for a kind of backend, as
 /// `docs/model-variants.md` describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VariantKind {
     /// A half-precision copy with calibrated single-precision nodes.
     HalfPrecision,
 }
 
 impl VariantKind {
+    /// The part of a variant's file name that tells its kind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::VariantKind;
+    ///
+    /// assert_eq!(VariantKind::HalfPrecision.file_suffix(), "fp16");
+    /// ```
+    #[must_use]
+    pub const fn file_suffix(self) -> &'static str {
+        match self {
+            Self::HalfPrecision => "fp16",
+        }
+    }
+
     /// The kind of variant that `provider` runs faster than the
     /// single-precision model, or `None` when the provider gains nothing from
     /// one, as the CPU providers do.
