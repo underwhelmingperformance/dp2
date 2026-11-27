@@ -1294,6 +1294,27 @@
             assert all(
                 abs(a - b) <= 12 for bar, colour in zip(bars, expected) for a, b in zip(bar, colour)
             ), bars
+
+        with subtest("frames slow down and recover while the camera's privacy shutter is closed"):
+            as_alice("dp2 set-source dp2-test-camera")
+            dp2_await(
+                "status",
+                'status["source_name"] == "dp2-test-camera" and (status["current_fps"] or 0) > 25',
+            )
+
+            # The camera stops for a second, then sends a placeholder at 9.6 fps.
+            as_alice("systemctl --user kill --signal=USR1 dp2-test-camera.service")
+            slowed = dp2_await("status", '(status["current_fps"] or 99) < 13')
+            assert (
+                slowed["state"],
+                slowed["source_error"],
+                slowed["input_format"],
+                slowed["input_fps"],
+            ) == ("streaming", None, "bgra", 30.0), slowed
+
+            as_alice("systemctl --user kill --signal=USR1 dp2-test-camera.service")
+            recovered = dp2_await("status", '(status["current_fps"] or 0) > 25')
+            assert (recovered["state"], recovered["source_error"]) == ("streaming", None), recovered
       '';
     };
   in {

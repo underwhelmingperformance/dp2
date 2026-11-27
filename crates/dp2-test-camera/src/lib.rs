@@ -12,6 +12,8 @@ mod config;
 mod error;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod privacy;
 #[cfg(not(target_os = "linux"))]
 mod stub;
 
