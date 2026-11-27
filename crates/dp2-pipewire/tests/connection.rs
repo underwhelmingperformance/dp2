@@ -29,11 +29,12 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    CapturedFrame, ChangeSubscription, CpuImporter, Dimensions, ErrorCause, FrameImport,
-    FrameImporter, FrameRate, ImportError, OutputKind, OutputMemory, OutputMemoryAllocator,
-    PendingWrite, PixelFormat, SourceError, SourceKind, SourceName, SourceStop, SourceTarget,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    CaptureFormat, CapturedFrame, ChangeSubscription, CpuImporter, Dimensions, DmaBufPlane,
+    ErrorCause, FrameImport, FrameImporter, FrameRate, ImportError, OutputKind, OutputMemory,
+    OutputMemoryAllocator, PendingWrite, PixelFormat, SourceError, SourceKind, SourceName,
+    SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
+use dp2_gpu::{GpuImporter, GpuPolicy, LazyGpuContext};
 use dp2_pipewire::{
     PipeWireConnection, PipeWireError, PipeWireSinkConfig, PipeWireSourceConfig, PipeWireVideoSink,
     PipeWireVideoSource, Playback, PlaybackCallback, PlaybackEvent, VideoPlayer,
@@ -381,6 +382,108 @@ impl OutputMemoryAllocator for DeferredWrite {
             written: AtomicBool::new(false),
         }))
     }
+}
+
+struct GatedDmaBufFallback {
+    importer: Arc<GpuImporter>,
+    plane: File,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl FrameImporter for GatedDmaBufFallback {
+    fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError> {
+        CpuImporter.import(frame)
+    }
+
+    fn prepare_import(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
+    ) -> Result<FrameImport, ImportError> {
+        let dimensions = frame.dimensions();
+        let captured = CapturedFrame::from_dma_buf(
+            dimensions,
+            CaptureFormat::Yuy2,
+            DmaBufPlane::new(self.plane.as_fd(), 0, dimensions.pixel_count() * 2),
+            0,
+            frame.timestamp_ns(),
+            frame.sequence(),
+        );
+        let import = Arc::clone(&self.importer).prepare_import(&captured);
+        let gate = move || {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().expect("lock the fallback gate").recv();
+        };
+
+        match import {
+            Ok(FrameImport::Pending(wait)) => Ok(FrameImport::Pending(Box::new(move || {
+                gate();
+                wait()
+            }))),
+            import => {
+                gate();
+                import
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn a_dma_buf_cpu_fallback_leaves_the_pipewire_thread_free() -> Result<(), Box<dyn std::error::Error>>
+{
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const CAMERA: &str = "test-camera-fallback-async";
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path(), "pipewire-fallback-async")?;
+    let remote = pipewire.remote.to_string_lossy();
+    let producer = PipeWireConnection::connect(Some(&remote))?;
+    let dimensions = Dimensions::new(64, 48)?;
+    // A regular file passes the size check and fails the DMA-BUF sync ioctl.
+    let plane = tempfile::tempfile()?;
+    plane.set_len((dimensions.pixel_count() * 2).try_into()?)?;
+    let (entered, entering) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let consumer = PipeWireConnection::connect_with(
+        Some(&remote),
+        Arc::new(GatedDmaBufFallback {
+            importer: Arc::new(GpuImporter::new(Arc::new(LazyGpuContext::new(
+                GpuPolicy::Off,
+            )))),
+            plane,
+            entered,
+            release: Mutex::new(released),
+        }),
+    )?;
+    let changes = consumer.subscribe();
+    let mut camera =
+        producer.open_output(PipeWireSinkConfig::new(CAMERA, "Test Camera", dimensions))?;
+    wait_until(&changes, || camera_names(&consumer) == [CAMERA]);
+    let mut config = PipeWireSourceConfig::new(SourceTarget::named(CAMERA)?);
+    config.stream_name = "test-capture-fallback-async".into();
+    let _capture = consumer.open_capture(config)?;
+    wait_for_running_node(&remote, CAMERA, TIMEOUT)?;
+
+    camera.publish_frame(&frame(dimensions)?)?;
+    if let Err(err) = entering.recv_timeout(TIMEOUT) {
+        drop(release);
+        return Err(err.into());
+    }
+    let (opened, opening) = mpsc::channel();
+    let probe = thread::spawn(move || {
+        let result = consumer.open_output(PipeWireSinkConfig::new(
+            "test-probe-fallback-async",
+            "Test Probe",
+            dimensions,
+        ));
+        let _ = opened.send(result.map(drop));
+    });
+    let result = opening.recv_timeout(TIMEOUT);
+    drop(release);
+    probe.join().expect("the output probe returns");
+
+    result.expect("the PipeWire thread opens another output while the fallback is pending")?;
+    Ok(())
 }
 
 struct GatedImporter {

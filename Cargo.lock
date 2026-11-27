@@ -754,6 +754,7 @@ dependencies = [
  "assert_matches",
  "crossbeam-channel",
  "dp2-core",
+ "dp2-gpu",
  "futures-executor",
  "futures-util",
  "gstreamer",

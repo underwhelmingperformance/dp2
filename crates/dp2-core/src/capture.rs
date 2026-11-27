@@ -749,9 +749,9 @@ pub enum FrameImport {
     /// An import that can finish on the receiving thread after the capture
     /// buffer is returned.
     Deferred(Box<dyn FnOnce() -> Result<VideoFrame, ImportError> + Send>),
-    /// A submitted import. Wait for completion off the capture thread and
-    /// keep the capture buffer dequeued until the wait returns. The submitted
-    /// work owns its device resources even if the stream removes the buffer.
+    /// An import that completes off the capture thread. Keep the capture
+    /// buffer dequeued until the work returns. The work owns its resources
+    /// even if the stream removes the buffer.
     /// A failed hardware decode may return a deferred software import.
     Pending(Box<dyn FnOnce() -> Result<Self, ImportError> + Send>),
 }
@@ -767,11 +767,11 @@ impl fmt::Debug for FrameImport {
 }
 
 impl FrameImport {
-    /// Waits for submitted work and returns the import for the receiving
+    /// Completes pending work and returns the import for the receiving
     /// thread. A deferred import returns without running.
     ///
     /// # Errors
-    /// Returns an error if the submitted work fails.
+    /// Returns an error if the pending work fails.
     ///
     /// # Examples
     /// ```
@@ -788,7 +788,7 @@ impl FrameImport {
         Ok(self)
     }
 
-    /// Returns the frame, completing any deferred or submitted import on
+    /// Returns the frame, completing any deferred or pending import on
     /// this thread.
     ///
     /// # Errors
@@ -824,9 +824,9 @@ pub trait FrameImporter: Send + Sync {
     /// size, or is a DMA-BUF that the importer cannot read.
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError>;
 
-    /// Imports `frame`, prepares it for the receiving thread, or submits
-    /// device work without waiting. Only a pending import requires the
-    /// capture stream to keep the buffer dequeued.
+    /// Imports `frame` or prepares the work for another thread. Only a
+    /// pending import requires the capture stream to keep the buffer
+    /// dequeued.
     ///
     /// # Errors
     ///
