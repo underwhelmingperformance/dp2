@@ -305,22 +305,22 @@ async fn selecting_a_remote_model_downloads_loads_and_installs_it()
     let ((), states) = tokio::join!(h.task.run_pending(h.sink.clone()), collect(updates));
 
     assert_eq!(states.last(), Some(&finished(&job, JobEnd::Done)));
-    // The subscription coalesces updates, so intermediate values depend on
-    // scheduling. The first and last values and their order do not.
+    // The subscription coalesces updates, so which progress values arrive
+    // depends on scheduling. The job's next phase can replace even the last
+    // one. The values still arrive in order and within the file's size.
     let received: Vec<u64> = progress_of(&states)
         .iter()
         .map(|p| p.received_bytes)
         .collect();
     assert_eq!(
         (
-            received.first(),
-            received.last(),
             received.is_sorted(),
+            received.iter().all(|&bytes| bytes <= 10),
             progress_of(&states)
                 .iter()
                 .all(|p| p.total_bytes == Some(10)),
         ),
-        (Some(&0), Some(&10), true, true)
+        (true, true, true)
     );
     let done = h.manager.snapshot();
     assert_eq!(
