@@ -5,17 +5,17 @@
 mod child;
 mod error;
 mod loader;
+mod maker;
 mod remote;
 mod scope;
 mod slot;
 mod supervised;
-mod validation;
 mod worker;
 
 pub use child::serve_child;
 pub use error::InferenceError;
 pub use loader::ChildEstimatorLoader;
+pub use maker::ChildVariantMaker;
 pub use remote::RemoteSession;
 pub use supervised::SupervisedSession;
-pub use validation::validate_variant;
 pub use worker::{Calibration, VariantWorker};

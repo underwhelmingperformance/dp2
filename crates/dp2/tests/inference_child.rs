@@ -18,19 +18,19 @@ use std::{
     time::Duration,
 };
 
-use assert_matches::assert_matches;
 use dp2_core::{
     DepthError, DepthEstimator, Dimensions, PixelFormat, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, TensorSession, VariantCheck, frame_to_nchw_f32,
+    RawDepth, RestartObserver, TensorSession, VariantKind, VariantMaker, VariantOutcome,
+    frame_to_nchw_f32,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
 use dp2_inference::{
-    Backoff, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession, VariantWorker,
-    validate_variant,
+    Backoff, ChildVariantMaker, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession,
+    VariantWorker,
 };
 use ndarray::Array4;
 use pretty_assertions::assert_eq;
@@ -296,28 +296,27 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
 
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
-fn a_calibrated_half_precision_variant_passes_its_check_on_the_cpu()
+fn a_half_precision_variant_is_made_and_passes_its_check_on_the_cpu()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = child_config()?;
-    let pixels = frame_to_nchw_f32(&synthetic_frame(), Dimensions::new(640, 480)?)?;
-    let mut worker = VariantWorker::start(&dp2_executable())?;
-    let calibration = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
     let dir = tempfile::tempdir()?;
     let variant = dir.path().join("variant.onnx");
 
-    worker.convert(
-        &config.model_path,
-        std::fs::File::create(&variant)?,
-        &calibration.single_precision,
-    )?;
-    let check = validate_variant(
-        &dp2_executable(),
+    let outcome = ChildVariantMaker::new(dp2_executable()).make(
         &config,
+        VariantKind::HalfPrecision,
+        &[Arc::new(synthetic_frame())],
         &variant,
-        &[pixels.view()],
-        Some(500.0),
     )?;
 
-    assert_matches!(check, VariantCheck::Passed { .. });
+    assert_eq!(
+        (outcome, variant.is_file()),
+        (
+            VariantOutcome::Passed {
+                single_precision: vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()],
+            },
+            true
+        )
+    );
     Ok(())
 }

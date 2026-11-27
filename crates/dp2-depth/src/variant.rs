@@ -2,8 +2,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use dp2_core::ExecutionProvider;
+use std::{path::Path, sync::Arc};
+
+use dp2_core::{DepthError, ExecutionProvider, VideoFrame};
 use serde::{Deserialize, Serialize};
+
+use crate::DepthPro2Config;
 
 /// The version of dp2's conversion of models to variants. A change to the
 /// conversion in dp2-graph increases it, and variants that an older version
@@ -157,6 +161,40 @@ impl VariantCheck {
     pub const fn passed(&self) -> bool {
         matches!(self, Self::Passed { .. })
     }
+}
+
+/// The result of [`VariantMaker::make`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantOutcome {
+    /// The variant passed its check, and it keeps these nodes in single
+    /// precision.
+    Passed {
+        /// The nodes that the variant keeps in single precision.
+        single_precision: Vec<String>,
+    },
+    /// The variant failed its check on the backend.
+    Rejected(VariantCheck),
+}
+
+/// Dependency-injection port for making and checking variants of a model, as
+/// `docs/model-variants.md` describes.
+pub trait VariantMaker: Send + Sync + 'static {
+    /// Makes the variant of `kind` of the model that `config` describes,
+    /// calibrated on `frames` from the current input, writes it to `output`,
+    /// and checks it with `config`'s execution provider against the model on
+    /// the CPU. This takes seconds, so the manager calls it on a blocking
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DepthError`] when a step cannot run.
+    fn make(
+        &self,
+        config: &DepthPro2Config,
+        kind: VariantKind,
+        frames: &[Arc<VideoFrame>],
+        output: &Path,
+    ) -> Result<VariantOutcome, DepthError>;
 }
 
 #[cfg(test)]
