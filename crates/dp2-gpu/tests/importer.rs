@@ -22,7 +22,7 @@ use dp2_core::{
 };
 #[cfg(target_os = "linux")]
 use dp2_gpu::GpuOutputAllocator;
-use dp2_gpu::{GpuImporter, GpuPolicy, LazyGpuContext};
+use dp2_gpu::{GpuFrame, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -98,7 +98,17 @@ fn mjpeg_frames_are_decoded_and_uploaded() -> Result<(), Box<dyn std::error::Err
 
     let mut expected_summary = summary(&expected)?;
     expected_summary.0 = true;
-    assert_eq!(summary(&actual)?, expected_summary);
+    let gpu = actual
+        .device()
+        .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+        .ok_or("the uploaded JPEG is not on the GPU")?;
+    assert_eq!(
+        (
+            summary(&actual)?,
+            std::ptr::eq(actual.data()?, gpu.bytes()?)
+        ),
+        (expected_summary, true)
+    );
     Ok(())
 }
 

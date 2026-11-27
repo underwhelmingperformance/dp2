@@ -261,7 +261,7 @@ pub trait DeviceFrame: Send + Sync + fmt::Debug {
     /// The frame's size.
     fn dimensions(&self) -> Dimensions;
 
-    /// The layout of the pixels that [`DeviceFrame::download`] returns.
+    /// The layout of the pixels.
     fn format(&self) -> PixelFormat;
 
     /// Copies the pixels into host memory, tightly packed in
@@ -271,6 +271,26 @@ pub trait DeviceFrame: Send + Sync + fmt::Debug {
     ///
     /// Returns the device's error if the copy fails.
     fn download(&self) -> Result<Vec<u8>, ErrorCause>;
+
+    /// Borrows tightly packed pixels in [`DeviceFrame::format`] when the
+    /// host can read the device's memory. Otherwise returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if its mapped pixels cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DeviceFrame, Dimensions, PixelFormat, testing::FakeDeviceFrame};
+    ///
+    /// let device = FakeDeviceFrame::new(Dimensions::new(1, 1)?, PixelFormat::Rgb8, vec![1, 2, 3]);
+    /// assert!(device.mapped_bytes()?.is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn mapped_bytes(&self) -> Result<Option<&[u8]>, ErrorCause> {
+        Ok(None)
+    }
 
     /// The frame as [`Any`], for downcasting to the implementing type.
     fn as_any(&self) -> &dyn Any;
@@ -288,8 +308,7 @@ pub trait DeviceFrame: Send + Sync + fmt::Debug {
 enum Pixels {
     /// Rows of `stride` bytes in host memory.
     Host { stride: usize, data: Vec<u8> },
-    /// Pixels on a device, with their packed copy in host memory once
-    /// something has read them.
+    /// Pixels on a device, with a packed copy if the host had to download them.
     Device {
         frame: Arc<dyn DeviceFrame>,
         host: OnceLock<Vec<u8>>,
@@ -548,13 +567,13 @@ impl VideoFrame {
         self.sequence
     }
 
-    /// Returns the raw pixel buffer. The first call on a frame on a device
-    /// downloads its pixels, and later calls return the same copy.
+    /// Returns the raw pixel buffer. For a device frame, this borrows the
+    /// mapped pixels when available or downloads and caches a copy.
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::DownloadFailed`] if the device cannot copy the
-    /// pixels into host memory. A later call tries again.
+    /// Returns [`FrameError::DownloadFailed`] if reading the device's pixels
+    /// fails. A later call tries again.
     ///
     /// # Examples
     ///
@@ -571,6 +590,9 @@ impl VideoFrame {
             Pixels::Host { data, .. } => Ok(data),
             Pixels::Device { frame, host } => {
                 if let Some(bytes) = host.get() {
+                    return Ok(bytes);
+                }
+                if let Some(bytes) = frame.mapped_bytes().map_err(FrameError::DownloadFailed)? {
                     return Ok(bytes);
                 }
                 let bytes = frame.download().map_err(FrameError::DownloadFailed)?;
@@ -678,7 +700,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::testing::FakeDeviceFrame;
+    use crate::testing::{FakeDeviceFrame, FakeDownloadError};
 
     #[rstest]
     #[case::zero_width(0, 10)]
@@ -766,6 +788,50 @@ mod tests {
                 vec![10, 20, 30, 1, 2, 3],
                 1
             )
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MappedFrame {
+        dimensions: Dimensions,
+        pixels: [u8; 4],
+    }
+
+    impl DeviceFrame for MappedFrame {
+        fn dimensions(&self) -> Dimensions {
+            self.dimensions
+        }
+
+        fn format(&self) -> PixelFormat {
+            PixelFormat::Rgba8
+        }
+
+        fn download(&self) -> Result<Vec<u8>, ErrorCause> {
+            Err(ErrorCause::new(FakeDownloadError))
+        }
+
+        fn mapped_bytes(&self) -> Result<Option<&[u8]>, ErrorCause> {
+            Ok(Some(&self.pixels))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn reads_mapped_device_pixels_without_downloading() -> Result<(), FrameError> {
+        let device = Arc::new(MappedFrame {
+            dimensions: Dimensions::new(1, 1)?,
+            pixels: [10, 20, 30, 255],
+        });
+        let frame = VideoFrame::on_device(device.clone(), 5, 6);
+        let pixels = frame.data()?;
+
+        assert_eq!(
+            (pixels, std::ptr::eq(pixels, device.pixels.as_slice())),
+            ([10, 20, 30, 255].as_slice(), true)
         );
         Ok(())
     }
