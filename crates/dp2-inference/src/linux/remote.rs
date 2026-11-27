@@ -8,7 +8,7 @@ use std::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream as StdUnixStream,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 
 use super::{InferenceError, scope, slot};
 use crate::{
-    Acknowledged, CalibrateReply, Deadline, FocalInfo, FocalReply, InferReply,
+    Acknowledged, CalibrateReply, ChildMemoryMax, Deadline, FocalInfo, FocalReply, InferReply,
     InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, TensorBinding,
 };
 
@@ -109,33 +109,66 @@ impl Drop for ConnectionRuntime {
 /// The child process of a [`RemoteSession`]. Dropping it kills the child and
 /// reaps it on a thread of its own, because the daemon can drop a session
 /// inside an async task, where waiting for the child would block other tasks.
-pub(super) struct ChildProcess(Option<Child>);
+pub(super) struct ChildProcess {
+    child: Option<Child>,
+    scope: Option<scope::Scope>,
+}
 
 impl ChildProcess {
     pub(super) fn id(&self) -> Option<u32> {
-        self.0.as_ref().map(Child::id)
+        self.child.as_ref().map(Child::id)
     }
 
     /// Kills the child, which stays unreaped until the drop, so its process
     /// ID cannot be reused in the meantime.
     fn kill(&mut self) {
-        if let Some(child) = &mut self.0
+        if let Some(child) = &mut self.child
             && let Err(err) = child.kill()
         {
             warn!(error = %err, "could not kill the inference process");
+        }
+    }
+
+    fn failure(&self, error: InferenceError) -> InferenceError {
+        if self.scope.as_ref().is_some_and(scope::Scope::oom_killed) {
+            warn!(
+                pid = self.id(),
+                oom_killed = true,
+                "the kernel killed the inference process"
+            );
+            return InferenceError::OutOfMemory;
+        }
+        error
+    }
+
+    pub(super) fn reply<T>(
+        &self,
+        reply: Option<zlink::Result<Result<T, InferenceServiceError>>>,
+    ) -> Result<T, InferenceError> {
+        match reply {
+            Some(Ok(reply)) => Ok(reply?),
+            Some(Err(error)) => Err(self.failure(error.into())),
+            None => Err(self.failure(InferenceError::Stopped)),
         }
     }
 }
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        let Some(mut child) = self.0.take() else {
+        let Some(mut child) = self.child.take() else {
             return;
         };
+        let scope = self.scope.take();
         let reaper = std::thread::Builder::new()
             .name("dp2-infer-reaper".into())
             .spawn(move || {
                 let _ = child.kill();
+                if let Some(scope) = scope {
+                    match ConnectionRuntime::new() {
+                        Ok(runtime) => { runtime.block_on(scope.stop()); }
+                        Err(err) => warn!(error = %err, "could not start a runtime to stop the inference slice"),
+                    }
+                }
                 let _ = child.wait();
             });
         if let Err(err) = reaper {
@@ -219,7 +252,14 @@ impl RemoteSession {
     /// # Ok::<(), dp2_inference::InferenceError>(())
     /// ```
     pub fn start(executable: &Path, config: &DepthPro2Config) -> Result<Self, InferenceError> {
-        let (mut child, runtime, mut connection) = spawn_child(executable)?;
+        Self::start_with(&ChildSettings::new(executable), config)
+    }
+
+    pub(super) fn start_with(
+        child_settings: &ChildSettings,
+        config: &DepthPro2Config,
+    ) -> Result<Self, InferenceError> {
+        let (mut child, runtime, mut connection) = spawn_child(child_settings)?;
 
         let mut fds: Vec<OwnedFd> = vec![File::open(&config.model_path)?.into()];
         if let FocalLengthPolicy::EstimateWithModel(path) = &config.focal_length {
@@ -230,14 +270,14 @@ impl RemoteSession {
             .block_on(async {
                 tokio::time::timeout(Deadline::FIRST, connection.load(&settings, fds)).await
             })
-            .ok_or(InferenceError::Stopped)?;
+            .ok_or_else(|| child.failure(InferenceError::Stopped))?;
         let Ok(loaded) = loaded else {
             child.kill();
-            return Err(InferenceError::DeadlineExceeded {
+            return Err(child.failure(InferenceError::DeadlineExceeded {
                 limit: Deadline::FIRST,
-            });
+            }));
         };
-        let loaded = loaded??;
+        let loaded = child.reply(Some(loaded))?;
 
         let input_dimensions = Dimensions::new(loaded.input.width, loaded.input.height)?;
         let focal_model_input = loaded
@@ -253,9 +293,7 @@ impl RemoteSession {
         if let Some(focal_input) = &focal_input {
             bound.push(focal_input.try_clone()?);
         }
-        runtime
-            .block_on(connection.bind(SESSION, bound))
-            .ok_or(InferenceError::Stopped)???;
+        child.reply(runtime.block_on(connection.bind(SESSION, bound)))?;
         let execution_provider = loaded.execution_provider.into();
 
         Ok(Self {
@@ -418,10 +456,10 @@ impl RemoteSession {
             DeviceInput::Unbound => BufferIdentity::of(shared.dma_buf())?,
         };
         let fds = vec![shared.dma_buf().try_clone_to_owned()?];
-        let binding = self
-            .runtime
-            .block_on(self.connection.bind_tensor(SESSION, fds))
-            .ok_or(InferenceError::Stopped)???;
+        let binding = self.child.reply(
+            self.runtime
+                .block_on(self.connection.bind_tensor(SESSION, fds)),
+        )?;
         self.device_input = if binding.imported {
             DeviceInput::Bound(identity)
         } else {
@@ -450,11 +488,11 @@ impl RemoteSession {
                 )
                 .await
             })
-            .ok_or(InferenceError::Stopped)?;
+            .ok_or_else(|| self.child.failure(InferenceError::Stopped))?;
         let Ok(reply) = reply else {
             return Err(self.hung(limit));
         };
-        let reply = reply??;
+        let reply = self.child.reply(Some(reply))?;
         self.deadline.record(started.elapsed());
         let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
         slot::read(self.output.as_fd(), &mut values_meters)?;
@@ -471,7 +509,8 @@ impl RemoteSession {
     fn hung(&mut self, limit: Duration) -> InferenceError {
         warn!(?limit, "the inference process did not answer in time");
         self.child.kill();
-        InferenceError::DeadlineExceeded { limit }
+        self.child
+            .failure(InferenceError::DeadlineExceeded { limit })
     }
 }
 
@@ -508,13 +547,28 @@ pub(super) fn load_settings(config: &DepthPro2Config, focal_model: bool) -> Load
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ChildSettings {
+    executable: PathBuf,
+    pub(super) memory_max: ChildMemoryMax,
+}
+
+impl ChildSettings {
+    pub(super) fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            memory_max: ChildMemoryMax::default(),
+        }
+    }
+}
+
 /// Starts `executable infer` with one end of a socket pair as its Varlink
 /// socket, puts it in a scope of its own, and connects to it.
 pub(super) fn spawn_child(
-    executable: &Path,
+    settings: &ChildSettings,
 ) -> Result<(ChildProcess, ConnectionRuntime, Connection<Stream>), InferenceError> {
     let (ours, theirs) = StdUnixStream::pair()?;
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&settings.executable);
     command
         .arg("infer")
         .env("LISTEN_FDS", "1")
@@ -525,7 +579,10 @@ pub(super) fn spawn_child(
             child_fd: 3,
         }])
         .map_err(|_| InferenceError::NoSocket)?;
-    let child = ChildProcess(Some(command.spawn()?));
+    let mut child = ChildProcess {
+        child: Some(command.spawn()?),
+        scope: None,
+    };
     // The command keeps the child's end open until it drops. Closing it here
     // lets this process see the connection close when the child exits.
     drop(command);
@@ -534,7 +591,9 @@ pub(super) fn spawn_child(
     // The child does nothing until its first call, so it is in its scope
     // before it loads a model.
     if let Some(pid) = child.id() {
-        runtime.block_on(scope::place(pid));
+        child.scope = runtime
+            .block_on(scope::place(pid, settings.memory_max))
+            .flatten();
     }
     ours.set_nonblocking(true)?;
     let connection = runtime
@@ -598,26 +657,30 @@ impl TensorSession for RemoteSession {
         &mut self,
         pixels: &ArrayView4<'_, f32>,
     ) -> Result<Option<f32>, DepthError> {
-        let Some(focal_input) = &self.focal_input else {
-            return Ok(None);
-        };
-        write_pixels(focal_input.as_fd(), pixels).map_err(depth_error)?;
-        let reply = self
-            .runtime
-            .block_on(self.connection.estimate_focal_length(SESSION))
-            .ok_or(InferenceError::Stopped)
-            .map_err(depth_error)?
-            .map_err(depth_error)?
-            .map_err(depth_error)?;
-        Ok(reply.focal_length_px)
+        self.try_estimate_focal_length(pixels).map_err(depth_error)
     }
 
     fn reset(&mut self) {
-        match self.runtime.block_on(self.connection.reset(SESSION)) {
-            Some(Ok(Ok(_))) => {}
-            Some(Ok(Err(err))) => warn!(error = %err, "the inference process could not reset"),
-            Some(Err(err)) => warn!(error = %err, "could not ask the inference process to reset"),
-            None => warn!("the inference connection has shut down"),
+        let reply = self.runtime.block_on(self.connection.reset(SESSION));
+        if let Err(error) = self.child.reply(reply) {
+            warn!(%error, "the inference process could not reset");
         }
+    }
+}
+
+impl RemoteSession {
+    pub(super) fn try_estimate_focal_length(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+    ) -> Result<Option<f32>, InferenceError> {
+        let Some(focal_input) = &self.focal_input else {
+            return Ok(None);
+        };
+        write_pixels(focal_input.as_fd(), pixels)?;
+        let reply = self.child.reply(
+            self.runtime
+                .block_on(self.connection.estimate_focal_length(SESSION)),
+        )?;
+        Ok(reply.focal_length_px)
     }
 }

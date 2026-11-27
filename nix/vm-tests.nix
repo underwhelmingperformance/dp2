@@ -156,6 +156,8 @@
           enable = true;
           package = config.packages.dp2;
           inherit modelDir;
+          childMemoryMax = "2G";
+          executionProvider = "cpu";
           extraArgs = ["--no-auto-download"];
         };
 
@@ -173,9 +175,8 @@
         import shlex
 
         def as_alice(cmd):
-            return machine.succeed(
-                f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}'"
-            )
+            env = "export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+            return machine.succeed("su - alice -c " + shlex.quote(f"{env}; {cmd}"))
 
         def dp2_await(*args):
             command = "export XDG_RUNTIME_DIR=/run/user/1000; dp2-await " + shlex.join(args)
@@ -187,6 +188,21 @@
                 for obj in json.loads(as_alice("pw-dump"))
                 if obj.get("type") == "PipeWire:Interface:Node"
             ]
+
+        def inference_scope():
+            scopes = json.loads(
+                as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
+            )
+            assert len(scopes) == 1, scopes
+            return scopes[0]["unit"]
+
+        def watch_dp2(name, *args):
+            path = f"/run/user/1000/dp2-watch-{name}"
+            command = "dp2-await " + shlex.join([*args, "--ready-file", f"{path}.ready"])
+            command += f" > {path}.tmp && mv {path}.tmp {path}.json"
+            as_alice(f"systemd-run --user --collect bash -c {shlex.quote(command)}")
+            machine.wait_for_file(f"{path}.ready")
+            return f"{path}.json"
 
         machine.wait_for_unit("multi-user.target")
         machine.wait_for_unit("user@1000.service")
@@ -246,21 +262,61 @@
             assert "dp2-depth" in nodes, nodes
 
         with subtest("the inference process runs in a scope of its own"):
-            scopes = [
-                unit["unit"]
-                for unit in json.loads(
-                    as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
-                )
-            ]
-            assert len(scopes) == 1, scopes
-            shown = as_alice(f"systemctl --user show -p Slice -p OOMPolicy -p CollectMode {scopes[0]}")
+            scope = inference_scope()
+            shown = as_alice(f"systemctl --user show -p Slice -p OOMPolicy -p CollectMode -p MemoryMax {scope}")
             daemon_slice = as_alice("systemctl --user show -p Slice --value dp2.service").strip()
             properties = dict(line.split("=", 1) for line in shown.split())
+            child_slice = properties.pop("Slice")
+            assert child_slice.startswith(daemon_slice.removesuffix(".slice") + "-"), child_slice
             assert properties == {
-                "Slice": daemon_slice,
                 "OOMPolicy": "continue",
                 "CollectMode": "inactive-or-failed",
-            }, (properties, daemon_slice)
+                "MemoryMax": str(2 * 1024**3),
+            }, properties
+
+        with subtest("the inference child exceeds its memory limit and depth resumes"):
+            daemon_pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
+            old_scope = inference_scope()
+            old_pid = old_scope.removeprefix("dp2-infer-").removesuffix(".scope")
+            group = as_alice(f"systemctl --user show -p ControlGroup --value {old_scope}").strip()
+            memory_max = shlex.quote(f"/sys/fs/cgroup{group}/memory.max")
+            failure_path = watch_dp2("failure", "status", 'bool(status["frame_error"])')
+            restart_path = watch_dp2(
+                "restart", "models",
+                'any(job["kind"] == "restart_model" and job["model"] == "s" for job in models["jobs"])',
+            )
+
+            # The VM harness panics on cgroup OOMs by default.
+            machine.succeed("sysctl -w vm.panic_on_oom=1")
+            assert int(machine.succeed(f"cat {memory_max}")) == 2 * 1024**3
+            # A blocking write forces reclaim even if inference reuses its buffers.
+            machine.succeed(f"echo {1024**2} > {memory_max}")
+            machine.succeed(f"dp2-await exit {old_pid}")
+            machine.wait_for_file(failure_path)
+            machine.wait_for_file(restart_path)
+            machine.succeed("journalctl --sync")
+            log = as_alice("journalctl --user -u dp2.service --no-pager -o cat")
+            oom_pids = {
+                fields["pid"]
+                for line in log.splitlines()
+                if line.startswith("{")
+                if (fields := json.loads(line).get("fields", {})).get("oom_killed")
+            }
+            assert oom_pids == {int(old_pid)}, oom_pids
+            failure = json.loads(machine.succeed(f"cat {failure_path}"))
+            restart = json.loads(machine.succeed(f"cat {restart_path}"))
+            jobs = [(job["kind"], job["model"], job["state"]) for job in restart["jobs"]]
+            assert jobs == [("restart_model", "s", "running")], restart
+            recovered = dp2_await(
+                "status",
+                f'status["frame_error"] is None and status["frames_processed"] > {failure["frames_processed"]}',
+            )
+            assert recovered["last_inference_ms"] > 0, recovered
+            assert recovered["depth_age_ms"] is not None, recovered
+            new_scope = inference_scope()
+            assert new_scope != old_scope, new_scope
+            assert as_alice(f"systemctl --user show -p MemoryMax --value {new_scope}").strip() == str(2 * 1024**3)
+            assert as_alice("systemctl --user show -p MainPID --value dp2.service").strip() == daemon_pid
 
         with subtest("a consumer that maps memory receives the virtual camera's frames"):
             as_alice("dp2-consume /tmp/dp2-frames.rgba target-object=dp2-depth")

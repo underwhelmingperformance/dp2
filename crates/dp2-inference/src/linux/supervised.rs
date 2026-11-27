@@ -2,10 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider};
 use dp2_depth::{
@@ -15,20 +12,22 @@ use dp2_depth::{
 use ndarray::ArrayView4;
 use tracing::{info, warn};
 
-use super::{InferenceError, RemoteSession};
+use super::{InferenceError, RemoteSession, remote::ChildSettings};
 use crate::{Backoff, OutcomeRecorder, ProviderFailure};
 
 /// A [`RemoteSession`] that starts its child again when the child or the
 /// connection fails. The frame that failed gets an error. Later frames also
 /// get errors until [`Backoff`] allows a new child to start.
 pub struct SupervisedSession {
-    executable: PathBuf,
+    settings: ChildSettings,
     config: DepthPro2Config,
     clock: Arc<dyn Clock>,
     restarts: Arc<dyn RestartObserver>,
     recorder: OutcomeRecorder,
     session: Option<RemoteSession>,
     backoff: Backoff,
+    last_failure_was_oom: bool,
+    provider_failures: u32,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
@@ -77,9 +76,25 @@ impl SupervisedSession {
         restarts: Arc<dyn RestartObserver>,
         recorder: OutcomeRecorder,
     ) -> Result<Self, InferenceError> {
-        let session = RemoteSession::start(executable, config)?;
+        Self::start_with(
+            &ChildSettings::new(executable),
+            config,
+            clock,
+            restarts,
+            recorder,
+        )
+    }
+
+    pub(super) fn start_with(
+        settings: &ChildSettings,
+        config: &DepthPro2Config,
+        clock: Arc<dyn Clock>,
+        restarts: Arc<dyn RestartObserver>,
+        recorder: OutcomeRecorder,
+    ) -> Result<Self, InferenceError> {
+        let session = RemoteSession::start_with(settings, config)?;
         Ok(Self {
-            executable: executable.to_owned(),
+            settings: settings.clone(),
             config: config.clone(),
             clock,
             restarts,
@@ -89,6 +104,8 @@ impl SupervisedSession {
             focal_model_input: session.focal_model_input(),
             session: Some(session),
             backoff: Backoff::default(),
+            last_failure_was_oom: false,
+            provider_failures: 0,
         })
     }
 
@@ -132,9 +149,13 @@ impl SupervisedSession {
     fn session(&mut self) -> Result<&mut RemoteSession, InferenceError> {
         if self.session.is_none() {
             if !self.backoff.may_retry(self.clock.now()) {
-                return Err(InferenceError::Restarting);
+                return Err(if self.last_failure_was_oom {
+                    InferenceError::OutOfMemory
+                } else {
+                    InferenceError::Restarting
+                });
             }
-            match RemoteSession::start(&self.executable, &self.config) {
+            match RemoteSession::start_with(&self.settings, &self.config) {
                 Ok(session) => {
                     info!("started the inference process again");
                     self.execution_provider = session.execution_provider();
@@ -142,7 +163,8 @@ impl SupervisedSession {
                     self.session = Some(session);
                 }
                 Err(err) => {
-                    self.failed();
+                    warn!(error = %err, "could not restart the inference process");
+                    self.failed(&err);
                     return Err(err);
                 }
             }
@@ -155,11 +177,14 @@ impl SupervisedSession {
     /// one starts.
     fn settle<T>(&mut self, result: Result<T, InferenceError>) -> Result<T, InferenceError> {
         match &result {
-            Ok(_) | Err(InferenceError::Service(_)) => self.backoff.succeeded(),
+            Ok(_) | Err(InferenceError::Service(_)) => {
+                self.backoff.succeeded();
+                self.provider_failures = 0;
+            }
             Err(err) => {
                 warn!(error = %err, "the inference process failed");
                 self.session = None;
-                self.failed();
+                self.failed(err);
                 self.restarts.restarting();
             }
         }
@@ -170,13 +195,21 @@ impl SupervisedSession {
 impl SupervisedSession {
     /// Records a failure of the child, and moves later children to the CPU
     /// provider when [`cpu_fallback`] says so.
-    fn failed(&mut self) {
+    fn failed(&mut self, error: &InferenceError) {
         self.backoff.failed(self.clock.now());
+
+        self.last_failure_was_oom = matches!(error, InferenceError::OutOfMemory);
+        if self.last_failure_was_oom {
+            self.provider_failures = 0;
+            return;
+        }
+
+        self.provider_failures = self.provider_failures.saturating_add(1);
         if let Some(preference) =
-            cpu_fallback(self.config.execution_provider, self.backoff.failures())
+            cpu_fallback(self.config.execution_provider, self.provider_failures)
         {
             warn!(
-                failures = self.backoff.failures(),
+                failures = self.provider_failures,
                 "the inference process keeps failing, so later ones use the CPU provider"
             );
             if self.execution_provider != ExecutionProvider::Cpu {
@@ -258,9 +291,14 @@ impl TensorSession for SupervisedSession {
         &mut self,
         pixels: &ArrayView4<'_, f32>,
     ) -> Result<Option<f32>, DepthError> {
-        self.session()
+        let result = self
+            .session()
             .map_err(depth_error)?
-            .estimate_focal_length(pixels)
+            .try_estimate_focal_length(pixels);
+        if matches!(result, Err(InferenceError::OutOfMemory)) {
+            return self.settle(result).map_err(depth_error);
+        }
+        result.map_err(depth_error)
     }
 
     fn reset(&mut self) {

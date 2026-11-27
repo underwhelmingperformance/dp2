@@ -57,12 +57,19 @@ def frames(count, parameters):
     sys.exit("the WatchPreview stream ended early")
 
 
-def first(method, parameters, name, select_value, condition):
-    """Prints the first value in the stream that satisfies `condition`."""
+def first(method, parameters, name, select_value, condition, ready_file=None):
+    """Prints the first value that satisfies `condition`.
+
+    When requested, creates the readiness file after the stream starts.
+    """
     for reply in replies(method, parameters):
         value = select_value(reply)
         if value is None:
             continue
+        if ready_file is not None:
+            with open(ready_file, "x"):
+                pass
+            ready_file = None
         scope = {name: value, "pixels": pixels}
         if eval(condition, {}, scope):
             print(json.dumps(value))
@@ -124,6 +131,7 @@ def main():
     for name in ("status", "models", "sources"):
         command = commands.add_parser(name)
         command.add_argument("condition", nargs="?", default="True")
+        command.add_argument("--ready-file")
     preview = commands.add_parser("preview")
     preview.add_argument("--stage", default="output")
     preview.add_argument("--max-width", type=int, default=160)
@@ -137,11 +145,11 @@ def main():
     args = parser.parse_args()
 
     if args.command == "status":
-        first("WatchStatus", {}, "status", lambda r: r["status"], args.condition)
+        first("WatchStatus", {}, "status", lambda r: r["status"], args.condition, args.ready_file)
     elif args.command == "models":
-        first("WatchModels", {}, "models", lambda r: r, args.condition)
+        first("WatchModels", {}, "models", lambda r: r, args.condition, args.ready_file)
     elif args.command == "sources":
-        first("WatchSources", {}, "sources", lambda r: r["sources"], args.condition)
+        first("WatchSources", {}, "sources", lambda r: r["sources"], args.condition, args.ready_file)
     elif args.command == "preview" and args.frames:
         frames(args.frames, {"stage": args.stage, "max_width": args.max_width})
     elif args.command == "preview":

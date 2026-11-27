@@ -361,8 +361,9 @@ async fn run_control_command<W: Write>(
 /// `docs/inference-process.md` describes, so the daemon never loads ONNX
 /// Runtime.
 #[cfg(target_os = "linux")]
-fn estimator_loader(_args: &RunArgs) -> Arc<dyn EstimatorLoader> {
-    let loader = dp2_inference::ChildEstimatorLoader::new("/proc/self/exe");
+fn estimator_loader(args: &RunArgs) -> Arc<dyn EstimatorLoader> {
+    let loader = dp2_inference::ChildEstimatorLoader::new("/proc/self/exe")
+        .with_memory_max(args.child_memory_max);
     let xdg_state = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let home = env::var_os("HOME").map(PathBuf::from);
     let Some(path) =
@@ -422,15 +423,18 @@ fn output_allocator() -> Option<Arc<dyn dp2_core::OutputMemoryAllocator>> {
     clippy::unnecessary_wraps,
     reason = "other platforms have no child maker and return None"
 )]
-fn variant_support(input: Arc<PipelineInput>) -> Option<VariantSupport> {
+fn variant_support(args: &RunArgs, input: Arc<PipelineInput>) -> Option<VariantSupport> {
     Some(VariantSupport {
-        maker: Arc::new(dp2_inference::ChildVariantMaker::new("/proc/self/exe")),
+        maker: Arc::new(
+            dp2_inference::ChildVariantMaker::new("/proc/self/exe")
+                .with_memory_max(args.child_memory_max),
+        ),
         frames: input,
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn variant_support(_input: Arc<PipelineInput>) -> Option<VariantSupport> {
+fn variant_support(_args: &RunArgs, _input: Arc<PipelineInput>) -> Option<VariantSupport> {
     None
 }
 
@@ -491,7 +495,7 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
         downloads,
         settings,
         loader,
-        variant_support(Arc::clone(&input)),
+        variant_support(args, Arc::clone(&input)),
     );
     let controller =
         PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
