@@ -139,6 +139,10 @@ impl<B, F: Fence> OutputBuffers<B, F> {
         self.poll()
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     /// Returns the frames that have completed, oldest first. Submissions on
     /// one queue complete in order, so this stops at the first pending frame.
     pub(crate) fn poll(&mut self) -> Vec<Completion> {
@@ -357,6 +361,26 @@ mod tests {
         assert_eq!(
             (early, both),
             (Vec::new(), vec![Completion::Queue(1), Completion::Queue(2)])
+        );
+    }
+
+    #[test]
+    fn a_submission_can_complete_an_older_write_and_leave_its_own_pending() {
+        let (mut buffers, dropped) = buffers();
+        buffers.add(1, Probe(Arc::clone(&dropped)));
+        buffers.add(2, Probe(Arc::clone(&dropped)));
+        let first = FakeFence::new(FenceStatus::Pending);
+        let second = FakeFence::new(FenceStatus::Pending);
+        let (key, buffer) = buffers.lease(1, NOW).expect("buffer 1 is known");
+        buffers.submit(key, first.clone(), buffer, Box::new(()), NOW);
+        first.set(FenceStatus::Signalled);
+
+        let (key, buffer) = buffers.lease(2, NOW).expect("buffer 2 is known");
+        let completed = buffers.submit(key, second, buffer, Box::new(()), NOW);
+
+        assert_eq!(
+            (completed, buffers.has_pending()),
+            (vec![Completion::Queue(1)], true)
         );
     }
 

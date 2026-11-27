@@ -3,14 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    cell::{Cell, OnceCell},
     io::{BufRead, BufReader},
     os::{fd::OwnedFd, unix::net::UnixListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    rc::Rc,
     sync::mpsc,
     thread,
     time::Duration,
 };
+
+use pipewire as pw;
 
 /// Turns off WirePlumber's device monitors, so the tests see only the nodes
 /// that they create, and WirePlumber does not spend its start-up probing the
@@ -108,6 +112,68 @@ pub(crate) fn start_pipewire(
         _pipewire: pipewire,
         remote: socket,
     })
+}
+
+/// Waits for a node to enter the running state on the isolated graph.
+pub(crate) fn wait_for_running_node(
+    remote: &str,
+    node_name: &str,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let props = pw::properties::properties! { *pw::keys::REMOTE_NAME => remote };
+    let core = context.connect_rc(Some(props))?;
+    let registry = core.get_registry_rc()?;
+    let running = Rc::new(Cell::new(false));
+    let _listener = registry
+        .add_listener_local()
+        .global({
+            let registry = registry.clone();
+            let mainloop = mainloop.clone();
+            let running = Rc::clone(&running);
+            let name = node_name.to_owned();
+            let observed = OnceCell::new();
+            move |global| {
+                if observed.get().is_some()
+                    || global.type_ != pw::types::ObjectType::Node
+                    || global
+                        .props
+                        .and_then(|props| props.get(*pw::keys::NODE_NAME))
+                        != Some(name.as_str())
+                {
+                    return;
+                }
+                let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
+                    return;
+                };
+                let listener = node
+                    .add_listener_local()
+                    .info({
+                        let mainloop = mainloop.clone();
+                        let running = Rc::clone(&running);
+                        move |info| {
+                            if matches!(info.state(), pw::node::NodeState::Running) {
+                                running.set(true);
+                                mainloop.quit();
+                            }
+                        }
+                    })
+                    .register();
+                let _ = observed.set((listener, node));
+            }
+        })
+        .register();
+    let timer = mainloop.loop_().add_timer({
+        let mainloop = mainloop.clone();
+        move |_| mainloop.quit()
+    });
+    timer.update_timer(Some(timeout), None).into_sync_result()?;
+    mainloop.run();
+    if running.get() {
+        return Ok(());
+    }
+    Err(format!("PipeWire node {node_name} did not start").into())
 }
 
 /// Waits until WirePlumber has created its `default` metadata, which it does
