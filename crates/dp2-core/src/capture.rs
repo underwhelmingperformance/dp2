@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{os::fd::BorrowedFd, sync::Arc};
+use std::{fmt, os::fd::BorrowedFd, sync::Arc};
 
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
@@ -660,6 +660,10 @@ pub enum ImportError {
     #[error("the importer cannot read a DMA-BUF")]
     NotMapped,
 
+    /// Submitted device work failed before the frame was ready.
+    #[error("the device could not finish importing the frame")]
+    Device(#[source] ErrorCause),
+
     /// A DMA-BUF could not be read.
     #[error("could not read the DMA-BUF")]
     DmaBuf(#[source] ErrorCause),
@@ -688,17 +692,54 @@ pub enum ImportError {
     Frame(#[from] FrameError),
 }
 
-/// A frame that the capture stream can deliver after returning the buffer
-/// to the camera.
+/// An import and the work that must finish before the frame can be delivered.
 pub enum FrameImport {
     /// A frame that the importer has finished.
     Ready(VideoFrame),
-    /// An import that owns the data required to finish.
+    /// An import that can finish on the receiving thread after the capture
+    /// buffer is returned.
     Deferred(Box<dyn FnOnce() -> Result<VideoFrame, ImportError> + Send>),
+    /// A submitted import. Wait for completion off the capture thread and
+    /// keep the capture buffer dequeued until the wait returns. The submitted
+    /// work owns its device resources even if the stream removes the buffer.
+    /// A failed hardware decode may return a deferred software import.
+    Pending(Box<dyn FnOnce() -> Result<Self, ImportError> + Send>),
+}
+
+impl fmt::Debug for FrameImport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready(frame) => f.debug_tuple("Ready").field(frame).finish(),
+            Self::Deferred(_) => f.write_str("Deferred"),
+            Self::Pending(_) => f.write_str("Pending"),
+        }
+    }
 }
 
 impl FrameImport {
-    /// Returns the frame, completing any deferred import on this thread.
+    /// Waits for submitted work and returns the import for the receiving
+    /// thread. A deferred import returns without running.
+    ///
+    /// # Errors
+    /// Returns an error if the submitted work fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use dp2_core::{Dimensions, FrameImport, PixelFormat, VideoFrame};
+    /// let frame = VideoFrame::packed(Dimensions::new(1, 1)?, PixelFormat::Rgba8, 0, 1, vec![0; 4])?;
+    /// let import = FrameImport::Pending(Box::new(move || Ok(FrameImport::Ready(frame))));
+    /// assert!(matches!(import.wait_for_device()?, FrameImport::Ready(_)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn wait_for_device(mut self) -> Result<Self, ImportError> {
+        while let Self::Pending(wait) = self {
+            self = wait()?;
+        }
+        Ok(self)
+    }
+
+    /// Returns the frame, completing any deferred or submitted import on
+    /// this thread.
     ///
     /// # Errors
     ///
@@ -718,6 +759,7 @@ impl FrameImport {
         match self {
             Self::Ready(frame) => Ok(frame),
             Self::Deferred(import) => import(),
+            Self::Pending(wait) => wait()?.finish(),
         }
     }
 }
@@ -732,8 +774,9 @@ pub trait FrameImporter: Send + Sync {
     /// size, or is a DMA-BUF that the importer cannot read.
     fn import(&self, frame: &CapturedFrame<'_>) -> Result<VideoFrame, ImportError>;
 
-    /// Imports `frame` or prepares an owned import for the receiving thread.
-    /// The capture stream can return the buffer when this call completes.
+    /// Imports `frame`, prepares it for the receiving thread, or submits
+    /// device work without waiting. Only a pending import requires the
+    /// capture stream to keep the buffer dequeued.
     ///
     /// # Errors
     ///

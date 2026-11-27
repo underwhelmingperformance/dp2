@@ -30,6 +30,7 @@ naga.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+assert_matches.workspace = true
 dp2-depth.workspace = true
 jpeg-encoder.workspace = true
 pretty_assertions.workspace = true

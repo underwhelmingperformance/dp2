@@ -17,15 +17,16 @@ use std::{
 
 use ash::vk;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, Dimensions, ErrorCause, FrameImport,
-    FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame, YuvMatrix,
+    CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DecodedJpeg, Dimensions, ErrorCause,
+    FrameImport, FrameImporter, HardwareDecodeError, HardwareJpegDecoder, ImportError, VideoFrame,
+    YuvMatrix,
 };
 use tracing::{debug, info, warn};
 
 use crate::{
     GpuContext, GpuError, LazyGpuContext, MemoryPurpose,
     dma_buf::{ImportedDmaBuf, MappedDmaBuf, inode, size as dma_buf_size},
-    gpu_frame::{FRAME_READERS, FramePool, GpuFrame, frame_barrier},
+    gpu_frame::{FRAME_READERS, FramePool, GpuFrame, PooledBuffer, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
 };
@@ -56,7 +57,7 @@ pub struct GpuImporter {
 /// The conversion pass for the most recent kind of buffer.
 enum PassState {
     Unbuilt,
-    Built(Box<ConvertPass>),
+    Built(Arc<ConvertPass>),
     /// The GPU failed, so buffers are imported on the CPU from then on.
     Failed,
 }
@@ -120,34 +121,58 @@ impl GpuImporter {
     /// Decodes the JPEG `frame`, of `len` bytes, with the hardware decoder
     /// and converts the result on the GPU. Returns `None` when there is no
     /// decoder or GPU, or when either does not take the frame.
-    fn decode_in_hardware(&self, frame: &CapturedFrame<'_>, len: usize) -> Option<VideoFrame> {
+    fn decode_in_hardware(
+        &self,
+        frame: &CapturedFrame<'_>,
+        len: usize,
+    ) -> Option<PendingConversion> {
+        let decoder = self.hardware_decoder()?;
+        let decode = |jpeg: &[u8]| decoder.decode(jpeg, frame.dimensions());
+        match with_bytes(frame, len, decode) {
+            Ok(result) => self.convert_decoded_jpeg(result, frame.timestamp_ns(), frame.sequence()),
+            Err(err) => {
+                debug!(error = %err, "could not map a JPEG frame for the hardware decoder");
+                None
+            }
+        }
+    }
+
+    fn hardware_decoder(&self) -> Option<&Arc<dyn HardwareJpegDecoder>> {
         let decoder = self.jpeg_decoder.as_ref()?;
         if self.hardware_jpeg_failed.load(Ordering::Relaxed) || !self.accepts_dma_buf() {
             return None;
         }
-        let decode = |jpeg: &[u8]| decoder.decode(jpeg, frame.dimensions());
-        let image = match with_bytes(frame, len, decode) {
-            Ok(Ok(image)) => image,
-            Ok(Err(HardwareDecodeError::Unsupported(err))) => {
+        Some(decoder)
+    }
+
+    fn convert_decoded_jpeg(
+        &self,
+        decoded: Result<DecodedJpeg, HardwareDecodeError>,
+        timestamp: u64,
+        sequence: u64,
+    ) -> Option<PendingConversion> {
+        let image = match decoded {
+            Ok(image) => image,
+            Err(HardwareDecodeError::Unsupported(err)) => {
                 debug!(error = %err, "decoding a JPEG frame on the CPU");
                 return None;
             }
-            Ok(Err(HardwareDecodeError::Failed(err))) => {
+            Err(HardwareDecodeError::Failed(err)) => {
                 warn!(error = %err, "decoding JPEG frames on the CPU, because the hardware decoder failed");
                 self.hardware_jpeg_failed.store(true, Ordering::Relaxed);
                 return None;
             }
-            Err(err) => {
-                debug!(error = %err, "could not map a JPEG frame for the hardware decoder");
-                return None;
-            }
         };
-        let captured = image.frame(frame.timestamp_ns(), frame.sequence());
+        let captured = image.frame(timestamp, sequence);
         let decoded_len = captured
             .used_len()
             .and_then(|decoded_len| check_dma_buf(&captured, decoded_len).map(|()| decoded_len));
         match decoded_len {
-            Ok(decoded_len) => self.convert(&captured, decoded_len, YuvEncoding::Full601),
+            Ok(decoded_len) => {
+                let mut pending = self.submit(&captured, decoded_len, YuvEncoding::Full601)?;
+                pending.decoded = Some(image);
+                Some(pending)
+            }
             Err(err) => {
                 warn!(error = %err, "decoding JPEG frames on the CPU, because the hardware decoder's output is too small");
                 self.hardware_jpeg_failed.store(true, Ordering::Relaxed);
@@ -165,7 +190,7 @@ impl GpuImporter {
         frame: &CapturedFrame<'_>,
         len: usize,
         encoding: YuvEncoding,
-    ) -> Result<Option<GpuFrame>, GpuError> {
+    ) -> Result<Option<PendingConversion>, GpuError> {
         let mut state = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, PassState::Failed) {
             return Ok(None);
@@ -175,34 +200,45 @@ impl GpuImporter {
         };
         let reusable = matches!(&*state, PassState::Built(pass) if pass.accepts(frame));
         if !reusable {
-            *state = PassState::Built(Box::new(ConvertPass::new(context, frame, len)?));
+            *state = PassState::Built(Arc::new(ConvertPass::new(context, frame, len)?));
         }
-        let PassState::Built(pass) = &mut *state else {
+        let PassState::Built(pass) = &*state else {
             return Ok(None);
         };
-        pass.run(frame.source(), len, encoding).map(Some)
+        let pass = Arc::clone(pass);
+        drop(state);
+        pass.submit(frame, len, encoding).map(Some)
     }
 
     /// Converts `frame`, whose format and size use `len` bytes and whose YUV
     /// samples use `encoding`, on the GPU. Returns `None` when the GPU is
     /// unavailable or fails, and imports on the CPU from the first failure
     /// onwards.
-    fn convert(
+    fn submit(
         &self,
         frame: &CapturedFrame<'_>,
         len: usize,
         encoding: YuvEncoding,
-    ) -> Option<VideoFrame> {
+    ) -> Option<PendingConversion> {
         match self.import_on_gpu(frame, len, encoding) {
-            Ok(converted) => converted.map(|converted| {
-                VideoFrame::on_device(Arc::new(converted), frame.timestamp_ns(), frame.sequence())
-            }),
+            Ok(pending) => pending,
             Err(err) => {
-                warn!(error = %err, "importing camera frames on the CPU, because the GPU failed");
-                *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = PassState::Failed;
+                self.disable_gpu(&err);
                 None
             }
         }
+    }
+
+    fn finish(&self, pending: PendingConversion) -> Result<VideoFrame, ImportError> {
+        pending.finish().map_err(|err| {
+            self.disable_gpu(&err);
+            ImportError::Device(ErrorCause::new(err))
+        })
+    }
+
+    fn disable_gpu(&self, err: &GpuError) {
+        warn!(error = %err, "importing camera frames on the CPU, because the GPU failed");
+        *self.pass.lock().unwrap_or_else(PoisonError::into_inner) = PassState::Failed;
     }
 
     /// Uploads `decoded`, a frame that the CPU decoded into packed RGBA, to
@@ -217,9 +253,47 @@ impl GpuImporter {
                 decoded.timestamp_ns(),
                 decoded.sequence(),
             );
-            self.convert(&packed, rgba.len(), YuvEncoding::Limited601)
+            self.submit(&packed, rgba.len(), YuvEncoding::Limited601)
+                .and_then(|pending| self.finish(pending).ok())
         });
         uploaded.unwrap_or(decoded)
+    }
+
+    fn prepare_jpeg(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
+        len: usize,
+    ) -> Result<FrameImport, ImportError> {
+        let bytes = with_bytes(frame, len, |jpeg| Arc::<[u8]>::from(jpeg))?;
+        let (dimensions, timestamp, sequence) =
+            (frame.dimensions(), frame.timestamp_ns(), frame.sequence());
+        let decode = self
+            .hardware_decoder()
+            .map(|decoder| Arc::clone(decoder).submit(Arc::clone(&bytes), dimensions));
+        let importer = Arc::clone(&self);
+        let software = FrameImport::Deferred(Box::new(move || {
+            let captured = CapturedFrame::new(
+                dimensions,
+                CaptureFormat::Mjpeg,
+                &bytes,
+                0,
+                timestamp,
+                sequence,
+            );
+            let decoded = CpuImporter.import(&captured)?;
+            Ok(importer.upload(decoded))
+        }));
+        let Some(decode) = decode else {
+            return Ok(software);
+        };
+        Ok(FrameImport::Pending(Box::new(move || {
+            if let Some(pending) = self.convert_decoded_jpeg(decode(), timestamp, sequence)
+                && let Ok(frame) = self.finish(pending)
+            {
+                return Ok(FrameImport::Ready(frame));
+            }
+            Ok(software)
+        })))
     }
 }
 
@@ -301,13 +375,18 @@ impl FrameImporter for GpuImporter {
         let len = frame.used_len()?;
         check_dma_buf(frame, len)?;
         if frame.format() == CaptureFormat::Mjpeg {
-            if let Some(converted) = self.decode_in_hardware(frame, len) {
+            if let Some(pending) = self.decode_in_hardware(frame, len)
+                && let Ok(converted) = self.finish(pending)
+            {
                 return Ok(converted);
             }
             let decoded = import_on_cpu(frame, len)?;
             return Ok(self.upload(decoded));
         }
-        match self.convert(frame, len, frame.yuv_matrix().into()) {
+        match self
+            .submit(frame, len, frame.yuv_matrix().into())
+            .and_then(|pending| self.finish(pending).ok())
+        {
             Some(converted) => Ok(converted),
             None => import_on_cpu(frame, len),
         }
@@ -317,30 +396,16 @@ impl FrameImporter for GpuImporter {
         self: Arc<Self>,
         frame: &CapturedFrame<'_>,
     ) -> Result<FrameImport, ImportError> {
-        if frame.format() != CaptureFormat::Mjpeg {
-            return self.import(frame).map(FrameImport::Ready);
-        }
-
         let len = frame.used_len()?;
         check_dma_buf(frame, len)?;
-        if let Some(converted) = self.decode_in_hardware(frame, len) {
-            return Ok(FrameImport::Ready(converted));
+        if frame.format() == CaptureFormat::Mjpeg {
+            return self.prepare_jpeg(frame, len);
         }
-
-        let bytes = with_bytes(frame, len, <[u8]>::to_vec)?;
-        let (dimensions, timestamp, sequence) =
-            (frame.dimensions(), frame.timestamp_ns(), frame.sequence());
-        Ok(FrameImport::Deferred(Box::new(move || {
-            let captured = CapturedFrame::new(
-                dimensions,
-                CaptureFormat::Mjpeg,
-                &bytes,
-                0,
-                timestamp,
-                sequence,
-            );
-            let decoded = CpuImporter.import(&captured)?;
-            Ok(self.upload(decoded))
+        let Some(pending) = self.submit(frame, len, frame.yuv_matrix().into()) else {
+            return import_on_cpu(frame, len).map(FrameImport::Ready);
+        };
+        Ok(FrameImport::Pending(Box::new(move || {
+            self.finish(pending).map(FrameImport::Ready)
         })))
     }
 
@@ -357,17 +422,12 @@ const MAX_IMPORTS: usize = 32;
 
 /// Converts buffers of one format and size into RGBA frames.
 struct ConvertPass {
-    // Fields drop in this order, and dropping the submission waits for the
-    // GPU.
-    submission: Submission,
     pipeline: Pipeline,
-    descriptors: DescriptorSet,
-    upload: HostBuffer,
-    settings: HostBuffer,
-    /// The camera's DMA-BUFs, imported once each and found by inode.
-    imports: HashMap<u64, ImportedDmaBuf>,
+    slots: Mutex<Vec<ConvertSlot>>,
+    imports: Mutex<HashMap<u64, Arc<ImportedDmaBuf>>>,
     frames: FramePool,
     context: Arc<GpuContext>,
+    len: usize,
     format: CaptureFormat,
     /// The shader's code for the format.
     format_code: u32,
@@ -376,16 +436,16 @@ struct ConvertPass {
     chroma_stride: usize,
 }
 
-impl ConvertPass {
-    /// Builds the pass for buffers like `frame`, whose format and size use
-    /// `len` bytes.
-    fn new(
-        context: &Arc<GpuContext>,
-        frame: &CapturedFrame<'_>,
-        len: usize,
-    ) -> Result<Self, GpuError> {
-        let format_code =
-            format_code(frame.format()).ok_or(GpuError::UnsupportedCapture(frame.format()))?;
+struct ConvertSlot {
+    // The submission drops before the buffers and descriptors that it uses.
+    submission: Submission,
+    descriptors: DescriptorSet,
+    upload: HostBuffer,
+    settings: HostBuffer,
+}
+
+impl ConvertSlot {
+    fn new(context: &Arc<GpuContext>, len: usize) -> Result<Self, GpuError> {
         let upload = HostBuffer::new(
             context,
             len.next_multiple_of(4).max(4),
@@ -398,27 +458,70 @@ impl ConvertPass {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let dimensions = frame.dimensions();
-        let frames = FramePool::new(context, dimensions);
-        let first = frames.take()?;
         let descriptors = DescriptorSet::new(
             context,
             &[
                 Binding::Storage(upload.buffer),
                 Binding::Uniform(settings.buffer),
-                Binding::Storage(first.buffer()),
+                Binding::Storage(upload.buffer),
             ],
         )?;
-        let pipeline = Pipeline::new(context, &descriptors, SHADER)?;
         Ok(Self {
             submission: Submission::record(context, |_, _| {})?,
-            pipeline,
             descriptors,
             upload,
             settings,
-            imports: HashMap::new(),
+        })
+    }
+}
+
+struct PendingConversion {
+    slot: ConvertSlot,
+    output: PooledBuffer,
+    pass: Arc<ConvertPass>,
+    decoded: Option<DecodedJpeg>,
+    timestamp_ns: u64,
+    sequence: u64,
+}
+
+impl PendingConversion {
+    fn finish(mut self) -> Result<VideoFrame, GpuError> {
+        self.slot.submission.wait_for_previous()?;
+        self.pass
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.slot);
+        let gpu_frame = GpuFrame::new(self.output, false, self.pass.dimensions);
+        Ok(VideoFrame::on_device(
+            Arc::new(gpu_frame),
+            self.timestamp_ns,
+            self.sequence,
+        ))
+    }
+}
+
+impl ConvertPass {
+    /// Builds the pass for buffers like `frame`, whose format and size use
+    /// `len` bytes.
+    fn new(
+        context: &Arc<GpuContext>,
+        frame: &CapturedFrame<'_>,
+        len: usize,
+    ) -> Result<Self, GpuError> {
+        let format_code =
+            format_code(frame.format()).ok_or(GpuError::UnsupportedCapture(frame.format()))?;
+        let slot = ConvertSlot::new(context, len)?;
+        let dimensions = frame.dimensions();
+        let frames = FramePool::new(context, dimensions);
+        let pipeline = Pipeline::new(context, &slot.descriptors, SHADER)?;
+        Ok(Self {
+            pipeline,
+            slots: Mutex::new(vec![slot]),
+            imports: Mutex::new(HashMap::new()),
             frames,
             context: Arc::clone(context),
+            len,
             format: frame.format(),
             format_code,
             dimensions,
@@ -435,47 +538,50 @@ impl ConvertPass {
             && frame.chroma_stride() == self.chroma_stride
     }
 
-    /// The buffer that contains a frame from `source`, the frame's offset in
-    /// it, and whether another queue family owns it. Mapped bytes go through
-    /// the upload buffer, and a DMA-BUF is imported when it first arrives.
-    fn bind_source(
-        &mut self,
-        source: CapturedPixels<'_>,
-        len: usize,
-    ) -> Result<(vk::Buffer, usize, bool), GpuError> {
-        match source {
-            CapturedPixels::Mapped(data) => {
-                self.upload.write(0, &data[..len]);
-                Ok((self.upload.buffer, 0, false))
-            }
-            CapturedPixels::DmaBuf(plane) => {
-                let inode = inode(plane.fd())?;
-                if !self.imports.contains_key(&inode) {
-                    if self.imports.len() >= MAX_IMPORTS {
-                        self.imports.clear();
-                    }
-                    let imported = ImportedDmaBuf::new(&self.context, plane.fd())?;
-                    info!(inode, "imported a camera DMA-BUF");
-                    self.imports.insert(inode, imported);
-                }
-                let buffer = self
-                    .imports
-                    .get(&inode)
-                    .map_or(vk::Buffer::null(), |imported| imported.buffer);
-                Ok((buffer, plane.offset(), true))
-            }
+    fn dma_buf(&self, plane: dp2_core::DmaBufPlane<'_>) -> Result<Arc<ImportedDmaBuf>, GpuError> {
+        let inode = inode(plane.fd())?;
+        let mut imports = self.imports.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(imported) = imports.get(&inode) {
+            return Ok(Arc::clone(imported));
         }
+        if imports.len() >= MAX_IMPORTS {
+            imports.clear();
+        }
+        let imported = Arc::new(ImportedDmaBuf::new(&self.context, plane.fd())?);
+        info!(inode, "imported a camera DMA-BUF");
+        imports.insert(inode, Arc::clone(&imported));
+        Ok(imported)
     }
 
     /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`],
     /// whose YUV samples use `encoding`.
-    fn run(
-        &mut self,
-        source: CapturedPixels<'_>,
+    fn submit(
+        self: Arc<Self>,
+        frame: &CapturedFrame<'_>,
         len: usize,
         encoding: YuvEncoding,
-    ) -> Result<GpuFrame, GpuError> {
-        let (source_buffer, offset, foreign) = self.bind_source(source, len)?;
+    ) -> Result<PendingConversion, GpuError> {
+        let available = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let mut slot = if let Some(slot) = available {
+            slot
+        } else {
+            ConvertSlot::new(&self.context, self.len)?
+        };
+        let (source_buffer, offset, imported) = match frame.source() {
+            CapturedPixels::Mapped(data) => {
+                slot.upload.write(0, &data[..len]);
+                (slot.upload.buffer, 0, None)
+            }
+            CapturedPixels::DmaBuf(plane) => {
+                let imported = self.dma_buf(plane)?;
+                (imported.buffer, plane.offset(), Some(imported))
+            }
+        };
+        let foreign = imported.is_some();
         let words = [
             self.dimensions.width(),
             self.dimensions.height(),
@@ -486,17 +592,16 @@ impl ConvertPass {
             encoding as u32,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        self.settings.write(0, &bytes);
+        slot.settings.write(0, &bytes);
         let output = self.frames.take()?;
         let output_buffer = output.buffer();
-        // SAFETY: the previous submission has finished, the source buffer is
-        // the pass's own, and the pooled buffer lives until the frame that
-        // owns it drops.
+        // SAFETY: the slot is idle, and the source and output buffers stay
+        // alive until the submission finishes.
         unsafe {
             let device = self.context.device();
-            self.descriptors
+            slot.descriptors
                 .set_storage(device, SOURCE_BINDING, source_buffer);
-            self.descriptors
+            slot.descriptors
                 .set_storage(device, OUTPUT_BINDING, output_buffer);
         }
         let groups = [
@@ -504,9 +609,9 @@ impl ConvertPass {
             1,
             1,
         ];
-        let (pipeline, descriptors) = (&self.pipeline, &self.descriptors);
+        let (pipeline, descriptors) = (&self.pipeline, &slot.descriptors);
         let family = self.context.queue_family();
-        self.submission.record_and_run(|device, command_buffer| {
+        let record = |device: &ash::Device, command_buffer| {
             if foreign {
                 record_ownership(
                     device,
@@ -538,8 +643,19 @@ impl ConvertPass {
                     &[],
                 );
             }
-        })?;
-        Ok(GpuFrame::new(output, false, self.dimensions))
+        };
+        let fence = slot.submission.record_and_submit(record)?;
+        if let Some(imported) = imported {
+            fence.keep(imported);
+        }
+        Ok(PendingConversion {
+            slot,
+            output,
+            pass: self,
+            decoded: None,
+            timestamp_ns: frame.timestamp_ns(),
+            sequence: frame.sequence(),
+        })
     }
 }
 

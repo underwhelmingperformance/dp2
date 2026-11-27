@@ -57,7 +57,7 @@ pub use error::{
     PipelineError, SinkError, SourceError,
 };
 pub use frame::{DeviceFrame, Dimensions, FrameRate, PixelFormat, VideoFrame};
-pub use hardware_jpeg::{DecodedJpeg, HardwareDecodeError, HardwareJpegDecoder};
+pub use hardware_jpeg::{DecodedJpeg, HardwareDecodeError, HardwareJpegDecoder, PendingJpeg};
 pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,

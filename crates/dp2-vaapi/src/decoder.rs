@@ -5,7 +5,7 @@
 use std::{
     os::fd::OwnedFd,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
 };
 
@@ -18,7 +18,7 @@ use cros_libva::{
     VA_SLICE_DATA_FLAG_ALL, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
     VARectangle, VASliceParameterBufferJPEGBaselineComponent,
 };
-use dp2_core::{DecodedJpeg, Dimensions, HardwareDecodeError, HardwareJpegDecoder};
+use dp2_core::{DecodedJpeg, Dimensions, HardwareDecodeError, HardwareJpegDecoder, PendingJpeg};
 use tracing::{debug, info};
 
 use crate::{
@@ -34,9 +34,8 @@ use crate::{
 /// own keeps them and decodes each image that [`HardwareJpegDecoder::decode`]
 /// sends it. The thread opens the first VA-API device when the first image
 /// arrives, so a daemon without a Motion JPEG camera never loads the VA-API
-/// driver. The decoder reuses one surface while the images keep their size
-/// and subsampling, so a caller must finish reading each decoded image before
-/// it decodes the next.
+/// driver. The decoder reuses surfaces for images with the same size and
+/// subsampling. A decoded image keeps its surface reserved until it drops.
 pub struct VaapiJpegDecoder {
     requests: Option<mpsc::Sender<Request>>,
     worker: Option<JoinHandle<()>>,
@@ -45,10 +44,12 @@ pub struct VaapiJpegDecoder {
 /// An image of the size `dimensions` for the decoder's thread, and where to
 /// send the result.
 struct Request {
-    jpeg: Vec<u8>,
+    jpeg: Arc<[u8]>,
     dimensions: Dimensions,
-    reply: mpsc::SyncSender<Result<DecodedJpeg, VaapiError>>,
+    reply: mpsc::SyncSender<DecodeResult>,
 }
+
+type DecodeResult = Result<DecodedJpeg, VaapiError>;
 
 impl VaapiJpegDecoder {
     /// Starts the decoder's thread. The first image that it decodes fails
@@ -95,16 +96,14 @@ impl VaapiJpegDecoder {
         })
     }
 
-    /// Sends `jpeg`, an image of the size `dimensions`, to the decoder's
-    /// thread and waits for the result.
-    fn decode_on_worker(
+    fn request(
         &self,
-        jpeg: &[u8],
+        jpeg: Arc<[u8]>,
         dimensions: Dimensions,
-    ) -> Result<DecodedJpeg, VaapiError> {
+    ) -> Result<mpsc::Receiver<DecodeResult>, VaapiError> {
         let (reply, result) = mpsc::sync_channel(1);
         let request = Request {
-            jpeg: jpeg.to_vec(),
+            jpeg,
             dimensions,
             reply,
         };
@@ -112,7 +111,7 @@ impl VaapiJpegDecoder {
             .as_ref()
             .and_then(|requests| requests.send(request).ok())
             .ok_or(VaapiError::Stopped)?;
-        result.recv().unwrap_or(Err(VaapiError::Stopped))
+        Ok(result)
     }
 }
 
@@ -122,7 +121,13 @@ impl HardwareJpegDecoder for VaapiJpegDecoder {
         jpeg: &[u8],
         dimensions: Dimensions,
     ) -> Result<DecodedJpeg, HardwareDecodeError> {
-        Ok(self.decode_on_worker(jpeg, dimensions)?)
+        let result = self.request(Arc::from(jpeg), dimensions)?;
+        Ok(result.recv().unwrap_or(Err(VaapiError::Stopped))?)
+    }
+
+    fn submit(self: Arc<Self>, jpeg: Arc<[u8]>, dimensions: Dimensions) -> PendingJpeg {
+        let result = self.request(jpeg, dimensions);
+        Box::new(move || Ok(result?.recv().unwrap_or(Err(VaapiError::Stopped))?))
     }
 }
 
@@ -138,8 +143,8 @@ impl Drop for VaapiJpegDecoder {
 
 /// The decoder's thread's state.
 struct Worker {
-    // The session drops before the display that it uses.
-    session: Option<Session>,
+    // The sessions drop before the display that they use.
+    sessions: Vec<Session>,
     display: Rc<Display>,
 }
 
@@ -153,7 +158,7 @@ struct Session {
     surface: Surface<()>,
     _config: Config,
     /// The surface's memory, exported once.
-    exported: OwnedFd,
+    exported: Arc<OwnedFd>,
     layout: SurfaceLayout,
 }
 
@@ -171,7 +176,7 @@ impl Worker {
         let vendor = display.query_vendor_string();
         info!(?vendor, "decoding Motion JPEG with VA-API");
         Ok(Self {
-            session: None,
+            sessions: Vec::new(),
             display,
         })
     }
@@ -179,12 +184,16 @@ impl Worker {
     fn decode(&mut self, jpeg: &[u8], dimensions: Dimensions) -> Result<DecodedJpeg, VaapiError> {
         let headers = JpegHeaders::parse(jpeg)?;
         let key = SurfaceKey::new(&headers.frame, dimensions)?;
-        if self.session.as_ref().map(|session| session.key) != Some(key) {
-            self.session = None;
-            self.session = Some(Session::new(&self.display, key)?);
-        }
-        let Some(session) = &self.session else {
-            return Err(VaapiError::Stopped);
+        self.sessions
+            .retain(|session| session.key == key || !session.available());
+        let available = self
+            .sessions
+            .iter()
+            .position(|session| session.key == key && session.available());
+        let session = if let Some(index) = available {
+            &self.sessions[index]
+        } else {
+            self.sessions.push_mut(Session::new(&self.display, key)?)
         };
 
         let mut picture = Picture::new(0, Rc::clone(&session.context), &session.surface);
@@ -195,8 +204,8 @@ impl Worker {
             return Err(err.into());
         }
 
-        Ok(DecodedJpeg::new(
-            session.exported.try_clone()?,
+        Ok(DecodedJpeg::from_shared_dma_buf(
+            Arc::clone(&session.exported),
             key.sampling.capture_format(),
             key.dimensions,
             session.layout.stride,
@@ -206,6 +215,10 @@ impl Worker {
 }
 
 impl Session {
+    fn available(&self) -> bool {
+        Arc::strong_count(&self.exported) == 1
+    }
+
     fn new(display: &Rc<Display>, key: SurfaceKey) -> Result<Self, VaapiError> {
         let (rt_format, fourcc) = match key.sampling {
             Sampling::Yuv422 => (VA_RT_FORMAT_YUV422, VA_FOURCC_YUY2),
@@ -232,7 +245,7 @@ impl Session {
             context,
             surface,
             _config: config,
-            exported,
+            exported: Arc::new(exported),
             layout,
         })
     }
