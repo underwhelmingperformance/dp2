@@ -23,7 +23,7 @@ use super::{
     StagingStorage, is_disk_full_error,
 };
 use crate::{
-    RemoteRevision, StagingMode, VariantKind,
+    CheckEnvironment, RemoteRevision, StagingMode, VariantKind,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
@@ -567,15 +567,22 @@ async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
         .variant_staging_path(&id, VariantKind::HalfPrecision)
         .ok_or("the cache knows the model")?;
     fs::write(&staging, b"variant")?;
+    let checked = CheckEnvironment("driver 3".to_owned());
+    let updated = CheckEnvironment("driver 4".to_owned());
 
     let installed = cache.install_variant(
         &id,
         VariantKind::HalfPrecision,
         &["node_MatMul_250".to_owned()],
         ExecutionProvider::Migraphx,
+        &checked,
     )?;
-    let found = cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx);
-    let elsewhere = cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::WebGpu);
+    let variant = |provider, environment| {
+        cache.variant(&id, VariantKind::HalfPrecision, provider, environment)
+    };
+    let found = variant(ExecutionProvider::Migraphx, &checked);
+    let elsewhere = variant(ExecutionProvider::WebGpu, &checked);
+    let new_driver = variant(ExecutionProvider::Migraphx, &updated);
     source.set(Remote::serving(b"model-v2-upgraded", "c2"));
     cache.refresh_model(&id, &no_progress).await?;
 
@@ -583,11 +590,12 @@ async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
         (
             found,
             elsewhere,
-            cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx),
+            new_driver,
+            variant(ExecutionProvider::Migraphx, &checked),
             installed.exists(),
             staging.exists()
         ),
-        (Some(installed.clone()), None, None, false, false)
+        (Some(installed.clone()), None, None, None, false, false)
     );
     Ok(())
 }
@@ -608,6 +616,7 @@ async fn removing_a_model_removes_its_variants() -> Result<(), Box<dyn std::erro
         VariantKind::HalfPrecision,
         &[],
         ExecutionProvider::Migraphx,
+        &CheckEnvironment("driver 3".to_owned()),
     )?;
     let existed = installed.exists();
 
@@ -616,7 +625,12 @@ async fn removing_a_model_removes_its_variants() -> Result<(), Box<dyn std::erro
     assert_eq!(
         (
             existed,
-            cache.variant(&id, VariantKind::HalfPrecision, ExecutionProvider::Migraphx),
+            cache.variant(
+                &id,
+                VariantKind::HalfPrecision,
+                ExecutionProvider::Migraphx,
+                &CheckEnvironment("driver 3".to_owned())
+            ),
             installed.exists()
         ),
         (true, None, false)

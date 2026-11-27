@@ -19,8 +19,8 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::{
-    DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelOrigin, ModelSource,
-    OnnxDepthPro2Estimator, RefreshOutcome, VariantKind, VariantMaker, VariantOutcome,
+    CheckEnvironment, DepthPro2Config, ModelCache, ModelCatalog, ModelEntry, ModelOrigin,
+    ModelSource, OnnxDepthPro2Estimator, RefreshOutcome, VariantKind, VariantMaker, VariantOutcome,
 };
 
 /// Dependency-injection port for turning a model file into a depth estimator.
@@ -1133,10 +1133,16 @@ impl<S: ModelSource> Inner<S> {
         else {
             return JobEnd::Done;
         };
-        let path = match cache.variant(model, kind, provider) {
+        let Some(source) = cache.cached_path(model) else {
+            return JobEnd::Failed {
+                message: format!("model '{model}' has no file in the cache"),
+            };
+        };
+        let environment = support.maker.environment(&self.catalog.config_for(source));
+        let path = match cache.variant(model, kind, provider, &environment) {
             Some(path) => path,
             None => match self
-                .build_variant(model, kind, provider, support, cache)
+                .build_variant(model, kind, provider, &environment, support, cache)
                 .await
             {
                 Ok(path) => path,
@@ -1177,6 +1183,7 @@ impl<S: ModelSource> Inner<S> {
         model: &ModelId,
         kind: VariantKind,
         provider: ExecutionProvider,
+        environment: &CheckEnvironment,
         support: &VariantSupport,
         cache: &ModelCache<S>,
     ) -> Result<PathBuf, JobEnd> {
@@ -1200,7 +1207,7 @@ impl<S: ModelSource> Inner<S> {
                 .map_err(|err| failed(err.to_string()))?;
         match outcome {
             VariantOutcome::Passed { single_precision } => cache
-                .install_variant(model, kind, &single_precision, provider)
+                .install_variant(model, kind, &single_precision, provider, environment)
                 .map_err(|err| failed(err.to_string())),
             VariantOutcome::Rejected(check) => {
                 if let Err(err) = std::fs::remove_file(&staging) {

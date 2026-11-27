@@ -24,8 +24,8 @@ use super::{
     VariantSupport,
 };
 use crate::{
-    DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage, RemoteRevision,
-    VariantCheck, VariantKind, VariantMaker, VariantOutcome,
+    CheckEnvironment, DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage,
+    RemoteRevision, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
 };
 
@@ -1337,6 +1337,10 @@ impl VariantMaker for FakeVariantMaker {
             .map_err(|err| DepthError::Inference(dp2_core::ErrorCause::new(err)))?;
         Ok(self.outcome.clone())
     }
+
+    fn environment(&self, _config: &DepthPro2Config) -> CheckEnvironment {
+        CheckEnvironment("fake".to_owned())
+    }
 }
 
 /// [`InputFrames`] with one frame.
@@ -1436,7 +1440,12 @@ async fn a_backend_that_uses_variants_gets_one_made(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             cache
-                .variant(&id, VariantKind::HalfPrecision, provider)
+                .variant(
+                    &id,
+                    VariantKind::HalfPrecision,
+                    provider,
+                    &CheckEnvironment("fake".to_owned())
+                )
                 .is_some(),
             staging_files(dir.path()),
             manager.snapshot().jobs,

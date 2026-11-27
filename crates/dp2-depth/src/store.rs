@@ -22,8 +22,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::{
-    CONVERSION_VERSION, Commit, Download, ModelMetadata, ModelSource, RemoteError, RemoteFile,
-    RemoteRevision, Sha256Digest, VariantKind,
+    CONVERSION_VERSION, CheckEnvironment, Commit, Download, ModelMetadata, ModelSource,
+    RemoteError, RemoteFile, RemoteRevision, Sha256Digest, VariantKind,
 };
 
 /// A partial download is kept so the next attempt can resume it. One that
@@ -485,9 +485,10 @@ struct CachedVariant {
     /// The [`CONVERSION_VERSION`] that made the variant.
     conversion: u32,
     single_precision: Vec<String>,
-    /// The execution providers on which the variant passed its check.
+    /// The execution providers on which the variant passed its check, each
+    /// with the software that the check ran on.
     #[serde(default)]
-    passed_on: Vec<ExecutionProvider>,
+    passed_on: Vec<(ExecutionProvider, CheckEnvironment)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -744,7 +745,8 @@ impl<S> ModelCache<S> {
     ///
     /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
-    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    ///     CheckEnvironment, HfModelSource, ModelCache, OsStagingStorage, VariantKind,
+    ///     builtin_model_specs,
     /// };
     ///
     /// let cache = ModelCache::new(
@@ -772,7 +774,8 @@ impl<S> ModelCache<S> {
     /// Moves the variant of `kind` that was written to
     /// [`ModelCache::variant_staging_path`] into place, and records it for
     /// the model's current file with the nodes that it keeps in
-    /// `single_precision` and the provider on which it passed its check.
+    /// `single_precision`, and the provider and software on which it passed
+    /// its check.
     /// Returns the variant's path.
     ///
     /// # Errors
@@ -789,7 +792,8 @@ impl<S> ModelCache<S> {
     ///
     /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
-    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    ///     CheckEnvironment, HfModelSource, ModelCache, OsStagingStorage, VariantKind,
+    ///     builtin_model_specs,
     /// };
     ///
     /// let cache = ModelCache::new(
@@ -803,6 +807,7 @@ impl<S> ModelCache<S> {
     ///     VariantKind::HalfPrecision,
     ///     &["node_MatMul_250".to_owned()],
     ///     ExecutionProvider::Migraphx,
+    ///     &CheckEnvironment("ort 1.29, driver 3".to_owned()),
     /// )?;
     /// println!("{}", path.display());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -813,6 +818,7 @@ impl<S> ModelCache<S> {
         kind: VariantKind,
         single_precision: &[String],
         passed_on: ExecutionProvider,
+        environment: &CheckEnvironment,
     ) -> Result<PathBuf, ModelStoreError> {
         let filename = self
             .variant_filename(id, kind)
@@ -832,7 +838,7 @@ impl<S> ModelCache<S> {
             source_sha256,
             conversion: CONVERSION_VERSION,
             single_precision: single_precision.to_vec(),
-            passed_on: vec![passed_on],
+            passed_on: vec![(passed_on, environment.clone())],
         };
         self.update_manifest(|manifest| {
             let variants = manifest.variants.entry(id.clone()).or_default();
@@ -846,7 +852,7 @@ impl<S> ModelCache<S> {
 
     /// The path of `id`'s variant of `kind` for `provider`, when the cache has
     /// one that the current conversion made from the model's current file and
-    /// that passed its check on `provider`.
+    /// that passed its check on `provider` with the software in `environment`.
     ///
     /// # Examples
     ///
@@ -855,7 +861,8 @@ impl<S> ModelCache<S> {
     ///
     /// use dp2_core::{ExecutionProvider, ModelId};
     /// use dp2_depth::{
-    ///     HfModelSource, ModelCache, OsStagingStorage, VariantKind, builtin_model_specs,
+    ///     CheckEnvironment, HfModelSource, ModelCache, OsStagingStorage, VariantKind,
+    ///     builtin_model_specs,
     /// };
     ///
     /// let dir = tempfile::tempdir()?;
@@ -870,7 +877,8 @@ impl<S> ModelCache<S> {
     ///     cache.variant(
     ///         &model,
     ///         VariantKind::HalfPrecision,
-    ///         ExecutionProvider::Migraphx
+    ///         ExecutionProvider::Migraphx,
+    ///         &CheckEnvironment("ort 1.29, driver 3".to_owned())
     ///     ),
     ///     None
     /// );
@@ -882,6 +890,7 @@ impl<S> ModelCache<S> {
         id: &ModelId,
         kind: VariantKind,
         provider: ExecutionProvider,
+        environment: &CheckEnvironment,
     ) -> Option<PathBuf> {
         let manifest = self.load_manifest();
         let source = manifest.models.get(id)?;
@@ -892,7 +901,10 @@ impl<S> ModelCache<S> {
             .find(|variant| variant.kind == kind)?;
         if variant.source_sha256 != source.sha256
             || variant.conversion != CONVERSION_VERSION
-            || !variant.passed_on.contains(&provider)
+            || !variant
+                .passed_on
+                .iter()
+                .any(|(passed, checked)| *passed == provider && checked == environment)
         {
             return None;
         }

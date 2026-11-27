@@ -10,13 +10,25 @@ use std::{
 
 use dp2_core::{DepthError, ErrorCause, VideoFrame};
 use dp2_depth::{
-    DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, GraphFocal, TensorSession,
-    VariantCheck, VariantKind, VariantMaker, VariantOutcome, focal_length_from_fov,
-    frame_to_nchw_f32,
+    CheckEnvironment, DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference,
+    GraphFocal, TensorSession, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
+    focal_length_from_fov, frame_to_nchw_f32,
 };
+use dp2_gpu::LazyGpuContext;
 use ndarray::{Array4, ArrayView4};
+use serde::Serialize;
 
 use super::{InferenceError, RemoteSession, VariantWorker};
+use crate::FileVersion;
+
+/// The software that a variant's check depends on. A file that cannot be read
+/// counts as absent.
+#[derive(Serialize)]
+struct Environment {
+    onnx_runtime: Option<FileVersion>,
+    provider_libraries: Vec<Option<FileVersion>>,
+    gpu_driver: Option<u32>,
+}
 
 /// A [`VariantMaker`] that does every step in `dp2 infer` children started
 /// from `executable`: the model's reference depth on the CPU, calibration and
@@ -103,6 +115,24 @@ impl VariantMaker for ChildVariantMaker {
         Ok(VariantOutcome::Passed {
             single_precision: calibration.single_precision,
         })
+    }
+
+    fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment {
+        let environment = Environment {
+            onnx_runtime: config
+                .ort_dylib_path
+                .as_deref()
+                .and_then(|path| FileVersion::of(path).ok()),
+            provider_libraries: config
+                .provider_libraries
+                .iter()
+                .map(|path| FileVersion::of(path).ok())
+                .collect(),
+            gpu_driver: LazyGpuContext::shared()
+                .get()
+                .map(|context| context.driver_version()),
+        };
+        CheckEnvironment(serde_json::to_string(&environment).unwrap_or_default())
     }
 }
 
