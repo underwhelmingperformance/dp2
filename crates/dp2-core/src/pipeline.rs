@@ -1876,19 +1876,30 @@ impl PipelineController {
     /// update, so observers see both or neither. `change` returns whether it
     /// changed the status.
     fn publish_state_with(&self, change: impl FnOnce(&mut PipelineStatus) -> bool) {
-        let phase = self.inner.source.phase();
-        let producing = lock(&self.inner.output).output().is_some();
-        let state = match phase {
-            Phase::Stopped => CameraState::Stopped,
-            Phase::WaitingForSource => CameraState::WaitingForSource,
-            Phase::Live if producing => CameraState::Streaming,
-            Phase::Live => CameraState::WaitingForModel,
-            Phase::Exited => CameraState::Exited,
+        let snapshot = {
+            // Reading the phase and writing the state under the output lock
+            // keeps a publisher that read an older phase from overwriting a
+            // newer state that another thread published in between.
+            let output = lock(&self.inner.output);
+            let state = match self.inner.source.phase() {
+                Phase::Stopped => CameraState::Stopped,
+                Phase::WaitingForSource => CameraState::WaitingForSource,
+                Phase::Live if output.output().is_some() => CameraState::Streaming,
+                Phase::Live => CameraState::WaitingForModel,
+                Phase::Exited => CameraState::Exited,
+            };
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = change(&mut status);
+            (std::mem::replace(&mut status.state, state) != state || changed)
+                .then(|| status.clone())
         };
-        self.update_status(|status| {
-            let changed = change(status);
-            std::mem::replace(&mut status.state, state) != state || changed
-        });
+        if let Some(snapshot) = snapshot {
+            self.notify(&snapshot);
+        }
     }
 
     /// Applies `change` to the status and notifies the observers if it
