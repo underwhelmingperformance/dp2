@@ -12,6 +12,8 @@ use std::sync::Arc;
 use ash::vk;
 use dp2_core::{DeviceFrame, Dimensions};
 
+#[cfg(target_os = "linux")]
+use crate::ExportedMemory;
 use crate::{
     Frame, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
     frame::{chroma_dimensions, luma_len},
@@ -39,11 +41,46 @@ pub struct Preprocessor {
     planes: Vec<Plane>,
     upload: HostBuffer,
     _sizes: HostBuffer,
-    tensor: HostBuffer,
+    tensor: TensorMemory,
     context: Arc<GpuContext>,
     layout: FrameLayout,
     input: Dimensions,
     target: Dimensions,
+}
+
+/// Where the pass writes the tensor.
+enum TensorMemory {
+    /// Host-visible memory, which the CPU reads quickly.
+    Host(HostBuffer),
+    /// Memory exported as a DMA-BUF, which another API on the device reads.
+    #[cfg(target_os = "linux")]
+    Exported(ExportedMemory),
+}
+
+impl TensorMemory {
+    fn buffer(&self) -> vk::Buffer {
+        match self {
+            Self::Host(buffer) => buffer.buffer,
+            #[cfg(target_os = "linux")]
+            Self::Exported(memory) => memory.buffer(),
+        }
+    }
+
+    fn floats(&self) -> &[f32] {
+        match self {
+            Self::Host(buffer) => buffer.floats(),
+            #[cfg(target_os = "linux")]
+            Self::Exported(memory) => memory.floats(),
+        }
+    }
+
+    const fn is_exported(&self) -> bool {
+        match self {
+            Self::Host(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Exported(_) => true,
+        }
+    }
 }
 
 /// Where the planes' bytes come from in a submission.
@@ -96,6 +133,82 @@ impl Preprocessor {
         input: Dimensions,
         target: Dimensions,
     ) -> Result<Self, GpuError> {
+        let tensor_len = target.pixel_count() * 3 * size_of::<f32>();
+        let tensor = TensorMemory::Host(HostBuffer::new(
+            context,
+            tensor_len,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryPurpose::Readback,
+        )?);
+        Self::build(context, layout, input, target, tensor)
+    }
+
+    /// Builds the pass as [`Preprocessor::new`] does, with the tensor in memory
+    /// that the device exports as a DMA-BUF, so another API on the device,
+    /// such as an inference runtime, reads it without a copy. Each submission
+    /// takes the buffer from other APIs before it writes the tensor and hands
+    /// it back afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::NoDmaBufExport`] if the device cannot export the
+    /// memory, and [`GpuError`] as [`Preprocessor::new`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FrameLayout, GpuContext, Preprocessor};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(640, 480)?;
+    /// let pass = Preprocessor::new_exported(&context, FrameLayout::Rgba8, size, size)?;
+    /// assert!(pass.exported_tensor().is_some());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn new_exported(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        input: Dimensions,
+        target: Dimensions,
+    ) -> Result<Self, GpuError> {
+        let tensor_len = target.pixel_count() * 3 * size_of::<f32>();
+        let tensor = TensorMemory::Exported(ExportedMemory::new(context, tensor_len)?);
+        Self::build(context, layout, input, target, tensor)
+    }
+
+    /// The memory that contains the tensor, when the pass exports it as a
+    /// DMA-BUF.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::Dimensions;
+    /// use dp2_gpu::{FrameLayout, GpuContext, Preprocessor};
+    ///
+    /// let context = GpuContext::new()?;
+    /// let size = Dimensions::new(2, 2)?;
+    /// let pass = Preprocessor::new(&context, FrameLayout::Rgba8, size, size)?;
+    /// assert!(pass.exported_tensor().is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub const fn exported_tensor(&self) -> Option<&ExportedMemory> {
+        match &self.tensor {
+            TensorMemory::Exported(memory) => Some(memory),
+            TensorMemory::Host(_) => None,
+        }
+    }
+
+    fn build(
+        context: &Arc<GpuContext>,
+        layout: FrameLayout,
+        input: Dimensions,
+        target: Dimensions,
+        tensor: TensorMemory,
+    ) -> Result<Self, GpuError> {
         let planes = planes(context, layout, input)?;
         let upload_len = planes
             .iter()
@@ -114,12 +227,6 @@ impl Preprocessor {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let tensor = HostBuffer::new(
-            context,
-            target.pixel_count() * 3 * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryPurpose::Readback,
-        )?;
         let size_words = [
             input.width(),
             input.height(),
@@ -136,7 +243,7 @@ impl Preprocessor {
             .iter()
             .map(|plane| Binding::SampledImage(plane.image.view))
             .collect();
-        bindings.push(Binding::Storage(tensor.buffer));
+        bindings.push(Binding::Storage(tensor.buffer()));
         bindings.push(Binding::Uniform(sizes.buffer));
         let descriptors = DescriptorSet::new(context, &bindings)?;
         let shader = match layout {
@@ -262,11 +369,19 @@ impl Preprocessor {
     }
 
     /// Records the copies from `source`, the conversion and the barrier for
-    /// the host, then submits them and waits.
+    /// the host, then submits them and waits. An exported tensor is taken
+    /// from other APIs first and handed back last.
     fn submit(&mut self, source: PlaneSource) -> Result<&[f32], GpuError> {
         let (planes, pipeline, descriptors) = (&self.planes, &self.pipeline, &self.descriptors);
-        let (tensor, target) = (self.tensor.buffer, self.target);
+        let (tensor, target) = (self.tensor.buffer(), self.target);
+        let external = self
+            .tensor
+            .is_exported()
+            .then(|| self.context.queue_family());
         self.submission.record_and_run(|device, command_buffer| {
+            if let Some(family) = external {
+                record_external_transfer(device, command_buffer, tensor, External::Acquire(family));
+            }
             record_uploads(device, command_buffer, source, planes);
             pipeline.record_dispatch(
                 device,
@@ -296,8 +411,64 @@ impl Preprocessor {
                     &[],
                 );
             }
+            if let Some(family) = external {
+                record_external_transfer(device, command_buffer, tensor, External::Release(family));
+            }
         })?;
         Ok(self.tensor.floats())
+    }
+}
+
+/// A transfer of the exported tensor between the device's queue family and
+/// `VK_QUEUE_FAMILY_EXTERNAL`, which Vulkan uses for other APIs on the same
+/// device.
+#[derive(Clone, Copy)]
+enum External {
+    /// The queue family takes the tensor before the shader writes it.
+    Acquire(u32),
+    /// The queue family hands the written tensor to other APIs.
+    Release(u32),
+}
+
+/// Records the barrier for `transfer` of `buffer` in a call of its own,
+/// because a call that includes the host stage cannot transfer ownership.
+fn record_external_transfer(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    transfer: External,
+) {
+    let (barrier, src_stage, dst_stage) = match transfer {
+        External::Acquire(family) => (
+            vk::BufferMemoryBarrier::default()
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(family),
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        ),
+        External::Release(family) => (
+            vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .src_queue_family_index(family)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL),
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        ),
+    };
+    let barriers = [barrier.buffer(buffer).size(vk::WHOLE_SIZE)];
+    // SAFETY: the command buffer is recording, and the tensor lives as long
+    // as the pass, which waits for its submission.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &barriers,
+            &[],
+        );
     }
 }
 

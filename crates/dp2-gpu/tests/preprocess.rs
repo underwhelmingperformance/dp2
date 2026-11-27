@@ -88,6 +88,37 @@ fn the_gpu_tensor_matches_the_cpu_tensor(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a Vulkan device that exports DMA-BUFs, which lavapipe cannot"]
+fn dma_buf_export_tensor_matches_the_host_tensor() -> Result<(), Box<dyn std::error::Error>> {
+    let layout = FrameLayout::Nv12;
+    let bytes = bytes(layout, 64, 48)?;
+    let input = Dimensions::new(64, 48)?;
+    let target = Dimensions::new(40, 30)?;
+    let frame = Frame::new(layout, input, &bytes)?;
+    let context = GpuContext::new()?;
+    let mut host = Preprocessor::new(&context, layout, input, target)?;
+    let expected = host.run(&frame)?.to_vec();
+
+    let mut exported = Preprocessor::new_exported(&context, layout, input, target)?;
+    let actual = exported.run(&frame)?.to_vec();
+    let memory = exported
+        .exported_tensor()
+        .ok_or("the tensor is not exported")?;
+    let in_dma_buf = memory.bytes()[..actual.len() * 4].to_vec();
+    let actual_bytes: Vec<u8> = actual
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect();
+
+    assert_eq!(
+        (actual, in_dma_buf, host.exported_tensor().is_none()),
+        (expected, actual_bytes, true)
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::smaller(CaptureFormat::Nv12, (64, 48), (40, 30))]
 #[case::larger_from_odd_dimensions(CaptureFormat::Yuy2, (7, 5), (16, 9))]
