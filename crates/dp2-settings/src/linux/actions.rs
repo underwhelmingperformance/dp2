@@ -19,32 +19,58 @@ use super::{
     pages::{model_size_label, size_label_for},
     window::Page,
 };
-use crate::{Command, ModelSize, with_parameter};
+use crate::{Change, Command, ModelSize, SettingsState, with_parameter};
 
-/// The actions whose state follows the daemon: the selected effect and the
-/// selected source. The radio buttons bound to them show their state.
-pub(crate) struct StatefulActions {
-    pub(crate) select_effect: gio::SimpleAction,
-    pub(crate) select_source: gio::SimpleAction,
+/// Actions whose state or availability follows the daemon.
+pub(crate) struct Actions {
+    select_effect: gio::SimpleAction,
+    select_depth_effect: gio::SimpleAction,
+    select_source: gio::SimpleAction,
+    check_for_updates: gio::SimpleAction,
 }
 
-/// Creates the stateful actions, which the controller updates.
-pub(crate) fn install(app: &adw::Application) -> StatefulActions {
-    let select_effect = gio::SimpleAction::new_stateful(
-        "select-effect",
-        Some(glib::VariantTy::STRING),
-        &"".to_variant(),
-    );
-    let select_source = gio::SimpleAction::new_stateful(
-        "select-source",
-        Some(glib::VariantTy::STRING),
-        &"".to_variant(),
-    );
-    app.add_action(&select_effect);
-    app.add_action(&select_source);
-    StatefulActions {
-        select_effect,
-        select_source,
+impl Actions {
+    pub(crate) fn install(app: &adw::Application) -> Self {
+        let selection = |name| {
+            gio::SimpleAction::new_stateful(name, Some(glib::VariantTy::STRING), &"".to_variant())
+        };
+        let actions = Self {
+            select_effect: selection("select-effect"),
+            select_depth_effect: selection("select-depth-effect"),
+            select_source: selection("select-source"),
+            check_for_updates: gio::SimpleAction::new("check-for-updates", None),
+        };
+        actions.select_depth_effect.set_enabled(false);
+        actions.check_for_updates.set_enabled(false);
+        for action in [
+            &actions.select_effect,
+            &actions.select_depth_effect,
+            &actions.select_source,
+            &actions.check_for_updates,
+        ] {
+            app.add_action(action);
+        }
+        actions
+    }
+
+    pub(crate) fn update(&self, state: &SettingsState, change: &Change) {
+        if *change == Change::Status
+            && let Some(status) = state.status()
+        {
+            let effect = status.active_effect.id.to_variant();
+            self.select_effect.set_state(&effect);
+            self.select_depth_effect.set_state(&effect);
+            self.select_depth_effect
+                .set_enabled(status.active_model.is_some());
+            self.select_source
+                .set_state(&status.source_name.clone().unwrap_or_default().to_variant());
+        }
+        if *change == Change::Models {
+            self.check_for_updates
+                .set_enabled(state.models().is_some_and(|models| {
+                    models.downloads == DownloadPolicyInfo::Allowed && !models.refreshing
+                }));
+        }
     }
 }
 
@@ -56,13 +82,21 @@ fn plain(
     run: fn(&Rc<Controller>),
 ) {
     let action = gio::SimpleAction::new(name, None);
+    connect_plain(&action, controller, run);
+    app.add_action(&action);
+}
+
+fn connect_plain(
+    action: &gio::SimpleAction,
+    controller: &Rc<Controller>,
+    run: fn(&Rc<Controller>),
+) {
     let weak = Rc::downgrade(controller);
     action.connect_activate(move |_, _| {
         if let Some(controller) = weak.upgrade() {
             run(&controller);
         }
     });
-    app.add_action(&action);
 }
 
 /// Adds an action with a parameter of type `T` that calls `run`.
@@ -94,17 +128,18 @@ fn add<T: glib::variant::FromVariant + glib::variant::StaticVariantType + 'stati
 
 /// Connects every action to `controller`.
 pub(crate) fn connect(app: &adw::Application, controller: &Rc<Controller>) {
-    with(
+    for action in [
         &controller.actions.select_effect,
-        controller,
-        |controller, id: String| {
+        &controller.actions.select_depth_effect,
+    ] {
+        with(action, controller, |controller, id: String| {
             controller.send(Command::SetEffect(EffectSettings {
                 id,
                 depth_map: None,
                 parameters: None,
             }));
-        },
-    );
+        });
+    }
     with(
         &controller.actions.select_source,
         controller,
@@ -167,9 +202,11 @@ pub(crate) fn connect(app: &adw::Application, controller: &Rc<Controller>) {
         controller.window.toplevel.present();
     });
     plain(app, controller, "choose-video", choose_video);
-    plain(app, controller, "check-for-updates", |controller| {
-        controller.send(Command::RefreshModels);
-    });
+    connect_plain(
+        &controller.actions.check_for_updates,
+        controller,
+        |controller| controller.send(Command::RefreshModels),
+    );
     plain(app, controller, "reset-depth", |controller| {
         controller.send(Command::ResetDepth);
     });
@@ -371,4 +408,79 @@ fn choose_video(controller: &Rc<Controller>) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use dp2_varlink::JobKindInfo;
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::{
+        Event,
+        testing::{catalogue, job, status},
+    };
+
+    #[gtk::test]
+    #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
+    fn widgets_follow_action_state_when_attached_and_when_the_daemon_changes() {
+        adw::init().expect("libadwaita initialises");
+        let app = adw::Application::builder()
+            .application_id("uk.org.orangesquash.dp2.Settings.Test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("a non-unique application registers without a bus");
+        let actions = Actions::install(&app);
+        let mut state = SettingsState::default();
+        let mut active = status();
+        active.active_model = Some("s".into());
+        actions.update(&state, &Change::Status);
+        let change = state.apply(Event::Status(Box::new(active)));
+        actions.update(&state, &change);
+        let change = state.apply(Event::Models(catalogue(&["s"])));
+        actions.update(&state, &change);
+
+        let contents = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let passthrough = gtk::CheckButton::builder()
+            .action_name("app.select-effect")
+            .action_target(&"passthrough".to_variant())
+            .build();
+        let depth = gtk::CheckButton::builder()
+            .action_name("app.select-depth-effect")
+            .action_target(&"depth-map".to_variant())
+            .build();
+        let check = gtk::Button::builder()
+            .action_name("app.check-for-updates")
+            .build();
+        contents.append(&passthrough);
+        contents.append(&depth);
+        contents.append(&check);
+        let _window = adw::ApplicationWindow::builder()
+            .application(&app)
+            .content(&contents)
+            .build();
+        let sensitivity = || {
+            (
+                passthrough.is_sensitive(),
+                depth.is_sensitive(),
+                check.is_sensitive(),
+            )
+        };
+        let initial = sensitivity();
+
+        let change = state.apply(Event::Status(Box::new(status())));
+        actions.update(&state, &change);
+        let mut models = catalogue(&["s"]);
+        models
+            .jobs
+            .push(job(4, JobKindInfo::RefreshModels, "s", None));
+        let change = state.apply(Event::Models(models));
+        actions.update(&state, &change);
+
+        assert_eq!(
+            (initial, sensitivity()),
+            ((true, true, true), (true, false, false))
+        );
+    }
 }
