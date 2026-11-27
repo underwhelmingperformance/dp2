@@ -38,7 +38,7 @@ use crate::{
     ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
     PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
     SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
-    transport::ClientSocket,
+    transport::{ClientSocket, ShutdownAck},
     work::{self, DeferredDrop, WorkLifetime, WorkQueue},
 };
 
@@ -673,6 +673,7 @@ struct Dp2Service(Dp2Interface);
 struct ClientService {
     service: Dp2Service,
     shutdown: SourceStop,
+    shutdown_ack: ShutdownAck,
 }
 
 impl Service<ClientSocket> for ClientService {
@@ -696,6 +697,16 @@ impl Service<ClientSocket> for ClientService {
         Self::Upgrade,
     > {
         let (reply, fds) = self.service.handle(call, connection, fds).await;
+        if matches!(
+            call.method(),
+            __Dp2ServiceMethodCall::__Field0(__Dp2InterfaceUserMethods::Shutdown(_))
+        ) && matches!(&reply, MethodReply::Single(Some(_)))
+        {
+            if !call.oneway() {
+                self.shutdown_ack.expect_flush();
+            }
+            self.shutdown.request();
+        }
         match reply {
             // zlink only suppresses single replies to oneway calls.
             MethodReply::Multi(mut replies) if call.oneway() => {
@@ -919,6 +930,7 @@ where
         tokio::select! {
             biased;
             () = &mut shutdown => break Ok(()),
+            () = close.requested() => break Ok(()),
             Some(()) = clients.next() => {}
             accepted = listener.accept() => match accepted {
                 Ok(Some(connection)) if clients.len() < MAX_CONNECTIONS => {
@@ -958,13 +970,18 @@ async fn serve_client(
             return;
         }
     };
+    let shutdown_ack = ShutdownAck::default();
     let service = ClientService {
         service: Dp2Service(interface),
         shutdown: close.clone(),
+        shutdown_ack: shutdown_ack.clone(),
     };
     // A zlink server awaits each socket write before serving another
     // connection.
-    let connection = Connection::new(ClientSocket::from_accepted(connection));
+    let connection = Connection::new(ClientSocket::from_accepted(
+        connection,
+        shutdown_ack.clone(),
+    ));
     let client = Server::new(NoMoreConnections::default(), service).with_connections([connection]);
     tokio::select! {
         biased;
@@ -973,7 +990,7 @@ async fn serve_client(
                 debug!(error = %err, "could not monitor Varlink connection");
             }
         }
-        result = client.run_until(close.requested()) => {
+        result = client.run_until(shutdown_ack.close_when(close)) => {
             if let Err(err) = result {
                 debug!(error = %err, "Varlink connection ended");
             }
@@ -1195,6 +1212,69 @@ mod tests {
         let mut received = Vec::new();
         peer.read_to_end(&mut received).await?;
         assert_eq!(received, vec![b' '; queued]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_its_acknowledgement_after_the_stop_signal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let controller = test_controller()?;
+        let shutdown = controller.shutdown_signal();
+        let (connection, mut peer, queued) = blocked_socket()?;
+        let server = Box::pin(serve_client(
+            connection,
+            test_interface(controller),
+            &shutdown,
+        ));
+        let client = async {
+            peer.write_all(b"{\"method\":\"uk.org.orangesquash.dp2.Shutdown\"}\0")
+                .await?;
+            shutdown.requested().await;
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await?;
+            let (prefix, reply) = received.split_at(queued);
+            let ack = reply
+                .strip_suffix(&[0])
+                .map(serde_json::from_slice)
+                .transpose()?;
+            assert_eq!(prefix, vec![b' '; queued].as_slice());
+            assert_eq!(
+                ack,
+                Some(serde_json::json!({ "parameters": { "ok": true }, "continues": false }))
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let ((), client) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        client
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_a_connection_that_never_reads_the_acknowledgement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let controller = test_controller()?;
+        let shutdown = controller.shutdown_signal();
+        let (connection, mut peer, queued) = blocked_socket()?;
+        peer.write_all(b"{\"method\":\"uk.org.orangesquash.dp2.Shutdown\"}\0")
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            serve_client(connection, test_interface(controller), &shutdown),
+        )
+        .await?;
+
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await?;
+        assert_eq!(
+            (received, shutdown.is_requested()),
+            (vec![b' '; queued], true)
+        );
         Ok(())
     }
 
