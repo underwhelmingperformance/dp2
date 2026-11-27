@@ -773,7 +773,7 @@ impl<S> ModelCache<S> {
 
     /// Moves the variant of `kind` that was written to
     /// [`ModelCache::variant_staging_path`] into place, and records it for
-    /// the model's current file with the nodes that it keeps in
+    /// the model's current file with the node names and operator types in
     /// `single_precision`, and the provider and software on which it passed
     /// its check.
     /// Returns the variant's path.
