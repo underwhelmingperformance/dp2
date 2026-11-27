@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker},
 };
@@ -10,7 +11,8 @@ use std::{
 #[derive(Debug, Default)]
 struct NotifierState {
     version: u64,
-    wakers: Vec<Waker>,
+    next_subscription: u64,
+    wakers: BTreeMap<u64, Waker>,
 }
 
 /// Wakes subscribers when some shared state changes. A subscriber reads the
@@ -57,7 +59,7 @@ impl ChangeNotifier {
             state.version += 1;
             std::mem::take(&mut state.wakers)
         };
-        for waker in wakers {
+        for waker in wakers.into_values() {
             waker.wake();
         }
     }
@@ -74,8 +76,17 @@ impl ChangeNotifier {
     /// ```
     #[must_use]
     pub fn subscribe(&self) -> ChangeSubscription {
+        let version = self.lock().version;
+        self.subscription_at(version)
+    }
+
+    fn subscription_at(&self, seen: u64) -> ChangeSubscription {
+        let mut state = self.lock();
+        let id = state.next_subscription;
+        state.next_subscription += 1;
         ChangeSubscription {
-            seen: self.lock().version,
+            id,
+            seen,
             notifier: self.clone(),
         }
     }
@@ -88,10 +99,23 @@ impl ChangeNotifier {
 }
 
 /// Waits for the changes that a [`ChangeNotifier`] records.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ChangeSubscription {
     notifier: ChangeNotifier,
     seen: u64,
+    id: u64,
+}
+
+impl Clone for ChangeSubscription {
+    fn clone(&self) -> Self {
+        self.notifier.subscription_at(self.seen)
+    }
+}
+
+impl Drop for ChangeSubscription {
+    fn drop(&mut self) {
+        self.notifier.lock().wakers.remove(&self.id);
+    }
 }
 
 impl ChangeSubscription {
@@ -118,9 +142,11 @@ impl ChangeSubscription {
     fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.notifier.lock();
         if state.version == self.seen {
-            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                state.wakers.push(cx.waker().clone());
-            }
+            state
+                .wakers
+                .entry(self.id)
+                .and_modify(|waker| waker.clone_from(cx.waker()))
+                .or_insert_with(|| cx.waker().clone());
             return Poll::Pending;
         }
         self.seen = state.version;
@@ -133,6 +159,30 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn dropping_a_quiet_subscription_releases_its_registered_waker() {
+        let notifier = ChangeNotifier::new();
+        let mut abandoned = notifier.subscribe();
+        let mut remaining = abandoned.clone();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(
+            (
+                abandoned.poll_changed(&mut cx),
+                remaining.poll_changed(&mut cx)
+            ),
+            (Poll::Pending, Poll::Pending)
+        );
+        drop(abandoned);
+        let waiting_with_one_subscription = notifier.lock().wakers.len();
+        drop(remaining);
+
+        assert_eq!(
+            (waiting_with_one_subscription, notifier.lock().wakers.len()),
+            (1, 0)
+        );
+    }
 
     #[test]
     fn coalesces_changes_between_reads_and_waits_for_the_next() {
