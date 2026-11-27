@@ -8,8 +8,8 @@ import St from "gi://St";
 
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
+import type { PerformanceAction, PerformanceWarning } from "./performance.js";
 import { warningActionText, warningBody, warningTitle } from "./text.js";
-import type { PerformanceAction, PerformanceWarning } from "./views.js";
 
 /** The performance warning under the preview. */
 export const WarningItem = GObject.registerClass(

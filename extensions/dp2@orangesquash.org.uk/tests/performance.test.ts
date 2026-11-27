@@ -4,7 +4,7 @@
 
 import { expect, it } from "vitest";
 
-import { performanceWarning } from "../src/views.js";
+import { performanceWarning } from "../src/performance.js";
 import {
   catalogue,
   daemon,
@@ -14,11 +14,15 @@ import {
   status,
 } from "./daemon.js";
 
-/** A camera that streams Background Blur from a 30 fps input. */
+/**
+ * A camera that streams Background Blur from a 30 fps input whose frames
+ * arrive at 30 fps.
+ */
 function streaming(fields: Record<string, unknown>) {
   return status({
     active_effect: { id: "background-blur" },
     input_fps: 30,
+    current_fps: 30,
     ...fields,
   });
 }
@@ -32,7 +36,7 @@ it.each([
     effects: EFFECTS,
     models: models(catalogue(["s-stream4"])),
     status: streaming({
-      current_fps: fps,
+      depth_fps: fps,
       active_model: "s-stream4",
       accelerator: {
         provider: device === "cpu" ? "cpu" : "migraphx",
@@ -44,13 +48,30 @@ it.each([
   expect(performanceWarning(state)?.problem ?? null).toBe(problem);
 });
 
+it("stays hidden while a slowed camera's frames keep depth busy", () => {
+  // A camera with its privacy shutter closed sends a placeholder at about
+  // a third of its negotiated rate.
+  const state = daemon({
+    effects: EFFECTS,
+    models: models(catalogue(["s-stream4"])),
+    status: streaming({
+      current_fps: 9.6,
+      depth_fps: 9.6,
+      active_model: "s-stream4",
+      accelerator: { provider: "migraphx", device: "gpu" },
+    }),
+  });
+
+  expect(performanceWarning(state)).toBeNull();
+});
+
 it("never suggests Small while Small is active", () => {
   const state = daemon({
     effects: EFFECTS,
     models: models(catalogue(["s-stream4"])),
     sources: [source("cam0", true)],
     status: streaming({
-      current_fps: 10,
+      depth_fps: 10,
       active_model: "s-stream4",
       accelerator: { provider: "migraphx", device: "gpu" },
     }),
@@ -75,7 +96,7 @@ it.each([
     effects: EFFECTS,
     models: models(catalogue(local)),
     status: streaming({
-      current_fps: 10,
+      depth_fps: 10,
       active_model: "b",
       accelerator: { provider: "migraphx", device: "gpu" },
     }),

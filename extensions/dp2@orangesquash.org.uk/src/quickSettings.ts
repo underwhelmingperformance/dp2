@@ -12,13 +12,9 @@ import type { EffectId, ModelId, PreviewFrameInfo } from "./generated/wire.js";
 import { ICON } from "./icon.js";
 import { PreviewMenuItem } from "./preview.js";
 import { SetupItem } from "./setupItem.js";
+import type { PerformanceAction, PerformanceWarning } from "./performance.js";
 import { groupText, subtitleText } from "./text.js";
-import type {
-  MenuBody,
-  PerformanceAction,
-  PerformanceWarning,
-  ToggleView,
-} from "./views.js";
+import type { MenuBody, ToggleView } from "./views.js";
 import { WarningItem } from "./warningItem.js";
 
 const SETTINGS_DESKTOP_FILE = "uk.org.orangesquash.dp2.Settings.desktop";
