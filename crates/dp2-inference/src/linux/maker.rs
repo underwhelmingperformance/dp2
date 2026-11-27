@@ -150,6 +150,38 @@ impl ChildVariantMaker {
         info!(provider = %variant.execution_provider(), single_precision = kept.len(), ?check, "checked model variant accuracy");
         Ok((variant, check))
     }
+
+    fn check_speed(
+        &self,
+        config: &DepthPro2Config,
+        mut variant: RemoteSession,
+        check: VariantCheck,
+        validation: &ValidationFrames<'_>,
+    ) -> Result<VariantCheck, DepthError> {
+        let provider = variant.execution_provider();
+        let variant_median =
+            median_inference_time(&mut variant, validation.frames, validation.focal_length_px)
+                .map_err(inference)?;
+        drop(variant);
+
+        let original_config = DepthPro2Config {
+            execution_provider: provider.into(),
+            ..config.clone()
+        };
+        let mut original =
+            RemoteSession::start_with(&self.inference, &original_config).map_err(inference)?;
+        for frame in validation.frames {
+            original
+                .try_infer(frame, validation.focal_length_px)
+                .map_err(inference)?;
+        }
+        let original_median =
+            median_inference_time(&mut original, validation.frames, validation.focal_length_px)
+                .map_err(inference)?;
+        let check = check.requiring_speed(original_median, variant_median);
+        info!(%provider, ?original_median, ?variant_median, ?check, "checked model variant speed");
+        Ok(check)
+    }
 }
 
 impl VariantMaker for ChildVariantMaker {
@@ -241,30 +273,12 @@ impl VariantMaker for ChildVariantMaker {
                 }
             }
         }
-        let Some(mut variant) = variant else {
+        let Some(variant) = variant else {
             return Ok(VariantOutcome::Rejected(check));
         };
         drop(worker);
 
-        let variant_median =
-            median_inference_time(&mut variant, &views, focal_length_px).map_err(inference)?;
-        drop(variant);
-
-        let original_config = DepthPro2Config {
-            execution_provider: provider.into(),
-            ..config.clone()
-        };
-        let mut original =
-            RemoteSession::start_with(&self.inference, &original_config).map_err(inference)?;
-        for frame in &views {
-            original
-                .try_infer(frame, focal_length_px)
-                .map_err(inference)?;
-        }
-        let original_median =
-            median_inference_time(&mut original, &views, focal_length_px).map_err(inference)?;
-        let check = check.requiring_speed(original_median, variant_median);
-        info!(%provider, ?original_median, ?variant_median, ?check, "checked model variant speed");
+        let check = self.check_speed(config, variant, check, &validation)?;
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
