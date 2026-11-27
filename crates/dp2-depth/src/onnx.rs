@@ -508,6 +508,17 @@ impl DepthSession {
         pixels: &ArrayView4<'_, f32>,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
+        self.run(pixels, focal_length_px, |_, _| {})
+    }
+
+    /// Runs the model, passes each output with its name to `each_output`,
+    /// and returns the depth.
+    fn run(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+        mut each_output: impl FnMut(&str, &DynValue),
+    ) -> Result<RawDepth, DepthError> {
         let pixel_tensor =
             TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
                 tensor: "pixel_values".into(),
@@ -545,6 +556,9 @@ impl DepthSession {
             .session
             .run(inputs)
             .map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
+        for (name, value) in &outputs {
+            each_output(name, &value);
+        }
 
         let depth_val = outputs
             .get(self.spec.depth_output_name.as_str())
@@ -592,6 +606,50 @@ impl DepthSession {
         Ok(RawDepth {
             values_meters,
             focal_length_px,
+        })
+    }
+
+    /// Runs the model on `pixels` as [`DepthSession::infer`] does, and raises
+    /// each entry of `magnitudes` to the largest magnitude of the output with
+    /// that name, adding entries for outputs that it lacks. A magnitude that
+    /// is not a number stays not a number. Calibration runs a model whose
+    /// intermediate tensors are exposed as outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`DepthSession::infer`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::collections::BTreeMap;
+    ///
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = DepthSession::load(&DepthPro2Config::new("exposed.onnx"))?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let mut magnitudes = BTreeMap::new();
+    /// session.calibrate(&pixels.view(), Some(500.0), &mut magnitudes)?;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn calibrate(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+        magnitudes: &mut BTreeMap<String, f32>,
+    ) -> Result<RawDepth, DepthError> {
+        self.run(pixels, focal_length_px, |name, value| {
+            let Ok(values) = value.try_extract_array::<f32>() else {
+                return;
+            };
+            let largest = values
+                .iter()
+                .fold(0.0_f32, |largest, &value| larger_magnitude(largest, value));
+            magnitudes
+                .entry(name.to_owned())
+                .and_modify(|recorded| *recorded = larger_magnitude(*recorded, largest))
+                .or_insert(largest);
         })
     }
 
@@ -1287,6 +1345,15 @@ fn build_session(
             .pop()
             .map_or(DepthError::NoModelLoaded, |(_, err)| err)),
     }
+}
+
+/// The larger of two magnitudes, or not a number if either is not a number.
+/// [`f32::max`] would drop the not-a-number value.
+fn larger_magnitude(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    a.abs().max(b.abs())
 }
 
 fn parse_session_spec(session: &Session) -> Result<GraphSpec, DepthError> {
