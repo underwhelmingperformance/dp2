@@ -65,6 +65,13 @@ pub enum OnnxError {
         source: ort::Error,
     },
 
+    /// An execution provider plugin could not use its device.
+    #[error("the {provider} execution provider plugin could not use its device")]
+    PluginDevice {
+        /// The provider.
+        provider: ExecutionProvider,
+    },
+
     /// An input or state tensor could not be created.
     #[error("could not create the {tensor} tensor")]
     Tensor {

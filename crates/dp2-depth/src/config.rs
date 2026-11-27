@@ -4,7 +4,7 @@
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
-use dp2_core::PciAddress;
+use dp2_core::{ExecutionProvider, PciAddress};
 
 /// Hardware execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,6 +29,34 @@ pub enum ExecutionProviderPreference {
 }
 
 impl ExecutionProviderPreference {
+    /// The provider that the preference names, or `None` for
+    /// [`ExecutionProviderPreference::Auto`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::ExecutionProvider;
+    /// use dp2_depth::ExecutionProviderPreference;
+    ///
+    /// assert_eq!(
+    ///     ExecutionProviderPreference::Migraphx.named(),
+    ///     Some(ExecutionProvider::Migraphx)
+    /// );
+    /// assert_eq!(ExecutionProviderPreference::Auto.named(), None);
+    /// ```
+    #[must_use]
+    pub const fn named(self) -> Option<ExecutionProvider> {
+        match self {
+            Self::Auto => None,
+            Self::Cuda => Some(ExecutionProvider::Cuda),
+            Self::Migraphx => Some(ExecutionProvider::Migraphx),
+            Self::OpenVino => Some(ExecutionProvider::OpenVino),
+            Self::WebGpu => Some(ExecutionProvider::WebGpu),
+            Self::CoreMl => Some(ExecutionProvider::CoreMl),
+            Self::Cpu => Some(ExecutionProvider::Cpu),
+        }
+    }
+
     /// Every preference, in the order that help text lists them.
     pub const ALL: [Self; 7] = [
         Self::Auto,
