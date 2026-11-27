@@ -124,8 +124,7 @@ impl VariantMaker for ChildVariantMaker {
                 .as_deref()
                 .and_then(|path| FileVersion::of(path).ok()),
             provider_libraries: config
-                .provider_libraries
-                .iter()
+                .provider_library_paths()
                 .map(|path| FileVersion::of(path).ok())
                 .collect(),
             gpu_driver: LazyGpuContext::shared()

@@ -288,8 +288,9 @@ pub struct RunArgs {
     pub execution_provider: ExecutionProviderPreference,
 
     /// An ONNX Runtime execution provider plugin library to register, such
-    /// as `libonnxruntime_providers_webgpu.so`. The option can be repeated,
-    /// and the environment variable takes paths separated by colons. dp2
+    /// as `libonnxruntime_providers_webgpu.so`. Use `migraphx-ep=PATH` to
+    /// register a `MIGraphX` library at any path. The option can be repeated,
+    /// and the environment variable takes entries separated by colons. dp2
     /// also registers the plugins that it knows when they are in the same
     /// directory as the ONNX Runtime library.
     #[arg(

@@ -16,6 +16,8 @@ const KNOWN_PLUGINS: &[&str] = &[
     "libonnxruntime_providers_webgpu.dylib",
 ];
 
+const MIGRAPHX_REGISTRATION: &str = "migraphx-ep";
+
 /// A shared library of execution providers, which ONNX Runtime 1.23 and
 /// later load at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,16 +41,28 @@ pub(crate) fn provider_libraries(
         .flat_map(|directory| KNOWN_PLUGINS.iter().map(move |name| directory.join(name)))
         .filter(|path| exists(path));
     let mut libraries: Vec<ProviderLibrary> = Vec::new();
-    for path in configured.iter().cloned().chain(found) {
+    for candidate in configured.iter().cloned().chain(found) {
+        let (name, path) = split_registration(&candidate);
         if libraries.iter().any(|library| library.path == path) {
             continue;
         }
         libraries.push(ProviderLibrary {
-            name: registration_name(&path),
-            path,
+            name: name.map_or_else(|| registration_name(path), str::to_owned),
+            path: path.to_path_buf(),
         });
     }
     libraries
+}
+
+pub(crate) fn split_registration(path: &Path) -> (Option<&str>, &Path) {
+    if let Some((MIGRAPHX_REGISTRATION, library)) =
+        path.to_str().and_then(|value| value.split_once('='))
+        && !library.is_empty()
+    {
+        return (Some(MIGRAPHX_REGISTRATION), Path::new(library));
+    }
+
+    (None, path)
 }
 
 /// The library's file name without its `lib` prefix and its extension.
@@ -65,9 +79,8 @@ pub(crate) fn plugin_provider(ep_name: &str) -> Option<ExecutionProvider> {
     match ep_name {
         "WebGpuExecutionProvider" => Some(ExecutionProvider::WebGpu),
         "CUDAExecutionProvider" => Some(ExecutionProvider::Cuda),
-        // AMD's plugin reports the name that it was registered under, which
-        // dp2 takes from its file name, `libmigraphx-ep.so`.
-        "MIGraphXExecutionProvider" | "migraphx-ep" => Some(ExecutionProvider::Migraphx),
+        // AMD's factory reports the registration string as its EP identifier.
+        "MIGraphXExecutionProvider" | MIGRAPHX_REGISTRATION => Some(ExecutionProvider::Migraphx),
         "OpenVINOExecutionProvider" => Some(ExecutionProvider::OpenVino),
         "CoreMLExecutionProvider" => Some(ExecutionProvider::CoreMl),
         _ => None,
@@ -160,6 +173,12 @@ mod tests {
         "/usr/lib/libonnxruntime.so",
         &["/usr/lib/libonnxruntime_providers_webgpu.so"],
         vec![library("onnxruntime_providers_webgpu", "/usr/lib/libonnxruntime_providers_webgpu.so")]
+    )]
+    #[case::migraphx_registration_with_a_renamed_library(
+        &["migraphx-ep=/opt/ep/libdp2-amd.so"],
+        "/usr/lib/libonnxruntime.so",
+        &[],
+        vec![library("migraphx-ep", "/opt/ep/libdp2-amd.so")]
     )]
     #[case::nothing_next_to_onnx_runtime(&[], "/usr/lib/libonnxruntime.so", &[], vec![])]
     #[case::onnx_runtime_found_by_the_linker(

@@ -87,9 +87,8 @@ fn outcome_key(config: &DepthPro2Config) -> io::Result<OutcomeKey> {
             .map(FileVersion::of)
             .transpose()?,
         provider_libraries: config
-            .provider_libraries
-            .iter()
-            .map(|path| FileVersion::of(path))
+            .provider_library_paths()
+            .map(FileVersion::of)
             .collect::<io::Result<_>>()?,
         gpu_driver: LazyGpuContext::shared()
             .get()

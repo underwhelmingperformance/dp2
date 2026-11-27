@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use dp2_core::{ExecutionProvider, PciAddress};
 
@@ -181,6 +185,7 @@ pub struct DepthPro2Config {
     /// before falling back to CPU).
     pub execution_provider: ExecutionProviderPreference,
     /// Execution provider plugin libraries to register with ONNX Runtime.
+    /// Use `migraphx-ep=PATH` to register a `MIGraphX` library at any path.
     /// dp2 also registers the plugins that it knows when they are in the
     /// same directory as the ONNX Runtime library.
     pub provider_libraries: Vec<PathBuf>,
@@ -196,6 +201,27 @@ pub struct DepthPro2Config {
 }
 
 impl DepthPro2Config {
+    /// Returns the configured plugin library paths for filesystem access.
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// use dp2_depth::DepthPro2Config;
+    ///
+    /// let mut config = DepthPro2Config::new("depth.onnx");
+    /// config.provider_libraries = vec!["migraphx-ep=/opt/amd.so".into(), "/opt/webgpu.so".into()];
+    /// assert!(
+    ///     config
+    ///         .provider_library_paths()
+    ///         .eq([Path::new("/opt/amd.so"), Path::new("/opt/webgpu.so")])
+    /// );
+    /// ```
+    pub fn provider_library_paths(&self) -> impl Iterator<Item = &Path> {
+        self.provider_libraries
+            .iter()
+            .map(|entry| crate::provider_library::split_registration(entry).1)
+    }
+
     /// Creates a configuration pointing at `model_path` with default
     /// focal-length, thread, and execution-provider settings.
     ///
