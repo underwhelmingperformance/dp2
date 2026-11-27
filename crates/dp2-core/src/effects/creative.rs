@@ -178,7 +178,7 @@ impl ColourPopEffect {
         EffectDescriptor {
             id: EffectId::new(Self::ID),
             name: "Color Pop".into(),
-            description: "Keeps the subject in colour while turning the background monochrome"
+            description: "Keeps the subject in color while turning the background monochrome"
                 .into(),
             requires_depth: true,
             group: Some(EffectGroup::Background),
@@ -1193,7 +1193,7 @@ impl Anaglyph3dEffect {
         EffectDescriptor {
             id: EffectId::new(Self::ID),
             name: "3D Anaglyph".into(),
-            description: "Synthesises a red-cyan stereoscopic 3D image from live depth".into(),
+            description: "Synthesizes a red-cyan stereoscopic 3D image from live depth".into(),
             requires_depth: true,
             group: Some(EffectGroup::Scene),
             parameters: vec![ParameterSpec::choice(

@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-11-25 18:44+0000\n"
+"POT-Creation-Date: 2026-11-27 19:40+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,81 +18,81 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: src/linux/actions.rs:228
+#: src/linux/actions.rs:268
 msgid "Download on a Metered Connection?"
 msgstr ""
 
-#: src/linux/actions.rs:229
+#: src/linux/actions.rs:269
 #, rust-format
 msgid "Downloading {model} may use a lot of data."
 msgstr ""
 
-#: src/linux/actions.rs:230 src/linux/actions.rs:325
+#: src/linux/actions.rs:270 src/linux/actions.rs:365
 #: src/linux/pages/size_row.rs:63
 msgid "Download"
 msgstr ""
 
-#: src/linux/actions.rs:253
+#: src/linux/actions.rs:293
 #, rust-format
 msgid "Remove {model}?"
 msgstr ""
 
-#: src/linux/actions.rs:254
+#: src/linux/actions.rs:294
 msgid ""
 "Its downloaded files will be deleted. You can download them again later."
 msgstr ""
 
-#: src/linux/actions.rs:255 src/linux/pages/models.rs:185
+#: src/linux/actions.rs:295 src/linux/pages/models.rs:183
 msgid "Remove"
 msgstr ""
 
-#: src/linux/actions.rs:297
+#: src/linux/actions.rs:337
 #, rust-format
 msgid "This needs the steady version of {model}."
 msgstr ""
 
-#: src/linux/actions.rs:299
+#: src/linux/actions.rs:339
 #, rust-format
 msgid "This needs the faster version of {model}."
 msgstr ""
 
-#: src/linux/actions.rs:304
+#: src/linux/actions.rs:344
 msgid "The current model keeps running until it has downloaded."
 msgstr ""
 
-#: src/linux/actions.rs:308
+#: src/linux/actions.rs:348
 msgid "You are on a metered connection."
 msgstr ""
 
-#: src/linux/actions.rs:312
+#: src/linux/actions.rs:352
 msgid "Model downloads are off."
 msgstr ""
 
-#: src/linux/actions.rs:317
+#: src/linux/actions.rs:357
 msgid "Turn On Steady Depth?"
 msgstr ""
 
-#: src/linux/actions.rs:319
+#: src/linux/actions.rs:359
 msgid "Turn Off Steady Depth?"
 msgstr ""
 
-#: src/linux/actions.rs:323
+#: src/linux/actions.rs:363
 msgid "Turn On Downloads"
 msgstr ""
 
-#: src/linux/actions.rs:328
+#: src/linux/actions.rs:368
 msgid "Not Now"
 msgstr ""
 
-#: src/linux/actions.rs:347
+#: src/linux/actions.rs:387
 msgid "Videos"
 msgstr ""
 
-#: src/linux/actions.rs:352
+#: src/linux/actions.rs:392
 msgid "Open Video"
 msgstr ""
 
-#: src/linux/actions.rs:353
+#: src/linux/actions.rs:393
 msgid "Open"
 msgstr ""
 
@@ -100,119 +100,119 @@ msgstr ""
 msgid "Cancel"
 msgstr ""
 
-#: src/linux/pages/effects.rs:74
+#: src/linux/pages/effects.rs:73
 msgid "Set Up Depth Effects"
 msgstr ""
 
-#: src/linux/pages/effects.rs:76
+#: src/linux/pages/effects.rs:75
 msgid ""
 "Effects such as Background Blur estimate depth with a model that runs on "
 "this computer. Choose one to download."
 msgstr ""
 
-#: src/linux/pages/effects.rs:94
+#: src/linux/pages/effects.rs:93
 msgid "Options"
 msgstr ""
 
-#: src/linux/pages/effects.rs:186
+#: src/linux/pages/effects.rs:179
 msgid "Camera Is Off"
 msgstr ""
 
-#: src/linux/pages/effects.rs:187
+#: src/linux/pages/effects.rs:180
 msgid "Turn on Depth Camera to send video to apps."
 msgstr ""
 
-#: src/linux/pages/effects.rs:191 src/linux/pages/input.rs:124
+#: src/linux/pages/effects.rs:184 src/linux/pages/input.rs:124
 msgid "No Input Selected"
 msgstr ""
 
-#: src/linux/pages/effects.rs:192
+#: src/linux/pages/effects.rs:185
 msgid "Choose a camera or a video file."
 msgstr ""
 
-#: src/linux/pages/effects.rs:195
+#: src/linux/pages/effects.rs:188
 msgid "Waiting for a Model"
 msgstr ""
 
-#: src/linux/pages/effects.rs:196
+#: src/linux/pages/effects.rs:189
 msgid "The effect starts when its depth model is ready."
 msgstr ""
 
-#: src/linux/pages/effects.rs:199
+#: src/linux/pages/effects.rs:192
 msgid "Starting"
 msgstr ""
 
-#: src/linux/pages/effects.rs:200 src/linux/pages/input.rs:121
+#: src/linux/pages/effects.rs:193 src/linux/pages/input.rs:121
 msgid "The first frame is on its way."
 msgstr ""
 
-#: src/linux/pages/effects.rs:333
+#: src/linux/pages/effects.rs:328
 msgid "This effect has no options."
 msgstr ""
 
-#: src/linux/pages/effects.rs:353
+#: src/linux/pages/effects.rs:348
 msgid "Background"
 msgstr ""
 
-#: src/linux/pages/effects.rs:354
+#: src/linux/pages/effects.rs:349
 msgid "Scene"
 msgstr ""
 
-#: src/linux/pages/effects.rs:355
+#: src/linux/pages/effects.rs:350
 msgid "Depth View"
 msgstr ""
 
-#: src/linux/pages/effects.rs:424
+#: src/linux/pages/effects.rs:419
 msgid "Depth Is Running on the CPU"
 msgstr ""
 
-#: src/linux/pages/effects.rs:425
+#: src/linux/pages/effects.rs:420
 msgid "Depth Cannot Keep Up"
 msgstr ""
 
-#: src/linux/pages/effects.rs:434
+#: src/linux/pages/effects.rs:429
 msgid "Use Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:435
+#: src/linux/pages/effects.rs:430
 msgid "Get Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:436
+#: src/linux/pages/effects.rs:431
 msgid "Turn Off Steady Depth"
 msgstr ""
 
-#: src/linux/pages/effects.rs:459
+#: src/linux/pages/effects.rs:454
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the video’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:462
+#: src/linux/pages/effects.rs:457
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the camera’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:468
+#: src/linux/pages/effects.rs:463
 msgid "A supported graphics card would be much faster."
 msgstr ""
 
-#: src/linux/pages/effects.rs:470
+#: src/linux/pages/effects.rs:465
 msgid "A smaller model or turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:472
+#: src/linux/pages/effects.rs:467
 msgid "A smaller model would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:473
+#: src/linux/pages/effects.rs:468
 msgid "Turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:474
+#: src/linux/pages/effects.rs:469
 msgid "A faster graphics card would help."
 msgstr ""
 
@@ -248,61 +248,61 @@ msgstr ""
 msgid "Choose a camera or a video file below."
 msgstr ""
 
-#: src/linux/pages/models.rs:42 src/linux/pages/models.rs:166
-#: src/linux/pages/models.rs:214
+#: src/linux/pages/models.rs:41 src/linux/pages/models.rs:164
+#: src/linux/pages/models.rs:212
 msgid "Model downloads are off"
 msgstr ""
 
-#: src/linux/pages/models.rs:43 src/linux/pages/models.rs:167
+#: src/linux/pages/models.rs:42 src/linux/pages/models.rs:165
 msgid "Turn On"
 msgstr ""
 
-#: src/linux/pages/models.rs:52
+#: src/linux/pages/models.rs:51
 msgid "Depth Models"
 msgstr ""
 
-#: src/linux/pages/models.rs:54
+#: src/linux/pages/models.rs:53
 msgid "Larger models show more detail but process fewer frames per second."
 msgstr ""
 
-#: src/linux/pages/models.rs:74
+#: src/linux/pages/models.rs:73
 msgid "Steady Depth"
 msgstr ""
 
-#: src/linux/pages/models.rs:76
+#: src/linux/pages/models.rs:75
 msgid ""
 "Smoother on video. About a third slower and uses twice the graphics memory."
 msgstr ""
 
-#: src/linux/pages/models.rs:85
+#: src/linux/pages/models.rs:84
 msgid "Downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:88
+#: src/linux/pages/models.rs:87
 msgid "Allow Model Downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:89
+#: src/linux/pages/models.rs:88
 msgid "Download depth models from Hugging Face"
 msgstr ""
 
-#: src/linux/pages/models.rs:92
+#: src/linux/pages/models.rs:91
 msgid "Check Now"
 msgstr ""
 
-#: src/linux/pages/models.rs:97
+#: src/linux/pages/models.rs:96
 msgid "Model Updates"
 msgstr ""
 
-#: src/linux/pages/models.rs:162
+#: src/linux/pages/models.rs:160
 msgid "An administrator has turned off model downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:210
+#: src/linux/pages/models.rs:208
 msgid "Checking…"
 msgstr ""
 
-#: src/linux/pages/models.rs:212
+#: src/linux/pages/models.rs:210
 msgid "Checks the downloaded models for newer versions."
 msgstr ""
 
@@ -330,23 +330,23 @@ msgstr ""
 msgid "Resume"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:96
+#: src/linux/pages/size_row.rs:102
 msgid "Downloading"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:100
+#: src/linux/pages/size_row.rs:106
 msgid "Loading"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:105
+#: src/linux/pages/size_row.rs:111
 msgid "Cancel download"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:115
+#: src/linux/pages/size_row.rs:121
 msgid "Use"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:124
+#: src/linux/pages/size_row.rs:130
 msgid "In Use"
 msgstr ""
 
