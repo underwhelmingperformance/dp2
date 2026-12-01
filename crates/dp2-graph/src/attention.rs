@@ -14,11 +14,14 @@ use crate::{
 };
 
 const MICROSOFT: &str = "com.microsoft";
+const REAL_KEYS_PER_GROUP: i64 = 8;
+const MASKED_KEYS_PER_GROUP: i64 = 16;
 
 impl Model {
     /// Fuses single-precision attention with a head size of 64 for WebGPU.
     /// Returns the number of fused blocks. The model uses ONNX Runtime's
-    /// `com.microsoft.MultiHeadAttention` after the transformation.
+    /// `com.microsoft.MultiHeadAttention` with masked keys between groups to
+    /// avoid reusing scores across key tiles on WebGPU.
     ///
     /// # Errors
     /// Returns [`GraphError::MissingGraph`] if the model has no graph.
@@ -151,6 +154,7 @@ impl AttentionGraph {
         let mut replacements = BTreeMap::new();
         let mut remove = BTreeSet::new();
         let mut remove_info = BTreeSet::new();
+        let mut padding_by_shape = BTreeMap::new();
         for (index, transpose) in graph.node.iter().enumerate() {
             let Some(block) = self.match_block(&graph.node, transpose) else {
                 continue;
@@ -159,10 +163,20 @@ impl AttentionGraph {
                 remove.insert(i);
                 remove_info.insert(graph.node[i].output[0].clone());
             }
-            replacements.insert(
-                index,
-                block.fuse(index, &mut self.names, &mut graph.initializer),
-            );
+            let mut fresh = |suffix: &str| {
+                (0..=self.names.len())
+                    .map(|serial| format!("webgpu_attention_{index}_{serial}_{suffix}"))
+                    .find(|name| self.names.insert(name.clone()))
+                    .expect("the graph has a finite number of tensors")
+            };
+            let mut nodes = Vec::new();
+            let padding = block.padding.map(|shape| {
+                &*padding_by_shape
+                    .entry(shape)
+                    .or_insert_with(|| shape.insert(&mut fresh, &mut graph.initializer, &mut nodes))
+            });
+            block.fuse(&mut fresh, &mut graph.initializer, padding, &mut nodes);
+            replacements.insert(index, nodes);
         }
         let count = replacements.len();
         if count > 0 {
@@ -250,6 +264,11 @@ impl AttentionGraph {
         {
             return None;
         }
+        let masked = ((keys - 1) / REAL_KEYS_PER_GROUP).checked_mul(MASKED_KEYS_PER_GROUP)?;
+        let padding = (masked > 0).then_some(PaddingShape {
+            queries,
+            padded_keys: keys.checked_add(masked)?,
+        });
         Some(AttentionBlock {
             q,
             kt,
@@ -257,6 +276,7 @@ impl AttentionGraph {
             output,
             heads,
             hidden: heads.checked_mul(64)?,
+            padding,
             removed: [qk, softmax, av],
             cast,
         })
@@ -282,6 +302,7 @@ struct AttentionBlock<'a> {
     output: &'a str,
     heads: i64,
     hidden: i64,
+    padding: Option<PaddingShape>,
     removed: [usize; 3],
     cast: Option<(usize, &'a NodeProto)>,
 }
@@ -289,16 +310,11 @@ struct AttentionBlock<'a> {
 impl AttentionBlock<'_> {
     fn fuse(
         self,
-        index: usize,
-        names: &mut BTreeSet<String>,
+        fresh: &mut impl FnMut(&str) -> String,
         initializers: &mut Vec<TensorProto>,
-    ) -> Vec<NodeProto> {
-        let mut fresh = |suffix| {
-            (0..=names.len())
-                .map(|serial| format!("webgpu_attention_{index}_{serial}_{suffix}"))
-                .find(|name| names.insert(name.clone()))
-                .expect("the graph has a finite number of tensors")
-        };
+        padding: Option<&KeyPadding>,
+        nodes: &mut Vec<NodeProto>,
+    ) {
         let q_transposed = fresh("query_transposed");
         let q_shape = fresh("query_shape");
         let q = fresh("query");
@@ -310,15 +326,29 @@ impl AttentionBlock<'_> {
             shape_tensor(&q_shape, vec![0, 0, self.hidden]),
             shape_tensor(&result_shape, vec![0, 0, self.heads, 64]),
         ]);
-        let mut attention = node("MultiHeadAttention", &[&q, &k, self.v], &result);
+        nodes.extend([
+            transpose(self.q, &q_transposed, vec![0, 2, 1, 3]),
+            node("Reshape", &[&q_transposed, &q_shape], &q),
+            transpose(self.kt, &k, vec![0, 1, 3, 2]),
+        ]);
+        let mut attention = if let Some(padding) = padding {
+            let padded_k = fresh("padded_key");
+            let padded_v = fresh("padded_value");
+            nodes.extend([
+                padding.gather(&k, &padded_k),
+                padding.gather(self.v, &padded_v),
+            ]);
+            node(
+                "MultiHeadAttention",
+                &[&q, &padded_k, &padded_v, "", "", &padding.bias],
+                &result,
+            )
+        } else {
+            node("MultiHeadAttention", &[&q, &k, self.v], &result)
+        };
         attention.domain = Some(MICROSOFT.to_owned());
         attention.attribute = vec![
-            AttributeProto {
-                name: Some("num_heads".into()),
-                r#type: Some(AttributeType::Int as i32),
-                i: Some(self.heads),
-                ..AttributeProto::default()
-            },
+            integer_attribute("num_heads", self.heads),
             // The inputs already include any scaling. The default would scale Q
             // again.
             AttributeProto {
@@ -329,24 +359,94 @@ impl AttentionBlock<'_> {
             },
         ];
         let reshaped = self.cast.map(|_| fresh("reshaped"));
-        let mut nodes = vec![
-            transpose(self.q, &q_transposed, vec![0, 2, 1, 3]),
-            node("Reshape", &[&q_transposed, &q_shape], &q),
-            transpose(self.kt, &k, vec![0, 1, 3, 2]),
+        nodes.extend([
             attention,
             node(
                 "Reshape",
                 &[&result, &result_shape],
                 reshaped.as_deref().unwrap_or(self.output),
             ),
-        ];
+        ]);
         if let (Some((_, cast)), Some(reshaped)) = (self.cast, reshaped) {
             let mut cast = cast.clone();
             cast.input = vec![reshaped];
             cast.output = vec![self.output.to_owned()];
             nodes.push(cast);
         }
-        nodes
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PaddingShape {
+    queries: i64,
+    padded_keys: i64,
+}
+
+impl PaddingShape {
+    fn insert(
+        self,
+        fresh: &mut impl FnMut(&str) -> String,
+        initializers: &mut Vec<TensorProto>,
+        nodes: &mut Vec<NodeProto>,
+    ) -> KeyPadding {
+        let zero = fresh("index_zero");
+        let one = fresh("index_one");
+        let end = fresh("padded_keys");
+        let group_size = fresh("key_group_size");
+        let real_count = fresh("real_keys_per_group");
+        let keep = fresh("unmasked_score");
+        let mask = fresh("masked_score");
+        let shape = fresh("bias_shape");
+        initializers.extend([
+            integer_scalar(&zero, 0),
+            integer_scalar(&one, 1),
+            integer_scalar(&end, self.padded_keys),
+            integer_scalar(&group_size, REAL_KEYS_PER_GROUP + MASKED_KEYS_PER_GROUP),
+            integer_scalar(&real_count, REAL_KEYS_PER_GROUP),
+            float_scalar(&keep, 0.0),
+            float_scalar(&mask, f32::NEG_INFINITY),
+            shape_tensor(&shape, vec![1, 1, self.queries, self.padded_keys]),
+        ]);
+
+        let positions = fresh("key_positions");
+        let offset = fresh("offset_in_group");
+        let is_real = fresh("is_real_key");
+        let group = fresh("key_group");
+        let first = fresh("first_key_in_group");
+        let unmasked = fresh("unmasked_key_indices");
+        let indices = fresh("gather_indices");
+        let row = fresh("bias_row");
+        let bias = fresh("attention_bias");
+
+        // Tint can reuse the previous tile's normalised weights as score
+        // accumulators. With 8-key tiles, masked tiles separate real tiles.
+        // With 16-key tiles, adjacent real tiles use opposite halves, so
+        // the shader masks each slot before using it again.
+        nodes.extend([
+            node("Range", &[&zero, &end, &one], &positions),
+            node("Mod", &[&positions, &group_size], &offset),
+            node("Less", &[&offset, &real_count], &is_real),
+            node("Div", &[&positions, &group_size], &group),
+            node("Mul", &[&group, &real_count], &first),
+            node("Add", &[&first, &offset], &unmasked),
+            node("Where", &[&is_real, &unmasked, &zero], &indices),
+            node("Where", &[&is_real, &keep, &mask], &row),
+            node("Expand", &[&row, &shape], &bias),
+        ]);
+        KeyPadding { indices, bias }
+    }
+}
+
+struct KeyPadding {
+    indices: String,
+    bias: String,
+}
+
+impl KeyPadding {
+    fn gather(&self, input: &str, output: &str) -> NodeProto {
+        let mut gather = node("Gather", &[input, &self.indices], output);
+        gather.attribute.push(integer_attribute("axis", 2));
+        gather
     }
 }
 
@@ -383,6 +483,33 @@ fn shape_tensor(name: &str, values: Vec<i64>) -> TensorProto {
         data_type: Some(DataType::Int64 as i32),
         dims: vec![i64::try_from(values.len()).expect("the shape has at most four dimensions")],
         int64_data: values,
+        ..TensorProto::default()
+    }
+}
+
+fn integer_attribute(name: &str, value: i64) -> AttributeProto {
+    AttributeProto {
+        name: Some(name.into()),
+        r#type: Some(AttributeType::Int as i32),
+        i: Some(value),
+        ..AttributeProto::default()
+    }
+}
+
+fn integer_scalar(name: &str, value: i64) -> TensorProto {
+    TensorProto {
+        name: Some(name.into()),
+        data_type: Some(DataType::Int64 as i32),
+        int64_data: vec![value],
+        ..TensorProto::default()
+    }
+}
+
+fn float_scalar(name: &str, value: f32) -> TensorProto {
+    TensorProto {
+        name: Some(name.into()),
+        data_type: Some(DataType::Float as i32),
+        float_data: vec![value],
         ..TensorProto::default()
     }
 }
@@ -477,6 +604,71 @@ mod tests {
         let mut model = model(graph);
         let original = model.clone();
         assert_eq!((model.fuse_webgpu_attention()?, model), (0, original));
+        Ok(())
+    }
+
+    #[test]
+    fn separates_key_tiles_before_fused_attention() -> Result<(), GraphError> {
+        let mut graph = attention(DataType::Float);
+        graph.input[1] = tensor("kt", [1, 2, 64, 17], DataType::Float);
+        graph.input[2] = tensor("v", [1, 2, 17, 64], DataType::Float);
+        let mut model = model(graph);
+        let count = model.fuse_webgpu_attention()?;
+        let graph = model.graph()?;
+        let operators: Vec<_> = graph
+            .node
+            .iter()
+            .filter_map(|node| node.op_type.as_deref())
+            .collect();
+        assert_eq!(
+            (count, operators),
+            (
+                1,
+                vec![
+                    "Range",
+                    "Mod",
+                    "Less",
+                    "Div",
+                    "Mul",
+                    "Add",
+                    "Where",
+                    "Where",
+                    "Expand",
+                    "Transpose",
+                    "Reshape",
+                    "Transpose",
+                    "Gather",
+                    "Gather",
+                    "MultiHeadAttention",
+                    "Reshape",
+                ],
+            ),
+        );
+        let [indices] = graph.node[6].output.as_slice() else {
+            panic!("expected a single index tensor");
+        };
+        let [bias] = graph.node[8].output.as_slice() else {
+            panic!("expected a single attention bias tensor");
+        };
+        assert_eq!(
+            (
+                &graph.node[12].input,
+                &graph.node[13].input,
+                &graph.node[14].input,
+            ),
+            (
+                &vec![graph.node[11].output[0].clone(), indices.clone()],
+                &vec!["v".into(), indices.clone()],
+                &vec![
+                    graph.node[10].output[0].clone(),
+                    graph.node[12].output[0].clone(),
+                    graph.node[13].output[0].clone(),
+                    String::new(),
+                    String::new(),
+                    bias.clone(),
+                ],
+            ),
+        );
         Ok(())
     }
 
