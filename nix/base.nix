@@ -103,6 +103,8 @@
       pkgs.gtk4
       pkgs.libadwaita
       pkgs.libva
+      pkgs.libGL
+      pkgs.mutter
       pkgs.pipewire
     ];
 

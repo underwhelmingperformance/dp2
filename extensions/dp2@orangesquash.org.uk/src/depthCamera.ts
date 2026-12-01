@@ -12,6 +12,7 @@ import { Dp2Client } from "./client.js";
 import { DaemonLink } from "./daemonLink.js";
 import type { DownloadFailure } from "./jobLedger.js";
 import { JobLedger } from "./jobLedger.js";
+import { loadPreview } from "./nativePreview.js";
 import { Notifier } from "./notifications.js";
 import { type PerformanceAction, performanceWarning } from "./performance.js";
 import { DAEMON_UNIT } from "./presence.js";
@@ -46,7 +47,7 @@ export class DepthCamera {
   private readonly menuHandler: number;
   private state: DaemonState = INITIAL_STATE;
 
-  constructor() {
+  constructor(directory: string) {
     this.client = new Dp2Client(
       new VarlinkChannel(
         resolveSocketPath(),
@@ -80,12 +81,7 @@ export class DepthCamera {
     this.indicator.quickSettingsItems.push(this.toggle);
     Main.panel.statusArea.quickSettings.addExternalIndicator(this.indicator);
 
-    this.link = new DaemonLink(
-      this.client,
-      new SystemdUnit(DAEMON_UNIT),
-      (event) => this.apply(event),
-      (err) => logError(err, "dp2: following the daemon failed"),
-    );
+    this.link = this.connectDaemon(directory);
     this.menuHandler = this.toggle.menu.connect(
       "open-state-changed",
       (_menu, open) => this.menuOpened(open),
@@ -100,6 +96,24 @@ export class DepthCamera {
     this.notifier.destroy();
     this.toggle.destroy();
     this.indicator.destroy();
+  }
+
+  private connectDaemon(directory: string): DaemonLink {
+    return new DaemonLink(
+      this.client,
+      new SystemdUnit(DAEMON_UNIT),
+      (event) => this.apply(event),
+      (err) => logError(err, "dp2: following the daemon failed"),
+      {
+        load: () => loadPreview(directory),
+        present: (texture) => {
+          this.toggle.showTexture(texture);
+          if (texture === null) {
+            this.renderPreview();
+          }
+        },
+      },
+    );
   }
 
   private menuOpened(open: boolean): void {
@@ -129,13 +143,17 @@ export class DepthCamera {
       menuBody(this.state, this.ledger),
       performanceWarning(this.state),
     );
+    this.renderPreview();
+    this.indicator.render(indicatorView(this.state, this.ledger));
+  }
+
+  private renderPreview(): void {
     this.toggle.showFrame(
       this.state.preview,
       this.state.status?.state === "streaming"
         ? _("Waiting for video")
         : _("Camera is off"),
     );
-    this.indicator.render(indicatorView(this.state, this.ledger));
   }
 
   private downloadFailed(failure: DownloadFailure): void {

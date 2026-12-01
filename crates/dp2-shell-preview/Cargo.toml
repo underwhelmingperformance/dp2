@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "dp2-shell-preview"
+description = "PipeWire preview textures for the dp2 GNOME Shell extension"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glib.workspace = true
+khronos-egl.workspace = true
+pipewire.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+bindgen.workspace = true
+pkg-config.workspace = true
+
+[dev-dependencies]
+assert_matches.workspace = true
+pretty_assertions.workspace = true
+rstest.workspace = true

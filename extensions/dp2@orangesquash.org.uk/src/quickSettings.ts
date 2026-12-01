@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type Cogl from "gi://Cogl";
 import GObject from "gi://GObject";
 
 import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
@@ -94,6 +95,10 @@ export const DepthCameraToggle = GObject.registerClass(
         this.setup.render(body, (model) => this.handlers.download(model));
       }
       this.showEffects(body?.kind === "effects" ? body : null);
+    }
+
+    showTexture(texture: Cogl.Texture | null): void {
+      this.previewItem.updateTexture(texture);
     }
 
     showFrame(frame: PreviewFrameInfo | null, placeholder: string): void {

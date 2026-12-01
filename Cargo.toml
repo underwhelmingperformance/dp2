@@ -26,6 +26,7 @@ ash = { version = "0.38.0", default-features = false, features = ["loaded", "std
 assert_matches = "1.5.0"
 async-channel = "2.5.0"
 base64 = "0.22.1"
+bindgen = "0.72.1"
 bytes = "1.12.2"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 command-fds = "0.3.3"
@@ -46,6 +47,7 @@ dp2-varlink = { path = "crates/dp2-varlink" }
 futures-executor = "0.3.34"
 futures-util = "0.3.32"
 gettext-rs = { version = "0.8.0", features = ["gettext-system"] }
+glib = "0.22.11"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-video = "0.25.4"
@@ -56,6 +58,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 jpeg-encoder = "0.7.1"
+khronos-egl = { version = "6.0.0", features = ["static"] }
 libc = "0.2.191"
 libloading = "0.9.1"
 listenfd = "1.0.2"
@@ -76,6 +79,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
   "webgpu",
 ] }
 pipewire = { version = "0.10.1", features = ["v1_0_0"] }
+pkg-config = "0.3.34"
 pretty_assertions = "1.4.1"
 prost = "0.14.4"
 prost-build = "0.14.4"

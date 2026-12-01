@@ -162,6 +162,36 @@ _: {
         };
       });
 
+    coglApi = pkgs.mutter.libmutter_api_version;
+
+    shellPreview = craneLib.buildPackage (commonArgs
+      // {
+        inherit cargoArtifacts;
+        pname = "dp2-shell-preview";
+        cargoExtraArgs = "--locked --package dp2-shell-preview";
+        doCheck = false;
+        nativeBuildInputs = commonArgs.nativeBuildInputs ++ [pkgs.gobject-introspection];
+        postInstall = ''
+          mkdir -p "$out/lib/girepository-1.0"
+          g-ir-scanner \
+            --namespace=Dp2 --nsversion=1.0 \
+            --identifier-prefix=Dp2 --symbol-prefix=dp2 \
+            --add-include-path="${pkgs.mutter.libdir}" \
+            --add-include-path="${lib.getDev pkgs.glib}/share/gir-1.0" \
+            --add-include-path="${lib.getDev pkgs.graphene}/share/gir-1.0" \
+            --include-uninstalled="${pkgs.mutter.libdir}/Cogl-${coglApi}.gir" \
+            --pkg="mutter-cogl-${coglApi}" --pkg="mutter-mtk-${coglApi}" \
+            --library=dp2_shell_preview --library-path="$out/lib" \
+            --output=Dp2-1.0.gir ${../crates/dp2-shell-preview/src/cogl.h}
+          g-ir-compiler \
+            --includedir="${pkgs.mutter.libdir}" \
+            --includedir="${lib.getDev pkgs.glib}/share/gir-1.0" \
+            --includedir="${lib.getDev pkgs.graphene}/share/gir-1.0" \
+            --output="$out/lib/girepository-1.0/Dp2-1.0.typelib" Dp2-1.0.gir
+        '';
+        meta.platforms = lib.platforms.linux;
+      });
+
     dp2WireTs = craneLib.buildPackage (commonArgs
       // {
         inherit cargoArtifacts;
@@ -205,6 +235,8 @@ _: {
         mkdir -p "$extDir"
         cp metadata.json stylesheet.css "$extDir/"
         cp -r dist/. "$extDir/"
+        mkdir "$extDir/native"
+        ln -s "${shellPreview}/lib" "$extDir/native/${coglApi}"
         for lang in $(cat po/LINGUAS); do
           mkdir -p "$extDir/locale/$lang/LC_MESSAGES"
           msgfmt --check -o "$extDir/locale/$lang/LC_MESSAGES/dp2-shell-extension.mo" "po/$lang.po"
@@ -236,6 +268,7 @@ _: {
         gnome-shell-extension = gnomeShellExtension;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        dp2-shell-preview = shellPreview;
         onnxruntime-webgpu = pkgs.callPackage ./onnxruntime-webgpu.nix {};
       }
       // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {

@@ -489,9 +489,18 @@
       '';
     };
 
+    previewVideo =
+      pkgs.runCommand "dp2-preview-colour.webm" {
+        nativeBuildInputs = [pkgs.ffmpeg-headless];
+      } ''
+        ffmpeg -loglevel error -f lavfi -i color=c=0x2060c0:s=640x360:r=30:d=4 \
+          -c:v libvpx-vp9 -threads 2 -pix_fmt yuv420p -f webm "$out"
+      '';
+
     vmGnomeExtensionTest = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-extension";
       globalTimeout = 600;
+      extraPythonPackages = ps: [ps.pillow];
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
@@ -529,8 +538,15 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--no-auto-download"];
+          extraArgs = ["--no-auto-download" "--gpu" "any" "--effect" "passthrough"];
         };
+
+        # Lavapipe can export DMA-BUFs through udmabuf. Deny access in
+        # this VM so the preview stream negotiates shared memory.
+        services.udev.extraRules = ''
+          KERNEL=="udmabuf", TAG-="uaccess", MODE:="0000"
+        '';
+        systemd.user.services.dp2.environment.VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
           ""
@@ -548,9 +564,13 @@
 
       testScript = ''
         import ast
+        import base64
+        import io
         import json
         import shlex
         from typing import Any
+
+        from PIL import Image
 
         def as_alice(cmd: str) -> str:
             env_cmd = f"export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}"
@@ -627,7 +647,8 @@
             assert accept_queue() == 0, "opening the menu connected to dp2"
 
         with subtest("the toggle follows the camera, and the open menu shows the preview"):
-            as_alice("dp2 import-video '${testVideo}'")
+            as_alice("test ! -w /dev/udmabuf")
+            as_alice("dp2 import-video '${previewVideo}'")
             dp2_await("status", 'status["state"] == "streaming"')
             shell_await("object", MENU_BUTTON, "--has", "checked")
             open_menu()
@@ -635,6 +656,52 @@
             shown = shell_json(f"({{checked: {TOGGLE}.checked, indicator: {INDICATOR}.visible}})")
             assert shown == {"checked": True, "indicator": True}, shown
             machine.screenshot("gnome-extension-quick-settings")
+
+        with subtest("the Shell renders the output preview from a memfd"):
+            actor = f"{TOGGLE}.previewItem.imageActor"
+            expected = dp2_await("preview", "--stage", "output", "--max-width", "640")
+            texture = f"{actor}.content.get_texture()"
+            size = shell_json(f"[{texture}.get_width(), {texture}.get_height()]")
+            assert size == [expected["width"], expected["height"]], size
+
+            shell_eval(
+                "(() => {"
+                f"const [x, y] = {actor}.get_transformed_position();"
+                f"const [width, height] = {actor}.get_transformed_size();"
+                f"const scale = Math.min(width / {expected['width']}, height / {expected['height']});"
+                f"const contentWidth = scale * {expected['width']};"
+                f"const contentHeight = scale * {expected['height']};"
+                "const left = x + (width - contentWidth) / 2;"
+                "const top = y + (height - contentHeight) / 2;"
+                "const file = Gio.File.new_for_path('/run/user/1000/dp2-preview.png.part');"
+                "const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);"
+                "const shot = new Shell.Screenshot();"
+                "shot.screenshot_area(Math.ceil(left) + 2, Math.ceil(top) + 2, "
+                "Math.floor(contentWidth) - 4, Math.floor(contentHeight) - 4, stream, (obj, result) => {"
+                "obj.screenshot_area_finish(result);"
+                "stream.close(null);"
+                "file.move(Gio.File.new_for_path('/run/user/1000/dp2-preview.png'), Gio.FileCopyFlags.NONE, null, null);"
+                "});"
+                "return true;"
+                "})()"
+            )
+            machine.wait_for_file("/run/user/1000/dp2-preview.png")
+            png = base64.b64decode(machine.succeed("base64 -w0 /run/user/1000/dp2-preview.png"))
+            actual = Image.open(io.BytesIO(png)).convert("RGB")
+            rgba = base64.b64decode(expected["rgba_base64"])
+            frame = Image.frombytes("RGBA", (expected["width"], expected["height"]), rgba).convert("RGB")
+            pixels = frame.tobytes()
+            colour = pixels[:3]
+            assert pixels == colour * (frame.width * frame.height), "the byte preview is not a solid colour"
+            expected_crop = colour * (actual.width * actual.height)
+            error = max(abs(a - b) for a, b in zip(actual.tobytes(), expected_crop, strict=True))
+            assert error <= 2, (actual.getextrema(), tuple(colour), error)
+
+            shell_eval(f"{TOGGLE}.menu.close(false); 'ok'")
+            machine.wait_until_succeeds(
+                "journalctl -b _UID=1000 -o cat | "
+                "grep -E 'Preview closed: 0 DMA-BUF frames, 0 EGL imports, [1-9][0-9]* memfd uploads'"
+            )
 
         with subtest("--no-auto-download locks the download setting"):
             assert varlink("ListModels", {})[0]["downloads"] == "locked"

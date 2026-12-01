@@ -13,9 +13,32 @@ export { answerSessionCalls } from "./dbus.js";
  */
 export class Cancellable {
   private cancelled = false;
+  private nextHandler = 1;
+  private readonly handlers = new Map<number, () => void>();
 
   cancel(): void {
+    if (this.cancelled) {
+      return;
+    }
     this.cancelled = true;
+    for (const callback of this.handlers.values()) {
+      callback();
+    }
+  }
+
+  connect(callback: () => void): number {
+    if (this.cancelled) {
+      callback();
+      return 0;
+    }
+    const id = this.nextHandler;
+    this.nextHandler += 1;
+    this.handlers.set(id, callback);
+    return id;
+  }
+
+  disconnect(id: number): void {
+    this.handlers.delete(id);
   }
 
   is_cancelled(): boolean {
