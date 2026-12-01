@@ -19,9 +19,8 @@ const MASKED_KEYS_PER_GROUP: i64 = 16;
 
 impl Model {
     /// Fuses single-precision attention with a head size of 64 for WebGPU.
-    /// Returns the number of fused blocks. The model uses ONNX Runtime's
-    /// `com.microsoft.MultiHeadAttention` with masked keys between groups to
-    /// avoid reusing scores across key tiles on WebGPU.
+    /// Returns the number of blocks replaced with ONNX Runtime's
+    /// `com.microsoft.MultiHeadAttention`.
     ///
     /// # Errors
     /// Returns [`GraphError::MissingGraph`] if the model has no graph.
@@ -37,6 +36,30 @@ impl Model {
     /// # Ok::<(), dp2_graph::GraphError>(())
     /// ```
     pub fn fuse_webgpu_attention(&mut self) -> Result<usize, GraphError> {
+        self.fuse_attention(false)
+    }
+
+    /// Fuses single-precision attention for WebGPU and returns the number of
+    /// fused blocks. Masked keys prevent older Dawn builds from reusing scores
+    /// across key tiles.
+    ///
+    /// # Errors
+    /// Returns [`GraphError::MissingGraph`] if the model has no graph.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_graph::Model;
+    /// let mut model = Model::load("in.onnx".as_ref())?;
+    /// model.fuse_webgpu_attention_with_key_padding()?;
+    /// model.save("fused.onnx".as_ref())?;
+    /// # Ok::<(), dp2_graph::GraphError>(())
+    /// ```
+    pub fn fuse_webgpu_attention_with_key_padding(&mut self) -> Result<usize, GraphError> {
+        self.fuse_attention(true)
+    }
+
+    fn fuse_attention(&mut self, pad_keys: bool) -> Result<usize, GraphError> {
         let graph = self.graph()?;
         let opsets = &self.proto.opset_import;
         let microsoft = opsets
@@ -56,7 +79,7 @@ impl Model {
             return Ok(0);
         }
         let needs_import = microsoft.is_none();
-        let count = AttentionGraph::new(graph).rewrite(self.graph_mut()?);
+        let count = AttentionGraph::new(graph).rewrite(self.graph_mut()?, pad_keys);
         if count > 0 && needs_import {
             self.proto.opset_import.push(OperatorSetIdProto {
                 domain: Some(MICROSOFT.to_owned()),
@@ -150,13 +173,13 @@ impl AttentionGraph {
         }
     }
 
-    fn rewrite(mut self, graph: &mut GraphProto) -> usize {
+    fn rewrite(mut self, graph: &mut GraphProto, pad_keys: bool) -> usize {
         let mut replacements = BTreeMap::new();
         let mut remove = BTreeSet::new();
         let mut remove_info = BTreeSet::new();
         let mut padding_by_shape = BTreeMap::new();
         for (index, transpose) in graph.node.iter().enumerate() {
-            let Some(block) = self.match_block(&graph.node, transpose) else {
+            let Some(block) = self.match_block(&graph.node, transpose, pad_keys) else {
                 continue;
             };
             for i in block.removed.into_iter().chain(block.cast.map(|(i, _)| i)) {
@@ -200,6 +223,7 @@ impl AttentionGraph {
         &self,
         nodes: &'a [NodeProto],
         transpose: &'a NodeProto,
+        pad_keys: bool,
     ) -> Option<AttentionBlock<'a>> {
         if !standard_op(transpose, "Transpose")
             || !matches!(transpose.attribute.as_slice(), [perm] if perm.name.as_deref() == Some("perm") && perm.ints == [0, 2, 1, 3])
@@ -264,11 +288,15 @@ impl AttentionGraph {
         {
             return None;
         }
-        let masked = ((keys - 1) / REAL_KEYS_PER_GROUP).checked_mul(MASKED_KEYS_PER_GROUP)?;
-        let padding = (masked > 0).then_some(PaddingShape {
-            queries,
-            padded_keys: keys.checked_add(masked)?,
-        });
+        let padding = if pad_keys && keys > REAL_KEYS_PER_GROUP {
+            let masked = ((keys - 1) / REAL_KEYS_PER_GROUP).checked_mul(MASKED_KEYS_PER_GROUP)?;
+            Some(PaddingShape {
+                queries,
+                padded_keys: keys.checked_add(masked)?,
+            })
+        } else {
+            None
+        };
         Some(AttentionBlock {
             q,
             kt,
@@ -607,13 +635,52 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn separates_key_tiles_before_fused_attention() -> Result<(), GraphError> {
+    fn attention_with_multiple_key_tiles() -> Model {
         let mut graph = attention(DataType::Float);
         graph.input[1] = tensor("kt", [1, 2, 64, 17], DataType::Float);
         graph.input[2] = tensor("v", [1, 2, 17, 64], DataType::Float);
-        let mut model = model(graph);
+        model(graph)
+    }
+
+    #[test]
+    fn fuses_attention_without_padding_by_default() -> Result<(), GraphError> {
+        let mut model = attention_with_multiple_key_tiles();
         let count = model.fuse_webgpu_attention()?;
+        let graph = model.graph()?;
+        let operators: Vec<_> = graph
+            .node
+            .iter()
+            .filter_map(|node| node.op_type.as_deref())
+            .collect();
+        assert_eq!(
+            (count, operators.as_slice()),
+            (
+                1,
+                [
+                    "Transpose",
+                    "Reshape",
+                    "Transpose",
+                    "MultiHeadAttention",
+                    "Reshape"
+                ]
+                .as_slice()
+            ),
+        );
+        assert_eq!(
+            graph.node[3].input,
+            [
+                graph.node[1].output[0].clone(),
+                graph.node[2].output[0].clone(),
+                "v".into()
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn separates_key_tiles_before_fused_attention() -> Result<(), GraphError> {
+        let mut model = attention_with_multiple_key_tiles();
+        let count = model.fuse_webgpu_attention_with_key_padding()?;
         let graph = model.graph()?;
         let operators: Vec<_> = graph
             .node
