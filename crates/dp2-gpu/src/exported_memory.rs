@@ -231,7 +231,8 @@ impl ExportedMemory {
     /// use dp2_gpu::{ExportedMemory, GpuContext};
     ///
     /// let context = GpuContext::new()?;
-    /// let work = ExportedMemory::new(&context, 16)?.fill(0xff00_ff00)?;
+    /// let memory = ExportedMemory::new(&context, 16)?;
+    /// let work = memory.fill(0xff00_ff00)?;
     /// assert!(work.wait(Duration::from_secs(1))?);
     /// # Ok::<(), dp2_gpu::GpuError>(())
     /// ```
