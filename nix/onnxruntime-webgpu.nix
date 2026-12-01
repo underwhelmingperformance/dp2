@@ -3,20 +3,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 {
   lib,
-  fetchNpmDeps,
   fetchurl,
+  fetchzip,
   llvmPackages,
-  nodejs,
-  npmHooks,
   onnxruntime,
   python3,
   unzip,
 }: let
-  dawnRevision = "ec7b457e5bb1fcec6f59733c4f3dd84d2f885a38";
-  dawnDirectory = "dawn-${dawnRevision}";
+  dawnVersion = "20261124.184352";
+  dawnDirectory = "dawn-${dawnVersion}";
   dawnArchive = fetchurl {
-    url = "https://github.com/google/dawn/archive/${dawnRevision}.zip";
-    sha256 = "4046fc60d9956fd9621ae6ce9148fb81a36b9b54e69952e735c4315909dc56dd";
+    url = "https://github.com/google/dawn/archive/v${dawnVersion}.zip";
+    sha256 = "753c90bef3a5239237e98e0914e098a1d20bd1f15d7546943a9f22564d1010fc";
   };
 
   khronosSource = repo: rev: sha256:
@@ -26,10 +24,27 @@
     };
 
   dawnSources = {
-    "spirv-headers/src" = khronosSource "SPIRV-Headers" "f31ca173eff866369e54d35e53375fadbabd58f4" "cc3295d4ae59dbfae95467d7d6b3f57341f4a666dfe1013aaa612aa06a3a99ca";
-    "spirv-tools/src" = khronosSource "SPIRV-Tools" "cb38b2342beedde25bcff582dc3528a135cf6e67" "5be6155c6abf8ddcb8690febb1216d4965552537901ff5e8e82900671f85e9f7";
-    "vulkan-headers/src" = khronosSource "Vulkan-Headers" "49f1a381e2aec33ef32adf4a377b5a39ec016ec4" "6d7f8b67ba8f1e48dc8a9761510542eae8e1cd1f4918096ec283800b25fe2f90";
-    "vulkan-utility-libraries/src" = khronosSource "Vulkan-Utility-Libraries" "50af38b6cd43afb1462f9ad26b8d015382d11a3d" "60de15db0010b84396771980f61457279e3f6b25d2ab05260613268424606315";
+    "spirv-headers/src" = khronosSource "SPIRV-Headers" "fb1379425b16e58dcbdda7be0f8604a7f5cdce78" "392a1bdee677e72186fa1bebca50231bc66a3c266ea3288a8aec5f2ff61e0074";
+    "spirv-tools/src" = khronosSource "SPIRV-Tools" "4a21a48a3840e6e47ded4f1951f7d301b9fc37c3" "40e2d03b7ee227f2e1920392965fe91fe7d955c17533783181af44a68163061d";
+    "vulkan-headers/src" = khronosSource "Vulkan-Headers" "d277a0a3cda9c682708c93279f0c72cd6b0ae3f3" "cda011ecf44c32e281f11662933a02b42d5e1277243ebb2f1ebef8ee35876aae";
+    "vulkan-utility-libraries/src" = khronosSource "Vulkan-Utility-Libraries" "92ff93e94cbf0244336720ed98cbfdc2c84d5350" "f741dcc39e6715715480dc3a6d33bda9289fc92b97d47d21fe186451deca3259";
+  };
+
+  # Microsoft's onnxruntime repository has returned 404 since November 2026.
+  # AMD's ROCm/onnxruntime has the WebGPU plugin v0.6.0 commit; its compiled
+  # source paths and shaders match the v0.6.0 wheel on PyPI (sha256
+  # 791d991f2779ae23cdd273d4689413e798080cfa4b736012ec53da8cd14a7c79).
+  # Return to Microsoft's repository if it reappears.
+  ortRevision = "2b68ec0faadd6bdb0c8121f3bc16e4551e9975ff";
+  onnxSource = fetchzip {
+    url = "https://codeload.github.com/onnx/onnx/tar.gz/v1.23.2";
+    extension = "tar.gz";
+    hash = "sha256-5o8WhE8nQbDWN2gDs+HF1wrXbMqYg5/h0FrF5y1cils=";
+  };
+  cpuinfoSource = fetchzip {
+    url = "https://codeload.github.com/pytorch/cpuinfo/tar.gz/66ee79c038d70dad9f08705b2c9b3e58f6d8f512";
+    extension = "tar.gz";
+    hash = "sha256-A+kTj3GthwmO2kKeG3gG/zjvvt45OmuEvAtRLzwfEyM=";
   };
 
   base = onnxruntime.override {
@@ -39,46 +54,53 @@
     openvinoSupport = false;
     rocmSupport = false;
   };
-  wgslTemplates = "onnxruntime/core/providers/webgpu/wgsl_templates";
   python = python3.withPackages (ps: [ps.jinja2]);
 in
-  base.overrideAttrs (previous: {
+  base.overrideAttrs (final: previous: {
     pname = "onnxruntime-webgpu";
+    version = "0.6.0";
+    src = fetchurl {
+      name = "onnxruntime-${ortRevision}.tar.gz";
+      url = "https://codeload.github.com/ROCm/onnxruntime/tar.gz/${ortRevision}";
+      sha256 = "9270d12f1320e097ea41fca9f4715cb57f6166c7d45533970da2a0232f036048";
+    };
+    patches = [];
     outputs = ["out"];
     separateDebugInfo = false;
     doCheck = false;
 
-    nativeBuildInputs = previous.nativeBuildInputs ++ [nodejs npmHooks.npmConfigHook python unzip];
-    npmRoot = wgslTemplates;
-    npmDeps = fetchNpmDeps {
-      inherit (base) src;
-      sourceRoot = "source/${wgslTemplates}";
-      hash = "sha256-RSKKIB3cW5dzmKURT356dPH2jQvUnwUBXU3j9BApcBQ=";
-    };
-    postPatch =
-      previous.postPatch
-      + ''
-        unzip -q ${dawnArchive}
-        ${lib.concatStringsSep "\n" (lib.mapAttrsToList (dir: archive: ''
-            mkdir -p ${dawnDirectory}/third_party/${dir}
-            tar -xzf ${archive} --strip-components=1 -C ${dawnDirectory}/third_party/${dir}
-          '')
-          dawnSources)}
-      '';
-    # A second npm ci would replace the shebangs patched by npmConfigHook.
+    nativeBuildInputs = previous.nativeBuildInputs ++ [python unzip];
+    postPatch = ''
+      cp -r ${cpuinfoSource} cpuinfo
+      chmod -R u+w cpuinfo
+      patch -d cpuinfo -p1 < cmake/patches/cpuinfo/fix_missing_sysfs_fallback.patch
+      patch -d cpuinfo -p1 < cmake/patches/cpuinfo/enable_deinit_refcounting.patch
+
+      unzip -q ${dawnArchive}
+      ${lib.concatStringsSep "\n" (lib.mapAttrsToList (dir: archive: ''
+          mkdir -p ${dawnDirectory}/third_party/${dir}
+          tar -xzf ${archive} --strip-components=1 -C ${dawnDirectory}/third_party/${dir}
+        '')
+        dawnSources)}
+    '';
     preConfigure = ''
-      touch "${wgslTemplates}/node_modules/.install_complete"
-      cmakeFlagsArray+=("-Donnxruntime_CUSTOM_DAWN_SRC_PATH=$PWD/${dawnDirectory}")
+      cmakeFlagsArray+=(
+        "-Donnxruntime_CUSTOM_DAWN_SRC_PATH=$PWD/${dawnDirectory}"
+        "-DFETCHCONTENT_SOURCE_DIR_PYTORCH_CPUINFO=$PWD/cpuinfo"
+      )
     '';
     cmakeFlags =
-      previous.cmakeFlags
+      lib.filter (flag: !(lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_ONNX:" flag || lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_DLPACK:" flag)) previous.cmakeFlags
       ++ [
+        (lib.cmakeFeature "FETCHCONTENT_SOURCE_DIR_ONNX" "${onnxSource}")
         (lib.cmakeBool "onnxruntime_USE_WEBGPU" true)
         (lib.cmakeBool "onnxruntime_USE_EP_API_ADAPTERS" true)
         (lib.cmakeBool "onnxruntime_ENABLE_LTO" false)
-        (lib.cmakeFeature "onnxruntime_WGSL_TEMPLATE" "static")
+        (lib.cmakeFeature "onnxruntime_PLUGIN_EP_VERSION" final.version)
+        (lib.cmakeBool "DAWN_FETCH_DEPENDENCIES" false)
         (lib.cmakeBool "DAWN_USE_WAYLAND" false)
         (lib.cmakeFeature "DAWN_JINJA2_DIR" "")
+        (lib.cmakeFeature "Python_EXECUTABLE" (lib.getExe python))
         (lib.cmakeFeature "Python3_EXECUTABLE" (lib.getExe python))
       ];
 
@@ -103,6 +125,7 @@ in
       previous.meta
       // {
         description = "ONNX Runtime WebGPU execution provider plugin";
+        changelog = "https://github.com/ROCm/onnxruntime/commit/${ortRevision}";
         platforms = lib.platforms.linux;
       };
   })
