@@ -5,6 +5,7 @@
 //! Inspects and transforms the ONNX graphs of dp2's depth models, so a model
 //! can be prepared for the runtime that will run it without Python tooling.
 
+mod attention;
 mod calibration;
 mod error;
 mod extract;
