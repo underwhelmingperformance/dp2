@@ -359,6 +359,7 @@ impl OutputMemory for DeferredMemory {
     fn write_on_device(
         &self,
         _frame: &VideoFrame,
+        _dimensions: Dimensions,
         _format: PixelFormat,
         _stride: usize,
     ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {

@@ -7,7 +7,7 @@
 
 use std::{os::fd::BorrowedFd, time::Duration};
 
-use crate::{ErrorCause, PixelFormat, VideoFrame};
+use crate::{Dimensions, ErrorCause, PixelFormat, VideoFrame};
 
 /// What kind of file an [`OutputMemory`] gives a consumer, which decides how
 /// PipeWire describes the buffer.
@@ -59,10 +59,9 @@ pub trait OutputMemory: Send + Sync {
     /// pending and no consumer has the buffer.
     fn write_with(&self, write: &mut dyn FnMut(&mut [u8]));
 
-    /// Writes `frame` into the memory on the device, when the frame is on the
-    /// device and laid out as `format` with rows of `stride` bytes. Returns
-    /// `None` when the frame needs the CPU, which then encodes it into the
-    /// consumer's mapping.
+    /// Writes `frame` into the memory on the device with the requested
+    /// `dimensions`, pixel `format`, and row `stride` in bytes. Returns
+    /// `None` when the CPU must encode the frame into the consumer's mapping.
     ///
     /// # Errors
     ///
@@ -70,6 +69,7 @@ pub trait OutputMemory: Send + Sync {
     fn write_on_device(
         &self,
         frame: &VideoFrame,
+        dimensions: Dimensions,
         format: PixelFormat,
         stride: usize,
     ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause>;

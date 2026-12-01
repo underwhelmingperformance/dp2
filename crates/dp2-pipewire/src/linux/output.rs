@@ -91,8 +91,13 @@ struct Allocated {
     buffers: OutputBuffers<dyn OutputMemory, WriteFence>,
     waiter: Option<Waiter>,
     started: Instant,
-    /// Whether the stream has reported its first device write.
-    wrote_on_device: bool,
+    last_write: Option<WritePath>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePath {
+    Device,
+    Cpu,
 }
 
 /// A thread that waits for each device write in turn and then calls the
@@ -274,7 +279,7 @@ pub(super) fn open(
         buffers: OutputBuffers::new(),
         waiter: Waiter::spawn(ready),
         started: Instant::now(),
-        wrote_on_device: false,
+        last_write: None,
     });
     let owns_buffers = allocated.is_some();
     let state = Rc::new(RefCell::new(OutputState {
@@ -411,6 +416,9 @@ fn handle_param_changed(
         let mut state = state.borrow_mut();
         state.dimensions = dimensions;
         state.format = format;
+        if let Some(allocated) = state.allocated.as_mut() {
+            allocated.last_write = None;
+        }
         state.allocated.is_some()
     };
     info!(
@@ -567,15 +575,20 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
 
     if let Some(waiter) = &allocated.waiter
         && let Some(write) = memory
-            .write_on_device(&frame, format, stride)
+            .write_on_device(&frame, dimensions, format, stride)
             .unwrap_or_else(|err| {
                 warn!(error = %err, "a GPU write into an output buffer could not start");
                 None
             })
     {
-        if !allocated.wrote_on_device {
-            allocated.wrote_on_device = true;
-            debug!("the virtual camera receives frames from the GPU without a CPU copy");
+        if allocated.last_write.replace(WritePath::Device) != Some(WritePath::Device) {
+            debug!(
+                node = stream.name(),
+                ?format,
+                stride,
+                kind = ?memory.kind(),
+                "the virtual camera receives frames from the GPU without a CPU copy"
+            );
         }
         // SAFETY: the buffer is dequeued and belongs to this stream.
         unsafe { set_chunk(raw, stride, size, false) };
@@ -588,6 +601,15 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
         return;
     }
 
+    if allocated.last_write.replace(WritePath::Cpu) != Some(WritePath::Cpu) {
+        debug!(
+            node = stream.name(),
+            ?format,
+            stride,
+            kind = ?memory.kind(),
+            "encoding virtual camera frames on the CPU"
+        );
+    }
     let mut encoded = None;
     memory.write_with(
         &mut |bytes| match encode_spa_frame(&frame, format, dimensions, bytes) {
