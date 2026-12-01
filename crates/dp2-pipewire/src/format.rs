@@ -84,6 +84,27 @@ pub struct EncodedBuffer {
     pub stride: usize,
 }
 
+impl EncodedBuffer {
+    pub(crate) fn layout(
+        dimensions: Dimensions,
+        format: PixelFormat,
+        alignment: usize,
+    ) -> Result<Self, PipeWireError> {
+        let too_large = || PipeWireError::FrameTooLarge {
+            width: dimensions.width(),
+            height: dimensions.height(),
+        };
+        let stride = (dimensions.width() as usize)
+            .checked_mul(format.bytes_per_pixel())
+            .and_then(|row| row.checked_next_multiple_of(alignment))
+            .ok_or_else(too_large)?;
+        let size = stride
+            .checked_mul(dimensions.height() as usize)
+            .ok_or_else(too_large)?;
+        Ok(Self { size, stride })
+    }
+}
+
 /// Encodes `frame` into a PipeWire output SPA buffer slice with the negotiated
 /// dimensions and pixel format.
 ///
@@ -94,7 +115,8 @@ pub struct EncodedBuffer {
 /// # Errors
 ///
 /// Returns [`PipeWireError::OutputBufferTooSmall`] if `dst` is smaller than the
-/// encoded frame size.
+/// encoded frame size, or [`PipeWireError::FrameTooLarge`] if the size
+/// overflows.
 ///
 /// # Examples
 ///
@@ -116,67 +138,65 @@ pub fn encode_spa_frame(
     dst_dimensions: Dimensions,
     dst: &mut [u8],
 ) -> Result<EncodedBuffer, PipeWireError> {
+    let layout = EncodedBuffer::layout(dst_dimensions, dst_format, 1)?;
+    encode_spa_frame_with_layout(frame, dst_format, dst_dimensions, layout, dst)
+}
+
+pub(crate) fn encode_spa_frame_with_layout(
+    frame: &VideoFrame,
+    dst_format: PixelFormat,
+    dst_dimensions: Dimensions,
+    layout: EncodedBuffer,
+    dst: &mut [u8],
+) -> Result<EncodedBuffer, PipeWireError> {
     let dst_w = dst_dimensions.width() as usize;
     let dst_h = dst_dimensions.height() as usize;
     let dst_bpp = dst_format.bytes_per_pixel();
-    let dst_stride = dst_w * dst_bpp;
-    let dst_size = dst_stride * dst_h;
+    let row_bytes = dst_w * dst_bpp;
 
-    if dst.len() < dst_size {
+    let Some(dst) = dst.get_mut(..layout.size) else {
         return Err(PipeWireError::OutputBufferTooSmall {
             actual: dst.len(),
-            required: dst_size,
+            required: layout.size,
         });
-    }
+    };
 
     if frame.dimensions() == dst_dimensions && frame.format() == dst_format {
         let src = frame.data()?;
         let src_stride = frame.stride();
-        for y in 0..dst_h {
-            let src_row = &src[y * src_stride..y * src_stride + dst_stride];
-            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        for (y, row) in dst.chunks_exact_mut(layout.stride).enumerate() {
+            let src_row = &src[y * src_stride..y * src_stride + row_bytes];
+            let (dst_row, padding) = row.split_at_mut(row_bytes);
             dst_row.copy_from_slice(src_row);
+            padding.fill(0);
         }
-        return Ok(EncodedBuffer {
-            size: dst_size,
-            stride: dst_stride,
-        });
+        return Ok(layout);
     }
 
     let rgb = frame.to_rgb8()?;
     let src_w = frame.dimensions().width() as usize;
     let src_h = frame.dimensions().height() as usize;
 
-    for y in 0..dst_h {
+    for (y, row) in dst.chunks_exact_mut(layout.stride).enumerate() {
+        let (pixels, padding) = row.split_at_mut(row_bytes);
+        padding.fill(0);
         let src_y = (y * src_h) / dst_h;
-        for x in 0..dst_w {
+        for (x, pixel) in pixels.chunks_exact_mut(dst_bpp).enumerate() {
             let src_x = (x * src_w) / dst_w;
             let src_idx = (src_y * src_w + src_x) * 3;
             let r = rgb[src_idx];
             let g = rgb[src_idx + 1];
             let b = rgb[src_idx + 2];
-            let dst_idx = y * dst_stride + x * dst_bpp;
             match dst_format {
-                PixelFormat::Rgba8 => {
-                    dst[dst_idx..dst_idx + 4].copy_from_slice(&[r, g, b, 255]);
-                }
-                PixelFormat::Bgra8 => {
-                    dst[dst_idx..dst_idx + 4].copy_from_slice(&[b, g, r, 255]);
-                }
-                PixelFormat::Rgb8 => {
-                    dst[dst_idx..dst_idx + 3].copy_from_slice(&[r, g, b]);
-                }
-                PixelFormat::Bgr8 => {
-                    dst[dst_idx..dst_idx + 3].copy_from_slice(&[b, g, r]);
-                }
+                PixelFormat::Rgba8 => pixel.copy_from_slice(&[r, g, b, 255]),
+                PixelFormat::Bgra8 => pixel.copy_from_slice(&[b, g, r, 255]),
+                PixelFormat::Rgb8 => pixel.copy_from_slice(&[r, g, b]),
+                PixelFormat::Bgr8 => pixel.copy_from_slice(&[b, g, r]),
             }
         }
     }
 
-    Ok(EncodedBuffer {
-        size: dst_size,
-        stride: dst_stride,
-    })
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -186,6 +206,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::copy(PixelFormat::Rgba8, [11, 22, 33, 44, 0, 0, 0, 0, 55, 66, 77, 88, 0, 0, 0, 0])]
+    #[case::convert(PixelFormat::Bgr8, [33, 22, 11, 0, 0, 0, 0, 0, 77, 66, 55, 0, 0, 0, 0, 0])]
+    fn encodes_each_row_at_its_padded_stride(
+        #[case] format: PixelFormat,
+        #[case] expected: [u8; 16],
+    ) -> Result<(), PipeWireError> {
+        let dimensions = Dimensions::new(1, 2)?;
+        let frame = VideoFrame::packed(
+            dimensions,
+            PixelFormat::Rgba8,
+            0,
+            0,
+            vec![11, 22, 33, 44, 55, 66, 77, 88],
+        )?;
+        let layout = EncodedBuffer {
+            stride: 8,
+            size: 16,
+        };
+        let mut bytes = [u8::MAX; 16];
+        let encoded = encode_spa_frame_with_layout(&frame, format, dimensions, layout, &mut bytes)?;
+        assert_eq!((encoded, bytes), (layout, expected));
+        Ok(())
+    }
 
     #[rstest]
     #[case::rgba(SpaVideoFormat::Rgba, Some(PixelFormat::Rgba8))]
