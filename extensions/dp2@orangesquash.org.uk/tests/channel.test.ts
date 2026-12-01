@@ -73,6 +73,35 @@ it("reads replies until one does not continue", async () => {
   ]);
 });
 
+it("returns the last reply when a continuing stream closes between replies", async () => {
+  const first = { step: 1 };
+  const replies = [JSON.stringify({ parameters: first, continues: true })];
+  const seen: unknown[] = [];
+  let closed = false;
+  const channel = new VarlinkChannel(
+    "/run/dp2.sock",
+    () =>
+      Promise.resolve({
+        send: () => Promise.resolve(),
+        receive: () => Promise.resolve(replies.shift() ?? null),
+        close: () => {
+          closed = true;
+        },
+      }),
+    5000,
+  );
+
+  const last = await channel.exchange(
+    "WatchStatus",
+    {},
+    true,
+    (reply) => seen.push(reply),
+    null,
+  );
+
+  expect([last, seen, closed]).toStrictEqual([first, [first], true]);
+});
+
 it("stops reading replies once the exchange is cancelled", async () => {
   const { channel, connection } = channelWith([
     { parameters: { step: 1 }, continues: true },
