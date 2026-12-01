@@ -50,8 +50,8 @@ function writeAllBytes(
 function readUntilNul(
   dataIn: Gio.DataInputStream,
   cancellable: Gio.Cancellable | null,
-): Promise<string | Uint8Array> {
-  return new Promise<string | Uint8Array>((resolve, reject) => {
+): Promise<string | Uint8Array | null> {
+  return new Promise<string | Uint8Array | null>((resolve, reject) => {
     dataIn.read_upto_async(
       "\0",
       1,
@@ -60,6 +60,12 @@ function readUntilNul(
       (_src, res) => {
         try {
           const [line] = dataIn.read_upto_finish(res);
+          // GJS returns null for an empty message too. Its terminator is
+          // still buffered.
+          if (line === null && dataIn.get_available() === 0) {
+            resolve(null);
+            return;
+          }
           // read_upto leaves the NUL terminator in the stream. It is already
           // buffered, so this read does not block.
           dataIn.read_byte(cancellable);

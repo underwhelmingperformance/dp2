@@ -102,6 +102,7 @@ declare module "gi://Gio" {
 
     export class DataInputStream {
       constructor(params: { base_stream: InputStream });
+      get_available(): number;
       read_upto_async(
         stopChars: string,
         stopCharsLen: number,

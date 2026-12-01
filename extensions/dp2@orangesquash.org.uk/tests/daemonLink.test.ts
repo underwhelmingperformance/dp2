@@ -208,3 +208,48 @@ it("closes the native stream before returning from stop", async () => {
 
   expect(calls).toStrictEqual(["present", "close"]);
 });
+
+it("closes the native preview without opening a byte watch at EOF", async () => {
+  const calls: string[] = [];
+  const replies = [
+    JSON.stringify({
+      parameters: { stream: { serial: 42, size: { width: 640, height: 480 } } },
+      continues: true,
+    }),
+  ];
+  const preview: VarlinkConnection = {
+    send: () => {
+      calls.push("request");
+      return Promise.resolve();
+    },
+    receive: () => Promise.resolve(replies.shift() ?? null),
+    close: () => calls.push("socket closed"),
+  };
+  const link = new DaemonLink(
+    new Dp2Client(nativePreviewChannel(preview)),
+    new FakeUnit("active"),
+    () => {},
+    () => {},
+    {
+      load: () =>
+        Promise.resolve(() => {
+          calls.push("open");
+          return () => calls.push("close");
+        }),
+      present: () => calls.push("present"),
+    },
+  );
+
+  link.start();
+  link.followPreview(true);
+  await flushMicrotasks();
+  link.stop();
+
+  expect(calls).toStrictEqual([
+    "request",
+    "open",
+    "socket closed",
+    "present",
+    "close",
+  ]);
+});

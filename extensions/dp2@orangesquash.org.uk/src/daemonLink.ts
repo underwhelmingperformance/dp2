@@ -143,7 +143,16 @@ function previewStream(
       loaded ??= native.load();
       const open = await loaded;
       if (open !== null && !cancellable.is_cancelled()) {
-        await followNativePreview(client, cancellable, open, native.present);
+        const failure = await followNativePreview(
+          client,
+          cancellable,
+          open,
+          native.present,
+        );
+        if (failure === undefined || cancellable.is_cancelled()) {
+          return;
+        }
+        console.log(`dp2: using byte previews because ${failure}`);
       }
     }
     if (!cancellable.is_cancelled()) {
@@ -209,7 +218,7 @@ async function followNativePreview(
   parent: Gio.Cancellable,
   open: OpenPreview,
   present: NativePreview["present"],
-): Promise<void> {
+): Promise<string | undefined> {
   const cancellable = new Gio.Cancellable();
   const playback = previewPlayback(open, present);
   let failure: string | undefined;
@@ -232,7 +241,6 @@ async function followNativePreview(
         }),
       cancellable,
     );
-    failure ??= "the daemon closed the preview watch";
   } catch (error) {
     failure ??= String(error);
   } finally {
@@ -244,7 +252,5 @@ async function followNativePreview(
       }
     }
   }
-  if (!parent.is_cancelled()) {
-    console.log(`dp2: using byte previews because ${failure}`);
-  }
+  return failure;
 }

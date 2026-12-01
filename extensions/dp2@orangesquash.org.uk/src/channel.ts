@@ -11,8 +11,8 @@ import { decodeReply, encodeCall } from "./protocol.js";
 /** One connection to the Varlink service. */
 export interface VarlinkConnection {
   send(bytes: GLib.Bytes): Promise<void>;
-  /** Reads the next NUL-terminated message, without its terminator. */
-  receive(): Promise<string | Uint8Array>;
+  /** Reads a NUL-terminated message, or returns null at EOF between messages. */
+  receive(): Promise<string | Uint8Array | null>;
   close(): void;
 }
 
@@ -50,7 +50,8 @@ export class VarlinkChannel {
   /**
    * Sends one method call and passes each reply to `onReply`. Without `more`
    * the daemon sends a single reply. With `more` it keeps sending replies
-   * until one has `continues` unset or false. Resolves with the last reply.
+   * until one has `continues` unset or false, or closes the connection
+   * between replies. Resolves with the last reply.
    *
    * Only the first reply has a deadline, because the daemon sends later
    * replies when a job changes, and a model load can take longer than any
@@ -85,6 +86,9 @@ export class VarlinkChannel {
           return reply.parameters;
         }
         raw = await connection.receive();
+        if (raw === null) {
+          return reply.parameters;
+        }
       }
     } finally {
       connection.close();
@@ -119,7 +123,7 @@ export class VarlinkChannel {
     method: string,
     connection: VarlinkConnection,
     timeoutMs: number,
-  ): Promise<string | Uint8Array> {
+  ): Promise<string | Uint8Array | null> {
     return new Promise((resolve, reject) => {
       let timedOut = false;
       const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
