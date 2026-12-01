@@ -75,6 +75,13 @@ enum Command {
         /// Where to write the transformed model.
         output: PathBuf,
     },
+    /// Fuses single-precision attention blocks for WebGPU.
+    FuseWebgpuAttention {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the transformed model.
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -162,6 +169,12 @@ fn main() -> Result<(), CliError> {
             let mut model = Model::load(&model)?;
             model.transpose_gemm_weights()?;
             model.save(&output)?;
+        }
+        Command::FuseWebgpuAttention { model, output } => {
+            let mut model = Model::load(&model)?;
+            let count = model.fuse_webgpu_attention()?;
+            model.save(&output)?;
+            writeln!(stdout, "{count} fused attention blocks")?;
         }
     }
     Ok(())

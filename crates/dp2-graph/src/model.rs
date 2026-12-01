@@ -14,7 +14,7 @@ use crate::{
 /// An ONNX model held in memory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
-    proto: ModelProto,
+    pub(crate) proto: ModelProto,
 }
 
 /// The name, element type and shape of a graph input or output. A dimension
@@ -227,7 +227,7 @@ impl Model {
     }
 }
 
-fn summary(value: &ValueInfoProto) -> TensorSummary {
+pub(crate) fn summary(value: &ValueInfoProto) -> TensorSummary {
     let tensor = value.r#type.as_ref().and_then(|t| match &t.value {
         Some(type_proto::Value::TensorType(tensor)) => Some(tensor),
         _ => None,
