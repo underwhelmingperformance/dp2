@@ -565,6 +565,7 @@
       testScript = ''
         import ast
         import base64
+        import gzip
         import io
         import json
         import shlex
@@ -659,7 +660,12 @@
 
         with subtest("the Shell renders the output preview from a memfd"):
             actor = f"{TOGGLE}.previewItem.imageActor"
-            expected = dp2_await("preview", "--stage", "output", "--max-width", "640")
+            # The VM test driver can truncate a full preview on the command channel.
+            compressed = as_alice(
+                "set -o pipefail; dp2-await preview --stage output --max-width 640"
+                " | gzip -c | base64 -w0"
+            )
+            expected = json.loads(gzip.decompress(base64.b64decode(compressed)))
             texture = f"{actor}.content.get_texture()"
             size = shell_json(f"[{texture}.get_width(), {texture}.get_height()]")
             assert size == [expected["width"], expected["height"]], size
