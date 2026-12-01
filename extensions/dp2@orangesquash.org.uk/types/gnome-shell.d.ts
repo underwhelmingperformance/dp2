@@ -16,6 +16,8 @@ declare const global: {
   };
 };
 
+declare const console: { log(message: string): void };
+
 declare function logError(error: unknown, prefix?: string): void;
 
 declare class TextEncoder {
@@ -37,6 +39,8 @@ declare module "gi://GLib" {
     export const SOURCE_CONTINUE: boolean;
     export const SOURCE_REMOVE: boolean;
 
+    export const FileTest: { IS_DIR: number };
+    export function file_test(filename: string, test: number): boolean;
     export function getenv(variable: string): string | null;
     export function get_user_runtime_dir(): string;
     export function build_filenamev(args: string[]): string;
@@ -74,6 +78,8 @@ declare module "gi://Gio" {
     export class Cancellable {
       cancel(): void;
       is_cancelled(): boolean;
+      connect(callback: () => void): number;
+      disconnect(id: number): void;
     }
     export interface Icon {}
     export function icon_new_for_string(str: string): Icon;
@@ -213,6 +219,10 @@ declare module "gi://GObject" {
 
 declare module "gi://Cogl" {
   namespace Cogl {
+    export class Texture {
+      get_width(): number;
+      get_height(): number;
+    }
     export const PixelFormat: {
       RGBA_8888: number;
     };
@@ -232,6 +242,8 @@ declare module "gi://Atk" {
 }
 
 declare module "gi://Clutter" {
+  import type Cogl from "gi://Cogl";
+
   namespace Clutter {
     export const Orientation: {
       HORIZONTAL: number;
@@ -249,7 +261,16 @@ declare module "gi://Clutter" {
       RESIZE_ASPECT: number;
     };
 
+    export class TextureContent {
+      static new_from_texture(
+        texture: Cogl.Texture,
+        clip: null,
+      ): TextureContent;
+      invalidate(): void;
+    }
+
     export class Actor {
+      content: unknown;
       visible: boolean;
       reactive: boolean;
       accessible_name: string;
@@ -595,4 +616,42 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
   export const messageTray: {
     add(source: Source): void;
   };
+}
+
+declare module "gi://GIRepository?version=3.0" {
+  namespace GIRepository {
+    export class Repository {
+      static dup_default(): Repository;
+      get_version(namespace: string): string;
+      prepend_search_path(directory: string): void;
+      prepend_library_path(directory: string): void;
+    }
+  }
+
+  export default GIRepository;
+}
+
+declare module "gi://Dp2?version=1.0" {
+  import type Cogl from "gi://Cogl";
+
+  namespace Dp2 {
+    export class PreviewStream {
+      static new(
+        serial: number,
+        width: number,
+        height: number,
+        context: CoglContext,
+      ): PreviewStream | null;
+      readonly texture: Cogl.Texture | null;
+      connect(signal: "frame-ready", callback: () => void): number;
+      connect(
+        signal: "failed",
+        callback: (stream: PreviewStream, message: string) => void,
+      ): number;
+      disconnect(id: number): void;
+      close(): void;
+    }
+  }
+
+  export default Dp2;
 }

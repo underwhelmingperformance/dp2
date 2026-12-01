@@ -17,15 +17,15 @@ import type { PreviewFrameInfo } from "./generated/wire.js";
 
 import { PREVIEW_WIDTH } from "./previewWidth.js";
 const PREVIEW_HEIGHT = 176;
+const MAX_FRAME_HEIGHT = 4096;
 
-/**
- * Inline live video preview card rendered inside the top-bar popover using
- * St.ImageContent.
- */
+/** Live video in the Quick Settings menu. */
 export const PreviewMenuItem = GObject.registerClass(
   class PreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
     private container!: St.BoxLayout;
     private imageContent!: St.ImageContent;
+    private nativeTexture!: Cogl.Texture | null;
+    private nativeContent!: Clutter.TextureContent | null;
     private imageActor!: Clutter.Actor;
     private placeholder!: St.BoxLayout;
     private placeholderLabel!: St.Label;
@@ -48,6 +48,8 @@ export const PreviewMenuItem = GObject.registerClass(
         PREVIEW_WIDTH,
         PREVIEW_HEIGHT,
       );
+      this.nativeTexture = null;
+      this.nativeContent = null;
       this.imageActor = new Clutter.Actor({
         width: PREVIEW_WIDTH,
         height: PREVIEW_HEIGHT,
@@ -105,6 +107,9 @@ export const PreviewMenuItem = GObject.registerClass(
     }
 
     showPlaceholder(message: string): void {
+      if (this.nativeTexture !== null) {
+        return;
+      }
       if (this.frameBin.get_child() !== this.placeholder) {
         this.frameBin.set_child(this.placeholder);
       }
@@ -112,19 +117,45 @@ export const PreviewMenuItem = GObject.registerClass(
       this.imageActor.visible = false;
     }
 
+    updateTexture(texture: Cogl.Texture | null): void {
+      if (texture === null) {
+        this.imageActor.content = this.imageContent;
+        this.nativeTexture = null;
+        this.nativeContent = null;
+        return;
+      }
+      const current =
+        this.nativeTexture === texture ? this.nativeContent : null;
+      const content =
+        current ?? Clutter.TextureContent.new_from_texture(texture, null);
+      this.imageActor.content = content;
+      this.nativeTexture = texture;
+      this.nativeContent = content;
+      content.invalidate();
+      this.showImage(texture.get_width(), texture.get_height());
+    }
+
     updateFrame(frame: PreviewFrameInfo | null): void {
       if (
+        this.nativeTexture !== null ||
         !frame ||
         !frame.rgba_base64 ||
+        !Number.isInteger(frame.width) ||
+        !Number.isInteger(frame.height) ||
         frame.width <= 0 ||
-        frame.height <= 0
+        frame.width > PREVIEW_WIDTH ||
+        frame.height <= 0 ||
+        frame.height > MAX_FRAME_HEIGHT
       ) {
         return;
       }
 
-      const decoded = GLib.base64_decode(frame.rgba_base64);
       const expectedLen = frame.width * frame.height * 4;
-      if (decoded.length < expectedLen) {
+      if (frame.rgba_base64.length !== Math.ceil(expectedLen / 3) * 4) {
+        return;
+      }
+      const decoded = GLib.base64_decode(frame.rgba_base64);
+      if (decoded.length !== expectedLen) {
         return;
       }
 
@@ -139,12 +170,13 @@ export const PreviewMenuItem = GObject.registerClass(
         frame.width * 4,
       );
 
+      this.showImage(frame.width, frame.height);
+    }
+
+    private showImage(width: number, height: number): void {
       const aspectHeight = Math.max(
         130,
-        Math.min(
-          PREVIEW_HEIGHT,
-          Math.round((PREVIEW_WIDTH * frame.height) / frame.width),
-        ),
+        Math.min(PREVIEW_HEIGHT, Math.round((PREVIEW_WIDTH * height) / width)),
       );
       this.imageActor.set_size(PREVIEW_WIDTH, aspectHeight);
       this.frameBin.set_size(PREVIEW_WIDTH, aspectHeight);

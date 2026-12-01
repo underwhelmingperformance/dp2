@@ -12,7 +12,7 @@ export default class Dp2Extension extends Extension {
 
   override enable(): void {
     this.initTranslations();
-    this.camera = new DepthCamera();
+    this.camera = new DepthCamera(this.path);
   }
 
   override disable(): void {

@@ -2,16 +2,26 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type Cogl from "gi://Cogl";
+import Gio from "gi://Gio";
+
+import type { OpenPreview } from "./nativePreview.js";
 import type { Dp2Client } from "./client.js";
+import type { Replies } from "./generated/wire.js";
 import { PREVIEW_WIDTH } from "./previewWidth.js";
 import { DaemonPresenceMonitor, type UnitStateSource } from "./presence.js";
 import type { DaemonEvent } from "./state.js";
 import { type DaemonStream, DaemonWatcher } from "./watch.js";
 
+interface NativePreview {
+  load(): Promise<OpenPreview | null>;
+  present(texture: Cogl.Texture | null): void;
+}
+
 /**
- * Follows the daemon while its systemd unit runs: its status, its models and
- * its sources, and the output preview while `followPreview` asks for it. The
- * effects do not change while the daemon runs, so the link lists them each
+ * Follows status, models and sources while the daemon's systemd unit runs.
+ * The link also follows the output preview while the menu is open.
+ * The effects are fixed for each daemon run, so the link lists them each
  * time it opens the status stream.
  *
  * The streams stay closed while the unit is stopped, because opening the
@@ -30,11 +40,12 @@ export class DaemonLink {
     unit: UnitStateSource,
     onEvent: (event: DaemonEvent) => void,
     onFailure: (err: unknown) => void,
+    native?: NativePreview,
   ) {
     this.onEvent = onEvent;
     this.watcher = new DaemonWatcher(daemonStreams(client, onEvent), onFailure);
     this.previewWatcher = new DaemonWatcher(
-      [previewStream(client, onEvent)],
+      [previewStream(client, onEvent, native)],
       onFailure,
     );
     this.presence = new DaemonPresenceMonitor(unit, {
@@ -124,13 +135,116 @@ function daemonStreams(
 function previewStream(
   client: Dp2Client,
   onEvent: (event: DaemonEvent) => void,
+  native: NativePreview | undefined,
 ): DaemonStream {
+  let loaded: Promise<OpenPreview | null> | undefined;
   return async (cancellable) => {
+    if (native !== undefined) {
+      loaded ??= native.load();
+      const open = await loaded;
+      if (open !== null && !cancellable.is_cancelled()) {
+        await followNativePreview(client, cancellable, open, native.present);
+      }
+    }
+    if (!cancellable.is_cancelled()) {
+      await client.follow(
+        "WatchPreview",
+        { stage: "output", max_width: PREVIEW_WIDTH },
+        ({ frame }) => onEvent({ kind: "preview", frame }),
+        cancellable,
+      );
+    }
+  };
+}
+
+function previewPlayback(open: OpenPreview, present: NativePreview["present"]) {
+  let closeStream: (() => void) | undefined;
+  const close = () => {
+    const closing = closeStream;
+    closeStream = undefined;
+    if (closing === undefined) {
+      return;
+    }
+    try {
+      present(null);
+    } finally {
+      closing();
+    }
+  };
+  const update = (
+    { stream, frame }: Replies["WatchPreview"],
+    cancellable: Gio.Cancellable,
+    failed: (message: string) => void,
+  ): void => {
+    close();
+    if (cancellable.is_cancelled()) {
+      return;
+    }
+    if (stream === null) {
+      if (frame !== null) {
+        throw new Error(
+          "the daemon returned a byte preview to a stream request",
+        );
+      }
+      return;
+    }
+    closeStream = open(
+      stream,
+      (texture) => {
+        if (!cancellable.is_cancelled()) {
+          present(texture);
+        }
+      },
+      failed,
+    );
+    if (cancellable.is_cancelled()) {
+      close();
+    }
+  };
+  return { update, close };
+}
+
+async function followNativePreview(
+  client: Dp2Client,
+  parent: Gio.Cancellable,
+  open: OpenPreview,
+  present: NativePreview["present"],
+): Promise<void> {
+  const cancellable = new Gio.Cancellable();
+  const playback = previewPlayback(open, present);
+  let failure: string | undefined;
+  const cancel = parent.connect(() => {
+    try {
+      playback.close();
+    } finally {
+      cancellable.cancel();
+    }
+  });
+  try {
     await client.follow(
       "WatchPreview",
-      { stage: "output", max_width: PREVIEW_WIDTH },
-      ({ frame }) => onEvent({ kind: "preview", frame }),
+      { stage: "output", stream: true },
+      (reply) =>
+        playback.update(reply, cancellable, (message) => {
+          failure = message;
+          cancellable.cancel();
+          playback.close();
+        }),
       cancellable,
     );
-  };
+    failure ??= "the daemon closed the preview watch";
+  } catch (error) {
+    failure ??= String(error);
+  } finally {
+    try {
+      playback.close();
+    } finally {
+      if (cancel !== 0) {
+        parent.disconnect(cancel);
+      }
+    }
+  }
+  if (!parent.is_cancelled()) {
+    console.log(`dp2: using byte previews because ${failure}`);
+  }
 }

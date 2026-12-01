@@ -54,9 +54,16 @@ stream, it logs the error and follows the byte preview for that stage.
 
 ### The Shell extension
 
-GNOME Shell's JavaScript API has no way to make a texture from a DMA-BUF: St and
-Clutter take pixel data. The extension keeps the Varlink previews, which are
-small (288 pixels wide) and already read back only the thumbnail.
+The packaged extension loads `Dp2.PreviewStream` through a typelib. The module
+uses the Cogl ABI of the packaged Shell. It connects by node serial on the
+Shell's GLib main context. For each DMA-BUF, it imports an EGLImage and caches
+the Cogl texture until PipeWire removes the buffer. When the actor switches
+textures, an EGL fence delays returning the previous buffer until Cogl has
+finished sampling it.
+
+For shared-memory buffers the module uploads pixels into a reused Cogl texture.
+If the module or stream fails, the extension logs the reason and follows the
+288-pixel Varlink byte preview while the menu stays open.
 
 ## Verification
 

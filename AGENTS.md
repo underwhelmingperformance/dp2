@@ -80,6 +80,10 @@ Use British English for project-owned prose.
   descriptions, and `text.ts` translates them. Its unit tests run with vitest
   against stubs for the `gi://` modules and the Shell's `extension.js`
   (`just ts-test`), and `just ts-check` runs `tsc` and `oxlint`.
+- `dp2-shell-preview` consumes PipeWire previews on the Shell's GLib main
+  context. It exposes a Cogl texture through a GObject and a typelib. It imports
+  DMA-BUFs through EGL and uploads shared-memory frames into a reused texture.
+  It builds on Linux only.
 - `dp2-wire-ts` generates the extension's wire types and decoders
   (`src/generated/wire.ts`, not committed) from the service's interface
   description. `just ts-generate` writes them, and `ts-check` and `ts-test` run
@@ -118,8 +122,9 @@ Use British English for project-owned prose.
 - `unsafe_code` is denied across the workspace. `unsafe` code is for what no
   maintained crate offers through a safe API: Vulkan through `ash`, PipeWire's
   raw buffers, ONNX Runtime and HIP interfaces that `ort` does not wrap, and
-  kernel interfaces such as `mmap` and ioctls. When a crate covers the use
-  safely, as `memmap2` and `zerocopy` do, use the crate.
+  kernel interfaces such as `mmap` and ioctls, and the Shell preview's Cogl and
+  GLib C APIs. When a crate covers the use safely, as `memmap2` and `zerocopy`
+  do, use the crate.
 - Agree new `unsafe` code with the maintainer before adding it.
 - Each module or function that contains `unsafe` code says why with
   `#[expect(unsafe_code, reason = "...")]`. Each `unsafe` block has a
