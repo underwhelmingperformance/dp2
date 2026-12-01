@@ -667,8 +667,13 @@
             )
             expected = json.loads(gzip.decompress(base64.b64decode(compressed)))
             texture = f"{actor}.content.get_texture()"
-            size = shell_json(f"[{texture}.get_width(), {texture}.get_height()]")
-            assert size == [expected["width"], expected["height"]], size
+            stream_size = [expected["width"], expected["height"]]
+
+            # The menu shows byte previews until the first native frame arrives.
+            def shows_native_frame(_last_attempt):
+                return shell_json(f"[{texture}.get_width(), {texture}.get_height()]") == stream_size
+
+            retry(shows_native_frame)
 
             shell_eval(
                 "(() => {"
