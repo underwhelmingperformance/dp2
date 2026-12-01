@@ -25,8 +25,13 @@ use super::{
 };
 use crate::{
     CheckEnvironment, DepthPro2Config, ModelCache, ModelCatalog, ModelStoreError, OsStagingStorage,
-    RemoteRevision, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
+    RemoteRevision, VariantCheck, VariantKind, VariantMaker, VariantOutcome, VariantSpeed,
     fakes::{FakeSource, Remote, sha256_of, spec, staging_files, test_commit},
+};
+
+const VARIANT_SPEED: VariantSpeed = VariantSpeed {
+    original_median: std::time::Duration::from_millis(100),
+    variant_median: std::time::Duration::from_millis(60),
 };
 
 struct FakeLoader {
@@ -1471,14 +1476,17 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
 #[rstest]
 #[case::a_cpu_provider_makes_no_variant(
     ExecutionProvider::Cpu,
-    VariantOutcome::Passed { single_precision: Vec::new() },
+    VariantOutcome::Passed { single_precision: Vec::new(), speed: VARIANT_SPEED },
     &["depthpro2-s.onnx"],
     0,
     false
 )]
 #[case::a_passing_variant_replaces_the_model(
     ExecutionProvider::Migraphx,
-    VariantOutcome::Passed { single_precision: vec!["node_MatMul_250".to_owned()] },
+    VariantOutcome::Passed {
+        single_precision: vec!["node_MatMul_250".to_owned()],
+        speed: VARIANT_SPEED,
+    },
     &["depthpro2-s.onnx", "depthpro2-s.fp16.migraphx.onnx"],
     1,
     true
