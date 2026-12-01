@@ -16,7 +16,7 @@ use crate::{
 /// The Input page: the input preview, the cameras and the video files.
 pub(crate) struct InputPage {
     pub(crate) root: adw::PreferencesPage,
-    preview: PreviewView,
+    pub(crate) preview: PreviewView,
     cameras: adw::PreferencesGroup,
     no_cameras: adw::ActionRow,
     videos: adw::PreferencesGroup,

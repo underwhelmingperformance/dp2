@@ -2,8 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::cell::RefCell;
+
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use dp2_varlink::PreviewFrameInfo;
+use dp2_varlink::{PreviewFrameInfo, PreviewStreamInfo};
+use gstreamer::{self as gst, prelude::*};
 use gtk::{gdk, glib};
 use tracing::warn;
 
@@ -13,6 +16,7 @@ pub(crate) struct PreviewView {
     pub(crate) root: gtk::Stack,
     picture: gtk::Picture,
     placeholder: adw::StatusPage,
+    stream: RefCell<Option<PreviewPipeline>>,
 }
 
 impl PreviewView {
@@ -37,11 +41,33 @@ impl PreviewView {
             root,
             picture,
             placeholder,
+            stream: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn show_stream(
+        &self,
+        info: PreviewStreamInfo,
+        on_failure: impl Fn() + 'static,
+    ) -> Result<(), PreviewPipelineError> {
+        let (pipeline, paintable) = PreviewPipeline::open(info, on_failure)?;
+        self.picture.set_paintable(Some(&paintable));
+        self.root.set_visible_child(&self.picture);
+        self.stream.replace(Some(pipeline));
+        Ok(())
+    }
+
+    pub(crate) fn stop_stream(&self) {
+        if let Some(pipeline) = self.stream.take() {
+            self.picture.set_paintable(None::<&gdk::Paintable>);
+            self.root.set_visible_child(&self.placeholder);
+            drop(pipeline);
         }
     }
 
     /// Shows `frame`.
     pub(crate) fn show_frame(&self, frame: &PreviewFrameInfo) {
+        self.stop_stream();
         let Some(texture) = texture(frame) else {
             warn!(
                 sequence = frame.sequence,
@@ -57,8 +83,82 @@ impl PreviewView {
     pub(crate) fn show_placeholder(&self, title: &str, description: &str) {
         self.placeholder.set_title(title);
         self.placeholder.set_description(Some(description));
+        if self.stream.borrow().is_some() {
+            return;
+        }
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.root.set_visible_child(&self.placeholder);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreviewPipelineError {
+    #[error(transparent)]
+    GStreamer(#[from] glib::Error),
+    #[error(transparent)]
+    Setup(#[from] glib::BoolError),
+    #[error(transparent)]
+    State(#[from] gst::StateChangeError),
+    #[error("the preview pipeline has no message bus")]
+    NoBus,
+    #[error("the preview sink did not provide a paintable")]
+    NoPaintable,
+}
+
+struct PreviewPipeline {
+    pipeline: gst::Pipeline,
+    _bus_watch: gst::bus::BusWatchGuard,
+}
+
+impl PreviewPipeline {
+    fn open(
+        info: PreviewStreamInfo,
+        on_failure: impl Fn() + 'static,
+    ) -> Result<(Self, gdk::Paintable), PreviewPipelineError> {
+        gst::init()?;
+        let serial = info.serial;
+        let properties = gst::Structure::builder("preview")
+            .field("media.type", "Video")
+            .field("media.category", "Capture")
+            .field("media.role", "Production")
+            .field("node.name", "dp2-preview-stream-settings")
+            .field("node.dont-fallback", "true")
+            .build();
+        let source = gst::ElementFactory::make("pipewiresrc")
+            .property("target-object", serial.to_string())
+            .property("client-name", "dp2-preview-stream-settings")
+            .property("stream-properties", properties)
+            .build()?;
+        let sink = gst::ElementFactory::make("gtk4paintablesink")
+            .property("sync", false)
+            .build()?;
+        let paintable = sink
+            .property::<Option<gdk::Paintable>>("paintable")
+            .ok_or(PreviewPipelineError::NoPaintable)?;
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&source, &sink])?;
+        source.link(&sink)?;
+        let bus = pipeline.bus().ok_or(PreviewPipelineError::NoBus)?;
+        let bus_watch = bus.add_watch_local(move |_, message| {
+            if let gst::MessageView::Error(error) = message.view() {
+                warn!(%serial, error = %error.error(), debug = ?error.debug(), "opening the preview stream failed, using bytes");
+                on_failure();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        })?;
+        let preview = Self {
+            pipeline,
+            _bus_watch: bus_watch,
+        };
+        preview.pipeline.set_state(gst::State::Playing)?;
+        Ok((preview, paintable))
+    }
+}
+
+impl Drop for PreviewPipeline {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 

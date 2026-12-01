@@ -21,9 +21,9 @@ use crate::{
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
     FrameError, FrameRate, InputFrames, InputPreviewDemand, JobHandle, JobId, ModelControl,
     ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError,
-    PreviewFrame, PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory,
-    SourceInfo, SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor,
-    VideoFrame, VideoSink, VideoSource, downsample_preview,
+    PreviewFrame, PreviewOutputFactory, PreviewStage, PreviewWidth, SinkError, SinkInfo,
+    SourceError, SourceFactory, SourceInfo, SourceName, SourceStop, SourceTarget, Submission,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -275,6 +275,7 @@ struct ControllerInner {
     // Start must wait for Stop to disable the device. Closing the device can
     // wait for the backend, so Stop drops the source lock before disabling it.
     output_device: Mutex<Option<Arc<dyn OutputDevice>>>,
+    preview_output: Option<Arc<dyn PreviewOutputFactory>>,
     model_control: Option<Arc<dyn ModelControl>>,
     source: SourceSlot,
     input_preview: PreviewSlot,
@@ -304,6 +305,7 @@ pub struct PipelineBuilder {
     sink: SinkInfo,
     source_factory: Option<Arc<dyn SourceFactory>>,
     output_device: Option<Arc<dyn OutputDevice>>,
+    preview_output: Option<Arc<dyn PreviewOutputFactory>>,
     model_control: Option<Arc<dyn ModelControl>>,
     observer: Option<Arc<dyn StateObserver>>,
     end_of_stream: EndOfStream,
@@ -401,6 +403,26 @@ impl PipelineBuilder {
     /// ```
     pub fn output_device(mut self, device: Arc<dyn OutputDevice>) -> Self {
         self.output_device = Some(device);
+        self
+    }
+
+    /// Uses `factory` to publish preview video streams.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{PipelineBuilder, PreviewOutputFactory};
+    /// fn configure(
+    ///     builder: PipelineBuilder,
+    ///     factory: Arc<dyn PreviewOutputFactory>,
+    /// ) -> PipelineBuilder {
+    ///     builder.preview_output(factory)
+    /// }
+    /// ```
+    pub fn preview_output(mut self, factory: Arc<dyn PreviewOutputFactory>) -> Self {
+        self.preview_output = Some(factory);
         self
     }
 
@@ -592,6 +614,7 @@ impl PipelineBuilder {
                 observer: self.observer,
                 source_factory: self.source_factory,
                 output_device: Mutex::new(self.output_device),
+                preview_output: self.preview_output,
                 model_control: self.model_control,
                 source,
                 input_preview: PreviewSlot::default(),
@@ -637,6 +660,7 @@ impl PipelineController {
             sink,
             source_factory: None,
             output_device: None,
+            preview_output: None,
             model_control: None,
             observer: None,
             end_of_stream: EndOfStream::Exit,
@@ -1433,7 +1457,7 @@ impl PipelineController {
         stage: PreviewStage,
         max_width: PreviewWidth,
     ) -> Result<Option<PreviewFrame>, FrameError> {
-        let Some(frame) = self.preview(stage).latest(&self.inner.source) else {
+        let Some(frame) = self.preview_source_frame(stage) else {
             return Ok(None);
         };
         let preview = downsample_preview(&frame, max_width);
@@ -1441,6 +1465,47 @@ impl PipelineController {
             return Ok(None);
         }
         preview.map(Some)
+    }
+
+    /// Returns the latest frame of `stage`, which may reside on the GPU.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, PreviewStage, SinkInfo};
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Output".into(),
+    ///     },
+    /// )?;
+    /// assert!(
+    ///     controller
+    ///         .preview_source_frame(PreviewStage::Input)
+    ///         .is_none()
+    /// );
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn preview_source_frame(&self, stage: PreviewStage) -> Option<Arc<VideoFrame>> {
+        self.preview(stage).latest(&self.inner.source)
+    }
+
+    /// Returns the stream factory, if the daemon configured one.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::PipelineController;
+    /// fn supports_stream_previews(controller: &PipelineController) -> bool {
+    ///     controller.preview_output().is_some()
+    /// }
+    /// ```
+    #[must_use]
+    pub fn preview_output(&self) -> Option<&dyn PreviewOutputFactory> {
+        self.inner.preview_output.as_deref()
     }
 
     /// Returns a snapshot of the current pipeline status.

@@ -23,6 +23,7 @@ const PREVIEW_WIDTH: u32 = 640;
 /// Sends commands to the thread that talks to the daemon. The thread sends
 /// what the daemon reports as [`Event`]s, and it ends when the bridge and the
 /// event receiver are dropped.
+#[derive(Clone)]
 pub(crate) struct Bridge {
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -202,7 +203,7 @@ async fn follow(
     let mut previews: BTreeMap<PreviewStageKey, PreviewTask> = BTreeMap::new();
     for (stage, watching) in watched.iter() {
         if *watching {
-            previews.insert(*stage, start_preview(socket, (*stage).into(), events));
+            previews.insert(*stage, start_preview(socket, (*stage).into(), events, true));
         }
     }
 
@@ -227,9 +228,15 @@ async fn follow(
                     if watching {
                         previews
                             .entry(stage.into())
-                            .or_insert_with(|| start_preview(socket, stage, events));
+                            .or_insert_with(|| start_preview(socket, stage, events, true));
                     } else {
                         previews.remove(&stage.into());
+                    }
+                }
+                Some(Command::PreviewStreamFailed { stage }) => {
+                    let key = stage.into();
+                    if watched.get(&key) == Some(&true) {
+                        previews.insert(key, start_preview(socket, stage, events, false));
                     }
                 }
                 Some(Command::Reconnect) => {}
@@ -285,7 +292,8 @@ async fn execute(client: &mut Dp2VarlinkClient, command: Command) -> Result<(), 
             client.refresh_models().await?;
         }
         Command::ResetDepth => client.reset_depth_state().await?,
-        Command::WatchPreview { .. } | Command::Reconnect => {}
+        Command::WatchPreview { .. } | Command::PreviewStreamFailed { .. } | Command::Reconnect => {
+        }
     }
     Ok(())
 }
@@ -294,14 +302,45 @@ fn start_preview(
     socket: &Path,
     stage: PreviewStage,
     events: &async_channel::Sender<Event>,
+    try_stream: bool,
 ) -> PreviewTask {
     let socket = socket.to_path_buf();
     let events = events.clone();
     PreviewTask(tokio::task::spawn_local(async move {
+        if try_stream {
+            match follow_preview_stream(&socket, stage, &events).await {
+                Ok(()) => return,
+                Err(error) => {
+                    warn!(%error, ?stage, "opening the preview stream failed, using bytes");
+                }
+            }
+        }
         if let Err(err) = follow_preview(&socket, stage, &events).await {
             warn!(error = %err, ?stage, "the preview stopped");
         }
     }))
+}
+
+async fn follow_preview_stream(
+    socket: &Path,
+    stage: PreviewStage,
+    events: &async_channel::Sender<Event>,
+) -> Result<(), VarlinkError> {
+    let mut client = Dp2VarlinkClient::connect(socket).await?;
+    let mut replies = std::pin::pin!(client.watch_preview_stream(stage).await?);
+    while let Some(stream) = replies.next().await {
+        if events
+            .send(Event::PreviewStream {
+                stage,
+                stream: stream?,
+            })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
 }
 
 async fn follow_preview(

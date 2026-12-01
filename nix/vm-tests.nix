@@ -1456,6 +1456,7 @@
 
         environment.systemPackages = [
           dp2Await
+          dp2Consume
           pkgs.jq
           pkgs.pipewire
         ];
@@ -1505,6 +1506,21 @@
             journal = as_alice("journalctl --user -u dp2.service -o cat")
             assert "imported a camera DMA-BUF" in journal, journal
             assert "importing camera frames on the CPU" not in journal, journal
+
+        with subtest("preview streams send the same frames as the byte previews"):
+            for stage in ("input", "output"):
+                preview = dp2_await("preview", "--stage", stage, "--max-width", "640")
+                expected = base64.b64decode(preview["rgba_base64"])
+                streamed = dp2_await("preview-stream", "--stage", stage)
+                node = f"dp2-preview-stream-{stage}"
+                assert (streamed["name"], streamed["class"], streamed["size"]) == (
+                    node,
+                    "Stream/Output/Video",
+                    {"width": preview["width"], "height": preview["height"]},
+                )
+                pixels = base64.b64decode(streamed["pixels"])
+                assert pixels == expected * 3, (stage, len(pixels), len(expected))
+                as_alice(f"dp2-await node {node} --absent")
 
         with subtest("a camera that sends only Motion JPEG is decoded"):
             dp2_await("sources", 'any(s["name"] == "dp2-test-camera-mjpeg" for s in sources)')

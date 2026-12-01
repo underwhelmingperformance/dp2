@@ -38,6 +38,11 @@ pub enum Command {
         /// Whether to follow it.
         watching: bool,
     },
+    /// Follow byte previews after a video stream could not be opened.
+    PreviewStreamFailed {
+        /// The stage of the preview.
+        stage: PreviewStage,
+    },
     /// Connect again after the connection was lost.
     Reconnect,
 }

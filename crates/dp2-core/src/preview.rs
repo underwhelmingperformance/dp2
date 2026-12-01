@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use crate::{DeviceFrame, Dimensions, FrameError, VideoFrame};
+use crate::{DeviceFrame, Dimensions, FrameError, SinkError, VideoFrame, VideoSink};
 
 /// The point in the pipeline that a preview shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -23,6 +23,36 @@ pub enum PreviewStage {
     Input,
     /// The frames that the virtual camera publishes.
     Output,
+}
+
+/// A published preview node and the sink that keeps it open.
+pub struct PreviewOutput {
+    /// The node's PipeWire object serial.
+    pub serial: u64,
+    /// The sink that sends frames to the node.
+    pub sink: Box<dyn VideoSink>,
+}
+
+/// Opens a video stream for a stage of the preview.
+pub trait PreviewOutputFactory: Send + Sync {
+    /// Opens the stream for `stage` at `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sink error if the node could not be published.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{Dimensions, PreviewOutput, PreviewOutputFactory, PreviewStage};
+    /// fn open(
+    ///     factory: &dyn PreviewOutputFactory,
+    /// ) -> Result<PreviewOutput, Box<dyn std::error::Error>> {
+    ///     Ok(factory.open(PreviewStage::Input, Dimensions::new(640, 360)?)?)
+    /// }
+    /// ```
+    fn open(&self, stage: PreviewStage, dimensions: Dimensions)
+    -> Result<PreviewOutput, SinkError>;
 }
 
 /// Whether the pipeline has any leases for the input preview.
@@ -106,6 +136,35 @@ impl PreviewWidth {
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+
+    /// Returns the size of a preview of `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a frame error if the preview dimensions are invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, PreviewWidth};
+    /// assert_eq!(
+    ///     PreviewWidth::THUMBNAIL.dimensions(Dimensions::new(1280, 720)?)?,
+    ///     Dimensions::new(640, 360)?,
+    /// );
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    pub fn dimensions(self, source: Dimensions) -> Result<Dimensions, FrameError> {
+        let width = self.get();
+        if source.width() <= width {
+            return Ok(source);
+        }
+        let height =
+            (u64::from(source.height()) * u64::from(width)).div_ceil(u64::from(source.width()));
+        Dimensions::new(
+            width,
+            u32::try_from(height).unwrap_or(source.height()).max(1),
+        )
     }
 }
 
@@ -196,17 +255,9 @@ pub fn downsample_preview(
     frame: &VideoFrame,
     max_width: PreviewWidth,
 ) -> Result<PreviewFrame, FrameError> {
-    let max_width = max_width.get();
-    let src_w = frame.dimensions().width();
-    let src_h = frame.dimensions().height();
-    let (dst_w, dst_h) = if src_w <= max_width {
-        (src_w, src_h)
-    } else {
-        let scaled_h = (u64::from(src_h) * u64::from(max_width)).div_ceil(u64::from(src_w));
-        let dst_h = u32::try_from(scaled_h).unwrap_or(src_h).max(1);
-        (max_width, dst_h)
-    };
-    let dimensions = Dimensions::new(dst_w, dst_h)?;
+    let dimensions = max_width.dimensions(frame.dimensions())?;
+    let dst_w = dimensions.width();
+    let dst_h = dimensions.height();
     let thumbnail = frame
         .device()
         .and_then(DeviceFrame::thumbnail)

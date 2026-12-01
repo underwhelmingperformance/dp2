@@ -125,6 +125,16 @@ _: {
             pkgs.gettext
             pkgs.wrapGAppsHook4
           ];
+        preFixup = let
+          plugins = with pkgs.gst_all_1; [
+            gstreamer.out
+            gst-plugins-base
+            gst-plugins-rs
+            pkgs.pipewire
+          ];
+        in ''
+          gappsWrapperArgs+=(--prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPath "lib/gstreamer-1.0" plugins})
+        '';
         DP2_SETTINGS_LOCALE_DIR = "${placeholder "out"}/share/locale";
         postInstall = ''
           data=crates/dp2-settings/data

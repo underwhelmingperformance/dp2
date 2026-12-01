@@ -9,7 +9,7 @@
 
 use std::{
     os::fd::BorrowedFd,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ use crate::{
     MemoryPurpose,
     pass::{Binding, DescriptorSet, Pipeline},
     resources::HostBuffer,
+    thumbnail::{PreparedThumbnail, Thumbnailer},
 };
 
 const PACK_OUTPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pack_output.spv"));
@@ -54,6 +55,12 @@ impl GpuOutputAllocator {
 }
 
 impl OutputMemoryAllocator for GpuOutputAllocator {
+    fn supports_dma_buf(&self) -> bool {
+        self.context
+            .get()
+            .is_some_and(|context| context.can_export_dma_buf() && context.can_export_fences())
+    }
+
     fn allocate(&self, kind: OutputKind, name: &str, len: usize) -> Option<Box<dyn OutputMemory>> {
         if kind == OutputKind::MemFd {
             return match MappedMemfd::new(name, len) {
@@ -78,15 +85,34 @@ impl OutputMemoryAllocator for GpuOutputAllocator {
     }
 }
 
-/// A write into [`ExportedMemory`] that keeps its frame and any conversion
+/// A write into [`ExportedMemory`] that keeps its frame and any GPU
 /// resources alive until the submission finishes.
-struct DeviceWrite {
+struct DeviceWrite<Resources> {
     work: GpuWork,
     _frame: VideoFrame,
-    _output: OutputWrite,
+    _resources: Mutex<Resources>,
 }
 
-impl PendingWrite for DeviceWrite {
+pub(crate) struct OutputThumbnail {
+    source: Dimensions,
+    pass: Mutex<Thumbnailer>,
+}
+
+struct PreviewWrite {
+    pack: Option<OutputWrite>,
+    target: ThumbnailTarget,
+    thumbnail: Arc<OutputThumbnail>,
+}
+
+enum ThumbnailTarget {
+    Exported {
+        buffer: vk::Buffer,
+        descriptors: DescriptorSet,
+    },
+    Intermediate(PreparedThumbnail),
+}
+
+impl<Resources: Send> PendingWrite for DeviceWrite<Resources> {
     fn sync_file(&mut self) -> Result<Option<BorrowedFd<'_>>, ErrorCause> {
         self.work.export_sync_file().map_err(ErrorCause::new)
     }
@@ -103,6 +129,75 @@ enum OutputWrite {
         size: u32,
     },
     Convert(OutputConversion),
+}
+
+impl PreviewWrite {
+    fn new(
+        context: &Arc<GpuContext>,
+        gpu: &GpuFrame,
+        target: vk::Buffer,
+        format: PixelFormat,
+        size: u32,
+        pipeline: &OnceLock<Arc<Pipeline>>,
+        thumbnail: Arc<OutputThumbnail>,
+    ) -> Result<Self, GpuError> {
+        let pass = thumbnail
+            .pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gpu.format() == format {
+            let descriptors = pass.prepare_target(context, gpu.buffer(), target)?;
+            drop(pass);
+            return Ok(Self {
+                pack: None,
+                thumbnail,
+                target: ThumbnailTarget::Exported {
+                    buffer: target,
+                    descriptors,
+                },
+            });
+        }
+
+        let intermediate = pass.prepare_with_new_descriptors(context, gpu.buffer())?;
+        drop(pass);
+        let conversion = OutputConversion::new(
+            context,
+            intermediate.buffer(),
+            gpu.format(),
+            target,
+            format,
+            size,
+            pipeline,
+        )?;
+        Ok(Self {
+            pack: Some(OutputWrite::Convert(conversion)),
+            thumbnail,
+            target: ThumbnailTarget::Intermediate(intermediate),
+        })
+    }
+
+    fn record(&self, device: &ash::Device, commands: vk::CommandBuffer) {
+        let pass = self
+            .thumbnail
+            .pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &self.target {
+            ThumbnailTarget::Exported {
+                buffer,
+                descriptors,
+            } => {
+                pass.record_with_descriptors(device, commands, descriptors, *buffer);
+            }
+            ThumbnailTarget::Intermediate(thumbnail) => {
+                pass.record_prepared(device, commands, thumbnail);
+            }
+        }
+        drop(pass);
+        if let Some(pack) = &self.pack {
+            pack.record(device, commands);
+        }
+    }
 }
 
 impl OutputWrite {
@@ -163,7 +258,8 @@ struct OutputConversion {
 impl OutputConversion {
     fn new(
         context: &Arc<GpuContext>,
-        gpu: &GpuFrame,
+        source: vk::Buffer,
+        source_format: PixelFormat,
         target: vk::Buffer,
         format: PixelFormat,
         size: u32,
@@ -171,7 +267,7 @@ impl OutputConversion {
     ) -> Result<Self, GpuError> {
         let packed_24bit = matches!(format, PixelFormat::Rgb8 | PixelFormat::Bgr8);
         let pixels = size / if packed_24bit { 3 } else { 4 };
-        let source_is_bgra = gpu.format() == PixelFormat::Bgra8;
+        let source_is_bgra = source_format == PixelFormat::Bgra8;
         let target_is_bgr = matches!(format, PixelFormat::Bgra8 | PixelFormat::Bgr8);
         let values = [
             pixels,
@@ -190,7 +286,7 @@ impl OutputConversion {
         let descriptors = DescriptorSet::new(
             context,
             &[
-                Binding::Storage(gpu.buffer()),
+                Binding::Storage(source),
                 Binding::Storage(target),
                 Binding::Uniform(params.buffer),
             ],
@@ -212,6 +308,39 @@ impl OutputConversion {
                 1,
             ],
         })
+    }
+}
+
+impl ExportedMemory {
+    fn packed_size(
+        &self,
+        dimensions: Dimensions,
+        format: PixelFormat,
+        stride: usize,
+    ) -> Option<u32> {
+        let packed = dimensions.width() as usize * format.bytes_per_pixel();
+        let size = packed.checked_mul(dimensions.height() as usize)?;
+        if stride != packed || size > self.len() {
+            return None;
+        }
+        u32::try_from(size).ok()
+    }
+
+    fn submit_write<Resources: Send + 'static>(
+        &self,
+        frame: &VideoFrame,
+        resources: Resources,
+        record: impl FnOnce(&Resources, &ash::Device, vk::CommandBuffer),
+    ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+        let work = GpuWork::submit(self.context(), |device, command_buffer| {
+            record(&resources, device, command_buffer);
+        })
+        .map_err(ErrorCause::new)?;
+        Ok(Some(Box::new(DeviceWrite {
+            work,
+            _frame: frame.clone(),
+            _resources: Mutex::new(resources),
+        })))
     }
 }
 
@@ -251,14 +380,7 @@ impl OutputMemory for ExportedMemory {
         if !gpu.is_on(self.context()) || gpu.dimensions() != dimensions {
             return Ok(None);
         }
-        let packed = dimensions.width() as usize * format.bytes_per_pixel();
-        let Some(size) = packed.checked_mul(dimensions.height() as usize) else {
-            return Ok(None);
-        };
-        if stride != packed || size > Self::len(self) {
-            return Ok(None);
-        }
-        let Ok(size) = u32::try_from(size) else {
+        let Some(size) = self.packed_size(dimensions, format, stride) else {
             return Ok(None);
         };
         let target = self.buffer();
@@ -272,7 +394,8 @@ impl OutputMemory for ExportedMemory {
             OutputWrite::Convert(
                 OutputConversion::new(
                     self.context(),
-                    gpu,
+                    gpu.buffer(),
+                    gpu.format(),
                     target,
                     format,
                     size,
@@ -281,15 +404,73 @@ impl OutputMemory for ExportedMemory {
                 .map_err(ErrorCause::new)?,
             )
         };
-        let work = GpuWork::submit(self.context(), |device, command_buffer| {
-            output.record(device, command_buffer);
-        })
+        self.submit_write(frame, output, OutputWrite::record)
+    }
+
+    fn write_preview_on_device(
+        &self,
+        frame: &VideoFrame,
+        dimensions: Dimensions,
+        format: PixelFormat,
+        stride: usize,
+    ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+        if frame.dimensions() == dimensions {
+            return self.write_on_device(frame, dimensions, format, stride);
+        }
+
+        let Some(gpu) = frame
+            .device()
+            .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
+        else {
+            return Ok(None);
+        };
+        if !gpu.is_on(self.context()) {
+            return Ok(None);
+        }
+        let Some(size) = self.packed_size(dimensions, format, stride) else {
+            return Ok(None);
+        };
+
+        let mut cached = self
+            .thumbnail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cached
+            .as_ref()
+            .is_none_or(|thumbnail| thumbnail.source != frame.dimensions())
+        {
+            let Some(pass) = Thumbnailer::new(self.context(), frame.dimensions(), gpu.buffer())
+                .map_err(ErrorCause::new)?
+            else {
+                return Ok(None);
+            };
+            *cached = Some(Arc::new(OutputThumbnail {
+                source: frame.dimensions(),
+                pass: Mutex::new(pass),
+            }));
+        }
+
+        let thumbnail = Arc::clone(cached.as_ref().expect("the thumbnail pass is ready"));
+        drop(cached);
+        let thumbnail_dimensions = thumbnail
+            .pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dimensions();
+        if thumbnail_dimensions != dimensions {
+            return Ok(None);
+        }
+        let output = PreviewWrite::new(
+            self.context(),
+            gpu,
+            self.buffer(),
+            format,
+            size,
+            &self.output_pipeline,
+            thumbnail,
+        )
         .map_err(ErrorCause::new)?;
-        Ok(Some(Box::new(DeviceWrite {
-            work,
-            _frame: frame.clone(),
-            _output: output,
-        })))
+        self.submit_write(frame, output, PreviewWrite::record)
     }
 }
 
@@ -350,12 +531,72 @@ mod tests {
         let pipeline = OnceLock::new();
         let write = OutputWrite::Convert(OutputConversion::new(
             context,
-            gpu,
+            gpu.buffer(),
+            gpu.format(),
             target.buffer,
             format,
             u32::try_from(size)?,
             &pipeline,
         )?);
+        Submission::record(context, |device, commands| write.record(device, commands))?.run()?;
+
+        assert_eq!(target.bytes(), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::rgba(PixelFormat::Rgba8)]
+    #[case::bgra(PixelFormat::Bgra8)]
+    #[case::rgb(PixelFormat::Rgb8)]
+    #[case::bgr(PixelFormat::Bgr8)]
+    #[ignore = "needs a Vulkan device"]
+    fn packs_preview_like_the_pipewire_cpu_encoder(
+        #[case] format: PixelFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use dp2_core::PreviewWidth;
+
+        let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+        let context = lazy.get().ok_or("no Vulkan device")?;
+        let source = Dimensions::new(1280, 5)?;
+        let pixels: Vec<u8> = (0..source.pixel_count())
+            .flat_map(|index| {
+                let [low, high, ..] = index.to_le_bytes();
+                [low, high, low ^ high ^ 0x7b, 255]
+            })
+            .collect();
+        let captured = CapturedFrame::new(source, CaptureFormat::Rgba, &pixels, 1280 * 4, 0, 0);
+        let frame = GpuImporter::new(Arc::clone(&lazy)).import(&captured)?;
+        let cpu_frame = VideoFrame::packed(source, PixelFormat::Rgba8, 0, 0, pixels)?;
+        let gpu = frame
+            .device()
+            .and_then(|device| device.as_any().downcast_ref::<GpuFrame>())
+            .ok_or("the importer returned a CPU frame")?;
+        let dimensions = PreviewWidth::THUMBNAIL.dimensions(source)?;
+        let size = dimensions.pixel_count() * format.bytes_per_pixel();
+        let mut expected = vec![0; size];
+        encode_spa_frame(&cpu_frame, format, dimensions, &mut expected)?;
+
+        let target = HostBuffer::new(
+            context,
+            size,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryPurpose::Readback,
+        )?;
+        let pass = Thumbnailer::new(context, source, gpu.buffer())?
+            .ok_or("the frame does not need downsampling")?;
+        let thumbnail = Arc::new(OutputThumbnail {
+            source,
+            pass: Mutex::new(pass),
+        });
+        let write = PreviewWrite::new(
+            context,
+            gpu,
+            target.buffer,
+            format,
+            u32::try_from(size)?,
+            &OnceLock::new(),
+            thumbnail,
+        )?;
         Submission::record(context, |device, commands| write.record(device, commands))?.run()?;
 
         assert_eq!(target.bytes(), expected);

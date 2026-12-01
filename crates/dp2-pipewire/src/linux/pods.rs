@@ -189,7 +189,10 @@ fn fixed(value: &Value) -> Value {
     }
 }
 
-pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u8>, PipeWireError> {
+pub(super) fn build_sink_format_pod(
+    config: &PipeWireSinkConfig,
+    format: OutputFormat,
+) -> Result<Vec<u8>, PipeWireError> {
     let preferred = VideoFormat::from(SpaVideoFormat::from(config.format));
     let rect = Rectangle {
         width: config.dimensions.width(),
@@ -218,6 +221,13 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
         ),
         spa::pod::property!(FormatProperties::VideoSize, Rectangle, rect),
     );
+    if format == OutputFormat::PreviewDmaBuf {
+        obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY,
+            value: Value::Long(0),
+        });
+    }
     obj.properties.push(Property {
         key: spa::sys::SPA_FORMAT_VIDEO_framerate,
         flags: PropertyFlags::empty(),
@@ -236,10 +246,24 @@ pub(super) fn build_sink_format_pod(config: &PipeWireSinkConfig) -> Result<Vec<u
     serialize_object(obj)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputFormat {
+    Camera,
+    PreviewMemFd,
+    PreviewDmaBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputBufferTypes {
+    SharedMemory,
+    DmaBuf,
+    Either,
+}
+
 pub(super) fn build_buffers_pod(
     dimensions: Dimensions,
     format: PixelFormat,
-    dma_buf: bool,
+    buffers: OutputBufferTypes,
 ) -> Result<Vec<u8>, PipeWireError> {
     let too_large = |_| PipeWireError::FrameTooLarge {
         width: dimensions.width(),
@@ -250,11 +274,13 @@ pub(super) fn build_buffers_pod(
     let size = i32::try_from((dimensions.height() as usize) * usize::try_from(stride).unwrap_or(0))
         .map_err(too_large)?;
 
-    let mut data_types = (1u32 << spa::sys::SPA_DATA_MemPtr) | (1u32 << spa::sys::SPA_DATA_MemFd);
-    if dma_buf {
-        data_types |= 1u32 << spa::sys::SPA_DATA_DmaBuf;
-    }
-    let data_types = i32::try_from(data_types).unwrap_or(1);
+    let shared = (1i32 << spa::sys::SPA_DATA_MemPtr) | (1i32 << spa::sys::SPA_DATA_MemFd);
+    let dma_buf = 1i32 << spa::sys::SPA_DATA_DmaBuf;
+    let data_types = match buffers {
+        OutputBufferTypes::SharedMemory => shared,
+        OutputBufferTypes::DmaBuf => dma_buf,
+        OutputBufferTypes::Either => shared | dma_buf,
+    };
 
     let obj = Object {
         type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
@@ -424,6 +450,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::memfd(OutputFormat::PreviewMemFd)]
+    #[case::dma_buf(OutputFormat::PreviewDmaBuf)]
+    fn previews_offer_the_formats_they_can_pack(
+        #[case] offer: OutputFormat,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let config = PipeWireSinkConfig::new("dp2-test", "Test", Dimensions::new(4, 2)?);
+        let pod = build_sink_format_pod(&config, offer)?;
+        let id = |format: VideoFormat| spa::utils::Id(format.as_raw());
+        let layouts = Value::Choice(ChoiceValue::Id(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Enum {
+                default: id(VideoFormat::RGBA),
+                alternatives: [
+                    VideoFormat::RGBA,
+                    VideoFormat::BGRA,
+                    VideoFormat::RGB,
+                    VideoFormat::BGR,
+                ]
+                .map(id)
+                .to_vec(),
+            },
+        )));
+
+        assert_eq!(
+            offers(&[pod]),
+            vec![(
+                Some(Value::Id(spa::utils::Id(MediaSubtype::Raw.as_raw()))),
+                Some(layouts),
+            )],
+        );
+        Ok(())
+    }
+
+    #[rstest]
     #[case::raw(
         MediaSubtype::Raw,
         Some(VideoFormat::YUY2),
@@ -538,7 +598,7 @@ mod tests {
         let mut config = PipeWireSinkConfig::new("dp2-test", "Test", Dimensions::new(4, 2)?);
         config.framerate = FrameRate::new(25, 1).ok_or("25 fps is a valid rate")?;
         config.rate_offer = rate_offer;
-        let bytes = build_sink_format_pod(&config)?;
+        let bytes = build_sink_format_pod(&config, OutputFormat::Camera)?;
 
         let (_, value) =
             PodDeserializer::deserialize_any_from(&bytes).expect("the format is a valid pod");

@@ -77,7 +77,7 @@ pub use ports::{
     VideoDeviceDescriptor, VideoSink, VideoSource,
 };
 pub use preview::{
-    InputPreviewDemand, InvalidPreviewWidth, PreviewFrame, PreviewStage, PreviewWidth,
-    downsample_preview,
+    InputPreviewDemand, InvalidPreviewWidth, PreviewFrame, PreviewOutput, PreviewOutputFactory,
+    PreviewStage, PreviewWidth, downsample_preview,
 };
 pub use source_stop::{SourceStop, StopRegistration};

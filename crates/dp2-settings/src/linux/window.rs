@@ -144,6 +144,13 @@ impl SettingsWindow {
         }
     }
 
+    pub(crate) fn preview(&self, stage: PreviewStage) -> &super::preview::PreviewView {
+        match stage {
+            PreviewStage::Input => &self.input.preview,
+            PreviewStage::Output => &self.effects.preview,
+        }
+    }
+
     pub(crate) fn render(&self, state: &SettingsState, change: &Change) {
         if *change == Change::Connection {
             self.stack.set_visible_child_name(match state.connection() {

@@ -43,6 +43,10 @@ pub(crate) struct PreparedThumbnail {
 }
 
 impl PreparedThumbnail {
+    pub(crate) fn buffer(&self) -> vk::Buffer {
+        self.output.buffer()
+    }
+
     pub(crate) fn into_buffer(self) -> PooledBuffer {
         self.output
     }
@@ -113,13 +117,22 @@ impl Thumbnailer {
         )
     }
 
+    pub(crate) fn prepare_target(
+        &self,
+        context: &Arc<GpuContext>,
+        source: vk::Buffer,
+        target: vk::Buffer,
+    ) -> Result<DescriptorSet, GpuError> {
+        Self::descriptors(context, source, target, self.sizes.buffer)
+    }
+
     pub(crate) fn prepare_with_new_descriptors(
         &self,
         context: &Arc<GpuContext>,
         source: vk::Buffer,
     ) -> Result<PreparedThumbnail, GpuError> {
         let output = self.frames.take()?;
-        let descriptors = Self::descriptors(context, source, output.buffer(), self.sizes.buffer)?;
+        let descriptors = self.prepare_target(context, source, output.buffer())?;
         Ok(PreparedThumbnail {
             descriptors,
             output,
@@ -171,11 +184,11 @@ impl Thumbnailer {
             device,
             command_buffer,
             &thumbnail.descriptors,
-            thumbnail.output.buffer(),
+            thumbnail.buffer(),
         );
     }
 
-    fn record_with_descriptors(
+    pub(crate) fn record_with_descriptors(
         &self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,

@@ -16,9 +16,9 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded, unbounded};
 use dp2_core::{
-    ChangeSubscription, CpuImporter, FrameImport, FrameImporter, ImportError,
-    OutputMemoryAllocator, SinkInfo, SourceInfo, SourceKind, SourceName, SourceTarget,
-    VideoDeviceDescriptor, VideoFrame,
+    ChangeSubscription, CpuImporter, Dimensions, FrameImport, FrameImporter, ImportError,
+    OutputMemoryAllocator, PreviewOutput, PreviewOutputFactory, PreviewStage, SinkError, SinkInfo,
+    SourceInfo, SourceKind, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use super::{
     PipeWireVideoSink, PipeWireVideoSource,
     capture::{self, Capture, CaptureSender},
-    output::{self, Output},
+    output::{self, Output, OutputRole},
     sources::SourceList,
 };
 use crate::{
@@ -49,6 +49,8 @@ pub(super) struct ImportJob {
     pub(super) import: FrameImport,
 }
 
+type OutputReply = Sender<Result<(StreamId, Option<u64>), PipeWireError>>;
+
 /// A request to the PipeWire thread.
 enum Command {
     OpenCapture {
@@ -58,8 +60,9 @@ enum Command {
     },
     OpenOutput {
         config: PipeWireSinkConfig,
+        role: OutputRole,
         alive: Arc<AtomicBool>,
-        reply: Sender<Result<StreamId, PipeWireError>>,
+        reply: OutputReply,
     },
     Publish {
         id: StreamId,
@@ -326,18 +329,31 @@ impl PipeWireConnection {
         &self,
         config: PipeWireSinkConfig,
     ) -> Result<PipeWireVideoSink, PipeWireError> {
+        self.open_video_output(config, OutputRole::Camera)
+            .map(|(sink, _)| sink)
+    }
+
+    fn open_video_output(
+        &self,
+        config: PipeWireSinkConfig,
+        role: OutputRole,
+    ) -> Result<(PipeWireVideoSink, Option<u64>), PipeWireError> {
         let info = SinkInfo {
             name: config.node_name.clone(),
             description: config.node_description.clone(),
         };
         let alive = Arc::new(AtomicBool::new(true));
         let thread_alive = Arc::clone(&alive);
-        let id = self.request(|reply| Command::OpenOutput {
+        let (id, serial) = self.request(|reply| Command::OpenOutput {
             config,
+            role,
             alive: thread_alive,
             reply,
         })??;
-        Ok(PipeWireVideoSink::new(info, id, alive, self.clone()))
+        Ok((
+            PipeWireVideoSink::new(info, id, alive, self.clone()),
+            serial,
+        ))
     }
 
     /// Returns the cameras in the PipeWire graph, sorted by node name.
@@ -531,6 +547,31 @@ impl Closing {
     }
 }
 
+impl PreviewOutputFactory for PipeWireConnection {
+    fn open(
+        &self,
+        stage: PreviewStage,
+        dimensions: Dimensions,
+    ) -> Result<PreviewOutput, SinkError> {
+        let (node, description) = match stage {
+            PreviewStage::Input => ("dp2-preview-stream-input", "dp2 input preview"),
+            PreviewStage::Output => ("dp2-preview-stream-output", "dp2 output preview"),
+        };
+        let config = PipeWireSinkConfig::new(node, description, dimensions);
+        let (sink, serial) = self.open_video_output(config, OutputRole::Preview)?;
+        let serial = serial.ok_or(PipeWireError::PreviewNodeUnavailable)?;
+        Ok(PreviewOutput {
+            serial,
+            sink: Box::new(sink),
+        })
+    }
+}
+
+struct PreviewRegistration {
+    id: StreamId,
+    reply: OutputReply,
+}
+
 /// The streams on the PipeWire thread.
 struct Streams {
     core: pw::core::CoreRc,
@@ -544,6 +585,8 @@ struct Streams {
     next_id: u64,
     captures: HashMap<StreamId, Capture>,
     outputs: HashMap<StreamId, Output>,
+    node_serials: HashMap<u32, u64>,
+    pending_previews: Vec<PreviewRegistration>,
     videos: BTreeMap<SourceName, Video>,
     /// The command channel stays locked while it delivers a command. A
     /// playback thread or a GPU fence waiter can need that lock to exit.
@@ -600,6 +643,7 @@ impl Streams {
         let output = match output::open(
             &self.core,
             &config,
+            OutputRole::Camera,
             Arc::new(AtomicBool::new(true)),
             None,
             Arc::new(|| {}),
@@ -688,6 +732,95 @@ impl Streams {
         Ok(id)
     }
 
+    fn open_output(
+        &mut self,
+        config: &PipeWireSinkConfig,
+        role: OutputRole,
+        alive: Arc<AtomicBool>,
+        reply: OutputReply,
+    ) {
+        let id = self.next_id();
+        let commands = Mutex::new(self.commands.clone());
+        let ready = Arc::new(move || {
+            let commands = commands.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = commands.send(Command::OutputReady { id });
+        });
+        if role == OutputRole::Camera {
+            self.sources.exclude(&config.node_name);
+        }
+        let output = match output::open(
+            &self.core,
+            config,
+            role,
+            alive,
+            self.allocator.clone(),
+            ready,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                if role == OutputRole::Camera {
+                    self.sources.include(&config.node_name);
+                }
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        self.outputs.insert(id, output);
+        if role == OutputRole::Camera {
+            let _ = reply.send(Ok((id, None)));
+            return;
+        }
+        self.pending_previews
+            .push(PreviewRegistration { id, reply });
+    }
+
+    fn register_previews(&mut self) {
+        for pending in std::mem::take(&mut self.pending_previews) {
+            let Some(output) = self.outputs.get(&pending.id) else {
+                let _ = pending
+                    .reply
+                    .send(Err(PipeWireError::PreviewNodeUnavailable));
+                continue;
+            };
+            let serial = self.node_serials.get(&output.node_id()).copied();
+            if output.has_ended() {
+                self.complete_preview(
+                    pending.id,
+                    &pending.reply,
+                    Err(PipeWireError::PreviewNodeUnavailable),
+                );
+            } else if let Some(serial) = serial {
+                self.complete_preview(pending.id, &pending.reply, Ok(serial));
+            } else {
+                self.pending_previews.push(pending);
+            }
+        }
+    }
+
+    fn fail_preview_registrations(&mut self) {
+        for pending in std::mem::take(&mut self.pending_previews) {
+            self.complete_preview(
+                pending.id,
+                &pending.reply,
+                Err(PipeWireError::WorkerDisconnected),
+            );
+        }
+    }
+
+    fn complete_preview(
+        &mut self,
+        id: StreamId,
+        reply: &OutputReply,
+        serial: Result<u64, PipeWireError>,
+    ) {
+        let registered = serial.is_ok();
+        if (reply.send(serial.map(|serial| (id, Some(serial)))).is_err() || !registered)
+            && let Some(output) = self.outputs.remove(&id)
+        {
+            self.closing.push(Closing::Output(output, None));
+        }
+    }
+
     /// Handles `command` and returns whether the thread keeps running.
     fn handle(&mut self, command: Command) -> bool {
         match command {
@@ -700,27 +833,11 @@ impl Streams {
             }
             Command::OpenOutput {
                 config,
+                role,
                 alive,
                 reply,
             } => {
-                self.sources.exclude(&config.node_name);
-                let id = self.next_id();
-                let commands = Mutex::new(self.commands.clone());
-                let ready = Arc::new(move || {
-                    let commands = commands.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = commands.send(Command::OutputReady { id });
-                });
-                let opened =
-                    output::open(&self.core, &config, alive, self.allocator.clone(), ready).map(
-                        |output| {
-                            self.outputs.insert(id, output);
-                            id
-                        },
-                    );
-                if opened.is_err() {
-                    self.sources.include(&config.node_name);
-                }
-                let _ = reply.send(opened);
+                self.open_output(&config, role, alive, reply);
             }
             Command::Publish { id, frame } => {
                 if let Some(output) = self.outputs.get(&id) {
@@ -744,7 +861,9 @@ impl Streams {
             Command::Close { id, done } => {
                 self.captures.remove(&id);
                 if let Some(output) = self.outputs.remove(&id) {
-                    self.sources.include(output.node_name());
+                    if output.role() == OutputRole::Camera {
+                        self.sources.include(output.node_name());
+                    }
                     self.closing.push(Closing::Output(output, Some(done)));
                 } else {
                     let _ = done.send(());
@@ -816,6 +935,8 @@ fn run(
         next_id: 0,
         captures: HashMap::new(),
         outputs: HashMap::new(),
+        node_serials: HashMap::new(),
+        pending_previews: Vec::new(),
         videos: BTreeMap::new(),
         closing: Vec::new(),
     }));
@@ -833,8 +954,14 @@ fn run(
                 let _ = ready.send(Ok(()));
             }
         })
-        .error(|id, seq, res, message| {
-            warn!(id, seq, res, message, "PipeWire reported an error");
+        .error({
+            let streams = Rc::clone(&streams);
+            move |id, seq, res, message| {
+                warn!(id, seq, res, message, "PipeWire reported an error");
+                if id == pw::core::PW_ID_CORE {
+                    streams.borrow_mut().fail_preview_registrations();
+                }
+            }
         })
         .register();
 
@@ -872,6 +999,12 @@ fn follow_registry(
                 match global.type_ {
                     pw::types::ObjectType::Node => {
                         sources.add_global(global.id, |key| props.get(key));
+                        if let Some(serial) = props
+                            .get(*pw::keys::OBJECT_SERIAL)
+                            .and_then(|serial| serial.parse().ok())
+                        {
+                            streams.borrow_mut().node_serials.insert(global.id, serial);
+                        }
                     }
                     pw::types::ObjectType::Link => {
                         let node = |key| props.get(key).and_then(|id| id.parse::<u32>().ok());
@@ -891,7 +1024,9 @@ fn follow_registry(
             let streams = Rc::clone(streams);
             move |id| {
                 sources.remove_global(id);
-                streams.borrow().node_removed(id);
+                let mut streams = streams.borrow_mut();
+                streams.node_serials.remove(&id);
+                streams.node_removed(id);
             }
         })
         .register()
@@ -907,6 +1042,7 @@ fn drive(
         mainloop.loop_().iterate(Timeout::Infinite);
         let closing = {
             let mut streams = streams.borrow_mut();
+            streams.register_previews();
             streams.remove_ended_videos();
             std::mem::take(&mut streams.closing)
         };

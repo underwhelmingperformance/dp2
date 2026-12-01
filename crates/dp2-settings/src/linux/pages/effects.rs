@@ -21,7 +21,7 @@ use crate::{
 pub(crate) struct EffectsPage {
     pub(crate) root: adw::PreferencesPage,
     app: adw::Application,
-    preview: PreviewView,
+    pub(crate) preview: PreviewView,
     warning: WarningView,
     setup: adw::PreferencesGroup,
     setup_rows: Vec<(ModelSize, adw::ActionRow, RefCell<Vec<gtk::Widget>>)>,

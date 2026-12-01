@@ -1035,6 +1035,18 @@ pub struct PreviewReply {
     /// Downsampled RGBA8 preview frame, or `None` while the stage has no
     /// frame.
     pub frame: Option<PreviewFrameInfo>,
+    /// PipeWire node for a client that requested a video stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<PreviewStreamInfo>,
+}
+
+/// The PipeWire node and dimensions of a preview stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub struct PreviewStreamInfo {
+    /// PipeWire object serial.
+    pub serial: u64,
+    /// Dimensions of the stream's frames.
+    pub size: DimensionsInfo,
 }
 
 /// Varlink wire representation of a [`PreviewStage`].
