@@ -39,6 +39,14 @@ layouts differ, the GPU packs the preview into the DMA-BUF. A frame that already
 matches the preview's dimensions and layout can be copied directly. The PipeWire
 thread queues the buffer after the fence signals.
 
+The daemon creates a dedicated allocation for each `add_buffer` callback. On
+`remove_buffer`, it drops the buffer table's reference, so the PipeWire thread
+can no longer acquire that allocation for another write. A GPU write already
+submitted may finish after removal. The producer dequeued the buffer before
+submitting the write and had yet to send that frame to the consumer. The waiter
+keeps the memory alive until the write completes. The completion is `Removed`,
+even if PipeWire has added another buffer at the same address.
+
 The node also offers shared memory. With that format it allocates memfds and
 writes the preview into them. When the importer or effect already produced a GPU
 thumbnail, the daemon reads that thumbnail for the memfd.
@@ -60,6 +68,17 @@ Shell's GLib main context. For each DMA-BUF, it imports an EGLImage and caches
 the Cogl texture until PipeWire removes the buffer. When the actor switches
 textures, an EGL fence delays returning the previous buffer until Cogl has
 finished sampling it.
+
+An EGL import can keep a DMA-BUF alive after the daemon's stream removes its
+buffer. Any replacement buffer has a fresh allocation. PipeWire can also remove
+a buffer from the Shell's input stream while keeping the daemon's output pool.
+The two `pw_stream` endpoints negotiate `SPA_META_Busy`. [PipeWire's input
+stream][PipeWire stream] keeps the busy count of a buffer that the module still
+has dequeued when the pool clears. The daemon's output stream cannot dequeue
+that allocation again while its busy count is non-zero.
+
+[PipeWire stream]:
+  https://github.com/PipeWire/pipewire/blob/1.6.6/src/pipewire/stream.c
 
 For shared-memory buffers the module uploads pixels into a reused Cogl texture.
 If the module or stream fails, the extension logs the reason and follows the

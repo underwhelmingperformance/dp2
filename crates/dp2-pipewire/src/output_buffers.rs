@@ -270,21 +270,43 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_for_a_replaced_buffer_is_not_queued() {
+    fn removal_revokes_the_write_lease_even_when_pipewire_reuses_the_address() {
         let (mut buffers, dropped) = buffers();
         buffers.add(4, Probe(Arc::clone(&dropped)));
         let fence = FakeFence::new(FenceStatus::Pending);
         let (key, buffer) = buffers.lease(4, NOW).expect("buffer 4 is known");
+        let old_memory = Arc::downgrade(&buffer);
         buffers.submit(key, fence.clone(), buffer, Box::new(()), NOW);
 
         buffers.remove(4);
-        let replacement = buffers.add(4, Probe(Arc::clone(&dropped)));
+        let removed = buffers.lease(4, NOW).is_none();
+        let replacement_dropped = Arc::new(AtomicUsize::new(0));
+        buffers.add(4, Probe(Arc::clone(&replacement_dropped)));
+        let (replacement, memory) = buffers.lease(4, NOW).expect("buffer 4 was added again");
+        let distinct = !old_memory.ptr_eq(&Arc::downgrade(&memory));
         fence.set(FenceStatus::Signalled);
         let polled = buffers.poll();
 
         assert_eq!(
-            (polled, replacement == key),
-            (vec![Completion::Removed(key)], false)
+            (
+                removed,
+                replacement,
+                distinct,
+                polled,
+                dropped.load(Ordering::SeqCst),
+                replacement_dropped.load(Ordering::SeqCst),
+            ),
+            (
+                true,
+                BufferKey {
+                    id: 4,
+                    generation: 2
+                },
+                true,
+                vec![Completion::Removed(key)],
+                1,
+                0,
+            )
         );
     }
 
