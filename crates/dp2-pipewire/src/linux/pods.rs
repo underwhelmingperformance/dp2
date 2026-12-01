@@ -19,7 +19,11 @@ use spa::{
     utils::{Choice, ChoiceEnum, Fraction, Rectangle, SpaTypes},
 };
 
-use crate::{PipeWireError, PipeWireSinkConfig, RateOffer, SpaVideoFormat};
+use crate::{EncodedBuffer, PipeWireError, PipeWireSinkConfig, RateOffer, SpaVideoFormat};
+
+// AMD's GFX9–GFX11 EGL driver requires this byte alignment for linear RGB
+// DMA-BUFs.
+const DMA_BUF_PITCH_ALIGNMENT: usize = 256;
 
 /// The raw layouts that the capture stream offers, in order of preference.
 const CAPTURE_LAYOUTS: [VideoFormat; 9] = [
@@ -264,15 +268,18 @@ pub(super) fn build_buffers_pod(
     dimensions: Dimensions,
     format: PixelFormat,
     buffers: OutputBufferTypes,
-) -> Result<Vec<u8>, PipeWireError> {
+) -> Result<(Vec<u8>, EncodedBuffer), PipeWireError> {
+    let alignment = match buffers {
+        OutputBufferTypes::SharedMemory => 1,
+        OutputBufferTypes::DmaBuf | OutputBufferTypes::Either => DMA_BUF_PITCH_ALIGNMENT,
+    };
+    let layout = EncodedBuffer::layout(dimensions, format, alignment)?;
     let too_large = |_| PipeWireError::FrameTooLarge {
         width: dimensions.width(),
         height: dimensions.height(),
     };
-    let stride = i32::try_from((dimensions.width() as usize) * format.bytes_per_pixel())
-        .map_err(too_large)?;
-    let size = i32::try_from((dimensions.height() as usize) * usize::try_from(stride).unwrap_or(0))
-        .map_err(too_large)?;
+    let stride = i32::try_from(layout.stride).map_err(too_large)?;
+    let size = i32::try_from(layout.size).map_err(too_large)?;
 
     let shared = (1i32 << spa::sys::SPA_DATA_MemPtr) | (1i32 << spa::sys::SPA_DATA_MemFd);
     let dma_buf = 1i32 << spa::sys::SPA_DATA_DmaBuf;
@@ -321,7 +328,7 @@ pub(super) fn build_buffers_pod(
         ],
     };
 
-    serialize_object(obj)
+    Ok((serialize_object(obj)?, layout))
 }
 
 /// Builds the `SPA_PARAM_Buffers` param that a capture stream sends once its
@@ -386,6 +393,39 @@ mod tests {
     use spa::{pod::CanonicalFixedSizedPod, utils::ChoiceFlags};
 
     use super::*;
+
+    #[rstest]
+    #[case::preview(OutputBufferTypes::DmaBuf, PixelFormat::Rgba8, 288, 1280)]
+    #[case::camera(OutputBufferTypes::Either, PixelFormat::Bgra8, 300, 1280)]
+    #[case::aligned(OutputBufferTypes::Either, PixelFormat::Rgba8, 640, 2560)]
+    #[case::rgb(OutputBufferTypes::DmaBuf, PixelFormat::Rgb8, 301, 1024)]
+    #[case::memfd(OutputBufferTypes::SharedMemory, PixelFormat::Rgba8, 288, 1152)]
+    fn output_buffers_advertise_their_row_layout(
+        #[case] buffers: OutputBufferTypes,
+        #[case] format: PixelFormat,
+        #[case] width: u32,
+        #[case] stride: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (bytes, _) = build_buffers_pod(Dimensions::new(width, 3)?, format, buffers)?;
+        let (_, value) = PodDeserializer::deserialize_any_from(&bytes)
+            .expect("the output buffer parameters form a valid pod");
+        let Value::Object(object) = value else {
+            return Err("expected an output buffer parameter object".into());
+        };
+        let layout: Vec<_> = object
+            .properties
+            .into_iter()
+            .filter(|property| {
+                matches!(
+                    property.key,
+                    spa::sys::SPA_PARAM_BUFFERS_size | spa::sys::SPA_PARAM_BUFFERS_stride
+                )
+            })
+            .map(|property| property.value)
+            .collect();
+        assert_eq!(layout, vec![Value::Int(stride * 3), Value::Int(stride)]);
+        Ok(())
+    }
 
     /// `value` as a choice of type `None`, which is how PipeWire sends a
     /// value that it fixated from a choice.

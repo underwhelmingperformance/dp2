@@ -41,7 +41,8 @@ use super::{
     pods::{OutputBufferTypes, OutputFormat, build_buffers_pod, build_sink_format_pod},
 };
 use crate::{
-    PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame,
+    EncodedBuffer, PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame,
+    format::encode_spa_frame_with_layout,
     output_buffers::{Completion, Fence, FenceStatus, OutputBuffers, STALL},
 };
 
@@ -194,17 +195,10 @@ struct OutputState {
     latest_frame: Option<Rc<VideoFrame>>,
     dimensions: Dimensions,
     format: PixelFormat,
+    layout: Option<EncodedBuffer>,
     streaming: bool,
     /// The stream's own buffers, when it allocates them.
     allocated: Option<Allocated>,
-}
-
-impl OutputState {
-    /// The stride and size of a frame in the negotiated format.
-    fn frame_layout(&self) -> (usize, usize) {
-        let stride = self.dimensions.width() as usize * self.format.bytes_per_pixel();
-        (stride, stride * self.dimensions.height() as usize)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +314,7 @@ pub(super) fn open(
         latest_frame: None,
         dimensions: config.dimensions,
         format: config.format,
+        layout: None,
         streaming: false,
         allocated,
     }));
@@ -472,13 +467,16 @@ fn handle_param_changed(
         ?format,
         "negotiated PipeWire virtual camera format"
     );
-    if let Ok(buf_bytes) = build_buffers_pod(dimensions, format, buffers)
-        && let Some(pod) = Pod::from_bytes(&buf_bytes)
-    {
-        let mut params = [pod];
-        if let Err(err) = stream.update_params(&mut params) {
-            warn!(error = %err, "failed to update PipeWire sink buffer params");
-        }
+    let Ok((buf_bytes, layout)) = build_buffers_pod(dimensions, format, buffers) else {
+        state.borrow_mut().layout = None;
+        return;
+    };
+    let Some(pod) = Pod::from_bytes(&buf_bytes) else {
+        return;
+    };
+    state.borrow_mut().layout = Some(layout);
+    if let Err(err) = stream.update_params(&mut [pod]) {
+        warn!(error = %err, "failed to update PipeWire sink buffer params");
     }
 }
 
@@ -527,7 +525,9 @@ fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
 )]
 fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buffer) {
     let mut state = state.borrow_mut();
-    let (_, size) = state.frame_layout();
+    let Some(EncodedBuffer { size, .. }) = state.layout else {
+        return;
+    };
     let role = state.role;
     let Some(allocated) = state.allocated.as_mut() else {
         return;
@@ -605,7 +605,9 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
         return;
     };
     let (role, format, dimensions) = (state.role, state.format, state.dimensions);
-    let (stride, size) = state.frame_layout();
+    let Some(layout @ EncodedBuffer { stride, size }) = state.layout else {
+        return;
+    };
     let Some(allocated) = state.allocated.as_mut() else {
         return;
     };
@@ -678,12 +680,12 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
                 VideoFrame::on_device(thumbnail, frame.timestamp_ns(), frame.sequence())
             });
         let frame = thumbnail.as_ref().unwrap_or(&frame);
-        memory.write_with(
-            &mut |bytes| match encode_spa_frame(frame, format, dimensions, bytes) {
-                Ok(done) => encoded = Some((done.stride, done.size)),
-                Err(err) => warn!(error = %err, "failed to encode a frame into an output buffer"),
-            },
-        );
+        memory.write_with(&mut |bytes| match encode_spa_frame_with_layout(
+            frame, format, dimensions, layout, bytes,
+        ) {
+            Ok(done) => encoded = Some((done.stride, done.size)),
+            Err(err) => warn!(error = %err, "failed to encode a frame into an output buffer"),
+        });
     }
     if role == OutputRole::Preview && encoded.is_none() {
         state.alive.store(false, Ordering::Release);

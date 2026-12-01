@@ -177,7 +177,14 @@ struct OutputTarget {
     buffer: vk::Buffer,
     dimensions: Dimensions,
     format: PixelFormat,
+    stride: u32,
     size: u32,
+}
+
+impl OutputTarget {
+    fn is_packed(self) -> bool {
+        self.stride as usize == self.dimensions.width() as usize * self.format.bytes_per_pixel()
+    }
 }
 
 struct OutputThumbnail {
@@ -191,8 +198,9 @@ impl OutputThumbnail {
         context: &Arc<GpuContext>,
         gpu: &GpuFrame,
         target: OutputTarget,
+        packs: bool,
     ) -> Result<Option<Self>, GpuError> {
-        let intermediate = (gpu.format() != target.format)
+        let intermediate = packs
             .then(|| {
                 HostBuffer::new(
                     context,
@@ -269,7 +277,7 @@ impl OutputState {
             unsafe { descriptors.set_storage(context.device(), 0, source) };
         };
 
-        let packs = gpu.format() != target.format;
+        let packs = gpu.format() != target.format || !target.is_packed();
         let thumbnail = if gpu.dimensions() == target.dimensions {
             None
         } else {
@@ -279,7 +287,7 @@ impl OutputState {
             if self.thumbnail.as_ref().is_none_or(|thumbnail| {
                 thumbnail.source != gpu.dimensions() || thumbnail.intermediate.is_some() != packs
             }) {
-                self.thumbnail = OutputThumbnail::new(context, gpu, target)?;
+                self.thumbnail = OutputThumbnail::new(context, gpu, target, packs)?;
             }
             let Some(thumbnail) = &self.thumbnail else {
                 return Ok(None);
@@ -292,7 +300,7 @@ impl OutputState {
             let source = thumbnail
                 .and_then(|thumbnail| thumbnail.intermediate.as_ref())
                 .map_or(gpu.buffer(), |buffer| buffer.buffer);
-            let parameters = OutputParameters::new(gpu.format(), target.format, target.size);
+            let parameters = OutputParameters::new(gpu.format(), target);
             if self.conversion.is_none() {
                 self.conversion = Some(OutputConversion::new(
                     context,
@@ -324,36 +332,54 @@ impl OutputState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputParameters {
-    pixels: u32,
-    words: u32,
+    width: u32,
+    rows: u32,
+    stride_words: u32,
     swap_channels: bool,
     packed_24bit: bool,
 }
 
 impl OutputParameters {
-    fn new(source: PixelFormat, target: PixelFormat, size: u32) -> Self {
-        let packed_24bit = matches!(target, PixelFormat::Rgb8 | PixelFormat::Bgr8);
+    fn new(source: PixelFormat, target: OutputTarget) -> Self {
+        let packed_24bit = matches!(target.format, PixelFormat::Rgb8 | PixelFormat::Bgr8);
         let source_is_bgra = source == PixelFormat::Bgra8;
-        let target_is_bgr = matches!(target, PixelFormat::Bgra8 | PixelFormat::Bgr8);
+        let target_is_bgr = matches!(target.format, PixelFormat::Bgra8 | PixelFormat::Bgr8);
+        // Packed 24-bit rows can share a word. Process the frame as one row
+        // so a single invocation writes each word.
+        let (width, rows, stride) = if target.is_packed() {
+            (
+                target.size / if packed_24bit { 3 } else { 4 },
+                1,
+                target.size,
+            )
+        } else {
+            (
+                target.dimensions.width(),
+                target.dimensions.height(),
+                target.stride,
+            )
+        };
         Self {
-            pixels: size / if packed_24bit { 3 } else { 4 },
-            words: size.div_ceil(4),
+            width,
+            rows,
+            stride_words: stride.div_ceil(4),
             swap_channels: source_is_bgra != target_is_bgr,
             packed_24bit,
         }
     }
 
-    fn words(self) -> [u32; 4] {
+    fn words(self) -> [u32; 5] {
         [
-            self.pixels,
-            self.words,
+            self.width,
+            self.rows,
+            self.stride_words,
             u32::from(self.swap_channels),
             u32::from(self.packed_24bit),
         ]
     }
 
     fn groups(self) -> [u32; 3] {
-        let groups = self.pixels.div_ceil(PIXELS_PER_WORKGROUP);
+        let groups = (self.width.div_ceil(4) * self.rows).div_ceil(PIXELS_PER_WORKGROUP / 4);
         [
             groups.min(WORKGROUPS_PER_ROW),
             groups.div_ceil(WORKGROUPS_PER_ROW),
@@ -424,18 +450,24 @@ impl OutputConversion {
 }
 
 impl ExportedMemory {
-    fn packed_size(
+    fn output_target(
         &self,
         dimensions: Dimensions,
         format: PixelFormat,
         stride: usize,
-    ) -> Option<u32> {
-        let packed = dimensions.width() as usize * format.bytes_per_pixel();
-        let size = packed.checked_mul(dimensions.height() as usize)?;
-        if stride != packed || size > self.len() {
+    ) -> Option<OutputTarget> {
+        let packed = (dimensions.width() as usize).checked_mul(format.bytes_per_pixel())?;
+        let size = stride.checked_mul(dimensions.height() as usize)?;
+        if stride < packed || (stride != packed && !stride.is_multiple_of(4)) || size > self.len() {
             return None;
         }
-        u32::try_from(size).ok()
+        Some(OutputTarget {
+            buffer: self.buffer(),
+            dimensions,
+            format,
+            stride: u32::try_from(stride).ok()?,
+            size: u32::try_from(size).ok()?,
+        })
     }
 }
 
@@ -488,18 +520,12 @@ impl OutputMemory for ExportedMemory {
         if !gpu.is_on(self.context()) {
             return Ok(None);
         }
-        let Some(size) = self.packed_size(dimensions, format, stride) else {
+        let Some(target) = self.output_target(dimensions, format, stride) else {
             return Ok(None);
         };
 
         let output = self.output.get_or_init(Arc::default);
         let mut state = output.lock().unwrap_or_else(PoisonError::into_inner);
-        let target = OutputTarget {
-            buffer: self.buffer(),
-            dimensions,
-            format,
-            size,
-        };
         let Some(write) = state
             .prepare(self.context(), gpu, target)
             .map_err(ErrorCause::new)?
@@ -529,24 +555,50 @@ mod tests {
     use super::*;
     use crate::{GpuImporter, GpuPolicy, pass::Submission};
 
+    fn expected_rows(
+        frame: &VideoFrame,
+        format: PixelFormat,
+        dimensions: Dimensions,
+        stride: usize,
+    ) -> Result<Vec<u8>, dp2_pipewire::PipeWireError> {
+        let mut packed = vec![0; dimensions.pixel_count() * format.bytes_per_pixel()];
+        let encoded = encode_spa_frame(frame, format, dimensions, &mut packed)?;
+        let size = stride * dimensions.height() as usize;
+        let mut expected = vec![0; size.next_multiple_of(4)];
+        for (src, dst) in packed
+            .chunks_exact(encoded.stride)
+            .zip(expected[..size].chunks_exact_mut(stride))
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        Ok(expected)
+    }
+
     #[rstest]
-    #[case::bgra(PixelFormat::Bgra8, 87)]
-    #[case::rgb_one_pixel_tail(PixelFormat::Rgb8, 87)]
-    #[case::bgr_two_pixel_tail(PixelFormat::Bgr8, 86)]
-    #[case::bgr_three_pixel_tail(PixelFormat::Bgr8, 85)]
-    #[case::rgb_complete_words(PixelFormat::Rgb8, 88)]
+    #[case::bgra(PixelFormat::Bgra8, 87, 348)]
+    #[case::rgb_one_pixel_tail(PixelFormat::Rgb8, 87, 261)]
+    #[case::bgr_two_pixel_tail(PixelFormat::Bgr8, 86, 258)]
+    #[case::bgr_three_pixel_tail(PixelFormat::Bgr8, 85, 255)]
+    #[case::rgb_complete_words(PixelFormat::Rgb8, 88, 264)]
+    #[case::padded_rgba(PixelFormat::Rgba8, 288, 1280)]
+    #[case::padded_bgra(PixelFormat::Bgra8, 300, 1280)]
+    #[case::padded_rgb(PixelFormat::Rgb8, 301, 1024)]
+    #[case::padded_bgr(PixelFormat::Bgr8, 302, 1024)]
+    #[case::aligned_rgba(PixelFormat::Rgba8, 640, 2560)]
+    #[case::aligned_bgra(PixelFormat::Bgra8, 1280, 5120)]
     #[ignore = "needs a Vulkan device"]
     fn packs_output_like_the_pipewire_cpu_encoder(
         #[case] format: PixelFormat,
         #[case] width: u32,
+        #[case] stride: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
         let context = lazy.get().ok_or("no Vulkan device")?;
         let dimensions = Dimensions::new(width, 3)?;
         let pixels: Vec<u8> = (0..dimensions.pixel_count())
             .flat_map(|index| {
-                let value = index.to_le_bytes()[0];
-                [value, 0x52, value ^ 0x7b, 0x10]
+                let [low, high, ..] = index.to_le_bytes();
+                [low, high, low ^ high ^ 0x7b, 0x10]
             })
             .collect();
         let captured = CapturedFrame::new(
@@ -563,32 +615,34 @@ mod tests {
             .device()
             .and_then(|device| device.as_any().downcast_ref::<GpuFrame>())
             .ok_or("the importer returned a CPU frame")?;
-        let size = dimensions.pixel_count() * format.bytes_per_pixel();
-        let mut expected = vec![0; size.next_multiple_of(4)];
-        encode_spa_frame(&cpu_frame, format, dimensions, &mut expected)?;
+        let size = stride * dimensions.height() as usize;
+        let expected = expected_rows(&cpu_frame, format, dimensions, stride)?;
 
-        let target = HostBuffer::new(
+        let mut target = HostBuffer::new(
             context,
             expected.len(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryPurpose::Readback,
         )?;
+        target.write(0, &vec![0; expected.len()]);
+        let output = OutputTarget {
+            buffer: target.buffer,
+            dimensions,
+            format,
+            stride: u32::try_from(stride)?,
+            size: u32::try_from(size)?,
+        };
         let mut state = OutputState::default();
         let write = state
-            .prepare(
-                context,
-                gpu,
-                OutputTarget {
-                    buffer: target.buffer,
-                    dimensions,
-                    format,
-                    size: u32::try_from(size)?,
-                },
-            )?
-            .ok_or("the output cannot be packed on the GPU")?;
+            .prepare(context, gpu, output)?
+            .ok_or("the output cannot be written on the GPU")?;
         Submission::record(context, |device, commands| write.record(device, commands))?.run()?;
 
         assert_eq!(target.bytes(), expected);
+        if format == PixelFormat::Rgba8 && output.is_packed() {
+            assert!(state.conversion.is_none());
+            return Ok(());
+        }
         let conversion = state
             .conversion
             .as_ref()
@@ -600,13 +654,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::rgba(PixelFormat::Rgba8)]
-    #[case::bgra(PixelFormat::Bgra8)]
-    #[case::rgb(PixelFormat::Rgb8)]
-    #[case::bgr(PixelFormat::Bgr8)]
+    #[case::rgba(PixelFormat::Rgba8, 2560)]
+    #[case::bgra(PixelFormat::Bgra8, 2560)]
+    #[case::rgb(PixelFormat::Rgb8, 1920)]
+    #[case::bgr(PixelFormat::Bgr8, 2048)]
+    #[case::padded_rgba(PixelFormat::Rgba8, 2816)]
     #[ignore = "needs a Vulkan device"]
     fn packs_preview_like_the_pipewire_cpu_encoder(
         #[case] format: PixelFormat,
+        #[case] stride: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
         let context = lazy.get().ok_or("no Vulkan device")?;
@@ -618,17 +674,19 @@ mod tests {
             })
             .collect();
         let dimensions = PreviewWidth::THUMBNAIL.dimensions(source)?;
-        let size = dimensions.pixel_count() * format.bytes_per_pixel();
-        let target = HostBuffer::new(
+        let size = stride * dimensions.height() as usize;
+        let mut target = HostBuffer::new(
             context,
             size,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Readback,
         )?;
+        target.write(0, &vec![0; size]);
         let output = OutputTarget {
             buffer: target.buffer,
             dimensions,
             format,
+            stride: u32::try_from(stride)?,
             size: u32::try_from(size)?,
         };
         let importer = GpuImporter::new(Arc::clone(&lazy));
@@ -656,8 +714,7 @@ mod tests {
                 .device()
                 .and_then(|device| device.as_any().downcast_ref::<GpuFrame>())
                 .ok_or("the importer returned a CPU frame")?;
-            let mut expected = vec![0; size];
-            encode_spa_frame(&cpu_frame, format, dimensions, &mut expected)?;
+            let expected = expected_rows(&cpu_frame, format, dimensions, stride)?;
 
             let write = state
                 .prepare(context, gpu, output)?
