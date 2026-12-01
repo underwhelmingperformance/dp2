@@ -11,7 +11,7 @@
   zlib,
   gpuTarget ? "gfx1152",
 }: let
-  rocmVersion = "10.1.0";
+  rocmVersion = "10.2.0";
   amd = "https://stable.repo.amd.com/rocm";
   fetchWheel = component: project: wheel: sha256:
     fetchurl {
@@ -23,22 +23,22 @@
     fetchWheel "core" "rocm-sdk-${component}"
     "rocm_sdk_${lib.replaceStrings ["-"] ["_"] component}-${rocmVersion}-py3-none-linux_x86_64.whl"
     sha256;
-  core = sdkWheel "core" "a1a2433334ac61a526c6bae2f58f6bbc9b525f5a9e008e76a1a48d07f64f0703";
-  libraries = sdkWheel "libraries" "ffb36d5e1d97e96c191052a10c39a1a7a4ddb4da4a88d3166ab4bf7bfdb94cf6";
+  core = sdkWheel "core" "0245a694c7551a317a78666f2fc518c87b40d9fb64e2d76f1f0efa165e579428";
+  libraries = sdkWheel "libraries" "8b75768f43dc372e1b36dd2fbfe0f82add1d06780a08d09addf445b42366441e";
   deviceHashes = {
-    gfx1151 = "e4e4d9b9a5020d0b971aec956f024514ced3ba80857aad7c42ef57bee9ebba5f";
-    gfx1152 = "e070fe1682572d32f60afca8220329636929a6c1d3c2638266a06be449fd20fb";
+    gfx1151 = "ae6f022bf59f5565b3a88440dd5a7c67aed73d33fa42ac89036ebcdb8df14288";
+    gfx1152 = "d2b40b1fcb29b6ba7783bb5225b2ec7beede2ad5b3e7c205061d7c370aac8c75";
   };
   device = sdkWheel "device-${gpuTarget}" deviceHashes.${gpuTarget};
   migraphx =
     fetchWheel "migraphx" "migraphx-libs"
-    "migraphx_libs-2.18.0+rocm${rocmVersion}-py3-none-manylinux_2_28_x86_64.whl"
-    "0a625d0fc835db4727af8b6199a0a85bcaa0578cc2a873f6fbbe36b70d84713b";
+    "migraphx_libs-2.19.0+rocm${rocmVersion}-py3-none-manylinux_2_28_x86_64.whl"
+    "0d5074016bfb2e54dbef2dbaa8992ae3448c769e734fa9fdfda588ae2faa3623";
   version = "1.0.0";
   plugin =
     fetchWheel "onnxruntime" "onnxruntime-ep-migraphx"
     "onnxruntime_ep_migraphx-${version}+rocm${rocmVersion}-cp312-cp312-manylinux_2_28_x86_64.whl"
-    "f43aafe7581fc7f82f94518424c86418371cdcc31c2cb399cec14e7d5c8cd19c";
+    "edc4538cae7a669ab4ef9e7e8a3e122edfc7da27bf35f50069f5b341083a8099";
   pluginPath = "lib/onnxruntime_ep_migraphx/libdp2-migraphx.so";
 in
   stdenv.mkDerivation {
@@ -68,6 +68,7 @@ in
         '_rocm_sdk_core/lib/llvm/amdgcn/bitcode/*' \
         '_rocm_sdk_core/lib/llvm/lib/libclang-cpp.so.*' \
         '_rocm_sdk_core/lib/llvm/lib/libLLVM.so.*' \
+        '_rocm_sdk_core/lib/llvm/lib/libomp.so*' \
         '_rocm_sdk_core/lib/rocm_sysdeps/lib/librocm_sysdeps_bz2.so' \
         '_rocm_sdk_core/lib/rocm_sysdeps/lib/librocm_sysdeps_drm*.so.*' \
         '_rocm_sdk_core/lib/rocm_sysdeps/lib/librocm_sysdeps_elf.so.*' \
@@ -83,7 +84,8 @@ in
         '_rocm_sdk_libraries/lib/libhipblaslt.so.*' \
         '_rocm_sdk_libraries/lib/liborigami.so.*' \
         '_rocm_sdk_libraries/lib/librocblas.so.*' \
-        '_rocm_sdk_libraries/lib/librocroller.so.*'
+        '_rocm_sdk_libraries/lib/librocroller.so.*' \
+        '_rocm_sdk_libraries/lib/libtensilelite-host.so.*'
 
       unzip -q ${device} \
         '_rocm_sdk_libraries/.kpack/blas_lib_${gpuTarget}.kpack' \
