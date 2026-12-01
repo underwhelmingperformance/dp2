@@ -23,8 +23,32 @@ use dp2_gpu::{
     LazyGpuContext,
 };
 use dp2_pipewire::encode_spa_frame;
-use pretty_assertions::assert_eq;
+use pretty_assertions::{assert_eq, assert_ne};
 use rstest::rstest;
+
+#[test]
+#[ignore = "needs a GPU that exports DMA-BUFs"]
+fn dma_buf_export_allocates_fresh_memory_while_a_consumer_keeps_the_old_fd()
+-> Result<(), Box<dyn std::error::Error>> {
+    let allocator = GpuOutputAllocator::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)));
+    let old = allocator
+        .allocate(OutputKind::DmaBuf, "dp2-preview-release", 4096)
+        .ok_or("the first DMA-BUF allocation failed")?;
+    let consumer_fd = old.fd().try_clone_to_owned()?;
+    drop(old);
+
+    let replacement = allocator
+        .allocate(OutputKind::DmaBuf, "dp2-preview-release", 4096)
+        .ok_or("the replacement DMA-BUF allocation failed")?;
+
+    let old_stat = rustix::fs::fstat(&consumer_fd)?;
+    let new_stat = rustix::fs::fstat(replacement.fd())?;
+    assert_ne!(
+        (old_stat.st_dev, old_stat.st_ino),
+        (new_stat.st_dev, new_stat.st_ino)
+    );
+    Ok(())
+}
 
 #[test]
 #[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
