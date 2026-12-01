@@ -68,6 +68,13 @@ enum Command {
         #[arg(long = "single-precision")]
         single_precision: Vec<String>,
     },
+    /// Transposes constant Gemm weights for WebGPU.
+    TransposeGemmWeights {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the transformed model.
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +157,11 @@ fn main() -> Result<(), CliError> {
             Model::load(&model)?
                 .to_float16(&single_precision)?
                 .save(&output)?;
+        }
+        Command::TransposeGemmWeights { model, output } => {
+            let mut model = Model::load(&model)?;
+            model.transpose_gemm_weights()?;
+            model.save(&output)?;
         }
     }
     Ok(())
