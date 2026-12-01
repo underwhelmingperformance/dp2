@@ -30,7 +30,7 @@ use crate::{
     gpu_frame::{FRAME_READERS, FramePool, GpuFrame, PooledBuffer, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
-    thumbnail::{PreparedThumbnail, Thumbnailer},
+    thumbnail::Thumbnailer,
 };
 
 const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv"));
@@ -550,21 +550,23 @@ impl ConvertSlot {
         context: &Arc<GpuContext>,
         dimensions: Dimensions,
         source: vk::Buffer,
-    ) -> Result<Option<PreparedThumbnail>, GpuError> {
+    ) -> Result<Option<PooledBuffer>, GpuError> {
         if self.thumbnailer.is_none() {
             self.thumbnailer = Thumbnailer::new(context, dimensions, source)?;
         }
-        self.thumbnailer
-            .as_ref()
-            .map(|thumbnailer| thumbnailer.prepare_with_new_descriptors(context, source))
-            .transpose()
+        let Some(thumbnailer) = self.thumbnailer.as_mut() else {
+            return Ok(None);
+        };
+        // SAFETY: submit takes an idle slot, and PendingConversion keeps
+        // both the slot and the source storage buffer until its fence signals.
+        unsafe { thumbnailer.prepare(context.device(), source) }.map(Some)
     }
 }
 
 struct PendingConversion {
     slot: ConvertSlot,
     output: PooledBuffer,
-    thumbnail: Option<PreparedThumbnail>,
+    thumbnail: Option<PooledBuffer>,
     pass: Arc<ConvertPass>,
     decoded: Option<DecodedJpeg>,
     timestamp_ns: u64,
@@ -576,11 +578,9 @@ impl PendingConversion {
         self.slot.submission.wait_for_previous()?;
         let gpu_frame = GpuFrame::new(self.output, false, self.pass.dimensions);
         let gpu_frame = match (self.thumbnail, &self.slot.thumbnailer) {
-            (Some(thumbnail), Some(thumbnailer)) => gpu_frame.with_thumbnail(GpuFrame::new(
-                thumbnail.into_buffer(),
-                false,
-                thumbnailer.dimensions(),
-            )),
+            (Some(thumbnail), Some(thumbnailer)) => {
+                gpu_frame.with_thumbnail(GpuFrame::new(thumbnail, false, thumbnailer.dimensions()))
+            }
             _ => gpu_frame,
         };
         self.pass
@@ -757,7 +757,7 @@ impl ConvertPass {
                 );
             }
             if let (Some(thumbnailer), Some(thumbnail)) = (thumbnailer, &thumbnail) {
-                thumbnailer.record_prepared(device, command_buffer, thumbnail);
+                thumbnailer.record(device, command_buffer, thumbnail.buffer());
             }
         };
         let fence = slot.submission.record_and_submit(record)?;

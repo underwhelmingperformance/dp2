@@ -12,14 +12,14 @@ use std::{
 };
 
 use dp2_core::{
-    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, FrameImport, FrameImporter, PixelFormat,
-    VideoFrame, YuvMatrix, YuvRange,
+    CaptureFormat, CapturedFrame, CpuImporter, Dimensions, EffectConfig, EffectRegistry,
+    FrameImport, FrameImporter, PipelineController, PixelFormat, PreviewFrame, PreviewWidth,
+    SinkInfo, VideoFrame, YuvMatrix, YuvRange, downsample_preview,
 };
 #[cfg(target_os = "linux")]
 use dp2_core::{
-    DecodedJpeg, EffectConfig, EffectRegistry, ErrorCause, HardwareDecodeError,
-    HardwareJpegDecoder, OutputKind, OutputMemory, OutputMemoryAllocator, PipelineController,
-    PreviewWidth, SinkInfo, downsample_preview,
+    DecodedJpeg, ErrorCause, HardwareDecodeError, HardwareJpegDecoder, OutputKind, OutputMemory,
+    OutputMemoryAllocator,
 };
 #[cfg(target_os = "linux")]
 use dp2_gpu::GpuOutputAllocator;
@@ -588,6 +588,70 @@ fn pending_imports_keep_their_pixels_across_submissions_and_format_changes()
         assert_matches::assert_matches!(import, FrameImport::Pending(_));
         actual.push(summary(&import.finish()?)?);
     }
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn pending_imports_keep_their_thumbnails_when_a_slot_is_reused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(648, 4)?;
+    let thumbnail_dimensions = Dimensions::new(640, 4)?;
+    let builder = PipelineController::builder(
+        EffectRegistry::with_builtin_effects(),
+        EffectConfig::Passthrough,
+        SinkInfo {
+            name: "out".into(),
+            description: "Output".into(),
+        },
+    );
+    let importer = Arc::new(
+        GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Any)))
+            .with_input_preview_demand(builder.input_preview_demand()),
+    );
+    let controller = builder.build()?;
+    let _lease = controller.lease_input()?;
+    let colours = [[10, 20, 30, 255], [40, 50, 60, 255], [70, 80, 90, 255]];
+    let submit = |sequence, colour: [u8; 4]| {
+        let pixels = colour.repeat(dimensions.pixel_count());
+        let captured = CapturedFrame::new(
+            dimensions,
+            CaptureFormat::Rgba,
+            &pixels,
+            dimensions.width() as usize * 4,
+            0,
+            sequence,
+        );
+        Arc::clone(&importer).prepare_import(&captured)
+    };
+    let first = submit(0, colours[0])?;
+    let second = submit(1, colours[1])?;
+    let first = first.finish()?;
+    let third = submit(2, colours[2])?;
+
+    let mut actual = Vec::new();
+    for frame in [first, second.finish()?, third.finish()?] {
+        let thumbnail = frame.device().and_then(dp2_core::DeviceFrame::thumbnail);
+        actual.push((
+            thumbnail.map(|thumbnail| thumbnail.dimensions()),
+            downsample_preview(&frame, PreviewWidth::THUMBNAIL)?,
+        ));
+    }
+    let expected = colours
+        .into_iter()
+        .zip(0..)
+        .map(|(colour, sequence)| {
+            (
+                Some(thumbnail_dimensions),
+                PreviewFrame {
+                    dimensions: thumbnail_dimensions,
+                    rgba: colour.repeat(thumbnail_dimensions.pixel_count()),
+                    sequence,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     Ok(())
 }

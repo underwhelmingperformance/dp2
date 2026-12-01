@@ -13,14 +13,13 @@ use ash::vk;
 use dp2_core::PciAddress;
 use tracing::info;
 
+#[cfg(target_os = "linux")]
+use crate::pass::Pipeline;
 use crate::{GpuError, MemoryPurpose};
 
 /// A Vulkan device with one compute queue.
 pub struct GpuContext {
-    // The loader library must stay loaded while the instance exists.
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    device: ash::Device,
+    device: Arc<VulkanDevice>,
     // Vulkan requires submissions to a queue to be externally synchronised.
     queue: Mutex<vk::Queue>,
     queue_family: u32,
@@ -35,6 +34,15 @@ pub struct GpuContext {
     dma_buf_export: Option<ash::khr::external_memory_fd::Device>,
     /// The functions that export fences as `sync_file`s, when the device can.
     fence_fd: Option<ash::khr::external_fence_fd::Device>,
+    #[cfg(target_os = "linux")]
+    pub(crate) output_pipeline: Mutex<Option<Arc<Pipeline>>>,
+}
+
+pub(crate) struct VulkanDevice {
+    // The loader library must stay loaded while the instance exists.
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    pub(crate) handle: ash::Device,
 }
 
 /// A device that [`open_device`] opened, and what dp2 needs to know about it.
@@ -116,9 +124,11 @@ impl GpuContext {
                     "opened a Vulkan compute device"
                 );
                 Ok(Arc::new(Self {
-                    _entry: entry,
-                    instance,
-                    device: opened.device,
+                    device: Arc::new(VulkanDevice {
+                        _entry: entry,
+                        instance,
+                        handle: opened.device,
+                    }),
                     queue: Mutex::new(queue),
                     queue_family: opened.queue_family,
                     memory: opened.memory,
@@ -129,6 +139,8 @@ impl GpuContext {
                     external_memory,
                     dma_buf_export,
                     fence_fd,
+                    #[cfg(target_os = "linux")]
+                    output_pipeline: Mutex::default(),
                 }))
             }
             Err(err) => {
@@ -209,7 +221,11 @@ impl GpuContext {
         self.pci_address
     }
 
-    pub(crate) const fn device(&self) -> &ash::Device {
+    pub(crate) fn device(&self) -> &ash::Device {
+        &self.device.handle
+    }
+
+    pub(crate) const fn device_owner(&self) -> &Arc<VulkanDevice> {
         &self.device
     }
 
@@ -235,14 +251,14 @@ impl GpuContext {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the lock keeps other submissions out, and the caller
         // guarantees the rest.
-        unsafe { self.device.queue_submit(*queue, submits, fence) }
+        unsafe { self.device().queue_submit(*queue, submits, fence) }
     }
 
     /// Waits until the queue has finished all submitted work.
     pub(crate) fn wait_idle(&self) -> Result<(), vk::Result> {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the lock keeps submissions out while waiting.
-        unsafe { self.device.queue_wait_idle(*queue) }
+        unsafe { self.device().queue_wait_idle(*queue) }
     }
 
     /// Whether the device can export a storage buffer's memory as a DMA-BUF,
@@ -318,13 +334,13 @@ impl GpuContext {
     }
 }
 
-impl Drop for GpuContext {
+impl Drop for VulkanDevice {
     fn drop(&mut self) {
-        // SAFETY: every object created from the device belongs to a pass that
-        // borrows this context, so those passes have already been dropped.
+        // SAFETY: each object created from the device keeps it alive until
+        // the object is destroyed.
         unsafe {
-            let _ = self.device.device_wait_idle();
-            self.device.destroy_device(None);
+            let _ = self.handle.device_wait_idle();
+            self.handle.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }

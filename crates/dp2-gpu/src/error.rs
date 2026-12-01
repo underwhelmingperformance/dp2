@@ -55,6 +55,9 @@ pub enum GpuError {
     /// `VK_KHR_external_fence_fd`.
     #[error("the Vulkan device cannot export fences")]
     NoFenceExport,
+    /// An output buffer has a write in flight.
+    #[error("the output buffer already has a GPU write in flight")]
+    OutputWriteInFlight,
     /// The device has no memory type that suits `purpose`.
     #[error("the Vulkan device has no memory type for {purpose}")]
     NoMemoryType {
