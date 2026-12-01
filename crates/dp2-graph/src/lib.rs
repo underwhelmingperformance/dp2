@@ -9,6 +9,7 @@ mod calibration;
 mod error;
 mod extract;
 mod float16;
+mod gemm;
 mod model;
 mod proto;
 
