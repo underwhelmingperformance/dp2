@@ -13,8 +13,10 @@ use std::{sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, Dimensions, DmaBufPlane, FrameImport, FrameImporter, OutputKind,
-    OutputMemory, OutputMemoryAllocator, PixelFormat, VideoFrame, YuvMatrix, YuvRange,
+    CaptureFormat, CapturedFrame, Dimensions, DmaBufPlane, EffectConfig, EffectRegistry,
+    FrameImport, FrameImporter, OutputKind, OutputMemory, OutputMemoryAllocator,
+    PipelineController, PixelFormat, PreviewWidth, SinkInfo, VideoFrame, YuvMatrix, YuvRange,
+    downsample_preview,
 };
 use dp2_gpu::{
     ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
@@ -22,6 +24,68 @@ use dp2_gpu::{
 };
 use pretty_assertions::assert_eq;
 use rstest::rstest;
+
+#[test]
+#[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
+fn dma_buf_export_provides_an_input_thumbnail_on_import() -> Result<(), Box<dyn std::error::Error>>
+{
+    let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
+    let dimensions = Dimensions::new(1280, 720)?;
+    let len = dimensions.pixel_count() * 4;
+    let memory = ExportedMemory::new(lazy.get().ok_or("no GPU")?, len)?;
+    let pixels = [10, 20, 30, 255];
+    let work = memory.fill(u32::from_le_bytes(pixels))?;
+    assert!(work.wait(Duration::from_secs(5))?);
+    let captured = CapturedFrame::from_dma_buf(
+        dimensions,
+        CaptureFormat::Rgba,
+        DmaBufPlane::new(memory.dma_buf(), 0, len),
+        1280 * 4,
+        11,
+        12,
+    );
+    let builder = PipelineController::builder(
+        EffectRegistry::with_builtin_effects(),
+        EffectConfig::Passthrough,
+        SinkInfo {
+            name: "out".into(),
+            description: "Output".into(),
+        },
+    );
+    let importer =
+        Arc::new(GpuImporter::new(lazy).with_input_preview_demand(builder.input_preview_demand()));
+    let controller = builder.build()?;
+    let _lease = controller.lease_input()?;
+
+    let pending = importer.prepare_import(&captured)?;
+    assert_matches!(&pending, FrameImport::Pending(_));
+    let frame = pending.wait_for_device()?.finish()?;
+    let thumbnail = frame.device().and_then(dp2_core::DeviceFrame::thumbnail);
+    let preview = downsample_preview(&frame, PreviewWidth::THUMBNAIL)?;
+
+    assert_eq!(
+        (
+            thumbnail.map(|thumbnail| thumbnail.dimensions()),
+            preview.dimensions,
+            preview.sequence,
+            preview.rgba.len(),
+            preview
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == pixels),
+        ),
+        (
+            Some(Dimensions::new(640, 360)?),
+            Dimensions::new(640, 360)?,
+            12,
+            640 * 360 * 4,
+            true
+        )
+    );
+    Ok(())
+}
 
 #[rstest]
 #[case::limited(YuvRange::Limited, [159, 88, 20, 255, 182, 111, 43, 255])]

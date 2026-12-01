@@ -13,9 +13,10 @@ use dp2_core::{
     CaptureFormat, CapturedFrame, Colormap, ColourPopConfig, ColourPopEffect, ColourPopStyle,
     ContourSpacing, ContourStyle, CpuImporter, DepthContoursConfig, DepthContoursEffect,
     DepthFogConfig, DepthFogEffect, DepthMap, DepthMapConfig, DepthMapEffect, DepthOfFieldConfig,
-    DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectError,
-    FogDensity, FogTint, FrameEffect, FrameImporter, PixelFormat, PreviewWidth, RelightPreset,
-    SplitViewConfig, SplitViewEffect, VideoFrame, downsample_preview,
+    DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig,
+    EffectError, EffectRegistry, FogDensity, FogTint, FrameEffect, FrameImporter,
+    PipelineController, PixelFormat, PreviewWidth, RelightPreset, SinkInfo, SplitViewConfig,
+    SplitViewEffect, VideoFrame, downsample_preview,
 };
 use dp2_gpu::{GpuEffect, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
@@ -332,6 +333,99 @@ fn previews_of_gpu_output_read_its_thumbnail() -> Result<(), Box<dyn std::error:
             from_full_frame.dimensions,
             from_full_frame.sequence,
             from_full_frame.rgba.len(),
+            0
+        )
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::upload(CaptureFormat::Rgba)]
+#[case::software_decoded_jpeg(CaptureFormat::Mjpeg)]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn previews_of_gpu_input_read_its_thumbnail(
+    #[case] format: CaptureFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(1280, 720)?;
+    let (rgba, _) = scene(1280, 720);
+    let pixels = if format == CaptureFormat::Mjpeg {
+        let rgb: Vec<_> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, _]| [r, g, b])
+            .collect();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(
+            &rgb,
+            1280,
+            720,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
+        jpeg
+    } else {
+        rgba
+    };
+    let captured = CapturedFrame::new(dimensions, format, &pixels, 0, 7, 3);
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let builder = PipelineController::builder(
+        EffectRegistry::with_builtin_effects(),
+        EffectConfig::Passthrough,
+        SinkInfo {
+            name: "out".into(),
+            description: "Output".into(),
+        },
+    );
+    let importer = Arc::new(
+        GpuImporter::new(context).with_input_preview_demand(builder.input_preview_demand()),
+    );
+    let controller = builder.build()?;
+    let prepare = || Arc::clone(&importer).prepare_import(&captured);
+    let thumbnail_dimensions = |frame: &VideoFrame| {
+        frame
+            .device()
+            .expect("the imported frame is on the GPU")
+            .thumbnail()
+            .map(|thumbnail| thumbnail.dimensions())
+    };
+    let before = thumbnail_dimensions(&prepare()?.finish()?);
+    let first_viewer = controller.lease_input()?;
+    let second_viewer = controller.lease_input()?;
+    let first = prepare()?;
+    drop(first_viewer);
+    let second = prepare()?;
+    let frame = first.finish()?;
+    let still_watched = thumbnail_dimensions(&second.finish()?);
+    drop(second_viewer);
+    let after = thumbnail_dimensions(&prepare()?.finish()?);
+
+    let actual = downsample_preview(&frame, PreviewWidth::THUMBNAIL)?;
+    let expected = downsample_preview(&CpuImporter.import(&captured)?, PreviewWidth::THUMBNAIL)?;
+
+    let differing = actual
+        .rgba
+        .iter()
+        .zip(&expected.rgba)
+        .filter(|(gpu, cpu)| gpu != cpu)
+        .count();
+    assert_eq!(
+        (
+            [before, thumbnail_dimensions(&frame), still_watched, after],
+            actual.dimensions,
+            actual.sequence,
+            actual.rgba.len(),
+            differing
+        ),
+        (
+            [
+                None,
+                Some(expected.dimensions),
+                Some(expected.dimensions),
+                None
+            ],
+            expected.dimensions,
+            expected.sequence,
+            expected.rgba.len(),
             0
         )
     );

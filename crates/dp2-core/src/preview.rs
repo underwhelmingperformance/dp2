@@ -2,7 +2,15 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{fmt, num::NonZeroU32, str::FromStr};
+use std::{
+    fmt,
+    num::NonZeroU32,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{DeviceFrame, Dimensions, FrameError, VideoFrame};
 
@@ -15,6 +23,32 @@ pub enum PreviewStage {
     Input,
     /// The frames that the virtual camera publishes.
     Output,
+}
+
+/// Whether the pipeline has any leases for the input preview.
+#[derive(Clone, Default)]
+pub struct InputPreviewDemand {
+    watched: Arc<AtomicBool>,
+}
+
+impl InputPreviewDemand {
+    /// Returns whether an input preview lease is active.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::InputPreviewDemand;
+    ///
+    /// assert!(!InputPreviewDemand::default().is_watched());
+    /// ```
+    #[must_use]
+    pub fn is_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_watched(&self, watched: bool) {
+        self.watched.store(watched, Ordering::Relaxed);
+    }
 }
 
 /// The largest width of a preview image, in pixels, from

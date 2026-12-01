@@ -17,8 +17,9 @@ use dp2_core::{
 };
 #[cfg(target_os = "linux")]
 use dp2_core::{
-    DecodedJpeg, ErrorCause, HardwareDecodeError, HardwareJpegDecoder, OutputKind, OutputMemory,
-    OutputMemoryAllocator,
+    DecodedJpeg, EffectConfig, EffectRegistry, ErrorCause, HardwareDecodeError,
+    HardwareJpegDecoder, OutputKind, OutputMemory, OutputMemoryAllocator, PipelineController,
+    PreviewWidth, SinkInfo, downsample_preview,
 };
 #[cfg(target_os = "linux")]
 use dp2_gpu::GpuOutputAllocator;
@@ -354,18 +355,45 @@ fn camera_jpeg(width: u16, height: u16) -> Result<Vec<u8>, jpeg_encoder::Encodin
 #[test]
 #[ignore = "needs a VA-API device that decodes JPEG, which lavapipe's check does not have"]
 fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error>> {
-    let dimensions = Dimensions::new(320, 240)?;
-    let jpeg = camera_jpeg(320, 240)?;
+    let dimensions = Dimensions::new(1280, 720)?;
+    let jpeg = camera_jpeg(1280, 720)?;
     let captured = CapturedFrame::new(dimensions, CaptureFormat::Mjpeg, &jpeg, 0, 11, 12);
     let (_, _, _, _, expected_pixels) = summary(&CpuImporter.import(&captured)?)?;
     let decoder = Arc::new(RecordingDecoder {
         decoder: dp2_vaapi::VaapiJpegDecoder::new()?,
         outcomes: std::sync::Mutex::new(Vec::new()),
     });
-    let importer = GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)))
-        .with_jpeg_decoder(Arc::clone(&decoder) as Arc<dyn HardwareJpegDecoder>);
+    let builder = PipelineController::builder(
+        EffectRegistry::with_builtin_effects(),
+        EffectConfig::Passthrough,
+        SinkInfo {
+            name: "out".into(),
+            description: "Output".into(),
+        },
+    );
+    let importer = Arc::new(
+        GpuImporter::new(Arc::new(LazyGpuContext::new(GpuPolicy::Hardware)))
+            .with_jpeg_decoder(Arc::clone(&decoder) as Arc<dyn HardwareJpegDecoder>)
+            .with_input_preview_demand(builder.input_preview_demand()),
+    );
+    let controller = builder.build()?;
+    let _lease = controller.lease_input()?;
 
-    let (on_device, size, timestamp, sequence, pixels) = summary(&importer.import(&captured)?)?;
+    let frame = importer
+        .prepare_import(&captured)?
+        .wait_for_device()?
+        .finish()?;
+    let thumbnail = frame.device().and_then(dp2_core::DeviceFrame::thumbnail);
+    let preview = downsample_preview(&frame, PreviewWidth::THUMBNAIL)?;
+    let cpu_copy = VideoFrame::packed(
+        dimensions,
+        PixelFormat::Rgba8,
+        11,
+        12,
+        frame.data()?.to_vec(),
+    )?;
+    let expected_preview = downsample_preview(&cpu_copy, PreviewWidth::THUMBNAIL)?;
+    let (on_device, size, timestamp, sequence, pixels) = summary(&frame)?;
     let difference: u64 = pixels
         .iter()
         .zip(&expected_pixels)
@@ -386,7 +414,9 @@ fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error
             sequence,
             pixels.len(),
             difference < 2 * channels,
-            outcomes
+            outcomes,
+            thumbnail.map(|thumbnail| thumbnail.dimensions()),
+            preview == expected_preview,
         ),
         (
             true,
@@ -395,7 +425,9 @@ fn va_api_decodes_like_the_cpu_decoder() -> Result<(), Box<dyn std::error::Error
             12,
             expected_pixels.len(),
             true,
-            vec![true]
+            vec![true],
+            Some(Dimensions::new(640, 360)?),
+            true,
         ),
         "total difference {difference} over {channels} channels"
     );

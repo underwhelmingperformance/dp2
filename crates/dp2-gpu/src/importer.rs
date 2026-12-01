@@ -20,7 +20,7 @@ use ash::vk;
 use dp2_core::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DecodedJpeg, Dimensions,
     DmaBufPlane, ErrorCause, FrameImport, FrameImporter, HardwareDecodeError, HardwareJpegDecoder,
-    ImportError, VideoFrame, YuvMatrix, YuvRange,
+    ImportError, InputPreviewDemand, VideoFrame, YuvMatrix, YuvRange,
 };
 use tracing::{debug, info, warn};
 
@@ -30,6 +30,7 @@ use crate::{
     gpu_frame::{FRAME_READERS, FramePool, GpuFrame, PooledBuffer, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission},
     resources::HostBuffer,
+    thumbnail::{PreparedThumbnail, Thumbnailer},
 };
 
 const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv"));
@@ -50,6 +51,7 @@ pub struct GpuImporter {
     context: Arc<LazyGpuContext>,
     pass: Mutex<PassState>,
     jpeg_decoder: Option<Arc<dyn HardwareJpegDecoder>>,
+    input_preview: Option<InputPreviewDemand>,
     /// Whether the hardware decoder has failed, so frames are decoded on the
     /// CPU from then on.
     hardware_jpeg_failed: AtomicBool,
@@ -80,8 +82,36 @@ impl GpuImporter {
             context,
             pass: Mutex::new(PassState::Unbuilt),
             jpeg_decoder: None,
+            input_preview: None,
             hardware_jpeg_failed: AtomicBool::new(false),
         }
+    }
+
+    /// Produces thumbnails of imported frames while the input preview is
+    /// watched.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    /// use dp2_gpu::{GpuImporter, LazyGpuContext};
+    ///
+    /// let builder = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// );
+    /// let _importer = GpuImporter::new(LazyGpuContext::shared())
+    ///     .with_input_preview_demand(builder.input_preview_demand());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use]
+    pub fn with_input_preview_demand(mut self, demand: InputPreviewDemand) -> Self {
+        self.input_preview = Some(demand);
+        self
     }
 
     /// Decodes Motion JPEG frames with `decoder` and converts its output on
@@ -208,7 +238,11 @@ impl GpuImporter {
         };
         let pass = Arc::clone(pass);
         drop(state);
-        pass.submit(frame, len, encoding).map(Some)
+        let thumbnail = self
+            .input_preview
+            .as_ref()
+            .is_some_and(InputPreviewDemand::is_watched);
+        pass.submit(frame, len, encoding, thumbnail).map(Some)
     }
 
     /// Converts `frame`, whose format and size use `len` bytes and whose YUV
@@ -477,6 +511,7 @@ struct ConvertSlot {
     descriptors: DescriptorSet,
     upload: HostBuffer,
     settings: HostBuffer,
+    thumbnailer: Option<Thumbnailer>,
 }
 
 impl ConvertSlot {
@@ -506,13 +541,30 @@ impl ConvertSlot {
             descriptors,
             upload,
             settings,
+            thumbnailer: None,
         })
+    }
+
+    fn prepare_thumbnail(
+        &mut self,
+        context: &Arc<GpuContext>,
+        dimensions: Dimensions,
+        source: vk::Buffer,
+    ) -> Result<Option<PreparedThumbnail>, GpuError> {
+        if self.thumbnailer.is_none() {
+            self.thumbnailer = Thumbnailer::new(context, dimensions, source)?;
+        }
+        self.thumbnailer
+            .as_ref()
+            .map(|thumbnailer| thumbnailer.prepare_with_new_descriptors(context, source))
+            .transpose()
     }
 }
 
 struct PendingConversion {
     slot: ConvertSlot,
     output: PooledBuffer,
+    thumbnail: Option<PreparedThumbnail>,
     pass: Arc<ConvertPass>,
     decoded: Option<DecodedJpeg>,
     timestamp_ns: u64,
@@ -522,12 +574,20 @@ struct PendingConversion {
 impl PendingConversion {
     fn finish(mut self) -> Result<VideoFrame, GpuError> {
         self.slot.submission.wait_for_previous()?;
+        let gpu_frame = GpuFrame::new(self.output, false, self.pass.dimensions);
+        let gpu_frame = match (self.thumbnail, &self.slot.thumbnailer) {
+            (Some(thumbnail), Some(thumbnailer)) => gpu_frame.with_thumbnail(GpuFrame::new(
+                thumbnail.into_buffer(),
+                false,
+                thumbnailer.dimensions(),
+            )),
+            _ => gpu_frame,
+        };
         self.pass
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(self.slot);
-        let gpu_frame = GpuFrame::new(self.output, false, self.pass.dimensions);
         Ok(VideoFrame::on_device(
             Arc::new(gpu_frame),
             self.timestamp_ns,
@@ -588,6 +648,21 @@ impl ConvertPass {
         Ok(imported)
     }
 
+    fn settings(&self, offset: usize, encoding: YuvEncoding) -> Vec<u8> {
+        [
+            self.dimensions.width(),
+            self.dimensions.height(),
+            u32::try_from(self.stride).unwrap_or(u32::MAX),
+            self.format_code,
+            u32::try_from(offset).unwrap_or(u32::MAX),
+            u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
+            encoding as u32,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
     /// Converts the `len` bytes of a buffer that [`ConvertPass::accepts`],
     /// whose YUV samples use `encoding`.
     fn submit(
@@ -595,6 +670,7 @@ impl ConvertPass {
         frame: &CapturedFrame<'_>,
         len: usize,
         encoding: YuvEncoding,
+        thumbnail_requested: bool,
     ) -> Result<PendingConversion, GpuError> {
         let available = self
             .slots
@@ -617,19 +693,20 @@ impl ConvertPass {
             }
         };
         let foreign = imported.is_some();
-        let words = [
-            self.dimensions.width(),
-            self.dimensions.height(),
-            u32::try_from(self.stride).unwrap_or(u32::MAX),
-            self.format_code,
-            u32::try_from(offset).unwrap_or(u32::MAX),
-            u32::try_from(self.chroma_stride).unwrap_or(u32::MAX),
-            encoding as u32,
-        ];
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        slot.settings.write(0, &bytes);
+        slot.settings.write(0, &self.settings(offset, encoding));
         let output = self.frames.take()?;
         let output_buffer = output.buffer();
+        let thumbnail = if thumbnail_requested {
+            match slot.prepare_thumbnail(&self.context, self.dimensions, output_buffer) {
+                Ok(thumbnail) => thumbnail,
+                Err(err) => {
+                    debug!(error = %err, "could not prepare a GPU input thumbnail");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // SAFETY: the slot is idle, and the source and output buffers stay
         // alive until the submission finishes.
         unsafe {
@@ -645,6 +722,7 @@ impl ConvertPass {
             1,
         ];
         let (pipeline, descriptors) = (&self.pipeline, &slot.descriptors);
+        let thumbnailer = slot.thumbnailer.as_ref();
         let family = self.context.queue_family();
         let record = |device: &ash::Device, command_buffer| {
             if foreign {
@@ -678,6 +756,9 @@ impl ConvertPass {
                     &[],
                 );
             }
+            if let (Some(thumbnailer), Some(thumbnail)) = (thumbnailer, &thumbnail) {
+                thumbnailer.record_prepared(device, command_buffer, thumbnail);
+            }
         };
         let fence = slot.submission.record_and_submit(record)?;
         if let Some(imported) = imported {
@@ -686,6 +767,7 @@ impl ConvertPass {
         Ok(PendingConversion {
             slot,
             output,
+            thumbnail,
             pass: self,
             decoded: None,
             timestamp_ns: frame.timestamp_ns(),

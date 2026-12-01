@@ -19,11 +19,11 @@ use crate::{
     ActiveModel, AsyncDepthEstimator, CaptureFormat, ChangeNotifier, ChangeSubscription, Clock,
     CompletedDepth, DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
-    FrameError, FrameRate, InputFrames, JobHandle, JobId, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError, PreviewFrame,
-    PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
-    SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    FrameError, FrameRate, InputFrames, InputPreviewDemand, JobHandle, JobId, ModelControl,
+    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError,
+    PreviewFrame, PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory,
+    SourceInfo, SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor,
+    VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -308,9 +308,39 @@ pub struct PipelineBuilder {
     observer: Option<Arc<dyn StateObserver>>,
     end_of_stream: EndOfStream,
     shutdown: SourceStop,
+    input_preview: InputPreviewDemand,
 }
 
 impl PipelineBuilder {
+    /// Returns the input preview demand for the frame importer. The controller
+    /// updates it as viewers take and release input preview leases.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let builder = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// );
+    /// let demand = builder.input_preview_demand();
+    /// let controller = builder.build()?;
+    /// let lease = controller.lease_input()?;
+    /// assert!(demand.is_watched());
+    /// drop(lease);
+    /// assert!(!demand.is_watched());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn input_preview_demand(&self) -> InputPreviewDemand {
+        self.input_preview.clone()
+    }
+
     /// Uses `factory` to discover, open, import and remove video sources.
     ///
     /// # Examples
@@ -546,7 +576,7 @@ impl PipelineBuilder {
         } else {
             DepthSupply::Fixed
         };
-        let source = SourceSlot::with_shutdown(self.shutdown);
+        let source = SourceSlot::new(self.shutdown, self.input_preview);
         source.set_end_of_stream(self.end_of_stream);
         let output = OutputState {
             requested: initial,
@@ -611,6 +641,7 @@ impl PipelineController {
             observer: None,
             end_of_stream: EndOfStream::Exit,
             shutdown: SourceStop::new(),
+            input_preview: InputPreviewDemand::default(),
         }
     }
 

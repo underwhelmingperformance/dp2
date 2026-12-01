@@ -18,9 +18,9 @@ use std::{
 use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, Clock, DeferredVideoSink, DownloadPolicy, DynamicDepthEstimator,
-    DynamicVideoSource, EffectRegistry, InputFrames, JobId, ModelId, Pipeline, PipelineController,
-    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock,
-    ThreadedDepth, UserSettings, VideoFrame, VideoSink, VideoSource,
+    DynamicVideoSource, EffectRegistry, InputFrames, InputPreviewDemand, JobId, ModelId, Pipeline,
+    PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
+    SourceTarget, SystemClock, ThreadedDepth, UserSettings, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
     EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
@@ -473,8 +473,8 @@ fn variant_support(
 /// The importer of camera frames, which decodes Motion JPEG with VA-API
 /// when the decoder's thread starts.
 #[cfg(target_os = "linux")]
-fn frame_importer() -> GpuImporter {
-    let importer = GpuImporter::new(LazyGpuContext::shared());
+fn frame_importer(demand: InputPreviewDemand) -> GpuImporter {
+    let importer = GpuImporter::new(LazyGpuContext::shared()).with_input_preview_demand(demand);
     match dp2_vaapi::VaapiJpegDecoder::new() {
         Ok(decoder) => importer.with_jpeg_decoder(Arc::new(decoder)),
         Err(err) => {
@@ -485,8 +485,8 @@ fn frame_importer() -> GpuImporter {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn frame_importer() -> GpuImporter {
-    GpuImporter::new(LazyGpuContext::shared())
+fn frame_importer(demand: InputPreviewDemand) -> GpuImporter {
+    GpuImporter::new(LazyGpuContext::shared()).with_input_preview_demand(demand)
 }
 
 async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<(), AppError> {
@@ -515,9 +515,11 @@ async fn run_daemon_until_shutdown(
         name: sink_cfg.node_name.clone(),
         description: sink_cfg.node_description.clone(),
     };
+    let builder =
+        PipelineController::builder(effect_registry(), args.initial_effect()?, sink_info.clone());
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
-        Arc::new(frame_importer()),
+        Arc::new(frame_importer(builder.input_preview_demand())),
         output_allocator(),
     )?;
     let sink_connection = connection.clone();
@@ -542,14 +544,13 @@ async fn run_daemon_until_shutdown(
         loader,
         variant_support(args, Arc::clone(&input), shutdown),
     );
-    let controller =
-        PipelineController::builder(effect_registry(), args.initial_effect()?, sink.info())
-            .sources(source_manager)
-            .output_device(sink.device())
-            .models(Arc::new(manager))
-            .end_of_stream(args.end_of_stream())
-            .with_shutdown(shutdown.clone())
-            .build()?;
+    let controller = builder
+        .sources(source_manager)
+        .output_device(sink.device())
+        .models(Arc::new(manager))
+        .end_of_stream(args.end_of_stream())
+        .with_shutdown(shutdown.clone())
+        .build()?;
     match args.startup_source() {
         StartupSource::Idle => {}
         StartupSource::Default => {
