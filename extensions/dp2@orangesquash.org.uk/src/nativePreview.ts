@@ -7,9 +7,9 @@ import type Cogl from "gi://Cogl";
 import GIRepository from "gi://GIRepository?version=3.0";
 import GLib from "gi://GLib";
 
-import type { PreviewStreamInfo } from "./generated/wire.js";
+import { firstFrameDeadline } from "./firstFrameDeadline.js";
 
-const FRAME_TIMEOUT_MS = 3000;
+import type { PreviewStreamInfo } from "./generated/wire.js";
 
 export type OpenPreview = (
   info: PreviewStreamInfo,
@@ -65,12 +65,12 @@ function openStream(
   if (stream === null) {
     throw new Error("Dp2.PreviewStream returned no stream");
   }
-  const deadline = frameDeadline(failed);
+  const deadline = firstFrameDeadline(failed);
   const ready = stream.connect("frame-ready", () => {
     try {
       const texture = stream.texture;
       if (texture !== null) {
-        deadline.reset();
+        deadline.frameArrived();
       }
       frame(texture);
     } catch (error) {
@@ -86,24 +86,4 @@ function openStream(
     stream.disconnect(failure);
     stream.close();
   };
-}
-
-function frameDeadline(failed: Parameters<OpenPreview>[2]) {
-  let timeout: number | null = null;
-  const cancelTimeout = () => {
-    if (timeout !== null) {
-      GLib.source_remove(timeout);
-      timeout = null;
-    }
-  };
-  const expectFrame = () => {
-    cancelTimeout();
-    timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FRAME_TIMEOUT_MS, () => {
-      timeout = null;
-      failed("the PipeWire stream did not deliver a frame");
-      return GLib.SOURCE_REMOVE;
-    });
-  };
-  expectFrame();
-  return { reset: expectFrame, cancel: cancelTimeout };
 }
