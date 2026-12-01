@@ -4,7 +4,8 @@
 
 use dp2_core::PreviewStage;
 use dp2_varlink::{
-    EffectInfo, ModelsStateReply, PreviewFrameInfo, SourceDeviceInfo, StatusSnapshot,
+    EffectInfo, ModelsStateReply, PreviewFrameInfo, PreviewStreamInfo, SourceDeviceInfo,
+    StatusSnapshot,
 };
 
 use crate::{ModelsView, PerformanceWarning, performance::performance_warning};
@@ -43,6 +44,13 @@ pub enum Event {
     Failed {
         /// The message to show.
         message: String,
+    },
+    /// The PipeWire node of a preview changed.
+    PreviewStream {
+        /// The stage of the preview.
+        stage: PreviewStage,
+        /// The node, or `None` while the stage has no preview.
+        stream: Option<PreviewStreamInfo>,
     },
     /// The newest frame of a preview changed.
     Preview {
@@ -135,6 +143,13 @@ impl SettingsState {
                 Change::Models
             }
             Event::Failed { message } => Change::Failed(message),
+            Event::PreviewStream { stage, .. } => {
+                match stage {
+                    PreviewStage::Input => self.input_preview = None,
+                    PreviewStage::Output => self.output_preview = None,
+                }
+                Change::Preview(stage)
+            }
             Event::Preview { stage, frame } => {
                 match stage {
                     PreviewStage::Input => self.input_preview = frame,

@@ -35,6 +35,10 @@ pub enum PipeWireError {
     #[error("the PipeWire stream failed: {0}")]
     StreamFailed(String),
 
+    /// PipeWire did not register the preview node.
+    #[error("PipeWire did not register the preview node")]
+    PreviewNodeUnavailable,
+
     /// A SPA pod could not be serialised.
     #[cfg(target_os = "linux")]
     #[error("could not serialise a SPA pod")]

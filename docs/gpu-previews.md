@@ -6,61 +6,51 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Previews that stay on the GPU
 
-Status: proposed. This note extends [gpu-frame-path.md](gpu-frame-path.md) and
-[gpu-output-buffers.md](gpu-output-buffers.md).
+Status: accepted. This note extends [the GPU frame path][frame path] and [the
+GPU output buffer design][output buffers].
 
-## Context
+[frame path]: gpu-frame-path.md
+[output buffers]: gpu-output-buffers.md
 
-The settings app and the Shell extension show live previews of the input and the
-output. A client calls `WatchPreview` with a stage and a width, and the daemon
-replies with each new frame as base64-encoded RGBA in a Varlink message.
+## Preview streams
 
-Since the effect passes write a 640-pixel thumbnail in their own submission, the
-daemon reads back only that thumbnail: 0.29 ms for the extension's 288-pixel
-preview of a 1280x720 frame on bonington, and 0.56 ms for the settings app's
-640-pixel preview. The pixels still reach the CPU three times after that:
+A continuing `WatchPreview` call can specify `stream: true`. Once a frame is
+available, the reply includes the PipeWire node's object serial and the frame
+dimensions. The daemon sends another reply when the node changes or the preview
+becomes unavailable. The stream uses the stage's 640-pixel thumbnail size. Calls
+without a stream request still receive base64 RGBA frames and can specify a
+maximum width.
 
-- the daemon encodes them as base64 and writes them to the socket;
-- the client decodes the base64 into a byte array;
-- the client uploads the bytes to a texture, which the compositor or GTK's
-  renderer copies back to the GPU.
+Watchers share one PipeWire stream per stage. The node exists while the stage
+has frames and at least one watcher follows the stream. A continuing watch of
+the input stage uses the same input lease as a byte watch, so an input preview
+can open the source while the virtual camera is off.
 
-At 30 frames per second and 640x360, each client moves about 28 MB a second
-through those copies, and the settings app runs them on its main thread.
+The node has media class `Stream/Output/Video`. Camera discovery uses
+`Video/Source`, and a preview consumer links to the node by serial.
 
-## Proposal
+### Buffers
 
-Publish each stage that a client previews as a PipeWire video stream whose
-buffers are DMA-BUFs, and let clients that can display a DMA-BUF read that
-stream.
+The stream uses the virtual camera's buffer allocator and fence waiter. The node
+offers packed RGBA, BGRA, RGB and BGR. When Vulkan can export DMA-BUFs, the node
+offers these layouts with the linear DRM modifier. The thumbnail pass writes
+directly into a DMA-BUF when the source and destination layouts match. When the
+layouts differ, the GPU packs the preview into the DMA-BUF. A frame that already
+matches the preview's dimensions and layout can be copied directly. The PipeWire
+thread queues the buffer after the fence signals.
 
-### The daemon
-
-- `WatchPreview` gains an argument that asks for a stream. The reply contains
-  the stream's PipeWire node serial and size, not pixels. The stream exists
-  while at least one client follows such a reply, which is the same lease that
-  keeps the input open for a preview today.
-- The stream is an output stream with `ALLOC_BUFFERS`, as the virtual camera's
-  is, with thumbnail-sized buffers exported from Vulkan as linear DMA-BUFs. The
-  thumbnail pass writes into one of those buffers directly, and the stream
-  queues it when the submission's fence signals, as `gpu-output-buffers.md`
-  describes for the virtual camera.
-- The node does not have `media.class` `Video/Source`, so camera pickers,
-  portals and WirePlumber's camera policy do not offer it as a camera. It is a
-  stream node that a client links to by serial.
-- The input stage needs a thumbnail too. The importer's submission writes it, as
-  the effect passes write the output's.
+The node also offers shared memory. With that format it allocates memfds and
+writes the preview into them. When the importer or effect already produced a GPU
+thumbnail, the daemon reads that thumbnail for the memfd.
 
 ### The settings app
 
-GTK 4.14 and later display a DMA-BUF through `GdkDmabufTextureBuilder` without a
-copy. The settings app can either read the stream through GStreamer's
-`pipewiresrc` and `gtk4paintablesink`, which imports DMA-BUFs into a
-`GdkPaintable`, or read it with pipewire-rs and build each texture itself. The
-first needs no `unsafe` code and adds the GStreamer GTK 4 plugin as a runtime
-dependency. The second keeps the frame path in dp2's own code. With either, the
-pixels go from the daemon's thumbnail pass to GTK's renderer without reaching
-the CPU.
+The app follows the preview for the visible page with
+`pipewiresrc ! gtk4paintablesink`. The sink exposes a `GdkPaintable`, which the
+preview displays in a `GtkPicture`. When it receives a DMA-BUF, the sink builds
+a `GdkDmabufTexture` and GTK imports the buffer. The settings package includes
+the PipeWire and GTK 4 GStreamer plugins. If the app cannot open a preview
+stream, it logs the error and follows the byte preview for that stage.
 
 ### The Shell extension
 
@@ -68,37 +58,14 @@ GNOME Shell's JavaScript API has no way to make a texture from a DMA-BUF: St and
 Clutter take pixel data. The extension keeps the Varlink previews, which are
 small (288 pixels wide) and already read back only the thumbnail.
 
-## Alternatives
+## Verification
 
-- **DMA-BUFs over Varlink.** The Varlink socket can pass file descriptors, so
-  the daemon could send each frame's DMA-BUF and a `sync_file`. The client would
-  then have to return buffers when it has displayed them, and the daemon would
-  need a buffer pool per client. PipeWire already provides that pool, format
-  negotiation and the release of buffers.
-- **Shared memory over Varlink.** A memfd per client avoids the base64 and the
-  socket copies but still reaches the CPU, so it does not meet the goal.
-
-## Consequences
-
-- A second output stream for each previewed stage, with the buffer table and
-  waiter thread of the virtual camera's stream.
-- `WatchPreview` keeps its byte replies for the extension and for clients that
-  cannot import DMA-BUFs. A client that reads the stream on a GPU that cannot
-  import the daemon's DMA-BUFs negotiates memfds, as the virtual camera's
-  consumers do.
-- The settings app's preview depends on PipeWire access, which it has already,
-  because the portal grants camera access through PipeWire.
-
-## Testing
-
-- The VM test links `pipewiresrc` to a preview stream and checks the frames
-  against the Varlink preview of the same stage. lavapipe cannot export
-  DMA-BUFs, so the VM covers the memfd fallback.
-- bonington covers DMA-BUF previews in the settings app.
-
-## Unverified
-
-- Whether `gtk4paintablesink` in nixpkgs imports DMA-BUFs from `pipewiresrc`
-  without a copy on RADV.
-- Whether WirePlumber links a stream node that is not a `Video/Source` when a
-  client asks for it by serial.
+- The DMA-BUF capture VM compares three PipeWire frames with the Varlink byte
+  preview for each stage. lavapipe exercises the memfd path.
+- On Bonington, WirePlumber 0.5.14 linked to a synthetic `Stream/Output/Video`
+  node by serial. With the pinned GStreamer plugins, GTK 4.24 selected its
+  Vulkan renderer and imported the test stream's linear DMA-BUFs through RADV.
+  The trace showed CPU mappings at buffer registration and successful DRM PRIME
+  imports during rendering.
+- In a GNOME VM, WirePlumber 0.5.19 linked the same class of node by serial and
+  the GTK sink received all 60 system-memory frames.

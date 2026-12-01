@@ -29,7 +29,7 @@ use spa::{
         ParamType,
         format::{MediaSubtype, MediaType},
         format_utils::parse_format,
-        video::VideoInfoRaw,
+        video::{VideoFlags, VideoInfoRaw},
     },
     pod::Pod,
     utils::Direction,
@@ -38,7 +38,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::{build_buffers_pod, build_sink_format_pod},
+    pods::{OutputBufferTypes, OutputFormat, build_buffers_pod, build_sink_format_pod},
 };
 use crate::{
     PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame,
@@ -189,6 +189,8 @@ impl Drop for PipeWireVideoSink {
 }
 
 struct OutputState {
+    role: OutputRole,
+    alive: Arc<AtomicBool>,
     latest_frame: Option<Rc<VideoFrame>>,
     dimensions: Dimensions,
     format: PixelFormat,
@@ -205,7 +207,13 @@ impl OutputState {
     }
 }
 
-/// A virtual camera stream on the PipeWire thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputRole {
+    Camera,
+    Preview,
+}
+
+/// A video output stream on the PipeWire thread.
 pub(super) struct Output {
     node_name: String,
     alive: Arc<AtomicBool>,
@@ -216,6 +224,14 @@ pub(super) struct Output {
 }
 
 impl Output {
+    pub(super) fn node_id(&self) -> u32 {
+        self.stream.node_id()
+    }
+
+    pub(super) fn role(&self) -> OutputRole {
+        self.state.borrow().role
+    }
+
     pub(super) fn node_name(&self) -> &str {
         &self.node_name
     }
@@ -257,6 +273,7 @@ impl Output {
 pub(super) fn open(
     core: &pw::core::CoreRc,
     config: &PipeWireSinkConfig,
+    role: OutputRole,
     alive: Arc<AtomicBool>,
     allocator: Option<Arc<dyn OutputMemoryAllocator>>,
     ready: Arc<dyn Fn() + Send + Sync>,
@@ -264,8 +281,12 @@ pub(super) fn open(
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
     props.insert(*pw::keys::MEDIA_CATEGORY, "Source");
-    props.insert(*pw::keys::MEDIA_ROLE, "Camera");
-    props.insert(*pw::keys::MEDIA_CLASS, "Video/Source");
+    let (media_role, media_class) = match role {
+        OutputRole::Camera => ("Camera", "Video/Source"),
+        OutputRole::Preview => ("Production", "Stream/Output/Video"),
+    };
+    props.insert(*pw::keys::MEDIA_ROLE, media_role);
+    props.insert(*pw::keys::MEDIA_CLASS, media_class);
     props.insert(*pw::keys::NODE_NAME, config.node_name.as_str());
     props.insert(
         *pw::keys::NODE_DESCRIPTION,
@@ -274,6 +295,17 @@ pub(super) fn open(
     props.insert(*pw::keys::NODE_VIRTUAL, "true");
     props.insert(*pw::keys::NODE_DRIVER, "true");
 
+    let offers = match role {
+        OutputRole::Camera => &[OutputFormat::Camera][..],
+        OutputRole::Preview
+            if allocator
+                .as_ref()
+                .is_some_and(|allocator| allocator.supports_dma_buf()) =>
+        {
+            &[OutputFormat::PreviewDmaBuf, OutputFormat::PreviewMemFd]
+        }
+        OutputRole::Preview => &[OutputFormat::PreviewMemFd],
+    };
     let allocated = allocator.map(|allocator| Allocated {
         allocator,
         buffers: OutputBuffers::new(),
@@ -283,6 +315,8 @@ pub(super) fn open(
     });
     let owns_buffers = allocated.is_some();
     let state = Rc::new(RefCell::new(OutputState {
+        role,
+        alive: Arc::clone(&alive),
         latest_frame: None,
         dimensions: config.dimensions,
         format: config.format,
@@ -323,9 +357,14 @@ pub(super) fn open(
     }
     let listener = listener.register().map_err(PipeWireError::Stream)?;
 
-    let pod_bytes = build_sink_format_pod(config)?;
-    let pod = Pod::from_bytes(&pod_bytes).ok_or(PipeWireError::InvalidPod)?;
-    let mut params = [pod];
+    let pod_bytes = offers
+        .iter()
+        .map(|&format| build_sink_format_pod(config, format))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut params = pod_bytes
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).ok_or(PipeWireError::InvalidPod))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let flags = if owns_buffers {
         pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::ALLOC_BUFFERS
@@ -412,14 +451,20 @@ fn handle_param_changed(
     let format = SpaVideoFormat::try_from(info.format())
         .and_then(PixelFormat::try_from)
         .unwrap_or(PixelFormat::Rgba8);
-    let allocates = {
+    let buffers = {
         let mut state = state.borrow_mut();
         state.dimensions = dimensions;
         state.format = format;
         if let Some(allocated) = state.allocated.as_mut() {
             allocated.last_write = None;
         }
-        state.allocated.is_some()
+        match state.role {
+            OutputRole::Camera if state.allocated.is_some() => OutputBufferTypes::Either,
+            OutputRole::Preview if info.flags().contains(VideoFlags::MODIFIER) => {
+                OutputBufferTypes::DmaBuf
+            }
+            _ => OutputBufferTypes::SharedMemory,
+        }
     };
     info!(
         width = dimensions.width(),
@@ -427,7 +472,7 @@ fn handle_param_changed(
         ?format,
         "negotiated PipeWire virtual camera format"
     );
-    if let Ok(buf_bytes) = build_buffers_pod(dimensions, format, allocates)
+    if let Ok(buf_bytes) = build_buffers_pod(dimensions, format, buffers)
         && let Some(pod) = Pod::from_bytes(&buf_bytes)
     {
         let mut params = [pod];
@@ -483,6 +528,7 @@ fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
 fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buffer) {
     let mut state = state.borrow_mut();
     let (_, size) = state.frame_layout();
+    let role = state.role;
     let Some(allocated) = state.allocated.as_mut() else {
         return;
     };
@@ -507,12 +553,19 @@ fn handle_add_buffer(state: &RefCell<OutputState>, buffer: *mut pw::sys::pw_buff
         })
         .flatten()
         .or_else(|| {
+            let accepts_memfd = accepted & (1 << spa::sys::SPA_DATA_MemFd) != 0;
+            if role == OutputRole::Preview && !accepts_memfd {
+                return None;
+            }
             allocated
                 .allocator
                 .allocate(OutputKind::MemFd, "dp2-output", size)
         });
     let Some(memory) = memory else {
         warn!("could not allocate an output buffer");
+        if role == OutputRole::Preview {
+            state.alive.store(false, Ordering::Release);
+        }
         return;
     };
     let Ok(maxsize) = u32::try_from(memory.len()) else {
@@ -551,7 +604,7 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
     let Some(frame) = state.latest_frame.clone() else {
         return;
     };
-    let (format, dimensions) = (state.format, state.dimensions);
+    let (role, format, dimensions) = (state.role, state.format, state.dimensions);
     let (stride, size) = state.frame_layout();
     let Some(allocated) = state.allocated.as_mut() else {
         return;
@@ -574,12 +627,16 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
     };
 
     if let Some(waiter) = &allocated.waiter
-        && let Some(write) = memory
-            .write_on_device(&frame, dimensions, format, stride)
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "a GPU write into an output buffer could not start");
-                None
-            })
+        && let Some(write) = match role {
+            OutputRole::Camera => memory.write_on_device(&frame, dimensions, format, stride),
+            OutputRole::Preview => {
+                memory.write_preview_on_device(&frame, dimensions, format, stride)
+            }
+        }
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "a GPU write into an output buffer could not start");
+            None
+        })
     {
         if allocated.last_write.replace(WritePath::Device) != Some(WritePath::Device) {
             debug!(
@@ -601,24 +658,36 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
         return;
     }
 
-    if allocated.last_write.replace(WritePath::Cpu) != Some(WritePath::Cpu) {
-        debug!(
-            node = stream.name(),
-            ?format,
-            stride,
-            kind = ?memory.kind(),
-            "encoding virtual camera frames on the CPU"
+    let mut encoded = None;
+    if role != OutputRole::Preview || memory.kind() == OutputKind::MemFd || frame.device().is_none()
+    {
+        if allocated.last_write.replace(WritePath::Cpu) != Some(WritePath::Cpu) {
+            debug!(
+                node = stream.name(),
+                ?format,
+                stride,
+                kind = ?memory.kind(),
+                "encoding virtual camera frames on the CPU"
+            );
+        }
+        let thumbnail = (role == OutputRole::Preview)
+            .then(|| frame.device().and_then(dp2_core::DeviceFrame::thumbnail))
+            .flatten()
+            .filter(|thumbnail| thumbnail.dimensions() == dimensions)
+            .map(|thumbnail| {
+                VideoFrame::on_device(thumbnail, frame.timestamp_ns(), frame.sequence())
+            });
+        let frame = thumbnail.as_ref().unwrap_or(&frame);
+        memory.write_with(
+            &mut |bytes| match encode_spa_frame(frame, format, dimensions, bytes) {
+                Ok(done) => encoded = Some((done.stride, done.size)),
+                Err(err) => warn!(error = %err, "failed to encode a frame into an output buffer"),
+            },
         );
     }
-    let mut encoded = None;
-    memory.write_with(
-        &mut |bytes| match encode_spa_frame(&frame, format, dimensions, bytes) {
-            Ok(done) => encoded = Some((done.stride, done.size)),
-            Err(err) => {
-                warn!(error = %err, "failed to encode a frame into an output buffer");
-            }
-        },
-    );
+    if role == OutputRole::Preview && encoded.is_none() {
+        state.alive.store(false, Ordering::Release);
+    }
     let (stride, size) = encoded.unwrap_or((0, 0));
     // SAFETY: the buffer is dequeued and belongs to this stream.
     unsafe {

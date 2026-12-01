@@ -73,11 +73,56 @@ pub trait OutputMemory: Send + Sync {
         format: PixelFormat,
         stride: usize,
     ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause>;
+
+    /// Writes a preview into the memory on the device with the requested
+    /// `dimensions`, pixel `format`, and row `stride` in bytes. Returns
+    /// `None` if the buffer or frame requires a CPU write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if it could not submit the write.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{Dimensions, ErrorCause, OutputMemory, PendingWrite, PixelFormat, VideoFrame};
+    /// fn write(
+    ///     memory: &dyn OutputMemory,
+    ///     frame: &VideoFrame,
+    ///     size: Dimensions,
+    /// ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+    ///     let stride = size.width() as usize * PixelFormat::Rgba8.bytes_per_pixel();
+    ///     memory.write_preview_on_device(frame, size, PixelFormat::Rgba8, stride)
+    /// }
+    /// ```
+    fn write_preview_on_device(
+        &self,
+        _frame: &VideoFrame,
+        _dimensions: Dimensions,
+        _format: PixelFormat,
+        _stride: usize,
+    ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {
+        Ok(None)
+    }
 }
 
 /// Dependency-injection port that creates [`OutputMemory`] for the output
 /// stream's buffers.
 pub trait OutputMemoryAllocator: Send + Sync {
+    /// Whether the allocator can export linear DMA-BUFs.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::OutputMemoryAllocator;
+    /// fn exports_dma_bufs(allocator: &dyn OutputMemoryAllocator) -> bool {
+    ///     allocator.supports_dma_buf()
+    /// }
+    /// ```
+    fn supports_dma_buf(&self) -> bool {
+        false
+    }
+
     /// Creates memory of `kind` called `name` of at least `len` bytes.
     /// Returns `None` when such memory cannot be created.
     fn allocate(&self, kind: OutputKind, name: &str, len: usize) -> Option<Box<dyn OutputMemory>>;

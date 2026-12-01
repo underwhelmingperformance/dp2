@@ -313,3 +313,13 @@ impl VideoPlayer for GstVideoPlayer {
         Err(PipeWireError::UnsupportedPlatform)
     }
 }
+
+impl dp2_core::PreviewOutputFactory for PipeWireConnection {
+    fn open(
+        &self,
+        _stage: dp2_core::PreviewStage,
+        _dimensions: dp2_core::Dimensions,
+    ) -> Result<dp2_core::PreviewOutput, dp2_core::SinkError> {
+        Err(PipeWireError::UnsupportedPlatform.into())
+    }
+}

@@ -14,8 +14,8 @@ use zlink::{
 use crate::{
     AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
     JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, ModelsStateReply, PreviewFrameInfo,
-    PreviewReply, PreviewStageInfo, SourceDeviceInfo, SourceReply, SourcesReply, StatusReply,
-    StatusSnapshot, VarlinkError,
+    PreviewReply, PreviewStageInfo, PreviewStreamInfo, SourceDeviceInfo, SourceReply, SourcesReply,
+    StatusReply, StatusSnapshot, VarlinkError,
 };
 
 #[proxy("uk.org.orangesquash.dp2")]
@@ -132,6 +132,7 @@ trait Dp2Proxy {
         &mut self,
         stage: Option<PreviewStageInfo>,
         max_width: Option<u32>,
+        stream: Option<bool>,
     ) -> zlink::Result<
         impl futures_util::Stream<Item = zlink::Result<Result<PreviewReply, Dp2ServiceError>>>,
     >;
@@ -883,9 +884,57 @@ impl Dp2VarlinkClient {
     > {
         let replies = self
             .connection
-            .watch_preview(Some(stage.into()), max_width.map(PreviewWidth::get))
+            .watch_preview(Some(stage.into()), max_width.map(PreviewWidth::get), None)
             .await?;
         Ok(replies.map(|reply| -> Result<_, VarlinkError> { Ok(reply??.frame) }))
+    }
+
+    /// Follows the PipeWire node for `stage`. A reply is sent when the node
+    /// changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VarlinkError`] if the RPC fails or the daemon returns bytes
+    /// without providing a stream.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::PreviewStage;
+    /// use dp2_varlink::Dp2VarlinkClient;
+    /// use futures_util::StreamExt;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// let replies = client.watch_preview_stream(PreviewStage::Input).await?;
+    /// let mut replies = std::pin::pin!(replies);
+    /// if let Some(Ok(Some(stream))) = replies.next().await {
+    ///     println!("{}", stream.serial);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn watch_preview_stream(
+        &mut self,
+        stage: PreviewStage,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<Option<PreviewStreamInfo>, VarlinkError>> + '_,
+        VarlinkError,
+    > {
+        let replies = self
+            .connection
+            .watch_preview(Some(stage.into()), None, Some(true))
+            .await?;
+        Ok(replies.map(|reply| {
+            let reply = reply??;
+            if reply.frame.is_some() {
+                return Err(Dp2ServiceError::PreviewFailed {
+                    message: "the daemon returned a byte preview".into(),
+                }
+                .into());
+            }
+            Ok(reply.stream)
+        }))
     }
 
     /// Requests a reset of the Depth Pro 2 temporal streaming state.

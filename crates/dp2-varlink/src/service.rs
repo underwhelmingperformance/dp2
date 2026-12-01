@@ -10,6 +10,7 @@ use std::{
     },
     path::Path,
     pin::Pin,
+    sync::Arc,
 };
 
 use dp2_core::{
@@ -36,8 +37,9 @@ use crate::{
     ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
     JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
     ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
-    PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
-    SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    PreviewFrameInfo, PreviewReply, PreviewStageInfo, PreviewStreamInfo, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    preview_output::{PreviewOutputs, no_preview_output},
     transport::{ClientSocket, ShutdownAck},
     work::{self, DeferredDrop, WorkLifetime, WorkQueue},
 };
@@ -226,7 +228,10 @@ fn preview_reply(
             message: e.to_string(),
         })?
         .map(PreviewFrameInfo::from);
-    Ok(PreviewReply { frame })
+    Ok(PreviewReply {
+        frame,
+        stream: None,
+    })
 }
 
 /// Builds the reply stream for `WatchPreview`. It sends the newest frame of
@@ -241,8 +246,26 @@ fn preview_stream(
     sources: &WorkQueue,
     background: TaskTracker,
 ) -> Replies<PreviewReply> {
-    let changes = controller.subscribe_preview(request.stage);
-    let lease = (more && request.stage == PreviewStage::Input).then(|| {
+    preview_replies(
+        controller,
+        request.stage,
+        more,
+        sources,
+        background,
+        move |controller| preview_reply(controller, request),
+    )
+}
+
+fn preview_replies(
+    controller: PipelineController,
+    stage: PreviewStage,
+    more: bool,
+    sources: &WorkQueue,
+    background: TaskTracker,
+    read: impl Fn(&PipelineController) -> Result<PreviewReply, Dp2ServiceError> + Clone + Send + 'static,
+) -> Replies<PreviewReply> {
+    let changes = controller.subscribe_preview(stage);
+    let lease = (more && stage == PreviewStage::Input).then(|| {
         let controller = controller.clone();
         let background = background.clone();
         sources.submit(WorkLifetime::Request, move || {
@@ -261,9 +284,7 @@ fn preview_stream(
             } else {
                 None
             };
-            let replies = snapshots(changes, more, background, move || {
-                preview_reply(&controller, request)
-            });
+            let replies = snapshots(changes, more, background, move || read(&controller));
             Box::pin(replies.map(move |reply| {
                 let _lease = &lease;
                 reply
@@ -285,6 +306,7 @@ struct Dp2Interface {
     controller: PipelineController,
     sources: WorkQueue,
     models: WorkQueue,
+    previews: Arc<PreviewOutputs>,
     background: TaskTracker,
 }
 
@@ -322,6 +344,7 @@ struct Dp2Interface {
         ParameterChoiceInfo,
         ParameterKindInfo,
         PreviewFrameInfo,
+        PreviewStreamInfo,
         PreviewStageInfo,
         RefreshStatusInfo,
         SourceDeviceInfo,
@@ -594,14 +617,45 @@ impl Dp2Interface {
         more: bool,
         stage: Option<PreviewStageInfo>,
         max_width: Option<u32>,
+        stream: Option<bool>,
     ) -> impl Stream<Item = Result<Reply<PreviewReply>, Dp2ServiceError>> + Unpin {
-        preview_stream(
+        let request = preview_request(stage, max_width);
+        if stream != Some(true) {
+            return preview_stream(
+                self.controller.clone(),
+                request,
+                more,
+                &self.sources,
+                self.background.clone(),
+            );
+        }
+        if !more {
+            return Box::pin(stream::once(future::ready(Err(
+                Dp2ServiceError::PreviewFailed {
+                    message: "preview video streams require a continuing WatchPreview call".into(),
+                },
+            )))) as Replies<_>;
+        }
+        if self.controller.preview_output().is_none() {
+            return Box::pin(stream::once(future::ready(Err(no_preview_output())))) as Replies<_>;
+        }
+        let publisher = self.previews.lease(request.stage, self.background.clone());
+        let replies = preview_replies(
             self.controller.clone(),
-            preview_request(stage, max_width),
-            more,
+            request.stage,
+            true,
             &self.sources,
             self.background.clone(),
-        )
+            move |controller| publisher.publish(controller),
+        );
+        let mut previous = None;
+        Box::pin(replies.filter(move |reply| {
+            let Ok(reply) = reply else {
+                return future::ready(true);
+            };
+            let stream = reply.parameters().and_then(|parameters| parameters.stream);
+            future::ready(previous.replace(stream) != Some(stream))
+        })) as Replies<_>
     }
 
     async fn reset_depth_state(&mut self) -> AckReply {
@@ -897,6 +951,7 @@ where
         controller,
         sources,
         models,
+        previews: Arc::default(),
         background: background.clone(),
     };
 
@@ -1188,6 +1243,7 @@ mod tests {
     fn test_interface(controller: PipelineController) -> Dp2Interface {
         Dp2Interface {
             controller,
+            previews: Arc::default(),
             sources: WorkQueue::new().0,
             models: WorkQueue::new().0,
             background: TaskTracker::new(),
@@ -1613,6 +1669,47 @@ mod tests {
                 Some(None)
             )
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requesting_a_preview_stream_without_a_publisher_returns_a_preview_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-preview.sock");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )?;
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async {
+            let _ = stopped.await;
+        });
+
+        let client = async {
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                let mut connection = BufReader::new(TokioUnixStream::connect(&socket).await?);
+                connection.write_all(concat!(
+                    r#"{"method":"uk.org.orangesquash.dp2.WatchPreview","more":true,"parameters":{"stream":true}}"#,
+                    "\0",
+                ).as_bytes()).await?;
+                let mut reply = Vec::new();
+                connection.read_until(0, &mut reply).await?;
+                reply.pop();
+                Ok::<serde_json::Value, Box<dyn std::error::Error>>(serde_json::from_slice(&reply)?)
+            }).await;
+            let _ = shutdown.send(());
+            result?
+        };
+        let (server, reply) = tokio::join!(server, client);
+        server?;
+        assert_eq!(reply?["error"], "uk.org.orangesquash.dp2.PreviewFailed");
         Ok(())
     }
 

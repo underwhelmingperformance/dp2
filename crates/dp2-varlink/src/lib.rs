@@ -7,6 +7,7 @@
 
 mod client;
 mod error;
+mod preview_output;
 mod service;
 mod transport;
 mod types;
@@ -25,6 +26,6 @@ pub use types::{
     ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
     JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
     ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
-    PreviewFrameInfo, PreviewReply, PreviewStageInfo, RefreshStatusInfo, SourceDeviceInfo,
-    SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    PreviewFrameInfo, PreviewReply, PreviewStageInfo, PreviewStreamInfo, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
 };

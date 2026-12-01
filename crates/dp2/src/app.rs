@@ -527,6 +527,7 @@ async fn run_daemon_until_shutdown(
         Ok(sink_connection.open_output(sink_cfg.clone())?)
     });
 
+    let preview_output = Arc::new(connection.clone());
     let source_manager =
         Arc::new(PipeWireSourceManager::new(connection, sink_dims).with_shutdown(shutdown.clone()));
 
@@ -546,6 +547,7 @@ async fn run_daemon_until_shutdown(
     );
     let controller = builder
         .sources(source_manager)
+        .preview_output(preview_output)
         .output_device(sink.device())
         .models(Arc::new(manager))
         .end_of_stream(args.end_of_stream())

@@ -184,3 +184,41 @@ fn dma_buf_export_receives_a_gpu_frame_on_the_device(
     );
     Ok(())
 }
+
+#[rstest]
+#[case::rgba(PixelFormat::Rgba8)]
+#[case::bgra(PixelFormat::Bgra8)]
+#[case::rgb(PixelFormat::Rgb8)]
+#[case::bgr(PixelFormat::Bgr8)]
+#[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
+fn dma_buf_export_receives_a_thumbnail_on_the_device(
+    #[case] format: PixelFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
+    let size = Dimensions::new(1280, 4)?;
+    let pixels: Vec<u8> = (0..size.pixel_count())
+        .flat_map(|index| {
+            [
+                u8::try_from(index % 251).expect("the remainder fits in a byte"),
+                u8::try_from(index % 37).expect("the remainder fits in a byte"),
+                173,
+                255,
+            ]
+        })
+        .collect();
+    let capture = CapturedFrame::new(size, CaptureFormat::Rgba, &pixels, 1280 * 4, 0, 0);
+    let frame = GpuImporter::new(Arc::clone(&lazy)).import(&capture)?;
+    let cpu_frame = VideoFrame::packed(size, PixelFormat::Rgba8, 0, 0, pixels)?;
+    let preview = downsample_preview(&cpu_frame, PreviewWidth::THUMBNAIL)?;
+    let mut expected = vec![0; preview.dimensions.pixel_count() * format.bytes_per_pixel()];
+    let encoded = encode_spa_frame(&cpu_frame, format, preview.dimensions, &mut expected)?;
+    let memory = ExportedMemory::new(lazy.get().ok_or("no GPU")?, expected.len())?;
+
+    let write = memory
+        .write_preview_on_device(&frame, preview.dimensions, format, encoded.stride)?
+        .ok_or("writing the thumbnail requires the CPU")?;
+    let finished = write.wait(Duration::from_secs(5))?;
+
+    assert_eq!((finished, memory.bytes()), (true, expected.as_slice()));
+    Ok(())
+}

@@ -13,6 +13,7 @@ happens, and the test driver's timeout is the only limit.
 
 import argparse
 import base64
+from contextlib import closing
 import json
 import os
 import select
@@ -55,6 +56,42 @@ def frames(count, parameters):
             print(json.dumps(list(seen.values())))
             return
     sys.exit("the WatchPreview stream ended early")
+
+
+def preview_stream(stage):
+    """Reads frames from the PipeWire node while a WatchPreview lease is open."""
+    request = {"stage": stage, "stream": True}
+    for reply in replies("WatchPreview", request):
+        stream = reply.get("stream")
+        if stream is None:
+            continue
+        assert reply.get("frame") is None, "the stream reply contained preview bytes"
+        with closing(replies("WatchPreview", request)) as second:
+            same_stage = next(update["stream"] for update in second if update.get("stream"))
+            assert same_stage == stream, (same_stage, stream)
+        serial = stream["serial"]
+        graph = json.loads(subprocess.check_output(["pw-dump", "--no-colors"]))
+        node, = [
+            entry["info"]["props"] for entry in graph
+            if entry["type"] == "PipeWire:Interface:Node" and entry["info"]["props"].get("object.serial") == serial
+        ]
+        properties = (
+            "preview,media.type=(string)Video,media.category=(string)Capture,"
+            "media.role=(string)Production,node.name=(string)dp2-preview-stream-test,"
+            "node.dont-fallback=(string)true"
+        )
+        pixels = subprocess.check_output([
+            "dp2-consume", "/dev/stdout", f"target-object={serial}",
+            "client-name=dp2-preview-stream-test", f"stream-properties={properties}",
+        ])
+        print(json.dumps({
+            "name": node["node.name"],
+            "class": node["media.class"],
+            "size": stream["size"],
+            "pixels": base64.b64encode(pixels).decode(),
+        }))
+        return
+    sys.exit("the WatchPreview stream ended before a PipeWire node was published")
 
 
 def first(method, parameters, name, select_value, condition, ready_file=None):
@@ -137,6 +174,8 @@ def main():
     preview.add_argument("--max-width", type=int, default=160)
     preview.add_argument("--frames", type=int)
     preview.add_argument("condition", nargs="?", default="True")
+    stream = commands.add_parser("preview-stream")
+    stream.add_argument("--stage", required=True)
     node = commands.add_parser("node")
     node.add_argument("name")
     node.add_argument("--absent", action="store_true")
@@ -160,6 +199,8 @@ def main():
             lambda r: r.get("frame"),
             args.condition,
         )
+    elif args.command == "preview-stream":
+        preview_stream(args.stage)
     elif args.command == "node":
         wait_for_node(args.name, not args.absent)
     else:

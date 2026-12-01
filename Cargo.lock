@@ -780,6 +780,7 @@ dependencies = [
  "dp2-varlink",
  "futures-util",
  "gettext-rs",
+ "gstreamer",
  "gtk4",
  "libadwaita",
  "pretty_assertions",

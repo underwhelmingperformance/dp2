@@ -8,7 +8,7 @@ use adw::prelude::*;
 use dp2_core::PreviewStage;
 use dp2_varlink::INTERFACE_NAME;
 use gtk::{gio, glib};
-use tracing::error;
+use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
 use super::{actions, bridge::Bridge, i18n, window::SettingsWindow};
@@ -106,6 +106,31 @@ impl Controller {
     }
 
     fn handle(&self, event: Event) {
+        match &event {
+            Event::PreviewStream { stage, stream } => {
+                if self.window.page().and_then(super::window::Page::preview) != Some(*stage)
+                    || !self.window.toplevel.is_visible()
+                {
+                    return;
+                }
+                let stage = *stage;
+                let view = self.window.preview(stage);
+                view.stop_stream();
+                if let Some(stream) = stream {
+                    let bridge = self.bridge.clone();
+                    let on_failure = move || bridge.send(Command::PreviewStreamFailed { stage });
+                    if let Err(error) = view.show_stream(*stream, on_failure) {
+                        warn!(%error, ?stage, "opening the preview stream failed, using bytes");
+                        self.bridge.send(Command::PreviewStreamFailed { stage });
+                    }
+                }
+            }
+            Event::Lost => {
+                self.window.preview(PreviewStage::Input).stop_stream();
+                self.window.preview(PreviewStage::Output).stop_stream();
+            }
+            _ => {}
+        }
         let change = self.state.borrow_mut().apply(event);
         let state = self.state.borrow();
         self.actions.update(&state, &change);
@@ -128,12 +153,18 @@ impl Controller {
         );
         let previous = self.watched.replace(wanted);
         if previous.0 != wanted.0 {
+            if !wanted.0 {
+                self.window.preview(PreviewStage::Input).stop_stream();
+            }
             self.bridge.send(Command::WatchPreview {
                 stage: PreviewStage::Input,
                 watching: wanted.0,
             });
         }
         if previous.1 != wanted.1 {
+            if !wanted.1 {
+                self.window.preview(PreviewStage::Output).stop_stream();
+            }
             self.bridge.send(Command::WatchPreview {
                 stage: PreviewStage::Output,
                 watching: wanted.1,
