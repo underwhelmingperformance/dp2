@@ -22,6 +22,7 @@ use dp2_gpu::{
     ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
     LazyGpuContext,
 };
+use dp2_pipewire::encode_spa_frame;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -138,32 +139,40 @@ fn dma_buf_export_receives_the_gpus_writes() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-#[test]
+#[rstest]
+#[case::rgba(PixelFormat::Rgba8)]
+#[case::bgra(PixelFormat::Bgra8)]
+#[case::rgb(PixelFormat::Rgb8)]
+#[case::bgr(PixelFormat::Bgr8)]
 #[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
-fn dma_buf_export_receives_a_gpu_frame_on_the_device() -> Result<(), Box<dyn std::error::Error>> {
+fn dma_buf_export_receives_a_gpu_frame_on_the_device(
+    #[case] format: PixelFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
     let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
-    let dimensions = Dimensions::new(4, 2)?;
-    let raw: Vec<u8> = (0..4 * 2 * 3).collect();
-    let captured = CapturedFrame::new(dimensions, CaptureFormat::Rgb, &raw, 4 * 3, 0, 0);
+    let dimensions = Dimensions::new(5, 3)?;
+    let raw: Vec<u8> = (0..5 * 3 * 3).collect();
+    let captured = CapturedFrame::new(dimensions, CaptureFormat::Rgb, &raw, 5 * 3, 0, 0);
     let frame = GpuImporter::new(Arc::clone(&lazy)).import(&captured)?;
-    let expected = frame
+    let pixels = frame
         .device()
         .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
         .ok_or("the frame is not on the GPU")?
         .bytes()?
         .to_vec();
+    let cpu_frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 0, pixels)?;
+    let mut expected = vec![0; dimensions.pixel_count() * format.bytes_per_pixel()];
+    let encoded = encode_spa_frame(&cpu_frame, format, dimensions, &mut expected)?;
     let context = lazy.get().ok_or("no GPU")?;
     let memory = ExportedMemory::new(context, expected.len())?;
-    let cpu_frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 0, expected.clone())?;
 
     let mut write = memory
-        .write_on_device(&frame, PixelFormat::Rgba8, 4 * 4)?
+        .write_on_device(&frame, dimensions, format, encoded.stride)?
         .ok_or("the GPU frame needs the CPU")?;
     write.sync_file()?;
     let finished = write.wait(Duration::from_secs(5))?;
     let written = memory.bytes()[..expected.len()].to_vec();
     let on_cpu = memory
-        .write_on_device(&cpu_frame, PixelFormat::Rgba8, 4 * 4)?
+        .write_on_device(&cpu_frame, dimensions, format, encoded.stride)?
         .is_none();
     let allocated = GpuOutputAllocator::new(lazy)
         .allocate(OutputKind::DmaBuf, "dp2-test-output", 64)

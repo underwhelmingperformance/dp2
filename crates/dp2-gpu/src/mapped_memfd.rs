@@ -12,7 +12,9 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use dp2_core::{ErrorCause, OutputKind, OutputMemory, PendingWrite, PixelFormat, VideoFrame};
+use dp2_core::{
+    Dimensions, ErrorCause, OutputKind, OutputMemory, PendingWrite, PixelFormat, VideoFrame,
+};
 use memmap2::{MmapMut, MmapOptions};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 
@@ -114,6 +116,7 @@ impl OutputMemory for MappedMemfd {
     fn write_on_device(
         &self,
         _frame: &VideoFrame,
+        _dimensions: Dimensions,
         _format: PixelFormat,
         _stride: usize,
     ) -> Result<Option<Box<dyn PendingWrite>>, ErrorCause> {

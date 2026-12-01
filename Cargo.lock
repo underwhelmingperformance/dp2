@@ -693,6 +693,7 @@ dependencies = [
  "assert_matches",
  "dp2-core",
  "dp2-depth",
+ "dp2-pipewire",
  "dp2-vaapi",
  "jpeg-encoder",
  "memmap2",
