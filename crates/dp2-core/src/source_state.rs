@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use crate::{EndOfStream, OutputDevice, SourceName, SourceStop, VideoSource};
+use crate::{EndOfStream, InputPreviewDemand, OutputDevice, SourceName, SourceStop, VideoSource};
 
 /// Identifies one opening of a source. Every open reserves a new generation,
 /// and an opened source keeps running while its generation is the slot's
@@ -150,12 +150,14 @@ pub(crate) struct SourceSlot {
     state: Mutex<SourceState>,
     changed: Condvar,
     current: AtomicU64,
+    input_preview: InputPreviewDemand,
     pub(crate) shutdown: SourceStop,
 }
 
 impl SourceSlot {
-    pub(crate) fn with_shutdown(shutdown: SourceStop) -> Self {
+    pub(crate) fn new(shutdown: SourceStop, input_preview: InputPreviewDemand) -> Self {
         Self {
+            input_preview,
             shutdown,
             ..Self::default()
         }
@@ -366,6 +368,9 @@ impl SourceSlot {
     pub(crate) fn lease(&self) -> LeaseTaken {
         let mut state = self.lock();
         state.leases += 1;
+        if state.leases == 1 {
+            self.input_preview.set_watched(true);
+        }
         match state.activity {
             Activity::Stopping | Activity::Stopped => LeaseTaken::InputClosed {
                 selected: state.selected.clone(),
@@ -405,6 +410,9 @@ impl SourceSlot {
         let mut guard = self.lock();
         let state = &mut *guard;
         state.leases = state.leases.saturating_sub(1);
+        if state.leases == 0 {
+            self.input_preview.set_watched(false);
+        }
         let camera_off = matches!(
             state.activity,
             Activity::Running {
