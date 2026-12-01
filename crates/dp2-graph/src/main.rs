@@ -81,6 +81,10 @@ enum Command {
         model: PathBuf,
         /// Where to write the transformed model.
         output: PathBuf,
+        /// Insert masked keys for Dawn builds affected by the attention shader
+        /// bug.
+        #[arg(long)]
+        pad_keys: bool,
     },
 }
 
@@ -170,9 +174,17 @@ fn main() -> Result<(), CliError> {
             model.transpose_gemm_weights()?;
             model.save(&output)?;
         }
-        Command::FuseWebgpuAttention { model, output } => {
+        Command::FuseWebgpuAttention {
+            model,
+            output,
+            pad_keys,
+        } => {
             let mut model = Model::load(&model)?;
-            let count = model.fuse_webgpu_attention()?;
+            let count = if pad_keys {
+                model.fuse_webgpu_attention_with_key_padding()?
+            } else {
+                model.fuse_webgpu_attention()?
+            };
             model.save(&output)?;
             writeln!(stdout, "{count} fused attention blocks")?;
         }
