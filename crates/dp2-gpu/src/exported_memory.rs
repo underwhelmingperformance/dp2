@@ -16,9 +16,7 @@ use std::{
 
 use ash::vk;
 
-use crate::{
-    GpuContext, GpuError, GpuWork, MemoryPurpose, output_memory::OutputThumbnail, pass::Pipeline,
-};
+use crate::{GpuContext, GpuError, GpuWork, MemoryPurpose, output_memory::OutputState};
 
 /// A host-visible GPU buffer whose memory is exported as a linear DMA-BUF,
 /// which a consumer imports or maps, so the GPU's writes reach the consumer
@@ -30,8 +28,7 @@ pub struct ExportedMemory {
     mapping: NonNull<c_void>,
     size: usize,
     dma_buf: OwnedFd,
-    pub(crate) output_pipeline: OnceLock<Arc<Pipeline>>,
-    pub(crate) thumbnail: Mutex<Option<Arc<OutputThumbnail>>>,
+    pub(crate) output: OnceLock<Arc<Mutex<OutputState>>>,
 }
 
 // SAFETY: the mapping lives as long as this value, and every method reads it
@@ -137,10 +134,9 @@ impl ExportedMemory {
             memory,
             mapping,
             size,
-            thumbnail: Mutex::default(),
             // SAFETY: the export hands over a new file descriptor.
             dma_buf: unsafe { OwnedFd::from_raw_fd(fd) },
-            output_pipeline: OnceLock::new(),
+            output: OnceLock::new(),
         })
     }
 

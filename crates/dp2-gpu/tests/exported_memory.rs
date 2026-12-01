@@ -19,7 +19,7 @@ use dp2_core::{
     downsample_preview,
 };
 use dp2_gpu::{
-    ExportedMemory, GpuContext, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
+    ExportedMemory, GpuContext, GpuError, GpuFrame, GpuImporter, GpuOutputAllocator, GpuPolicy,
     LazyGpuContext,
 };
 use dp2_pipewire::encode_spa_frame;
@@ -220,5 +220,76 @@ fn dma_buf_export_receives_a_thumbnail_on_the_device(
     let finished = write.wait(Duration::from_secs(5))?;
 
     assert_eq!((finished, memory.bytes()), (true, expected.as_slice()));
+    let overlap =
+        memory.write_preview_on_device(&frame, preview.dimensions, format, encoded.stride);
+    assert_matches!(overlap.err(), Some(err) => {
+        assert_matches!(err.downcast_ref::<GpuError>(), Some(GpuError::OutputWriteInFlight));
+    });
+    drop(write);
+
+    let write = memory
+        .write_preview_on_device(&frame, preview.dimensions, format, encoded.stride)?
+        .ok_or("rewriting the thumbnail requires the CPU")?;
+    let finished = write.wait(Duration::from_secs(5))?;
+    assert_eq!((finished, memory.bytes()), (true, expected.as_slice()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a GPU that exports DMA-BUFs, which lavapipe cannot; run it on hardware"]
+fn dma_buf_export_reuses_a_conversion_after_its_write_is_dropped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let lazy = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
+    let context = lazy.get().ok_or("no GPU")?;
+    let dimensions = Dimensions::new(4, 1)?;
+    let importer = GpuImporter::new(Arc::clone(&lazy));
+    let import = |pixel: [u8; 4]| {
+        let pixels = pixel.repeat(dimensions.pixel_count());
+        importer.import(&CapturedFrame::new(
+            dimensions,
+            CaptureFormat::Rgba,
+            &pixels,
+            16,
+            0,
+            0,
+        ))
+    };
+    let first = import([10, 20, 30, 255])?;
+    let second = import([40, 50, 60, 255])?;
+    let a = ExportedMemory::new(context, 12)?;
+    let b = ExportedMemory::new(context, 12)?;
+    let write_a = a
+        .write_on_device(&first, dimensions, PixelFormat::Bgr8, 12)?
+        .ok_or("the first buffer needs CPU encoding")?;
+    let write_b = b
+        .write_on_device(&second, dimensions, PixelFormat::Bgr8, 12)?
+        .ok_or("the second buffer needs CPU encoding")?;
+    assert!(write_a.wait(Duration::from_secs(5))?);
+    assert!(write_b.wait(Duration::from_secs(5))?);
+    assert_eq!(
+        (&a.bytes()[..12], &b.bytes()[..12]),
+        (
+            [30, 20, 10].repeat(4).as_slice(),
+            [60, 50, 40].repeat(4).as_slice()
+        )
+    );
+    let overlap = a.write_on_device(&second, dimensions, PixelFormat::Bgr8, 12);
+    assert_matches!(overlap.err(), Some(err) => {
+        assert_matches!(err.downcast_ref::<GpuError>(), Some(GpuError::OutputWriteInFlight));
+    });
+    drop(write_a);
+
+    let rebound = a
+        .write_on_device(&second, dimensions, PixelFormat::Bgr8, 12)?
+        .ok_or("the rebound buffer needs CPU encoding")?;
+    assert!(rebound.wait(Duration::from_secs(5))?);
+    assert_eq!(&a.bytes()[..12], [60, 50, 40].repeat(4));
+    drop(rebound);
+
+    let reformatted = a
+        .write_on_device(&second, dimensions, PixelFormat::Rgb8, 12)?
+        .ok_or("the reformatted buffer needs CPU encoding")?;
+    assert!(reformatted.wait(Duration::from_secs(5))?);
+    assert_eq!(&a.bytes()[..12], [40, 50, 60].repeat(4));
     Ok(())
 }

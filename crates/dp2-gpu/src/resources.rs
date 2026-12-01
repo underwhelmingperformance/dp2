@@ -11,7 +11,7 @@ use std::{ptr::NonNull, sync::Arc};
 
 use ash::vk;
 
-use crate::{GpuContext, GpuError, MemoryPurpose};
+use crate::{GpuContext, GpuError, MemoryPurpose, context::VulkanDevice};
 
 /// A buffer in host-visible, coherent memory that stays mapped.
 pub(crate) struct HostBuffer {
@@ -296,14 +296,14 @@ device_object!(
 
 /// A device object that is destroyed when its owner is dropped.
 pub(crate) struct Owned<T: DeviceObject> {
-    context: Arc<GpuContext>,
+    device: Arc<VulkanDevice>,
     handle: T,
 }
 
 impl<T: DeviceObject> Owned<T> {
     pub(crate) fn new(context: &Arc<GpuContext>, handle: T) -> Self {
         Self {
-            context: Arc::clone(context),
+            device: Arc::clone(context.device_owner()),
             handle,
         }
     }
@@ -317,7 +317,7 @@ impl<T: DeviceObject> Drop for Owned<T> {
     fn drop(&mut self) {
         // SAFETY: the pass that owns the object waits for the GPU before it
         // drops its fields.
-        unsafe { self.handle.destroy(self.context.device()) };
+        unsafe { self.handle.destroy(&self.device.handle) };
     }
 }
 
