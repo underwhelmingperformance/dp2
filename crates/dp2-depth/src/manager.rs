@@ -1271,7 +1271,16 @@ impl<S: ModelSource> Inner<S> {
             tokio::task::spawn_blocking(move || maker.make(&config, kind, &[frame], &output)).await;
         let failure = match outcome {
             _ if let Some(reason) = cancel.reason() => JobEnd::Canceled { reason },
-            Ok(Ok(VariantOutcome::Passed { single_precision })) => {
+            Ok(Ok(VariantOutcome::Passed {
+                single_precision,
+                speed,
+            })) => {
+                info!(
+                    %provider,
+                    original_median = ?speed.original_median,
+                    variant_median = ?speed.variant_median,
+                    "model variant passed its checks"
+                );
                 return cache
                     .install_variant(model, kind, &single_precision, provider, environment)
                     .map_err(|err| failed(err.to_string()));

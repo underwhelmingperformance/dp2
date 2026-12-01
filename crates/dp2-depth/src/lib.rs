@@ -55,4 +55,5 @@ pub use store::{
 };
 pub use variant::{
     CONVERSION_VERSION, CheckEnvironment, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
+    VariantSpeed,
 };

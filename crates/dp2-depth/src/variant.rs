@@ -214,14 +214,26 @@ impl VariantCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CheckEnvironment(pub String);
 
+/// The median inference times that a variant's speed check measured on the
+/// backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariantSpeed {
+    /// The original model's median inference time.
+    pub original_median: Duration,
+    /// The variant's median inference time.
+    pub variant_median: Duration,
+}
+
 /// The result of [`VariantMaker::make`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum VariantOutcome {
-    /// The variant passed its check, and it keeps these nodes in single
+    /// The variant passed its checks, and it keeps these nodes in single
     /// precision.
     Passed {
         /// The nodes that the variant keeps in single precision.
         single_precision: Vec<String>,
+        /// The speeds that the check compared.
+        speed: VariantSpeed,
     },
     /// The variant failed its check on the backend.
     Rejected(VariantCheck),

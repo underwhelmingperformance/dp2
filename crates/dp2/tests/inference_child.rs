@@ -385,7 +385,7 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
 
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
-fn a_half_precision_variant_that_is_slower_on_the_cpu_is_rejected()
+fn a_half_precision_variant_passes_only_when_it_is_ten_percent_faster()
 -> Result<(), Box<dyn std::error::Error>> {
     let config = child_config()?;
     let dir = tempfile::tempdir()?;
@@ -398,10 +398,34 @@ fn a_half_precision_variant_that_is_slower_on_the_cpu_is_rejected()
         &variant,
     )?;
 
-    assert_matches!(
-        outcome,
-        VariantOutcome::Rejected(VariantCheck::TooSlow { .. })
-    );
+    // Whether half precision is faster on the CPU provider depends on the
+    // processor, so either outcome is valid; the measured times decide it.
+    let ten_percent_faster =
+        |original: Duration, variant: Duration| variant.as_nanos() * 10 <= original.as_nanos() * 9;
+    match outcome {
+        VariantOutcome::Passed {
+            single_precision,
+            speed,
+        } => assert_eq!(
+            (
+                single_precision,
+                ten_percent_faster(speed.original_median, speed.variant_median)
+            ),
+            (
+                vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()],
+                true
+            )
+        ),
+        VariantOutcome::Rejected(VariantCheck::TooSlow {
+            original_median,
+            variant_median,
+        }) => assert!(!ten_percent_faster(original_median, variant_median)),
+        rejected @ VariantOutcome::Rejected(_) => {
+            return Err(
+                format!("the variant failed a check other than speed: {rejected:?}").into(),
+            );
+        }
+    }
     Ok(())
 }
 

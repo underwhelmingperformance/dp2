@@ -14,7 +14,7 @@ use dp2_core::{DepthError, ErrorCause, SourceStop, VideoFrame};
 use dp2_depth::{
     CheckEnvironment, DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference,
     GraphFocal, TensorSession, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
-    focal_length_from_fov, frame_to_nchw_f32,
+    VariantSpeed, focal_length_from_fov, frame_to_nchw_f32,
 };
 use dp2_gpu::LazyGpuContext;
 use ndarray::{Array4, ArrayView4};
@@ -157,7 +157,7 @@ impl ChildVariantMaker {
         mut variant: RemoteSession,
         check: VariantCheck,
         validation: &ValidationFrames<'_>,
-    ) -> Result<VariantCheck, DepthError> {
+    ) -> Result<(VariantCheck, VariantSpeed), DepthError> {
         let provider = variant.execution_provider();
         let variant_median =
             median_inference_time(&mut variant, validation.frames, validation.focal_length_px)
@@ -180,7 +180,13 @@ impl ChildVariantMaker {
                 .map_err(inference)?;
         let check = check.requiring_speed(original_median, variant_median);
         info!(%provider, ?original_median, ?variant_median, ?check, "checked model variant speed");
-        Ok(check)
+        Ok((
+            check,
+            VariantSpeed {
+                original_median,
+                variant_median,
+            },
+        ))
     }
 }
 
@@ -278,11 +284,14 @@ impl VariantMaker for ChildVariantMaker {
         };
         drop(worker);
 
-        let check = self.check_speed(config, variant, check, &validation)?;
+        let (check, speed) = self.check_speed(config, variant, check, &validation)?;
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
-        Ok(VariantOutcome::Passed { single_precision })
+        Ok(VariantOutcome::Passed {
+            single_precision,
+            speed,
+        })
     }
 
     fn environment(&self, config: &DepthPro2Config) -> CheckEnvironment {
