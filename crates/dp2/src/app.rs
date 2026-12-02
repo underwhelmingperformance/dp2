@@ -17,11 +17,11 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink,
-    DownloadPolicy, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, InputFrames,
+    AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink, DepthError,
+    DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry, InputFrames,
     InputPreviewDemand, JobId, ModelId, Pipeline, PipelineController, PipelineStatus,
     SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock, ThreadedDepth,
-    UserSettings, VideoFrame, VideoSink, VideoSource,
+    VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
     EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
@@ -42,7 +42,10 @@ use crate::{
     AppError, Cli, Command, RefreshFailure, RunArgs, StartupSource, default_varlink_socket,
     init_tracing,
     lifecycle::Lifecycle,
-    settings::{FileSettingsStore, NoSettingsDirectory, startup_download_policy},
+    settings::{
+        FileSettingsStore, NoSettingsDirectory, RememberedChoices, SavedSettings,
+        startup_download_policy,
+    },
 };
 
 /// Entry point invoked by `main`.
@@ -137,24 +140,151 @@ async fn run_inference_child() -> Result<(), AppError> {
     Err(AppError::InferenceUnsupported)
 }
 
-/// Reads the saved settings and returns the download policy to start with and
-/// where to save changes to it.
-fn download_settings(locked: bool) -> (DownloadPolicy, Arc<dyn SettingsStore>) {
-    let xdg_config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let Some(path) = FileSettingsStore::default_path(xdg_config.as_deref(), home.as_deref()) else {
-        warn!("no settings directory, so setting changes last until the daemon exits");
-        return (
-            startup_download_policy(locked, UserSettings::default()),
-            Arc::new(NoSettingsDirectory),
-        );
+/// The settings file, when the daemon has one, and what it contained at
+/// start-up.
+struct Settings {
+    saved: SavedSettings,
+    file: Option<Arc<FileSettingsStore>>,
+}
+
+impl Settings {
+    /// Reads the saved settings. Without a settings directory, and when the
+    /// file cannot be read, the daemon starts with the defaults.
+    fn open() -> Self {
+        let xdg_config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let Some(path) = FileSettingsStore::default_path(xdg_config.as_deref(), home.as_deref())
+        else {
+            warn!("no settings directory, so setting changes last until the daemon exits");
+            return Self {
+                saved: SavedSettings::default(),
+                file: None,
+            };
+        };
+        let file = FileSettingsStore::new(path);
+        let saved = file.load().unwrap_or_else(|err| {
+            warn!(error = %err, "using the default settings");
+            SavedSettings::default()
+        });
+        Self {
+            saved,
+            file: Some(Arc::new(file)),
+        }
+    }
+
+    /// Where the model manager saves the settings that it changes.
+    fn store(&self) -> Arc<dyn SettingsStore> {
+        match &self.file {
+            Some(file) => Arc::clone(file) as Arc<dyn SettingsStore>,
+            None => Arc::new(NoSettingsDirectory),
+        }
+    }
+}
+
+/// Opens the source that the daemon starts with. A missing default camera
+/// leaves the daemon waiting for a selection, and a missing named source is
+/// an error.
+fn open_startup_source(
+    controller: &PipelineController,
+    source: StartupSource,
+) -> Result<(), AppError> {
+    match source {
+        StartupSource::Idle => {}
+        StartupSource::Default => {
+            if let Err(err) = controller.switch_source(&SourceTarget::Default) {
+                warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
+            }
+        }
+        StartupSource::Named(name) => {
+            controller
+                .switch_source(&SourceTarget::Named(name))
+                .map_err(|err| AppError::Pipeline(err.into()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Queues the model that the daemon starts with, if there is one.
+fn select_startup_model(controller: &PipelineController, model: Option<&ModelId>) {
+    let Some(id) = model else {
+        warn!("starting without a Depth Pro 2 model; select one via Varlink");
+        return;
     };
-    let store = FileSettingsStore::new(path);
-    let saved = store.load().unwrap_or_else(|err| {
-        warn!(error = %err, "using the default settings");
-        UserSettings::default()
-    });
-    (startup_download_policy(locked, saved), Arc::new(store))
+    if let Err(err) = controller.select_model(id) {
+        warn!(model = %id, error = %err, "could not queue the initial model");
+    }
+}
+
+/// The effect that the daemon starts with: the effect that the command line
+/// chooses, or else the remembered effect if `registry` can still build it,
+/// or else the default.
+fn initial_effect(
+    args: &RunArgs,
+    registry: &EffectRegistry,
+    remembered: Option<&EffectConfig>,
+) -> Result<EffectConfig, DepthError> {
+    if args.chooses_effect() {
+        return args.initial_effect();
+    }
+    match remembered {
+        Some(effect) if registry.build(effect).is_ok() => Ok(effect.clone()),
+        Some(effect) => {
+            warn!(
+                effect = %effect.id(),
+                "starting with the default effect, because the remembered effect cannot be built"
+            );
+            args.initial_effect()
+        }
+        None => args.initial_effect(),
+    }
+}
+
+/// The choices to remember while the pipeline's status is `status`: the
+/// active effect, and the active model once a model is active.
+fn choices_to_remember(
+    remembered: &RememberedChoices,
+    status: &PipelineStatus,
+) -> RememberedChoices {
+    RememberedChoices {
+        model: status
+            .active_model
+            .as_ref()
+            .map(|model| model.id.clone())
+            .or_else(|| remembered.model.clone()),
+        effect: Some(status.active_effect.clone()),
+    }
+}
+
+/// Saves the active effect and model whenever they change, so the daemon
+/// starts with them again.
+async fn remember_choices(
+    controller: PipelineController,
+    store: Arc<FileSettingsStore>,
+    mut remembered: RememberedChoices,
+    shutdown: SourceStop,
+) {
+    let mut changes = controller.subscribe_status();
+    let mut unsaved = None;
+    loop {
+        let choices = choices_to_remember(&remembered, &controller.status());
+        if choices != remembered && unsaved.as_ref() != Some(&choices) {
+            match store.remember(&choices) {
+                Ok(()) => {
+                    remembered = choices;
+                    unsaved = None;
+                }
+                Err(err) => {
+                    warn!(error = %err, "could not save the active effect and model");
+                    unsaved = Some(choices);
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.requested() => return,
+            () = changes.changed() => {}
+        }
+    }
 }
 
 fn user_cache_dir() -> Option<PathBuf> {
@@ -537,8 +667,10 @@ async fn run_daemon_until_shutdown(
         name: sink_cfg.node_name.clone(),
         description: sink_cfg.node_description.clone(),
     };
-    let builder =
-        PipelineController::builder(effect_registry(), args.initial_effect()?, sink_info.clone());
+    let settings = Settings::open();
+    let registry = effect_registry();
+    let effect = initial_effect(args, &registry, settings.saved.choices.effect.as_ref())?;
+    let builder = PipelineController::builder(registry, effect, sink_info.clone());
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
         Arc::new(frame_importer(builder.input_preview_demand())),
@@ -555,15 +687,19 @@ async fn run_daemon_until_shutdown(
 
     let default_cache = user_cache_dir();
     let cache = args.model_cache(default_cache.as_deref())?;
-    let (catalog, primary_model_id) = args.model_catalog_with_cache(cache.as_ref());
+    let (catalog, primary_model_id) =
+        args.model_catalog_remembering(cache.as_ref(), settings.saved.choices.model.as_ref());
 
-    let (downloads, settings) = download_settings(args.no_auto_download || cache.is_none());
+    let downloads = startup_download_policy(
+        args.no_auto_download || cache.is_none(),
+        settings.saved.user,
+    );
     let input = Arc::new(PipelineInput::default());
     let (manager, manager_task) = ModelManager::new(
         catalog,
         cache,
         downloads,
-        settings,
+        settings.store(),
         loader,
         variant_support(args, Arc::clone(&input), shutdown),
     );
@@ -575,19 +711,7 @@ async fn run_daemon_until_shutdown(
         .end_of_stream(args.end_of_stream())
         .with_shutdown(shutdown.clone())
         .build()?;
-    match args.startup_source() {
-        StartupSource::Idle => {}
-        StartupSource::Default => {
-            if let Err(err) = controller.switch_source(&SourceTarget::Default) {
-                warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
-            }
-        }
-        StartupSource::Named(name) => {
-            controller
-                .switch_source(&SourceTarget::Named(name))
-                .map_err(|err| AppError::Pipeline(err.into()))?;
-        }
-    }
+    open_startup_source(&controller, args.startup_source())?;
 
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
@@ -596,13 +720,16 @@ async fn run_daemon_until_shutdown(
     let manager_runner = tokio::spawn(
         manager_task.run_until_shutdown(Arc::new(controller.clone()), shutdown.clone()),
     );
-    if let Some(id) = primary_model_id {
-        if let Err(err) = controller.select_model(&id) {
-            warn!(model = %id, error = %err, "could not queue the initial model");
-        }
-    } else {
-        warn!("starting without a Depth Pro 2 model; select one via Varlink");
-    }
+    select_startup_model(&controller, primary_model_id.as_ref());
+
+    let remembering = settings.file.map(|file| {
+        tokio::spawn(remember_choices(
+            controller.clone(),
+            file,
+            settings.saved.choices,
+            shutdown.clone(),
+        ))
+    });
 
     #[cfg(target_os = "linux")]
     let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
@@ -618,6 +745,9 @@ async fn run_daemon_until_shutdown(
     .await;
     shutdown.request();
     let manager_result = manager_runner.await;
+    if let Some(remembering) = remembering {
+        remembering.await?;
+    }
     input.set(None);
     #[cfg(target_os = "linux")]
     camera_seat_monitor.await?;
@@ -834,6 +964,90 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    fn run_args(flags: &[&str]) -> Result<RunArgs, clap::Error> {
+        let cli = crate::Cli::try_parse_from(["dp2", "run"].iter().chain(flags))?;
+        let Command::Run(args) = cli.command else {
+            panic!("expected run")
+        };
+        Ok(*args)
+    }
+
+    fn custom_effect(id: &str) -> EffectConfig {
+        EffectConfig::Custom {
+            id: dp2_core::EffectId::new(id),
+            parameters: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::remembered(&[], Some(EffectConfig::Passthrough), EffectConfig::Passthrough)]
+    #[case::the_command_line_chooses(
+        &["--effect", "passthrough"],
+        Some(EffectConfig::DepthMap(dp2_core::DepthMapConfig::default())),
+        EffectConfig::Passthrough
+    )]
+    #[case::an_effect_that_no_longer_exists(
+        &[],
+        Some(custom_effect("removed-effect")),
+        EffectConfig::DepthMap(dp2_core::DepthMapConfig::default())
+    )]
+    #[case::nothing_remembered(
+        &[],
+        None,
+        EffectConfig::DepthMap(dp2_core::DepthMapConfig::default())
+    )]
+    fn the_daemon_starts_with_the_remembered_effect_unless_the_command_line_chooses_one(
+        #[case] flags: &[&str],
+        #[case] remembered: Option<EffectConfig>,
+        #[case] expected: EffectConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let effect = initial_effect(
+            &run_args(flags)?,
+            &EffectRegistry::with_builtin_effects(),
+            remembered.as_ref(),
+        )?;
+
+        assert_eq!(effect, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::a_model_is_active(Some("b"), Some("b"))]
+    #[case::no_model_is_active_yet(None, Some("a"))]
+    fn the_active_effect_and_model_are_remembered(
+        #[case] active_model: Option<&str>,
+        #[case] expected_model: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        let status = PipelineStatus {
+            active_model: active_model.map(|id| dp2_core::ActiveModel {
+                id: ModelId::new(id),
+                execution_provider: dp2_core::ExecutionProvider::Cpu,
+            }),
+            ..controller.status()
+        };
+        let remembered = RememberedChoices {
+            model: Some(ModelId::new("a")),
+            effect: None,
+        };
+
+        assert_eq!(
+            choices_to_remember(&remembered, &status),
+            RememberedChoices {
+                model: expected_model.map(ModelId::new),
+                effect: Some(EffectConfig::Passthrough),
+            }
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_daemon_receives_an_absolute_video_path() -> Result<(), Box<dyn std::error::Error>> {
