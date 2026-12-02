@@ -207,8 +207,9 @@ fn a_migraphx_child_reads_the_tensor_from_the_daemons_gpu() -> Result<(), Box<dy
 
 /// Runs Depth Pro 2 Small on `MIGraphX` and has it write the depth into
 /// depth buffers of the daemon's GPU: twice, into two buffers, and once with
-/// a regular file in place of a buffer, which HIP cannot import. A pass then
-/// reads the first buffer on the GPU.
+/// a regular file in place of a buffer, which HIP cannot import. Two passes
+/// then read the first buffer on the GPU: one at the map's size, and one at a
+/// larger size, which resizes the map.
 #[test]
 #[ignore = "needs an AMD GPU and AMD's MIGraphX plugin in DP2_TEST_MIGRAPHX_PLUGIN"]
 fn a_migraphx_child_writes_the_depth_into_the_daemons_gpu() -> Result<(), Box<dyn std::error::Error>>
@@ -263,6 +264,9 @@ fn a_migraphx_child_writes_the_depth_into_the_daemons_gpu() -> Result<(), Box<dy
     let mut pass = DepthMapPass::new(&context, FrameLayout::Rgba8, size)?;
     let copied = pass.run(&on_device, &colours)?.bytes()?.to_vec();
     let uploaded = pass.run(&in_host, &colours)?.bytes()?.to_vec();
+    let mut larger = DepthMapPass::new(&context, FrameLayout::Rgba8, Dimensions::new(1280, 720)?)?;
+    let copied_and_resized = larger.run(&on_device, &colours)?.bytes()?.to_vec();
+    let uploaded_and_resized = larger.run(&in_host, &colours)?.bytes()?.to_vec();
 
     let written_focal = SharedDepth::Written {
         focal_length_px: from_slot.focal_length_px,
@@ -279,6 +283,10 @@ fn a_migraphx_child_writes_the_depth_into_the_daemons_gpu() -> Result<(), Box<dy
                 copied == uploaded,
                 copied.iter().any(|byte| *byte != copied[0])
             ),
+            (
+                copied_and_resized.len(),
+                copied_and_resized == uploaded_and_resized
+            ),
         ),
         (
             (written_focal.clone(), written_focal),
@@ -287,6 +295,7 @@ fn a_migraphx_child_writes_the_depth_into_the_daemons_gpu() -> Result<(), Box<dy
             (true, true),
             true,
             (true, true),
+            (1280 * 720 * 4, true),
         )
     );
     Ok(())

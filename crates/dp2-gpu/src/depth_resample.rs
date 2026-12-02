@@ -43,7 +43,7 @@ impl DepthResampler {
         let source = HostBuffer::new(
             context,
             source_dimensions.pixel_count() * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Upload,
         )?;
         let words = [
@@ -87,6 +87,26 @@ impl DepthResampler {
     /// writes the map on the GPU.
     pub(crate) const fn source_buffer(&self) -> vk::Buffer {
         self.source.buffer
+    }
+
+    /// Makes the resampler read depth maps from `source`, a buffer on the
+    /// GPU with a depth map of the source dimensions, or from its own buffer
+    /// for `None`.
+    ///
+    /// # Safety
+    ///
+    /// No submission that uses the resampler may be pending, and `source`
+    /// must be a live storage buffer of the resampler's device, which lives
+    /// until the submissions that read it have finished.
+    #[expect(
+        unsafe_code,
+        reason = "Vulkan cannot check that a descriptor set is idle and that the buffer that it binds is live"
+    )]
+    pub(crate) unsafe fn read_from(&self, device: &ash::Device, source: Option<vk::Buffer>) {
+        let source = source.unwrap_or(self.source.buffer);
+        // SAFETY: the caller guarantees that the set is idle and that the
+        // buffer is live.
+        unsafe { self.descriptors.set_storage(device, 0, source) };
     }
 
     /// Uploads `values`, a depth map of the source dimensions, for the next

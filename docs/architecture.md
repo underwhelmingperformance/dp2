@@ -67,7 +67,7 @@ learning, and IPC adapters through dependency-injection traits:
   with `ash`, as [gpu-frame-path.md](gpu-frame-path.md) describes. The passes
   import captured frames, write the depth model's input tensor, resize each
   depth map to the frame, and run the effects. A depth map that the inference
-  process wrote into a `DepthBuffer` is copied on the GPU and never read in host
+  process wrote into a `DepthBuffer` is read where it is and never reaches host
   memory. The shaders are WGSL, and `build.rs` compiles them to SPIR-V with
   `naga`. The tests compare each pass with the CPU code for the same step and
   run on lavapipe in the `gpu-passes` check.

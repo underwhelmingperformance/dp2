@@ -108,7 +108,7 @@ impl DepthBuffer {
         self.memory.context()
     }
 
-    /// The buffer that passes copy the values from.
+    /// The buffer that passes read the values from.
     pub(crate) const fn buffer(&self) -> vk::Buffer {
         self.memory.buffer()
     }
@@ -315,11 +315,11 @@ impl DepthBufferPool {
             ),
             Handover::TakeBack => (
                 vk::BufferMemoryBarrier::default()
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
                     .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
                     .dst_queue_family_index(family),
                 vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
             ),
         };
         let barriers = [barrier.buffer(buffer.buffer()).size(vk::WHOLE_SIZE)];
