@@ -1689,8 +1689,10 @@
             as_alice("systemctl --user daemon-reload")
             as_alice("systemctl --user restart dp2.service")
 
-            started = dp2_await("status")
+            # `pw-dump` lists the camera and enumerates its formats, as an
+            # application does before it reads a camera. Neither wakes it.
             as_alice("dp2-await node dp2-depth")
+            started = dp2_await("status")
             assert (
                 started["state"],
                 started["frames_processed"],
