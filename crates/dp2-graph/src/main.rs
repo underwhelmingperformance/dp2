@@ -67,6 +67,10 @@ enum Command {
         /// with casts around it.
         #[arg(long = "single-precision")]
         single_precision: Vec<String>,
+        /// An input or output that becomes half precision, with no cast,
+        /// such as a streaming graph's state.
+        #[arg(long = "half-precision")]
+        half_precision: Vec<String>,
     },
     /// Transposes constant Gemm weights for WebGPU.
     TransposeGemmWeights {
@@ -163,10 +167,12 @@ fn main() -> Result<(), CliError> {
             model,
             output,
             single_precision,
+            half_precision,
         } => {
             let single_precision: Vec<&str> = single_precision.iter().map(String::as_str).collect();
+            let half_precision: Vec<&str> = half_precision.iter().map(String::as_str).collect();
             Model::load(&model)?
-                .to_float16(&single_precision)?
+                .to_float16_with_boundary(&single_precision, &half_precision)?
                 .save(&output)?;
         }
         Command::TransposeGemmWeights { model, output } => {

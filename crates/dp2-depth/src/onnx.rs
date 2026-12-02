@@ -199,10 +199,9 @@ impl GraphSpec {
 
         let mut state_specs = Vec::new();
         for (name, shape, dtype) in inputs {
-            let Some(suffix) = name.strip_prefix("past_") else {
+            let Some(present_name) = state_output_name(name) else {
                 continue;
             };
-            let present_name = format!("present_{suffix}");
             if !outputs.iter().any(|o| o == &present_name) {
                 return Err(GraphSpecError::MissingPresentOutput {
                     input: name.clone(),
@@ -278,6 +277,28 @@ impl GraphSpec {
     pub fn is_streaming(&self) -> bool {
         !self.state_specs.is_empty()
     }
+}
+
+/// The name of the output that returns the next value of the streaming state
+/// input `input`: a `past_*` input pairs with the `present_*` output of the
+/// same suffix. Returns `None` when `input` is not a state input.
+///
+/// # Examples
+///
+/// ```
+/// use dp2_depth::state_output_name;
+///
+/// assert_eq!(
+///     state_output_name("past_keys_5"),
+///     Some("present_keys_5".to_owned())
+/// );
+/// assert_eq!(state_output_name("pixel_values"), None);
+/// ```
+#[must_use]
+pub fn state_output_name(input: &str) -> Option<String> {
+    input
+        .strip_prefix("past_")
+        .map(|suffix| format!("present_{suffix}"))
 }
 
 struct FocalSession {

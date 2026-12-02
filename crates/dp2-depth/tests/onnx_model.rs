@@ -12,7 +12,8 @@ use std::{collections::BTreeMap, env, path::PathBuf, ptr::NonNull};
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
     ActivationProbe, DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
-    OnnxDepthPro2Estimator, RawDepth, StateMemory, frame_to_nchw_f32, load_onnx_runtime,
+    OnnxDepthPro2Estimator, RawDepth, StateDtype, StateMemory, frame_to_nchw_f32,
+    load_onnx_runtime, state_output_name,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
@@ -219,6 +220,73 @@ fn a_streaming_session_gives_the_same_depth_with_its_state_in_device_memory()
     );
     assert_eq!(in_host_memory[5], in_host_memory[0]);
     assert_ne!(in_host_memory[4], in_host_memory[0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a streaming Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+fn a_half_precision_variant_passes_its_state_in_half_precision()
+-> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model_path = PathBuf::from(
+        env::var_os("DP2_TEST_STREAMING_MODEL").ok_or("DP2_TEST_STREAMING_MODEL is not set")?,
+    );
+    let model = Model::load(&model_path)?;
+    let (inputs, _) = model.interface()?;
+    let state: Vec<String> = inputs
+        .iter()
+        .filter_map(|input| Some([state_output_name(&input.name)?, input.name.clone()]))
+        .flatten()
+        .collect();
+    let state: Vec<&str> = state.iter().map(String::as_str).collect();
+    let dir = tempfile::tempdir()?;
+    let variant_path = dir.path().join("variant.onnx");
+    model
+        .to_float16_with_boundary(&["MatMul", "Softmax"], &state)?
+        .save(&variant_path)?;
+
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(model_path)
+    };
+    load_onnx_runtime(&config)?;
+    let mut original = DepthSession::load(&config)?;
+    let mut variant = DepthSession::load(&DepthPro2Config {
+        model_path: variant_path,
+        ..config
+    })?;
+    let dimensions = original.graph_spec().input_dimensions;
+    let mut worst = 0.0_f32;
+    for shift in [0, 40, 80] {
+        let pixels = frame_to_nchw_f32(&shifted_frame(shift), dimensions)?;
+        let expected = original.infer(&pixels.view(), Some(500.0))?;
+        let actual = variant.infer(&pixels.view(), Some(500.0))?;
+        let total: f32 = expected
+            .values_meters
+            .iter()
+            .zip(&actual.values_meters)
+            .map(|(expected, actual)| (actual - expected).abs() / expected)
+            .sum();
+        #[expect(clippy::cast_precision_loss, reason = "a pixel count fits in f32")]
+        let mean = total / expected.values_meters.len() as f32;
+        worst = worst.max(mean);
+    }
+
+    let state_types: Vec<StateDtype> = variant
+        .graph_spec()
+        .state_specs
+        .iter()
+        .map(|spec| spec.dtype)
+        .collect();
+    assert_eq!(
+        (state_types, variant.state_memory(), worst < 0.01),
+        (
+            vec![StateDtype::F16; state.len() / 2],
+            StateMemory::Device,
+            true
+        )
+    );
     Ok(())
 }
 
