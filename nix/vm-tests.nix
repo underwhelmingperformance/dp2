@@ -84,7 +84,7 @@
         services.dp2 = {
           enable = true;
           installSettings = false;
-          extraArgs = ["--no-auto-download"];
+          extraArgs = ["--no-auto-download" "--standby-after" "never"];
         };
         systemd.user.services.dp2.wantedBy = ["default.target"];
         environment.systemPackages = [dp2Await];
@@ -187,7 +187,7 @@
           inferenceMemoryMax = "2G";
           variantWorkerMemoryMax = "16G";
           executionProvider = "cpu";
-          extraArgs = ["--no-auto-download"];
+          extraArgs = ["--no-auto-download" "--standby-after" "never"];
         };
 
         systemd.user.services.dp2.serviceConfig.ExecStartPre = [(toString startupGate)];
@@ -552,7 +552,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--no-auto-download" "--gpu" "any" "--effect" "passthrough"];
+          extraArgs = ["--no-auto-download" "--gpu" "any" "--effect" "passthrough" "--standby-after" "never"];
         };
 
         # Lavapipe can export DMA-BUFs through udmabuf. Deny access in
@@ -878,7 +878,7 @@
           package = config.packages.dp2;
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
-          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088"];
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never"];
         };
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
@@ -1284,7 +1284,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088"];
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never"];
         };
 
         # Downloads are enabled, as in a normal installation, so the model menu
@@ -1545,6 +1545,9 @@
           inherit modelDir;
           extraArgs = ["--no-auto-download" "--gpu" "any"];
         };
+        # The last subtest shortens the delay with a drop-in, which a
+        # command-line option would override.
+        systemd.user.services.dp2.environment.DP2_STANDBY_AFTER = "never";
 
         environment.systemPackages = [
           dp2Await
@@ -1670,6 +1673,29 @@
                 'status["state"] == "streaming" and status["source_error"] is None',
             )
             assert back["source_name"] == "dp2-test-camera", back
+
+        with subtest("the camera goes on standby while nothing reads it and wakes for a reader"):
+            machine.succeed("mkdir -p /run/systemd/user/dp2.service.d")
+            machine.succeed(
+                "printf '[Service]\\nEnvironment=DP2_STANDBY_AFTER=1\\n'"
+                " > /run/systemd/user/dp2.service.d/standby.conf"
+            )
+            as_alice("systemctl --user daemon-reload")
+            as_alice("systemctl --user restart dp2.service")
+
+            # The daemon starts with the remembered camera switched off.
+            as_alice("dp2 start")
+            unread = dp2_await(
+                "status",
+                'status["state"] == "standby" and status["frames_processed"] > 0',
+            )
+            as_alice("dp2-await node dp2-depth")
+
+            as_alice("dp2-consume /dev/null target-object=dp2-depth")
+            dp2_await(
+                "status",
+                f'status["state"] == "standby" and status["frames_processed"] > {unread["frames_processed"]}',
+            )
       '';
     };
   in {

@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 mod camera_seat;
+mod standby;
 
 use std::{
     env,
@@ -719,15 +720,22 @@ async fn run_daemon_until_shutdown(
         description: sink_cfg.node_description.clone(),
     };
     let settings = Settings::open();
-    let builder = controller_builder(args, &settings.saved.choices, sink_info.clone())?;
+    let readers = standby::Readers::default();
+    let builder = controller_builder(
+        args,
+        &settings.saved.choices,
+        sink_info.clone(),
+        readers.previews.clone(),
+    )?;
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
         Arc::new(frame_importer(builder.input_preview_demand())),
         output_allocator(),
     )?;
     let sink_connection = connection.clone();
+    let camera_readers = readers.camera.clone();
     let sink = DeferredVideoSink::new(sink_info, move || {
-        Ok(sink_connection.open_output(sink_cfg.clone())?)
+        Ok(sink_connection.open_output_with_demand(sink_cfg.clone(), camera_readers.clone())?)
     });
 
     let preview_output = Arc::new(connection.clone());
@@ -772,6 +780,7 @@ async fn run_daemon_until_shutdown(
 
     #[cfg(target_os = "linux")]
     let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
+    let following_readers = standby::spawn(&controller, readers, args.standby_after);
 
     let status = run_pipeline_and_serve(
         source,
@@ -790,6 +799,9 @@ async fn run_daemon_until_shutdown(
     input.set(None);
     #[cfg(target_os = "linux")]
     camera_seat_monitor.await?;
+    if let Some(following_readers) = following_readers {
+        following_readers.await?;
+    }
     manager_result?;
     let status = status?;
 
@@ -1027,13 +1039,14 @@ fn model_manager(
 
 /// Starts building the controller for the virtual camera `sink`, with the
 /// built-in effects and the effect that the daemon starts with. The effects
-/// and the controller share one count of the output preview's watchers.
+/// and the controller count the output preview's watchers in
+/// `output_previews`.
 fn controller_builder(
     args: &RunArgs,
     remembered: &RememberedChoices,
     sink: SinkInfo,
+    output_previews: OutputPreviewDemand,
 ) -> Result<dp2_core::PipelineBuilder, DepthError> {
-    let output_previews = OutputPreviewDemand::default();
     let motion_compensation = MotionCompensation::new(startup_motion_compensation(
         args.motion_compensation,
         remembered.motion_compensation,

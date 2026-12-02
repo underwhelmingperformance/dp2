@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use crate::{DeviceFrame, Dimensions, FrameError, PixelFormat, SinkError, VideoFrame, VideoSink};
+use crate::{
+    ChangeNotifier, ChangeSubscription, DeviceFrame, Dimensions, FrameError, PixelFormat,
+    SinkError, VideoFrame, VideoSink,
+};
 
 /// The point in the pipeline that a preview shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -55,11 +58,74 @@ pub trait PreviewOutputFactory: Send + Sync {
     -> Result<PreviewOutput, SinkError>;
 }
 
+/// Whether an application reads the virtual camera. The sink records it, and
+/// the daemon puts the camera on standby while nothing reads it.
+#[derive(Debug, Clone, Default)]
+pub struct CameraDemand {
+    reading: Arc<AtomicBool>,
+    changes: ChangeNotifier,
+}
+
+impl CameraDemand {
+    /// Records whether an application reads the camera, and wakes the
+    /// subscribers when that changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::CameraDemand;
+    ///
+    /// let demand = CameraDemand::default();
+    /// demand.set_reading(true);
+    /// assert!(demand.is_reading());
+    /// ```
+    pub fn set_reading(&self, reading: bool) {
+        if self.reading.swap(reading, Ordering::Relaxed) != reading {
+            self.changes.notify();
+        }
+    }
+
+    /// Whether an application reads the camera.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::CameraDemand;
+    ///
+    /// assert!(!CameraDemand::default().is_reading());
+    /// ```
+    #[must_use]
+    pub fn is_reading(&self) -> bool {
+        self.reading.load(Ordering::Relaxed)
+    }
+
+    /// Returns a subscription to the moments when an application starts or
+    /// stops reading the camera.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::CameraDemand;
+    ///
+    /// # futures_executor::block_on(async {
+    /// let demand = CameraDemand::default();
+    /// let mut changes = demand.subscribe();
+    /// demand.set_reading(true);
+    /// changes.changed().await;
+    /// # });
+    /// ```
+    #[must_use]
+    pub fn subscribe(&self) -> ChangeSubscription {
+        self.changes.subscribe()
+    }
+}
+
 /// Counts the watchers of the output preview. An effect makes a preview
 /// thumbnail of each output frame only while the count is above zero.
 #[derive(Debug, Clone, Default)]
 pub struct OutputPreviewDemand {
     watchers: Arc<AtomicUsize>,
+    changes: ChangeNotifier,
 }
 
 impl OutputPreviewDemand {
@@ -93,22 +159,46 @@ impl OutputPreviewDemand {
     /// ```
     #[must_use = "the watch ends when the value is dropped"]
     pub fn watch(&self) -> OutputPreviewWatch {
-        self.watchers.fetch_add(1, Ordering::Relaxed);
-        OutputPreviewWatch {
-            watchers: Arc::clone(&self.watchers),
+        if self.watchers.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.changes.notify();
         }
+        OutputPreviewWatch {
+            demand: self.clone(),
+        }
+    }
+
+    /// Returns a subscription to the moments when the preview gets its
+    /// first watcher or loses its last.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::OutputPreviewDemand;
+    ///
+    /// # futures_executor::block_on(async {
+    /// let demand = OutputPreviewDemand::default();
+    /// let mut changes = demand.subscribe();
+    /// let _watch = demand.watch();
+    /// changes.changed().await;
+    /// # });
+    /// ```
+    #[must_use]
+    pub fn subscribe(&self) -> ChangeSubscription {
+        self.changes.subscribe()
     }
 }
 
 /// One watcher of the output preview, from [`OutputPreviewDemand::watch`].
 #[derive(Debug)]
 pub struct OutputPreviewWatch {
-    watchers: Arc<AtomicUsize>,
+    demand: OutputPreviewDemand,
 }
 
 impl Drop for OutputPreviewWatch {
     fn drop(&mut self) {
-        self.watchers.fetch_sub(1, Ordering::Relaxed);
+        if self.demand.watchers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.demand.changes.notify();
+        }
     }
 }
 

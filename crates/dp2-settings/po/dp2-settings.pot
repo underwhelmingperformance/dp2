@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 15:17+0000\n"
+"POT-Creation-Date: 2026-12-02 15:37+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -138,81 +138,81 @@ msgstr ""
 msgid "The effect starts when its depth model is ready."
 msgstr ""
 
-#: src/linux/pages/effects.rs:196
+#: src/linux/pages/effects.rs:198
 msgid "Starting"
 msgstr ""
 
-#: src/linux/pages/effects.rs:197 src/linux/pages/input.rs:144
+#: src/linux/pages/effects.rs:199 src/linux/pages/input.rs:144
 msgid "The first frame is on its way."
 msgstr ""
 
-#: src/linux/pages/effects.rs:332
+#: src/linux/pages/effects.rs:335
 msgid "This effect has no options."
 msgstr ""
 
-#: src/linux/pages/effects.rs:352
+#: src/linux/pages/effects.rs:355
 msgid "Background"
 msgstr ""
 
-#: src/linux/pages/effects.rs:353
+#: src/linux/pages/effects.rs:356
 msgid "Scene"
 msgstr ""
 
-#: src/linux/pages/effects.rs:354
+#: src/linux/pages/effects.rs:357
 msgid "Depth View"
 msgstr ""
 
-#: src/linux/pages/effects.rs:423
+#: src/linux/pages/effects.rs:426
 msgid "Depth Is Running on the CPU"
 msgstr ""
 
-#: src/linux/pages/effects.rs:424
+#: src/linux/pages/effects.rs:427
 msgid "Depth Cannot Keep Up"
 msgstr ""
 
-#: src/linux/pages/effects.rs:433
+#: src/linux/pages/effects.rs:436
 msgid "Use Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:434
+#: src/linux/pages/effects.rs:437
 msgid "Get Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:435
+#: src/linux/pages/effects.rs:438
 msgid "Turn Off Steady Depth"
 msgstr ""
 
-#: src/linux/pages/effects.rs:458
+#: src/linux/pages/effects.rs:461
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the video’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:461
+#: src/linux/pages/effects.rs:464
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the camera’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:467
+#: src/linux/pages/effects.rs:470
 msgid "A supported graphics card would be much faster."
 msgstr ""
 
-#: src/linux/pages/effects.rs:469
+#: src/linux/pages/effects.rs:472
 msgid "A smaller model or turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:471
+#: src/linux/pages/effects.rs:474
 msgid "A smaller model would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:472
+#: src/linux/pages/effects.rs:475
 msgid "Turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:473
+#: src/linux/pages/effects.rs:476
 msgid "A faster graphics card would help."
 msgstr ""
 

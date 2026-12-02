@@ -5,7 +5,12 @@
 import { expect, it } from "vitest";
 
 import { JobLedger } from "../src/jobLedger.js";
-import { indicatorView, menuBody, toggleView } from "../src/views.js";
+import {
+  indicatorView,
+  menuBody,
+  previewPlaceholder,
+  toggleView,
+} from "../src/views.js";
 import { catalogue, daemon, EFFECTS, job, models, status } from "./daemon.js";
 
 it.each([
@@ -71,6 +76,17 @@ it.each([
     { checked: true, subtitle: { kind: "effect", name: "background-blur" } },
   ],
   [
+    "the camera is on standby with an effect",
+    {
+      status: status({
+        state: "standby",
+        active_effect: { id: "background-blur" },
+      }),
+      effects: EFFECTS,
+    },
+    { checked: true, subtitle: { kind: "effect", name: "background-blur" } },
+  ],
+  [
     "No Effect runs",
     { status: status() },
     { checked: true, subtitle: { kind: "no_effect" } },
@@ -82,6 +98,7 @@ it.each([
 it.each([
   ["streaming", true],
   ["waiting_for_model", true],
+  ["standby", false],
   ["waiting_for_source", false],
   ["stopped", false],
 ])("shows the indicator while the camera publishes video: %s", (state, on) => {
@@ -93,6 +110,18 @@ it.each([
     download: null,
     failed: false,
   });
+});
+
+it.each([
+  ["streaming", "waiting_for_video"],
+  ["waiting_for_model", "waiting_for_video"],
+  ["standby", "waiting_for_video"],
+  ["waiting_for_source", "camera_off"],
+  ["stopped", "camera_off"],
+])("describes a preview without a frame: %s", (state, expected) => {
+  expect(previewPlaceholder(daemon({ status: status({ state }) }))).toBe(
+    expected,
+  );
 });
 
 it("offers the guided setup while no model is downloaded", () => {

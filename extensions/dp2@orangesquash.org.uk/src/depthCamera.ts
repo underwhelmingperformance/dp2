@@ -27,11 +27,11 @@ import {
   INITIAL_STATE,
 } from "./state.js";
 import { SystemdUnit } from "./systemdUnit.js";
-import { failureTitle, type UserAction } from "./text.js";
+import { failureTitle, placeholderText, type UserAction } from "./text.js";
 import {
   indicatorView,
   menuBody,
-  publishesVideo,
+  previewPlaceholder,
   toggleView,
 } from "./views.js";
 
@@ -155,7 +155,7 @@ export class DepthCamera {
   private renderPreview(): void {
     this.toggle.showFrame(
       this.state.preview,
-      publishesVideo(this.state) ? _("Waiting for video") : _("Camera is off"),
+      placeholderText(previewPlaceholder(this.state)),
     );
   }
 

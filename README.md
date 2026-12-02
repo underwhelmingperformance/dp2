@@ -37,15 +37,17 @@ The **Depth Camera** toggle in Quick Settings turns the virtual camera on and
 off, and its subtitle names the effect. Its menu shows a live preview of the
 virtual camera and lists the effects. While depth runs on the CPU, or cannot
 keep up with the camera, a warning under the preview suggests what would help. A
-camera icon appears in the top bar while apps can receive the camera.
+camera icon appears in the top bar while the camera sends video.
 
 **Depth Camera Settings**, at the end of the menu, opens the settings
 application. Its Effects page has the output preview and the effect's options,
 its Input page has the camera's own preview, the cameras and video files, and
 its Models page downloads, uses and removes depth models, and has the **Follow
 Movement** switch. The background service starts automatically when you turn the
-camera on or open the settings. `dp2` remembers your camera, effect and model,
-and starts with them the next time.
+camera on or open the settings. While the camera is on and no app uses it, `dp2`
+releases your webcam after ten seconds, and opens it again when an app starts
+using the camera. `dp2` remembers your camera, effect and model, and starts with
+them the next time.
 
 |                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
 | :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |

@@ -392,6 +392,13 @@ pub trait VideoSink: Send {
     ///
     /// Returns a [`SinkError`] if the underlying output stream fails.
     fn publish_frame(&mut self, frame: &VideoFrame) -> Result<(), SinkError>;
+
+    /// Forgets the frame that the sink would send again to a consumer that
+    /// starts reading. The pipeline asks for this when the camera goes on
+    /// standby, so a
+    /// consumer that wakes the camera does not first receive a frame from
+    /// before the standby. A sink that keeps no frame does nothing.
+    fn forget_frame(&mut self) {}
 }
 
 /// Opens and closes the device behind a [`VideoSink`] at another thread's
@@ -402,6 +409,10 @@ pub trait OutputDevice: Send + Sync {
 
     /// Closes the device and keeps it closed until [`OutputDevice::enable`].
     fn disable(&self);
+
+    /// Keeps the device open while the camera is on standby, and makes its
+    /// sink forget the frame that it would send again.
+    fn stand_by(&self);
 }
 
 /// Estimates metric depth from decoded video frames.

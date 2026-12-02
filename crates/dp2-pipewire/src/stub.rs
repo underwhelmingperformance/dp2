@@ -5,9 +5,9 @@
 use std::{path::Path, sync::Arc};
 
 use dp2_core::{
-    ChangeNotifier, ChangeSubscription, FrameImporter, FrameRate, OutputMemoryAllocator, SinkError,
-    SinkInfo, SourceError, SourceInfo, SourceName, SourceStop, VideoDeviceDescriptor, VideoFrame,
-    VideoSink, VideoSource,
+    CameraDemand, ChangeNotifier, ChangeSubscription, FrameImporter, FrameRate,
+    OutputMemoryAllocator, SinkError, SinkInfo, SourceError, SourceInfo, SourceName, SourceStop,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
 };
 
 use crate::{
@@ -135,6 +135,32 @@ impl PipeWireConnection {
     pub fn open_output(
         &self,
         _config: PipeWireSinkConfig,
+    ) -> Result<PipeWireVideoSink, PipeWireError> {
+        Err(PipeWireError::UnsupportedPlatform)
+    }
+
+    /// Publishes a virtual camera and records in `demand` whether a consumer
+    /// reads it.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`PipeWireError::UnsupportedPlatform`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{CameraDemand, Dimensions};
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let config = PipeWireSinkConfig::new("dp2-depth", "Depth Camera", Dimensions::new(640, 480)?);
+    /// let _sink = connection.open_output_with_demand(config, CameraDemand::default())?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_output_with_demand(
+        &self,
+        _config: PipeWireSinkConfig,
+        _demand: CameraDemand,
     ) -> Result<PipeWireVideoSink, PipeWireError> {
         Err(PipeWireError::UnsupportedPlatform)
     }

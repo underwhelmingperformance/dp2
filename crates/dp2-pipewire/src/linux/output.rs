@@ -15,8 +15,8 @@ use std::{
 
 use crossbeam_channel::Sender;
 use dp2_core::{
-    Dimensions, OutputKind, OutputMemory, OutputMemoryAllocator, PendingWrite, PixelFormat,
-    SinkError, SinkInfo, VideoFrame, VideoSink,
+    CameraDemand, Dimensions, OutputKind, OutputMemory, OutputMemoryAllocator, PendingWrite,
+    PixelFormat, SinkError, SinkInfo, VideoFrame, VideoSink,
 };
 use pipewire as pw;
 use pw::{
@@ -181,6 +181,10 @@ impl VideoSink for PipeWireVideoSink {
             .publish(self.id, frame.clone())
             .map_err(|_| SinkError::Disconnected)
     }
+
+    fn forget_frame(&mut self) {
+        self.connection.forget_frame(self.id);
+    }
 }
 
 impl Drop for PipeWireVideoSink {
@@ -189,9 +193,36 @@ impl Drop for PipeWireVideoSink {
     }
 }
 
+/// What an output stream reports to the threads that use it.
+pub(super) struct OutputSignals {
+    /// Becomes false when the stream fails or disconnects.
+    pub(super) alive: Arc<AtomicBool>,
+    /// Whether a consumer reads the stream.
+    pub(super) demand: Option<CameraDemand>,
+}
+
+/// Reports whether a consumer reads the stream, and that none does once the
+/// stream is gone.
+struct Reader(Option<CameraDemand>);
+
+impl Reader {
+    fn set(&self, reading: bool) {
+        if let Some(demand) = &self.0 {
+            demand.set_reading(reading);
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 struct OutputState {
     role: OutputRole,
     alive: Arc<AtomicBool>,
+    reader: Reader,
     latest_frame: Option<Rc<VideoFrame>>,
     dimensions: Dimensions,
     format: PixelFormat,
@@ -247,6 +278,12 @@ impl Output {
         queue_completed(&self.stream, &completions);
     }
 
+    /// Forgets the latest frame, which the stream would send again to a
+    /// consumer that starts reading.
+    pub(super) fn forget_frame(&self) {
+        self.state.borrow_mut().latest_frame = None;
+    }
+
     /// Makes `frame` the frame that the stream sends next.
     pub(super) fn publish(&self, frame: Rc<VideoFrame>) {
         let streaming = {
@@ -260,18 +297,8 @@ impl Output {
     }
 }
 
-/// Creates a virtual camera stream for `config`. `alive` becomes false when
-/// the stream fails or disconnects. With an `allocator`, the stream allocates
-/// its own buffers, as DMA-BUFs where the consumer accepts them, and `ready`
-/// wakes the PipeWire thread when a device write into one has finished.
-pub(super) fn open(
-    core: &pw::core::CoreRc,
-    config: &PipeWireSinkConfig,
-    role: OutputRole,
-    alive: Arc<AtomicBool>,
-    allocator: Option<Arc<dyn OutputMemoryAllocator>>,
-    ready: Arc<dyn Fn() + Send + Sync>,
-) -> Result<Output, PipeWireError> {
+/// The properties of the node that an output stream of `role` publishes.
+fn node_properties(config: &PipeWireSinkConfig, role: OutputRole) -> PropertiesBox {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
     props.insert(*pw::keys::MEDIA_CATEGORY, "Source");
@@ -288,6 +315,23 @@ pub(super) fn open(
     );
     props.insert(*pw::keys::NODE_VIRTUAL, "true");
     props.insert(*pw::keys::NODE_DRIVER, "true");
+    props
+}
+
+/// Creates a virtual camera stream for `config`, which reports through
+/// `signals`. With an `allocator`, the stream allocates its own buffers, as
+/// DMA-BUFs where the consumer accepts them, and `ready` wakes the PipeWire
+/// thread when a device write into one has finished.
+pub(super) fn open(
+    core: &pw::core::CoreRc,
+    config: &PipeWireSinkConfig,
+    role: OutputRole,
+    signals: OutputSignals,
+    allocator: Option<Arc<dyn OutputMemoryAllocator>>,
+    ready: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Output, PipeWireError> {
+    let OutputSignals { alive, demand } = signals;
+    let props = node_properties(config, role);
 
     let offers = match role {
         OutputRole::Camera => &[OutputFormat::Camera][..],
@@ -311,6 +355,7 @@ pub(super) fn open(
     let state = Rc::new(RefCell::new(OutputState {
         role,
         alive: Arc::clone(&alive),
+        reader: Reader(demand),
         latest_frame: None,
         dimensions: config.dimensions,
         format: config.format,
@@ -400,6 +445,7 @@ fn handle_state_changed(
             let (has_frame, owns_buffers) = {
                 let mut state = state.borrow_mut();
                 state.streaming = true;
+                state.reader.set(true);
                 (state.latest_frame.is_some(), state.allocated.is_some())
             };
             if owns_buffers {
@@ -414,7 +460,9 @@ fn handle_state_changed(
         }
         StreamState::Connecting | StreamState::Paused => {}
     }
-    state.borrow_mut().streaming = false;
+    let mut state = state.borrow_mut();
+    state.streaming = false;
+    state.reader.set(false);
 }
 
 fn handle_param_changed(
