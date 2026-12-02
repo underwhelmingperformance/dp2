@@ -288,6 +288,7 @@ async fn execute(client: &mut Dp2VarlinkClient, command: Command) -> Result<(), 
         Command::CancelJob(id) => client.cancel_job(id).await?,
         Command::RemoveModel(id) => client.remove_model(&id).await?,
         Command::SetDownloadsAllowed(allowed) => client.set_downloads_allowed(allowed).await?,
+        Command::SetMotionCompensation(on) => client.set_motion_compensation(on).await?,
         Command::RefreshModels => {
             client.refresh_models().await?;
         }

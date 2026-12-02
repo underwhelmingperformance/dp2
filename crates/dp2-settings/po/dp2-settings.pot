@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-11-27 20:30+0000\n"
+"POT-Creation-Date: 2026-12-02 14:20+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,81 +18,81 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: src/linux/actions.rs:268
+#: src/linux/actions.rs:276
 msgid "Download on a Metered Connection?"
 msgstr ""
 
-#: src/linux/actions.rs:269
+#: src/linux/actions.rs:277
 #, rust-format
 msgid "Downloading {model} may use a lot of data."
 msgstr ""
 
-#: src/linux/actions.rs:270 src/linux/actions.rs:365
+#: src/linux/actions.rs:278 src/linux/actions.rs:373
 #: src/linux/pages/size_row.rs:63
 msgid "Download"
 msgstr ""
 
-#: src/linux/actions.rs:293
+#: src/linux/actions.rs:301
 #, rust-format
 msgid "Remove {model}?"
 msgstr ""
 
-#: src/linux/actions.rs:294
+#: src/linux/actions.rs:302
 msgid ""
 "Its downloaded files will be deleted. You can download them again later."
 msgstr ""
 
-#: src/linux/actions.rs:295 src/linux/pages/models.rs:183
+#: src/linux/actions.rs:303 src/linux/pages/models.rs:219
 msgid "Remove"
 msgstr ""
 
-#: src/linux/actions.rs:337
+#: src/linux/actions.rs:345
 #, rust-format
 msgid "This needs the steady version of {model}."
 msgstr ""
 
-#: src/linux/actions.rs:339
+#: src/linux/actions.rs:347
 #, rust-format
 msgid "This needs the faster version of {model}."
 msgstr ""
 
-#: src/linux/actions.rs:344
+#: src/linux/actions.rs:352
 msgid "The current model keeps running until it has downloaded."
 msgstr ""
 
-#: src/linux/actions.rs:348
+#: src/linux/actions.rs:356
 msgid "You are on a metered connection."
 msgstr ""
 
-#: src/linux/actions.rs:352
+#: src/linux/actions.rs:360
 msgid "Model downloads are off."
 msgstr ""
 
-#: src/linux/actions.rs:357
+#: src/linux/actions.rs:365
 msgid "Turn On Steady Depth?"
 msgstr ""
 
-#: src/linux/actions.rs:359
+#: src/linux/actions.rs:367
 msgid "Turn Off Steady Depth?"
 msgstr ""
 
-#: src/linux/actions.rs:363
+#: src/linux/actions.rs:371
 msgid "Turn On Downloads"
 msgstr ""
 
-#: src/linux/actions.rs:368
+#: src/linux/actions.rs:376
 msgid "Not Now"
 msgstr ""
 
-#: src/linux/actions.rs:387
+#: src/linux/actions.rs:395
 msgid "Videos"
 msgstr ""
 
-#: src/linux/actions.rs:392
+#: src/linux/actions.rs:400
 msgid "Open Video"
 msgstr ""
 
-#: src/linux/actions.rs:393
+#: src/linux/actions.rs:401
 msgid "Open"
 msgstr ""
 
@@ -256,61 +256,71 @@ msgstr ""
 msgid "Choose a camera or a video file below."
 msgstr ""
 
-#: src/linux/pages/models.rs:41 src/linux/pages/models.rs:164
-#: src/linux/pages/models.rs:212
-msgid "Model downloads are off"
-msgstr ""
-
-#: src/linux/pages/models.rs:42 src/linux/pages/models.rs:165
-msgid "Turn On"
-msgstr ""
-
-#: src/linux/pages/models.rs:51
-msgid "Depth Models"
-msgstr ""
-
-#: src/linux/pages/models.rs:53
-msgid "Larger models show more detail but process fewer frames per second."
-msgstr ""
-
-#: src/linux/pages/models.rs:73
+#: src/linux/pages/models.rs:35
 msgid "Steady Depth"
 msgstr ""
 
-#: src/linux/pages/models.rs:75
+#: src/linux/pages/models.rs:37
 msgid ""
 "Smoother on video. About a third slower and uses twice the graphics memory."
 msgstr ""
 
-#: src/linux/pages/models.rs:84
+#: src/linux/pages/models.rs:48
+msgid "Follow Movement"
+msgstr ""
+
+#: src/linux/pages/models.rs:50
+msgid ""
+"Moves depth along with the picture between two depth estimates. Needs a "
+"graphics card."
+msgstr ""
+
+#: src/linux/pages/models.rs:65 src/linux/pages/models.rs:200
+#: src/linux/pages/models.rs:248
+msgid "Model downloads are off"
+msgstr ""
+
+#: src/linux/pages/models.rs:66 src/linux/pages/models.rs:201
+msgid "Turn On"
+msgstr ""
+
+#: src/linux/pages/models.rs:75
+msgid "Depth Models"
+msgstr ""
+
+#: src/linux/pages/models.rs:77
+msgid "Larger models show more detail but process fewer frames per second."
+msgstr ""
+
+#: src/linux/pages/models.rs:103
 msgid "Downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:87
+#: src/linux/pages/models.rs:106
 msgid "Allow Model Downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:88
+#: src/linux/pages/models.rs:107
 msgid "Download depth models from Hugging Face"
 msgstr ""
 
-#: src/linux/pages/models.rs:91
+#: src/linux/pages/models.rs:110
 msgid "Check Now"
 msgstr ""
 
-#: src/linux/pages/models.rs:96
+#: src/linux/pages/models.rs:115
 msgid "Model Updates"
 msgstr ""
 
-#: src/linux/pages/models.rs:160
+#: src/linux/pages/models.rs:196
 msgid "An administrator has turned off model downloads"
 msgstr ""
 
-#: src/linux/pages/models.rs:208
+#: src/linux/pages/models.rs:244
 msgid "Checking…"
 msgstr ""
 
-#: src/linux/pages/models.rs:210
+#: src/linux/pages/models.rs:246
 msgid "Checks the downloaded models for newer versions."
 msgstr ""
 

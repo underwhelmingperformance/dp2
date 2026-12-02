@@ -21,11 +21,35 @@ pub(crate) struct ModelsPage {
     sizes: Vec<SizeRowView>,
     steady: gtk::Switch,
     steady_row: adw::ActionRow,
+    motion: adw::SwitchRow,
     downloads: adw::SwitchRow,
     updates: adw::ActionRow,
     /// Set while the page copies the daemon's values into its widgets, so
     /// the widgets' signals do not send them back.
     updating: Cell<bool>,
+}
+
+/// The Steady Depth row, with `switch` at its end.
+fn steady_row(switch: &gtk::Switch) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(gettext("Steady Depth"))
+        .subtitle(gettext(
+            "Smoother on video. About a third slower and uses twice the graphics memory.",
+        ))
+        .activatable_widget(switch)
+        .build();
+    row.add_suffix(switch);
+    row
+}
+
+/// The switch for motion compensation.
+fn motion_row() -> adw::SwitchRow {
+    adw::SwitchRow::builder()
+        .title(gettext("Follow Movement"))
+        .subtitle(gettext(
+            "Moves depth along with the picture between two depth estimates. Needs a graphics card.",
+        ))
+        .build()
 }
 
 /// The row of one size, with the widgets that its state adds.
@@ -69,15 +93,10 @@ impl ModelsPage {
             })
             .collect();
         let steady = gtk::Switch::builder().valign(gtk::Align::Center).build();
-        let steady_row = adw::ActionRow::builder()
-            .title(gettext("Steady Depth"))
-            .subtitle(gettext(
-                "Smoother on video. About a third slower and uses twice the graphics memory.",
-            ))
-            .activatable_widget(&steady)
-            .build();
-        steady_row.add_suffix(&steady);
+        let steady_row = steady_row(&steady);
         models.add(&steady_row);
+        let motion = motion_row();
+        models.add(&motion);
         page.add(&models);
 
         let downloads_group = adw::PreferencesGroup::builder()
@@ -112,6 +131,7 @@ impl ModelsPage {
             sizes,
             steady,
             steady_row,
+            motion,
             downloads,
             updates,
             updating: Cell::new(false),
@@ -125,6 +145,16 @@ impl ModelsPage {
             }
             // The track follows the running model, which the daemon reports.
             glib::Propagation::Stop
+        });
+        let page = Rc::downgrade(&view);
+        let app_for_motion = app.clone();
+        view.motion.connect_active_notify(move |row| {
+            if page.upgrade().is_some_and(|page| !page.updating.get()) {
+                app_for_motion.activate_action(
+                    "set-motion-compensation",
+                    Some(&row.is_active().to_variant()),
+                );
+            }
         });
         let page = Rc::downgrade(&view);
         let app_for_downloads = app.clone();
@@ -147,6 +177,12 @@ impl ModelsPage {
     /// Copies the daemon's models into the page. Calling it again after the
     /// user declines a Steady Depth change turns the knob back.
     pub(crate) fn render_models(&self, state: &SettingsState) {
+        self.updating.set(true);
+        let motion = state.motion_compensation();
+        self.motion.set_active(motion.unwrap_or_default());
+        self.motion.set_sensitive(motion.is_some());
+        self.updating.set(false);
+
         let Some(models) = state.models() else {
             return;
         };
@@ -340,6 +376,7 @@ mod tests {
             ("use-size", Some(glib::VariantTy::STRING)),
             ("remove-size", Some(glib::VariantTy::STRING)),
             ("allow-downloads", Some(glib::VariantTy::BOOLEAN)),
+            ("set-motion-compensation", Some(glib::VariantTy::BOOLEAN)),
         ] {
             app.add_action(&gio::SimpleAction::new(name, parameter));
         }

@@ -26,6 +26,8 @@ pub enum Command {
     RemoveModel(String),
     /// Allow or forbid model downloads.
     SetDownloadsAllowed(bool),
+    /// Turn on or off moving each depth map along with the picture.
+    SetMotionCompensation(bool),
     /// Check the downloaded models for newer versions.
     RefreshModels,
     /// Reset the temporal state of a steady model.

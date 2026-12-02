@@ -258,6 +258,23 @@ impl SettingsState {
             .map(|models| ModelsView::new(models, active))
     }
 
+    /// Whether the daemon moves each depth map along with the picture, once
+    /// the daemon's status is known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_settings::SettingsState;
+    ///
+    /// assert_eq!(SettingsState::default().motion_compensation(), None);
+    /// ```
+    #[must_use]
+    pub fn motion_compensation(&self) -> Option<bool> {
+        self.status
+            .as_ref()
+            .map(|status| status.motion_compensation)
+    }
+
     /// Returns the warning to show under the previews when depth estimation
     /// runs on the CPU or cannot keep up with the input.
     ///
@@ -316,6 +333,22 @@ mod tests {
                     ..SettingsState::default()
                 }
             )
+        );
+    }
+
+    #[test]
+    fn the_motion_compensation_setting_follows_the_daemons_status() {
+        let mut state = SettingsState::default();
+        let before = state.motion_compensation();
+
+        let change = state.apply(Event::Status(Box::new(StatusSnapshot {
+            motion_compensation: true,
+            ..status()
+        })));
+
+        assert_eq!(
+            (before, change, state.motion_compensation()),
+            (None, Change::Status, Some(true))
         );
     }
 }
