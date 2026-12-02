@@ -418,6 +418,12 @@
             swapped_stream = json.loads(as_alice("dp2 set-model s-stream4"))
             assert (swapped_stream["model"], swapped_stream["result"]) == ("s-stream4", "done"), swapped_stream
 
+            assert json.loads(as_alice("dp2 status"))["motion_compensation"] is True
+            as_alice("dp2 set-motion-compensation off")
+            dp2_await("status", 'status["motion_compensation"] is False')
+            as_alice("dp2 set-motion-compensation on")
+            dp2_await("status", 'status["motion_compensation"] is True')
+
             as_alice("dp2 set-effect passthrough")
             status = json.loads(as_alice("dp2 status"))
             assert status["active_effect"]["id"] == "passthrough"

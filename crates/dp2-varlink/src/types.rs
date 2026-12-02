@@ -669,6 +669,9 @@ pub struct StatusSnapshot {
     /// Why the most recent source failed, until a source delivers a frame
     /// again.
     pub source_error: Option<String>,
+    /// Whether effects move each depth map to the frame that they apply it
+    /// to, where they can. `SetMotionCompensation` changes it.
+    pub motion_compensation: bool,
 }
 
 impl From<&PipelineStatus> for StatusSnapshot {
@@ -705,6 +708,7 @@ impl From<&PipelineStatus> for StatusSnapshot {
             frame_dimensions: value.frame_dimensions.map(DimensionsInfo::from),
             frame_error: value.frame_error.clone(),
             source_error: value.source_error.clone(),
+            motion_compensation: value.motion_compensation,
         }
     }
 }

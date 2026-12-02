@@ -42,9 +42,10 @@ camera icon appears in the top bar while apps can receive the camera.
 **Depth Camera Settings**, at the end of the menu, opens the settings
 application. Its Effects page has the output preview and the effect's options,
 its Input page has the camera's own preview, the cameras and video files, and
-its Models page downloads, uses and removes depth models. The background service
-starts automatically when you turn the camera on or open the settings. `dp2`
-remembers your camera, effect and model, and starts with them the next time.
+its Models page downloads, uses and removes depth models, and has the **Follow
+Movement** switch. The background service starts automatically when you turn the
+camera on or open the settings. `dp2` remembers your camera, effect and model,
+and starts with them the next time.
 
 |                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
 | :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |
@@ -294,6 +295,7 @@ dp2 list-jobs
 dp2 cancel-job 3
 dp2 watch-job 3   # follow a job started elsewhere until it ends
 dp2 remove-model b
+dp2 set-motion-compensation off  # apply each depth map as it is
 dp2 stop          # release the camera and remove the virtual camera
 dp2 start         # open the camera again
 dp2 shutdown      # exit the daemon
@@ -312,7 +314,10 @@ It defaults to `https://huggingface.co` and accepts a Hugging Face mirror URL.
 The virtual camera always runs at your camera's own frame rate. Depth is
 estimated at its own rate, and each frame uses the newest depth map, so a slower
 depth model shows as depth that trails fast movement, not as a slower camera.
-How often depth updates depends on your hardware and the model:
+With **Follow Movement** on, which is the default, the effects on a GPU move
+each depth map along with the picture until the next map arrives, so the cut
+around a moving subject trails less. How often depth updates depends on your
+hardware and the model:
 
 | Hardware and mode                                         | Depth updates per second | Notes                                      |
 | --------------------------------------------------------- | ------------------------ | ------------------------------------------ |

@@ -24,6 +24,7 @@ mod importer;
 mod lazy_context;
 #[cfg(target_os = "linux")]
 mod mapped_memfd;
+mod motion;
 #[cfg(target_os = "linux")]
 mod output_memory;
 mod pass;
@@ -45,7 +46,7 @@ pub use error::{GpuError, MemoryPurpose};
 #[cfg(target_os = "linux")]
 pub use exported_memory::ExportedMemory;
 pub use frame::{Frame, FrameLayout};
-pub use gpu_effect::GpuEffect;
+pub use gpu_effect::{GpuEffect, GpuEffectOptions};
 pub use gpu_frame::{GpuFrame, PassInput};
 pub use importer::GpuImporter;
 pub use lazy_context::{GpuPolicy, LazyGpuContext};

@@ -19,9 +19,9 @@ use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink, DepthError,
     DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry, InputFrames,
-    InputPreviewDemand, JobId, ModelId, OutputPreviewDemand, Pipeline, PipelineController,
-    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock,
-    ThreadedDepth, VideoFrame, VideoSink, VideoSource,
+    InputPreviewDemand, JobId, ModelId, MotionCompensation, OutputPreviewDemand, Pipeline,
+    PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
+    SourceTarget, SystemClock, ThreadedDepth, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
     EstimatorLoader, HfModelSource, ModelManager, ModelManagerTask, VariantSupport,
@@ -29,7 +29,7 @@ use dp2_depth::{
 };
 #[cfg(not(target_os = "linux"))]
 use dp2_depth::{OnnxEstimatorLoader, load_onnx_runtime};
-use dp2_gpu::{GpuEffect, GpuImporter, LazyGpuContext};
+use dp2_gpu::{GpuEffect, GpuEffectOptions, GpuImporter, LazyGpuContext};
 use dp2_pipewire::{PipeWireConnection, PipeWireSourceManager};
 use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
@@ -39,8 +39,8 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use crate::{
-    AppError, Cli, Command, RefreshFailure, RunArgs, StartupSource, default_varlink_socket,
-    init_tracing,
+    AppError, Cli, Command, MotionCompensationArg, RefreshFailure, RunArgs, StartupSource,
+    default_varlink_socket, init_tracing,
     lifecycle::Lifecycle,
     settings::{
         FileSettingsStore, NoSettingsDirectory, RememberedChoices, SavedSettings,
@@ -281,7 +281,20 @@ fn choices_to_remember(
             .map(|model| model.id.clone())
             .or_else(|| remembered.model.clone()),
         effect: Some(status.active_effect.clone()),
+        motion_compensation: Some(status.motion_compensation),
     }
+}
+
+/// Whether the daemon starts with motion compensation on: as the command
+/// line says, or else as it was when the daemon last ran, or else on.
+fn startup_motion_compensation(
+    requested: Option<MotionCompensationArg>,
+    remembered: Option<bool>,
+) -> bool {
+    requested
+        .map(MotionCompensationArg::is_on)
+        .or(remembered)
+        .unwrap_or(true)
 }
 
 /// Saves the active effect and model whenever they change, so the daemon
@@ -429,6 +442,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::WatchJob { socket, .. }
         | Command::RemoveModel { socket, .. }
         | Command::SetDownloads { socket, .. }
+        | Command::SetMotionCompensation { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
 }
@@ -470,11 +484,6 @@ async fn run_control_command<W: Write>(
                 .await?;
             write_json_line(writer, &imported)
         }
-        Command::RemoveVideo { name, .. } => {
-            client.remove_video(name.as_str()).await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
         Command::ListModels(_) => write_json_line(writer, &client.list_models(None).await?.models),
         Command::SetModel { id, .. } => {
             let job = client.follow_set_model(id.as_str(), job_logger()).await?;
@@ -495,45 +504,52 @@ async fn run_control_command<W: Write>(
             let job = client.follow_job(id.into(), job_logger()).await?;
             finish_job(writer, &job)
         }
-        Command::RemoveModel { id, .. } => {
-            client.remove_model(id.as_str()).await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
-        Command::SetDownloads { downloads, .. } => {
-            client.set_downloads_allowed(downloads.allows()).await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
-        Command::CancelJob { id, .. } => {
-            client.cancel_job(id.into()).await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
         Command::Preview {
             max_width, stage, ..
         } => write_json_line(writer, &client.get_preview(stage, Some(max_width)).await?),
-        Command::ResetDepth(_) => {
-            client.reset_depth_state().await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
-        Command::Stop(_) => {
-            client.stop().await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
-        Command::Start(_) => {
-            client.start().await?;
-            writeln!(writer, "{{\"ok\":true}}")?;
-            Ok(())
-        }
-        Command::Shutdown(_) => {
-            client.shutdown().await?;
+        command @ (Command::RemoveVideo { .. }
+        | Command::RemoveModel { .. }
+        | Command::SetDownloads { .. }
+        | Command::SetMotionCompensation { .. }
+        | Command::CancelJob { .. }
+        | Command::ResetDepth(_)
+        | Command::Stop(_)
+        | Command::Start(_)
+        | Command::Shutdown(_)) => {
+            run_acknowledged_command(&mut client, command).await?;
             writeln!(writer, "{{\"ok\":true}}")?;
             Ok(())
         }
     }
+}
+
+/// Runs a command whose only reply is an acknowledgement.
+async fn run_acknowledged_command(
+    client: &mut Dp2VarlinkClient,
+    command: Command,
+) -> Result<(), AppError> {
+    match command {
+        Command::RemoveVideo { name, .. } => client.remove_video(name.as_str()).await?,
+        Command::RemoveModel { id, .. } => client.remove_model(id.as_str()).await?,
+        Command::SetDownloads { downloads, .. } => {
+            client.set_downloads_allowed(downloads.allows()).await?;
+        }
+        Command::SetMotionCompensation {
+            motion_compensation,
+            ..
+        } => {
+            client
+                .set_motion_compensation(motion_compensation.is_on())
+                .await?;
+        }
+        Command::CancelJob { id, .. } => client.cancel_job(id.into()).await?,
+        Command::ResetDepth(_) => client.reset_depth_state().await?,
+        Command::Stop(_) => client.stop().await?,
+        Command::Start(_) => client.start().await?,
+        Command::Shutdown(_) => client.shutdown().await?,
+        _ => unreachable!("run_control_command passes on only the commands above"),
+    }
+    Ok(())
 }
 
 /// Loads each model in a `dp2 infer` child process, as
@@ -703,11 +719,7 @@ async fn run_daemon_until_shutdown(
         description: sink_cfg.node_description.clone(),
     };
     let settings = Settings::open();
-    let builder = controller_builder(
-        args,
-        settings.saved.choices.effect.as_ref(),
-        sink_info.clone(),
-    )?;
+    let builder = controller_builder(args, &settings.saved.choices, sink_info.clone())?;
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
         Arc::new(frame_importer(builder.input_preview_demand())),
@@ -1018,22 +1030,31 @@ fn model_manager(
 /// and the controller share one count of the output preview's watchers.
 fn controller_builder(
     args: &RunArgs,
-    remembered_effect: Option<&EffectConfig>,
+    remembered: &RememberedChoices,
     sink: SinkInfo,
 ) -> Result<dp2_core::PipelineBuilder, DepthError> {
     let output_previews = OutputPreviewDemand::default();
-    let registry = effect_registry(&output_previews);
-    let effect = initial_effect(args, &registry, remembered_effect)?;
-    Ok(PipelineController::builder(registry, effect, sink).output_preview_demand(output_previews))
+    let motion_compensation = MotionCompensation::new(startup_motion_compensation(
+        args.motion_compensation,
+        remembered.motion_compensation,
+    ));
+    let registry = effect_registry(&GpuEffectOptions {
+        preview_demand: Some(output_previews.clone()),
+        motion_compensation: Some(motion_compensation.clone()),
+    });
+    let effect = initial_effect(args, &registry, remembered.effect.as_ref())?;
+    Ok(PipelineController::builder(registry, effect, sink)
+        .output_preview_demand(output_previews)
+        .motion_compensation(motion_compensation))
 }
 
-/// The built-in effects, which run on the GPU where they can. They make a
-/// preview thumbnail of an output frame only while `previews` has a watcher.
-fn effect_registry(previews: &OutputPreviewDemand) -> EffectRegistry {
+/// The built-in effects, which run on the GPU where they can, with
+/// `options`.
+fn effect_registry(options: &GpuEffectOptions) -> EffectRegistry {
     let context = LazyGpuContext::shared();
-    let previews = previews.clone();
+    let options = options.clone();
     EffectRegistry::with_builtin_effects()
-        .with_decorator(move |effect| GpuEffect::wrap_on_demand(&context, &previews, effect))
+        .with_decorator(move |effect| GpuEffect::wrap_with(&context, &options, effect))
 }
 
 #[cfg(test)]
@@ -1129,9 +1150,23 @@ mod tests {
                 model: expected_model.map(ModelId::new),
                 effect: Some(EffectConfig::Passthrough),
                 source: None,
+                motion_compensation: Some(false),
             }
         );
         Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::the_first_start(None, None, true)]
+    #[case::as_it_was(None, Some(false), false)]
+    #[case::the_command_line_turns_it_off(Some(MotionCompensationArg::Off), Some(true), false)]
+    #[case::the_command_line_turns_it_on(Some(MotionCompensationArg::On), Some(false), true)]
+    fn the_command_line_decides_motion_compensation_before_the_saved_setting(
+        #[case] requested: Option<MotionCompensationArg>,
+        #[case] remembered: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(startup_motion_compensation(requested, remembered), expected);
     }
 
     #[rstest::rstest]

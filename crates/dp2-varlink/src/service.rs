@@ -691,6 +691,11 @@ impl Dp2Interface {
         }))
     }
 
+    async fn set_motion_compensation(&mut self, enabled: bool) -> AckReply {
+        self.controller.set_motion_compensation(enabled);
+        AckReply { ok: true }
+    }
+
     async fn shutdown(&mut self) -> AckReply {
         info!("shutdown requested over Varlink");
         self.controller.request_shutdown();

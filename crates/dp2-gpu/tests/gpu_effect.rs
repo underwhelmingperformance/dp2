@@ -14,11 +14,12 @@ use dp2_core::{
     ContourSpacing, ContourStyle, CpuImporter, DepthContoursConfig, DepthContoursEffect,
     DepthFogConfig, DepthFogEffect, DepthMap, DepthMapConfig, DepthMapEffect, DepthOfFieldConfig,
     DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig,
-    EffectError, EffectRegistry, FogDensity, FogTint, FrameEffect, FrameImporter,
-    OutputPreviewDemand, PipelineController, PixelFormat, PreviewWidth, RelightPreset, SinkInfo,
-    SplitViewConfig, SplitViewEffect, VideoFrame, downsample_preview,
+    EffectError, EffectRegistry, FogDensity, FogTint, FrameEffect, FrameImporter, LumaPyramid,
+    MotionCompensation, MotionField, OutputPreviewDemand, PipelineController, PixelFormat,
+    PreviewWidth, RelightPreset, SinkInfo, SplitViewConfig, SplitViewEffect, VideoFrame,
+    downsample_preview,
 };
-use dp2_gpu::{GpuEffect, GpuImporter, GpuPolicy, LazyGpuContext};
+use dp2_gpu::{GpuEffect, GpuEffectOptions, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -321,6 +322,95 @@ fn wrapped_effects_resize_a_depth_map_of_the_models_size(
     Ok(())
 }
 
+/// An RGBA scene with deterministic detail at four scales, as a photograph
+/// has, moved by `shift` pixels to the right and down.
+fn moving_scene(dimensions: Dimensions, shift: i32) -> Vec<u8> {
+    let block = |x: i32, y: i32, scale: i32| {
+        let cell = x
+            .div_euclid(scale)
+            .cast_unsigned()
+            .wrapping_mul(0x9e37_79b9)
+            ^ y.div_euclid(scale)
+                .cast_unsigned()
+                .wrapping_mul(0x85eb_ca6b)
+            ^ scale.cast_unsigned().wrapping_mul(0x27d4_eb2f);
+        (cell.wrapping_mul(0xc2b2_ae35) ^ (cell >> 15)).to_be_bytes()
+    };
+    (0..dimensions.height().cast_signed())
+        .flat_map(|y| (0..dimensions.width().cast_signed()).map(move |x| (x - shift, y - shift)))
+        .flat_map(|(x, y)| {
+            let mut pixel = [0_u32; 3];
+            for scale in [4, 8, 16, 32] {
+                for (channel, byte) in pixel.iter_mut().zip(&block(x, y, scale)[1..]) {
+                    *channel += u32::from(*byte);
+                }
+            }
+            let [red, green, blue] = pixel.map(|sum| u8::try_from(sum / 4).unwrap_or(u8::MAX));
+            [red, green, blue, 255]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn an_effect_moves_a_depth_map_with_the_scene_while_motion_compensation_is_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(160, 96)?;
+    let frame = |sequence: u64, shift| {
+        VideoFrame::packed(
+            dimensions,
+            PixelFormat::Rgba8,
+            0,
+            sequence,
+            moving_scene(dimensions, shift),
+        )
+    };
+    let (first, second) = (frame(1, 0)?, frame(2, 6)?);
+    // The left half of the first frame is near and the right half is far.
+    let map = DepthMap::new(
+        dimensions,
+        (0..dimensions.pixel_count())
+            .map(|index| if index % 160 < 80 { 1.0 } else { 3.0 })
+            .collect(),
+        500.0,
+    )?
+    .describing(1);
+    // A fixed threshold, so the output depends on each pixel's depth only.
+    let built_in = BuiltInEffect::ColourPop(ColourPopConfig {
+        style: ColourPopStyle::Monochrome,
+        threshold_meters: Some(2.0),
+    });
+    let cpu = effect_for(&built_in)?;
+    let field = MotionField::between(&LumaPyramid::new(&second)?, &LumaPyramid::new(&first)?)
+        .ok_or("the frames have different sizes")?;
+    let expected_first = cpu.apply(&first, Some(&map))?;
+    let expected_moved = cpu.apply(&second, Some(&field.warp(&map)))?;
+    let expected_stale = cpu.apply(&second, Some(&map))?;
+
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let setting = MotionCompensation::new(true);
+    let options = GpuEffectOptions {
+        preview_demand: None,
+        motion_compensation: Some(setting.clone()),
+    };
+    let wrapped = GpuEffect::wrap_with(&context, &options, effect_for(&built_in)?);
+    let on_the_first = wrapped.apply(&first, Some(&map))?;
+    let moved = wrapped.apply(&second, Some(&map))?;
+    setting.set(false);
+    let stale = wrapped.apply(&second, Some(&map))?;
+
+    assert_eq!(
+        (
+            mismatches(expected_first.data()?, on_the_first.data()?),
+            mismatches(expected_moved.data()?, moved.data()?),
+            mismatches(expected_stale.data()?, stale.data()?),
+            expected_moved.data()? == expected_stale.data()?,
+        ),
+        (Vec::new(), Vec::new(), Vec::new(), false)
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn an_effect_makes_thumbnails_only_while_the_output_preview_is_watched()
@@ -333,7 +423,11 @@ fn an_effect_makes_thumbnails_only_while_the_output_preview_is_watched()
     let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
     let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
     let demand = OutputPreviewDemand::default();
-    let wrapped = GpuEffect::wrap_on_demand(&context, &demand, effect_for(&built_in)?);
+    let options = GpuEffectOptions {
+        preview_demand: Some(demand.clone()),
+        motion_compensation: None,
+    };
+    let wrapped = GpuEffect::wrap_with(&context, &options, effect_for(&built_in)?);
     let has_thumbnail = |frame: &VideoFrame| {
         frame
             .device()

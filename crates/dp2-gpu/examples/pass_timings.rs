@@ -281,6 +281,36 @@ fn time_background_blur(
         );
     }
 
+    // An estimator returns a depth map at its model's size. The pass resizes
+    // it, and with motion compensation it first moves it to each frame.
+    let model_size = Dimensions::new(640, 480)?;
+    let model_map = DepthMap::new(
+        model_size,
+        depths[..model_size.pixel_count()].to_vec(),
+        500.0,
+    )?
+    .describing(0);
+    let mut sequence = 0;
+    for (label, moved) in [("applied as it is", false), ("moved to each frame", true)] {
+        let gpu = mean(|| {
+            sequence += 1;
+            let depth = if moved {
+                DepthInput::Tracked {
+                    map: &model_map,
+                    frame: sequence,
+                }
+            } else {
+                DepthInput::Map(&model_map)
+            };
+            std::hint::black_box(blur.run(frame, depth, &config)?.bytes()?.to_vec());
+            Ok(())
+        })?;
+        println!(
+            "1280x720 background blur with a 640x480 depth map {label}: GPU {:.2} ms",
+            gpu.as_secs_f64() * 1000.0
+        );
+    }
+
     // A VideoFrame downloads a device frame's pixels once and reuses them.
     // Each run therefore wraps the GPU frame in a new VideoFrame, so every
     // run downloads the pixels, as the preview of each new output frame does.

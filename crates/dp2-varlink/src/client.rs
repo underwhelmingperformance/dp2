@@ -137,6 +137,10 @@ trait Dp2Proxy {
         impl futures_util::Stream<Item = zlink::Result<Result<PreviewReply, Dp2ServiceError>>>,
     >;
     async fn reset_depth_state(&mut self) -> zlink::Result<Result<AckReply, ()>>;
+    async fn set_motion_compensation(
+        &mut self,
+        enabled: bool,
+    ) -> zlink::Result<Result<AckReply, ()>>;
     async fn stop(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn start(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn shutdown(&mut self) -> zlink::Result<Result<AckReply, ()>>;
@@ -986,6 +990,33 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
+    /// Turns motion compensation on or off in the daemon: whether effects
+    /// move each depth map to the frame that they apply it to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.set_motion_compensation(false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_motion_compensation(&mut self, enabled: bool) -> Result<(), VarlinkError> {
+        let _ = self
+            .connection
+            .set_motion_compensation(enabled)
+            .await?
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        Ok(())
+    }
+
     /// Starts a stopped camera: the daemon opens the selected source again.
     ///
     /// # Errors
@@ -1059,7 +1090,8 @@ mod tests {
     use assert_matches::assert_matches;
     use dp2_core::{
         Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, EffectRegistry,
-        JobId, ModelId, Pipeline, PipelineController, PixelFormat, SinkInfo, VideoFrame, VideoSink,
+        JobId, ModelId, MotionCompensation, Pipeline, PipelineController, PixelFormat, SinkInfo,
+        VideoFrame, VideoSink,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyVideoSink,
@@ -1561,6 +1593,42 @@ mod tests {
             controller.status().active_model.map(|model| model.id),
             Some(ModelId::new("b"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_turns_motion_compensation_on_and_the_status_reports_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let setting = MotionCompensation::new(false);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .motion_compensation(setting.clone())
+        .build()?;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+        let client_fut = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let before = client.get_status().await?.motion_compensation;
+            client.set_motion_compensation(true).await?;
+            let after = client.get_status().await?.motion_compensation;
+            let _ = shutdown_tx.send(());
+            Ok::<_, VarlinkError>((before, after))
+        };
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+
+        assert_eq!((client_res?, setting.is_on()), ((false, true), true));
         Ok(())
     }
 
