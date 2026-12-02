@@ -610,6 +610,10 @@ pub trait InputFrames: Send + Sync {
     /// The most recent frame from the open input, or `None` while no input is
     /// open or none has delivered a frame.
     fn latest_input(&self) -> Option<Arc<VideoFrame>>;
+
+    /// Returns a subscription that wakes whenever the input may have
+    /// delivered a frame.
+    fn input_changes(&self) -> ChangeSubscription;
 }
 
 /// Receives a loaded depth estimator and makes it active before the next

@@ -2342,6 +2342,10 @@ impl InputFrames for PipelineController {
     fn latest_input(&self) -> Option<Arc<VideoFrame>> {
         self.inner.input_preview.latest(&self.inner.source)
     }
+
+    fn input_changes(&self) -> ChangeSubscription {
+        self.inner.input_preview.changes.subscribe()
+    }
 }
 
 /// Result of processing one step in [`Pipeline::step`].

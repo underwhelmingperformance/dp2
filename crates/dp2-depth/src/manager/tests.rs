@@ -9,10 +9,11 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    ActiveModel, DepthError, DepthEstimator, DownloadPolicy, EstimatorSink, ExecutionProvider,
-    InputFrames, JobEnd, JobHandle, JobId, JobPhase, JobProgress, JobSubscription, JobTarget,
-    ModelControl, ModelControlError, ModelId, ModelJob, ModelJobOutcome, ModelOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, SourceStop, UserSettings, VideoFrame,
+    ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy,
+    EstimatorSink, ExecutionProvider, InputFrames, JobEnd, JobHandle, JobId, JobPhase, JobProgress,
+    JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
+    ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, SourceStop,
+    UserSettings, VideoFrame,
     testing::{FakeDepthEstimator, FakeSettingsStore},
 };
 use futures_util::FutureExt;
@@ -1458,6 +1459,168 @@ impl InputFrames for OneFrame {
     fn latest_input(&self) -> Option<Arc<VideoFrame>> {
         Some(Arc::clone(&self.0))
     }
+
+    fn input_changes(&self) -> ChangeSubscription {
+        ChangeNotifier::new().subscribe()
+    }
+}
+
+/// [`InputFrames`] for an input that has no frame until the test delivers
+/// one.
+#[derive(Default)]
+struct LateFrames {
+    frame: Mutex<Option<Arc<VideoFrame>>>,
+    changes: ChangeNotifier,
+}
+
+impl LateFrames {
+    fn deliver(&self, frame: VideoFrame) {
+        *self
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(frame));
+        self.changes.notify();
+    }
+}
+
+impl InputFrames for LateFrames {
+    fn latest_input(&self) -> Option<Arc<VideoFrame>> {
+        self.frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn input_changes(&self) -> ChangeSubscription {
+        self.changes.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn refreshing_the_active_model_makes_its_variant_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = Arc::new(FakeLoader {
+        execution_provider: ExecutionProvider::Migraphx,
+        ..FakeLoader::default()
+    });
+    let maker = Arc::new(FakeVariantMaker {
+        outcome: VariantOutcome::Passed {
+            single_precision: Vec::new(),
+            speed: VARIANT_SPEED,
+        },
+        made: Mutex::new(0),
+    });
+    let (manager, mut task, sink) = manager_with_variants(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader.clone(),
+        Some(VariantSupport {
+            maker: maker.clone(),
+            frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
+        }),
+    );
+    manager.select_model(&ModelId::new("s"))?;
+    task.run_pending(sink.clone()).await;
+
+    source.set(Remote::serving(b"model v2", "c2"));
+    manager.refresh_models()?;
+    task.run_pending(sink.clone()).await;
+
+    let model = dir.path().join("depthpro2-s.onnx");
+    let variant = dir.path().join("depthpro2-s.fp16.migraphx.onnx");
+    assert_eq!(
+        (
+            loader
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            *maker
+                .made
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+        (vec![model.clone(), variant.clone(), model, variant], 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_variant_is_made_when_the_input_delivers_its_first_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = Arc::new(FakeLoader {
+        execution_provider: ExecutionProvider::Migraphx,
+        ..FakeLoader::default()
+    });
+    let maker = Arc::new(FakeVariantMaker {
+        outcome: VariantOutcome::Passed {
+            single_precision: Vec::new(),
+            speed: VARIANT_SPEED,
+        },
+        made: Mutex::new(0),
+    });
+    let frames = Arc::new(LateFrames::default());
+    let (manager, task, sink) = manager_with_variants(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader.clone(),
+        Some(VariantSupport {
+            maker: maker.clone(),
+            frames: frames.clone(),
+        }),
+    );
+    let runner = tokio::spawn(task.run(sink.clone()));
+    let id = ModelId::new("s");
+    let made = || {
+        *maker
+            .made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+
+    let mut changes = manager.subscribe();
+    manager.select_model(&id)?;
+    let made_without_a_frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !manager.snapshot().jobs.is_empty() {
+            changes.changed().await;
+        }
+        made()
+    })
+    .await?;
+    frames.deliver(a_frame()?);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while made() == 0 || !manager.snapshot().jobs.is_empty() {
+            changes.changed().await;
+        }
+    })
+    .await?;
+    runner.abort();
+
+    let files: Vec<PathBuf> = ["depthpro2-s.onnx", "depthpro2-s.fp16.migraphx.onnx"]
+        .iter()
+        .map(|name| dir.path().join(name))
+        .collect();
+    assert_eq!(
+        (
+            made_without_a_frame,
+            made(),
+            loader
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        ),
+        (0, 1, files)
+    );
+    Ok(())
 }
 
 fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
