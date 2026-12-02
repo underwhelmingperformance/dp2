@@ -214,7 +214,12 @@ impl MotionCompensator {
         };
         let pyramids = storage(SLOTS * samples as usize)?;
         let fields = storage(2 * vectors as usize)?;
-        let reference = storage(map.pixel_count())?;
+        let reference = HostBuffer::new(
+            context,
+            map.pixel_count() * size_of::<f32>(),
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryPurpose::Upload,
+        )?;
 
         // The reduce stage reads a frame's pixels, which `set_source` binds
         // for each frame. Until then the binding refers to a buffer of the
@@ -309,6 +314,12 @@ impl MotionCompensator {
     /// The dimensions of the depth maps that the pass moves.
     pub(crate) const fn map_dimensions(&self) -> Dimensions {
         self.map
+    }
+
+    /// The buffer with the map to move, for a caller that writes the map on
+    /// the GPU.
+    pub(crate) const fn map_buffer(&self) -> vk::Buffer {
+        self.reference.buffer
     }
 
     /// Uploads `values`, a depth map of the pass's map dimensions, as the

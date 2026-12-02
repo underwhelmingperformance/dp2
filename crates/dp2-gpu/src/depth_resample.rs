@@ -43,7 +43,7 @@ impl DepthResampler {
         let source = HostBuffer::new(
             context,
             source_dimensions.pixel_count() * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryPurpose::Upload,
         )?;
         let words = [

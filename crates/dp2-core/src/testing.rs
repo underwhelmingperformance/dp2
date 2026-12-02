@@ -17,9 +17,9 @@ use std::{
 
 use crate::{
     ActiveModel, CaptureFormat, ChangeNotifier, ChangeSubscription, Clock, DepthError,
-    DepthEstimator, DepthMap, DeviceFrame, Dimensions, DownloadPolicy, ErrorCause, EstimatorSink,
-    ExecutionProvider, FrameRate, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobProgress,
-    JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
+    DepthEstimator, DepthMap, DeviceDepth, DeviceFrame, Dimensions, DownloadPolicy, ErrorCause,
+    EstimatorSink, ExecutionProvider, FrameRate, JobBoard, JobEnd, JobHandle, JobId, JobKind,
+    JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelJob,
     ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, PipelineStatus,
     PixelFormat, SettingsStore, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
     SourceKind, SourceName, SourceStop, SourceTarget, StateObserver, UserSettings,
@@ -1449,6 +1449,64 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A [`DeviceDepth`] that keeps its values in host memory and counts its
+/// downloads.
+#[derive(Debug)]
+pub struct FakeDeviceDepth {
+    values: Arc<[f32]>,
+    downloads: AtomicUsize,
+}
+
+impl FakeDeviceDepth {
+    /// Device depth with `values`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::testing::FakeDeviceDepth;
+    ///
+    /// assert_eq!(FakeDeviceDepth::new(vec![1.0]).downloads(), 0);
+    /// ```
+    #[must_use]
+    pub fn new(values: Vec<f32>) -> Self {
+        Self {
+            values: values.into(),
+            downloads: AtomicUsize::new(0),
+        }
+    }
+
+    /// The number of downloads of the values so far.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DeviceDepth, testing::FakeDeviceDepth};
+    ///
+    /// let depth = FakeDeviceDepth::new(vec![1.0]);
+    /// depth.download();
+    /// assert_eq!(depth.downloads(), 1);
+    /// ```
+    #[must_use]
+    pub fn downloads(&self) -> usize {
+        self.downloads.load(Ordering::SeqCst)
+    }
+}
+
+impl DeviceDepth for FakeDeviceDepth {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn download(&self) -> Arc<[f32]> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        Arc::clone(&self.values)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// The error that a failing [`FakeDeviceFrame`] returns from every
