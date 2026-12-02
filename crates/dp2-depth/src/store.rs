@@ -1357,10 +1357,11 @@ impl<S: ModelSource> ModelCache<S> {
 
         let partial_path = self.partial_path(spec, revision);
         self.remove_partials(spec, Some(&partial_path));
-        let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
         // Opening the partial file locks it, so another process cannot write
-        // to it while this download runs.
+        // to it while this download runs. The length is read afterwards, so
+        // no other process can append between the read and the lock.
         let mut file = self.open_partial(spec, &partial_path, StagingMode::Resume)?;
+        let mut resumed = fs::metadata(&partial_path).map_or(0, |meta| meta.len());
         if resumed == revision.size {
             // Every byte is here already, and a server answers a range that
             // starts at the end with 416, so check the file without a request.
