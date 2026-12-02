@@ -26,6 +26,12 @@ has frames and at least one watcher follows the stream. A continuing watch of
 the input stage uses the same input lease as a byte watch, so an input preview
 can open the source while the virtual camera is off.
 
+A GPU effect makes the output stage's thumbnail in the same submission as the
+output frame, but only while a client follows the output preview, as a stream or
+as bytes. While nothing follows it, the effects render no thumbnail. A single
+`GetPreview` does not count as following: when the newest frame has no
+thumbnail, the daemon reads the whole frame and scales it down on the CPU.
+
 The node has media class `Stream/Output/Video`. Camera discovery uses
 `Video/Source`, and a preview consumer links to the node by serial.
 

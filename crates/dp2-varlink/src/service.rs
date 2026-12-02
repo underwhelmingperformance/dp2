@@ -237,7 +237,9 @@ fn preview_reply(
 /// Builds the reply stream for `WatchPreview`. It sends the newest frame of
 /// the stage, and with `more` it sends the frame again after every change.
 /// While a stream of the input stage is open, its lease keeps the input open
-/// with the camera off. Changes that arrive while a reply is being sent are
+/// with the camera off. While a stream of the output stage is open, its watch
+/// makes the effects render preview thumbnails. Changes that arrive while a
+/// reply is being sent are
 /// combined into the next reply, so a slow client receives fewer frames.
 fn preview_stream(
     controller: PipelineController,
@@ -265,6 +267,8 @@ fn preview_replies(
     read: impl Fn(&PipelineController) -> Result<PreviewReply, Dp2ServiceError> + Clone + Send + 'static,
 ) -> Replies<PreviewReply> {
     let changes = controller.subscribe_preview(stage);
+    let output_watch =
+        (more && stage == PreviewStage::Output).then(|| controller.watch_output_preview());
     let lease = (more && stage == PreviewStage::Input).then(|| {
         let controller = controller.clone();
         let background = background.clone();
@@ -286,7 +290,7 @@ fn preview_replies(
             };
             let replies = snapshots(changes, more, background, move || read(&controller));
             Box::pin(replies.map(move |reply| {
-                let _lease = &lease;
+                let _held = (&lease, &output_watch);
                 reply
             }))
         })
@@ -1785,6 +1789,57 @@ mod tests {
         let (server, reply) = tokio::join!(server, client);
         server?;
         assert_eq!(reply?["error"], "uk.org.orangesquash.dp2.PreviewFailed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn following_the_output_preview_keeps_a_watch_on_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-watch.sock");
+        let demand = dp2_core::OutputPreviewDemand::default();
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .output_preview_demand(demand.clone())
+        .build()?;
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, controller, async {
+            let _ = stopped.await;
+        });
+
+        let client = async {
+            let watched = tokio::time::timeout(Duration::from_secs(2), async {
+                let mut connection = BufReader::new(TokioUnixStream::connect(&socket).await?);
+                connection
+                    .write_all(
+                        concat!(
+                            r#"{"method":"uk.org.orangesquash.dp2.WatchPreview","more":true}"#,
+                            "\0",
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                let mut reply = Vec::new();
+                connection.read_until(0, &mut reply).await?;
+                Ok::<bool, Box<dyn std::error::Error>>(demand.is_watched())
+            })
+            .await;
+            let _ = shutdown.send(());
+            watched?
+        };
+        let before = demand.is_watched();
+        let (server, during) = tokio::join!(server, client);
+        server?;
+
+        assert_eq!((before, during?, demand.is_watched()), (false, true, false));
         Ok(())
     }
 

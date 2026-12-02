@@ -20,10 +20,11 @@ use crate::{
     CompletedDepth, DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
     FrameError, FrameRate, InputFrames, InputPreviewDemand, JobHandle, JobId, ModelControl,
-    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, PipelineError,
-    PreviewFrame, PreviewOutputFactory, PreviewStage, PreviewWidth, SinkError, SinkInfo,
-    SourceError, SourceFactory, SourceInfo, SourceName, SourceStop, SourceTarget, Submission,
-    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
+    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, OutputPreviewDemand,
+    OutputPreviewWatch, PipelineError, PreviewFrame, PreviewOutputFactory, PreviewStage,
+    PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName,
+    SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
 
@@ -280,6 +281,7 @@ struct ControllerInner {
     source: SourceSlot,
     input_preview: PreviewSlot,
     output_preview: PreviewSlot,
+    output_demand: OutputPreviewDemand,
     frame_epoch: AtomicU64,
     depth_continuity: Mutex<DepthContinuity>,
     status_changes: ChangeNotifier,
@@ -311,9 +313,43 @@ pub struct PipelineBuilder {
     end_of_stream: EndOfStream,
     shutdown: SourceStop,
     input_preview: InputPreviewDemand,
+    output_preview: OutputPreviewDemand,
 }
 
 impl PipelineBuilder {
+    /// Counts the watchers of the output preview in `demand`, which the
+    /// caller also gives to whatever makes preview thumbnails of the output
+    /// frames.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, OutputPreviewDemand, PipelineController, SinkInfo,
+    /// };
+    ///
+    /// let demand = OutputPreviewDemand::default();
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .output_preview_demand(demand.clone())
+    /// .build()?;
+    /// let watch = controller.watch_output_preview();
+    /// assert!(demand.is_watched());
+    /// drop(watch);
+    /// assert!(!demand.is_watched());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn output_preview_demand(mut self, demand: OutputPreviewDemand) -> Self {
+        self.output_preview = demand;
+        self
+    }
+
     /// Returns the input preview demand for the frame importer. The controller
     /// updates it as viewers take and release input preview leases.
     ///
@@ -619,6 +655,7 @@ impl PipelineBuilder {
                 source,
                 input_preview: PreviewSlot::default(),
                 output_preview: PreviewSlot::default(),
+                output_demand: self.output_preview,
                 frame_epoch: AtomicU64::new(0),
                 depth_continuity: Mutex::new(DepthContinuity::Continuous),
                 status_changes: ChangeNotifier::new(),
@@ -666,6 +703,7 @@ impl PipelineController {
             end_of_stream: EndOfStream::Exit,
             shutdown: SourceStop::new(),
             input_preview: InputPreviewDemand::default(),
+            output_preview: OutputPreviewDemand::default(),
         }
     }
 
@@ -1818,6 +1856,32 @@ impl PipelineController {
     #[must_use]
     pub fn subscribe_preview(&self, stage: PreviewStage) -> ChangeSubscription {
         self.preview(stage).changes.subscribe()
+    }
+
+    /// Starts watching the output preview, so the effects make a preview
+    /// thumbnail of each output frame. The watch lasts until the returned
+    /// value is dropped. A caller that follows the output preview keeps a
+    /// watch for as long as it follows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let _watch = controller.watch_output_preview();
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    #[must_use = "the watch ends when the value is dropped"]
+    pub fn watch_output_preview(&self) -> OutputPreviewWatch {
+        self.inner.output_demand.watch()
     }
 
     fn preview(&self, stage: PreviewStage) -> &PreviewSlot {
