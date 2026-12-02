@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     ffi::CStr,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -391,8 +391,9 @@ impl TensorSession for DepthSession {
 /// The depth that a [`DepthSession`] produced, at the model's input size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawDepth {
-    /// Metric depth for each pixel of the model's input, row by row.
-    pub values_meters: Vec<f32>,
+    /// Metric depth for each pixel of the model's input, row by row. The
+    /// values are shared, so a depth map takes them without a copy.
+    pub values_meters: Arc<[f32]>,
     /// The focal length in pixels at the model's input size, when the graph
     /// estimates it.
     pub focal_length_px: Option<f32>,
@@ -535,6 +536,49 @@ impl DepthSession {
         self.run(pixels, focal_length_px, |_| Ok(()))
     }
 
+    /// Runs the model on `pixels` as [`DepthSession::infer`] does, and
+    /// passes the depth to `read` where ONNX Runtime left it, so a caller
+    /// that writes the depth elsewhere makes one copy and not two. Returns
+    /// what `read` returned, and the focal length in pixels at the model's
+    /// input size when the graph estimates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`DepthSession::infer`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession};
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = DepthSession::load(&DepthPro2Config::new("model.onnx"))?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let (nearest, _focal) = session.infer_with(&pixels.view(), Some(500.0), |depth| {
+    ///     depth.iter().copied().fold(f32::INFINITY, f32::min)
+    /// })?;
+    /// assert!(nearest > 0.0);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    pub fn infer_with<T>(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        focal_length_px: Option<f32>,
+        read: impl FnOnce(&[f32]) -> T,
+    ) -> Result<(T, Option<f32>), DepthError> {
+        let pixel_tensor =
+            TensorRef::from_array_view(pixels.view()).map_err(|source| OnnxError::Tensor {
+                tensor: "pixel_values".into(),
+                source,
+            })?;
+        self.run_input(
+            SessionInputValue::from(pixel_tensor),
+            focal_length_px,
+            |_| Ok(()),
+            read,
+        )
+    }
+
     /// Runs the model on `pixels`, a tensor of the model's input size in the
     /// memory of the device that runs the session, as [`DepthSession::infer`]
     /// does. The provider reads the tensor where it is, without a copy.
@@ -571,6 +615,50 @@ impl DepthSession {
         pixels: &DeviceTensor,
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
+        let (values_meters, focal_length_px) =
+            self.infer_in_device_memory_with(pixels, focal_length_px, shared)?;
+        Ok(RawDepth {
+            values_meters,
+            focal_length_px,
+        })
+    }
+
+    /// Runs the model on `pixels` as [`DepthSession::infer_in_device_memory`]
+    /// does, and passes the depth to `read` as [`DepthSession::infer_with`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`DepthSession::infer_in_device_memory`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::ptr::NonNull;
+    ///
+    /// use dp2_depth::{DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference};
+    ///
+    /// let config = DepthPro2Config {
+    ///     execution_provider: ExecutionProviderPreference::Cpu,
+    ///     ..DepthPro2Config::new("model.onnx")
+    /// };
+    /// let mut session = DepthSession::load(&config)?;
+    /// let mut pixels = vec![0.0f32; 3 * 480 * 640];
+    /// let pointer = NonNull::new(pixels.as_mut_ptr().cast()).ok_or("null pointer")?;
+    /// // SAFETY: host memory for a session on the CPU provider, which nothing
+    /// // writes while the session runs.
+    /// let tensor = unsafe { DeviceTensor::new(pointer, pixels.len()) };
+    /// let (count, _focal) =
+    ///     session.infer_in_device_memory_with(&tensor, Some(500.0), <[f32]>::len)?;
+    /// assert_eq!(count, 640 * 480);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn infer_in_device_memory_with<T>(
+        &mut self,
+        pixels: &DeviceTensor,
+        focal_length_px: Option<f32>,
+        read: impl FnOnce(&[f32]) -> T,
+    ) -> Result<(T, Option<f32>), DepthError> {
         let memory = self.device_memory.info().ok_or(OnnxError::NoDeviceMemory {
             provider: self.execution_provider,
         })?;
@@ -590,7 +678,12 @@ impl DepthSession {
                 tensor: "pixel_values".into(),
                 source,
             })?;
-        self.run_input(SessionInputValue::from(tensor), focal_length_px, |_| Ok(()))
+        self.run_input(
+            SessionInputValue::from(tensor),
+            focal_length_px,
+            |_| Ok(()),
+            read,
+        )
     }
 
     /// Runs the model on `pixels` in host memory, passes the outputs to
@@ -606,21 +699,28 @@ impl DepthSession {
                 tensor: "pixel_values".into(),
                 source,
             })?;
-        self.run_input(
+        let (values_meters, focal_length_px) = self.run_input(
             SessionInputValue::from(pixel_tensor),
             focal_length_px,
             inspect_outputs,
-        )
+            shared,
+        )?;
+        Ok(RawDepth {
+            values_meters,
+            focal_length_px,
+        })
     }
 
-    /// Runs the model with `pixel_input` as its `pixel_values`, passes each
-    /// output with its name to `each_output`, and returns the depth.
-    fn run_input(
+    /// Runs the model with `pixel_input` as its `pixel_values`, passes the
+    /// outputs to `inspect_outputs` and the depth to `read`, and returns
+    /// what `read` returned with the focal length that the graph estimated.
+    fn run_input<T>(
         &mut self,
         pixel_input: SessionInputValue<'_>,
         focal_length_px: Option<f32>,
         inspect_outputs: impl FnOnce(&SessionOutputs<'_>) -> Result<(), DepthError>,
-    ) -> Result<RawDepth, DepthError> {
+        read: impl FnOnce(&[f32]) -> T,
+    ) -> Result<(T, Option<f32>), DepthError> {
         let run_options = self.state.run_options(&self.session);
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
@@ -656,7 +756,8 @@ impl DepthSession {
                 model: OnnxModel::Depth,
                 output: self.spec.depth_output_name.clone(),
             })?;
-        let values_meters = extract_depth_vec(depth_val)?;
+        let expected = self.spec.input_dimensions.pixel_count();
+        let depth = read_depth(depth_val, expected, read)?;
 
         let focal_length_px = if let GraphFocal::Output(focal_name) = &self.spec.focal {
             let focal_val =
@@ -673,17 +774,7 @@ impl DepthSession {
 
         self.state.advance(&mut outputs)?;
 
-        let expected = self.spec.input_dimensions.pixel_count();
-        if values_meters.len() != expected {
-            return Err(DepthError::LengthMismatch {
-                actual: values_meters.len(),
-                expected,
-            });
-        }
-        Ok(RawDepth {
-            values_meters,
-            focal_length_px,
-        })
+        Ok((depth, focal_length_px))
     }
 
     /// Runs the model on `pixels` as [`DepthSession::infer`] does, and raises
@@ -1081,7 +1172,7 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
             "estimated depth"
         );
         self.last_timings = Some(timings);
-        DepthMap::new(model_dims, raw.values_meters, resolved_focal_px)
+        DepthMap::from_shared(model_dims, raw.values_meters, resolved_focal_px)
     }
 
     fn reset(&mut self) {
@@ -1737,12 +1828,34 @@ const fn map_element_type(ty: TensorElementType) -> Option<StateDtype> {
     }
 }
 
-fn extract_depth_vec(value: &DynValue) -> Result<Vec<f32>, DepthError> {
-    if let Ok(arr) = value.try_extract_array::<f32>() {
-        return Ok(arr.iter().copied().collect());
+/// Copies depth values into shared host memory.
+fn shared(values: &[f32]) -> Arc<[f32]> {
+    Arc::from(values)
+}
+
+/// Passes the depth in `value` to `read`. A single-precision output is read
+/// where ONNX Runtime left it, and a half-precision output is converted
+/// first. The output must have `expected` values.
+fn read_depth<T>(
+    value: &DynValue,
+    expected: usize,
+    read: impl FnOnce(&[f32]) -> T,
+) -> Result<T, DepthError> {
+    let checked = |values: &[f32]| {
+        if values.len() != expected {
+            return Err(DepthError::LengthMismatch {
+                actual: values.len(),
+                expected,
+            });
+        }
+        Ok(read(values))
+    };
+    if let Ok((_, values)) = value.try_extract_tensor::<f32>() {
+        return checked(values);
     }
-    if let Ok(arr) = value.try_extract_array::<f16>() {
-        return Ok(arr.iter().map(|v| v.to_f32()).collect());
+    if let Ok((_, values)) = value.try_extract_tensor::<f16>() {
+        let converted: Vec<f32> = values.iter().map(|value| value.to_f32()).collect();
+        return checked(&converted);
     }
     Err(OnnxError::UnexpectedOutputType {
         model: OnnxModel::Depth,
@@ -1783,7 +1896,7 @@ mod tests {
     impl RecordingSession {
         fn depth(&self) -> RawDepth {
             RawDepth {
-                values_meters: vec![1.0; self.spec.input_dimensions.pixel_count()],
+                values_meters: vec![1.0; self.spec.input_dimensions.pixel_count()].into(),
                 focal_length_px: None,
             }
         }

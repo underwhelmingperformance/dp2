@@ -207,7 +207,7 @@ fn a_migraphx_child_reads_the_tensor_from_the_daemons_gpu() -> Result<(), Box<dy
 fn close(a: &RawDepth, b: &RawDepth) -> bool {
     a.values_meters
         .iter()
-        .zip(&b.values_meters)
+        .zip(b.values_meters.iter())
         .all(|(a, b)| (a - b).abs() <= 1e-5)
 }
 

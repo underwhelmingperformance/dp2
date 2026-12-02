@@ -307,7 +307,10 @@ impl InferenceInterface {
         let dims = child.session.graph_spec().input_dimensions;
         let (width, height) = (dims.width() as usize, dims.height() as usize);
         let started = Instant::now();
-        let depth = if device_input {
+        // The depth goes from ONNX Runtime's output straight into the slot.
+        let output = slots.output.as_fd();
+        let write = |depth: &[f32]| slot::write(output, depth);
+        let (written, focal_length_px) = if device_input {
             let tensor = child
                 .imported
                 .as_ref()
@@ -317,7 +320,7 @@ impl InferenceInterface {
                 })?;
             child
                 .session
-                .infer_in_device_memory(&tensor, focal_length_px)
+                .infer_in_device_memory_with(&tensor, focal_length_px, write)
         } else {
             slots.pixels.resize(3 * width * height, 0.0);
             slot::read(slots.input.as_fd(), &mut slots.pixels).map_err(slot_failed)?;
@@ -327,15 +330,15 @@ impl InferenceInterface {
                         description: err.to_string(),
                     }
                 })?;
-            child.session.infer(&pixels, focal_length_px)
+            child.session.infer_with(&pixels, focal_length_px, write)
         }
         .map_err(|err| InferenceServiceError::InferFailed {
             description: describe(&err),
         })?;
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        slot::write(slots.output.as_fd(), &depth.values_meters).map_err(slot_failed)?;
+        written.map_err(slot_failed)?;
         Ok(InferReply {
-            focal_length_px: depth.focal_length_px,
+            focal_length_px,
             elapsed_ns,
         })
     }

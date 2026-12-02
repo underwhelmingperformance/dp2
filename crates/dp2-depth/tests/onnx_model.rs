@@ -300,7 +300,7 @@ fn a_half_precision_variant_passes_its_state_in_half_precision()
         let total: f32 = expected
             .values_meters
             .iter()
-            .zip(&actual.values_meters)
+            .zip(actual.values_meters.iter())
             .map(|(expected, actual)| (actual - expected).abs() / expected)
             .sum();
         #[expect(clippy::cast_precision_loss, reason = "a pixel count fits in f32")]

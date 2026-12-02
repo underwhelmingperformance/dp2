@@ -10,6 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::Arc,
     time::Duration,
 };
 
@@ -536,8 +537,11 @@ impl RemoteSession {
             &mut self.deadline,
             request,
         ))??;
-        let mut values_meters = vec![0.0; self.spec.input_dimensions.pixel_count()];
-        slot::read(self.output.as_fd(), &mut values_meters)?;
+        // The depth map takes these shared values as they are, so the slot
+        // is read straight into them.
+        let mut values_meters: Arc<[f32]> =
+            std::iter::repeat_n(0.0, self.spec.input_dimensions.pixel_count()).collect();
+        slot::read(self.output.as_fd(), Arc::make_mut(&mut values_meters))?;
         Ok((
             RawDepth {
                 values_meters,
