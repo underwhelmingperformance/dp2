@@ -317,7 +317,7 @@ How often depth updates depends on your hardware and the model:
 | Hardware and mode                                         | Depth updates per second | Notes                                      |
 | --------------------------------------------------------- | ------------------------ | ------------------------------------------ |
 | CPU only (Depth Pro 2 Small)                              | 2 to 4                   | Around 2 in a software VM                  |
-| AMD Radeon 860M, integrated (MIGraphX, Depth Pro 2 Small) | About 20                 | With or without Steady Depth               |
+| AMD Radeon 860M, integrated (MIGraphX, Depth Pro 2 Small) | About 25                 | Measured with Steady Depth                 |
 | NVIDIA GPU (ONNX Runtime CUDA FP16)                       | 85 to 114                | Around 87 with Steady Depth on an RTX 3090 |
 | Passthrough                                               | None                     | Skips depth estimation completely          |
 
