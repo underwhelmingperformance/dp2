@@ -39,6 +39,11 @@ dp2-vaapi.workspace = true
 futures-util.workspace = true
 zbus.workspace = true
 
+# The benchmark's check for regressions has unit tests.
+[[example]]
+name = "benchmark"
+test = true
+
 [dev-dependencies]
 assert_matches.workspace = true
 dp2-core = { workspace = true, features = ["testing"] }

@@ -14,6 +14,11 @@
 //!     --video clip.webm --model depthpro2-s.onnx --provider webgpu \
 //!     --provider-library libonnxruntime_providers_webgpu.so
 //! ```
+//!
+//! With `--baseline`, the program compares its report with a report that an
+//! earlier run on the same machine printed, and fails if inference became
+//! slower or less accurate than `--allowed-slowdown` and
+//! `--allowed-difference` permit.
 
 use std::{
     io::Write,
@@ -32,7 +37,7 @@ use dp2_depth::{
 };
 use dp2_gpu::LazyGpuContext;
 use dp2_pipewire::{GstVideoPlayer, PlaybackEvent, VideoPlayer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
 struct Args {
@@ -71,9 +76,21 @@ struct Args {
     /// what keeping it in the device's memory saves.
     #[arg(long)]
     host_state: bool,
+    /// A report that an earlier run printed for the same provider and model
+    /// on this machine. The program fails if this run is slower or less
+    /// accurate than the limits allow.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// The share by which the median frame time may exceed the baseline's.
+    #[arg(long, default_value_t = 0.15)]
+    allowed_slowdown: f64,
+    /// How far the mean relative difference from the reference depth may
+    /// exceed the baseline's.
+    #[arg(long, default_value_t = 0.002)]
+    allowed_difference: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Report {
     provider: String,
     model: PathBuf,
@@ -91,7 +108,7 @@ struct Report {
 
 /// How far the measured depth is from the reference depth, over every pixel
 /// of every timed frame.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Difference {
     /// The share of pixels whose measured depth is infinite or NaN.
     non_finite: f64,
@@ -104,8 +121,90 @@ struct Difference {
     within_one_percent: f64,
 }
 
+/// How far a report may be from its baseline.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// The share by which the median frame time may exceed the baseline's.
+    slowdown: f64,
+    /// How far the mean relative difference may exceed the baseline's.
+    difference: f64,
+}
+
+/// One way in which a report is worse than its baseline.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+enum Regression {
+    #[error(
+        "the median frame takes {measured_ms:.1} ms, and the baseline's takes {baseline_ms:.1} ms"
+    )]
+    Slower { baseline_ms: f64, measured_ms: f64 },
+    #[error(
+        "the mean relative difference from the reference is {measured:.4}, and the baseline's is {baseline:.4}"
+    )]
+    LessAccurate { baseline: f64, measured: f64 },
+    #[error("{measured:.4} of the depths are not finite, and {baseline:.4} of the baseline's are")]
+    NotFinite { baseline: f64, measured: f64 },
+}
+
+/// The baseline was recorded with another provider, model or state memory,
+/// so its numbers say nothing about this run.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("the baseline is for {baseline:?}, and this run measured {measured:?}")]
+struct OtherConfiguration {
+    baseline: (String, PathBuf, bool),
+    measured: (String, PathBuf, bool),
+}
+
+/// Returns the ways in which `measured` is worse than `baseline` beyond
+/// `limits`. Timings vary from run to run, so a frame time regresses only
+/// past the allowed slowdown. A depth that is not finite is always a
+/// regression unless the baseline had as many.
+fn regressions(
+    baseline: &Report,
+    measured: &Report,
+    limits: Limits,
+) -> Result<Vec<Regression>, OtherConfiguration> {
+    let configuration = |report: &Report| {
+        (
+            report.provider.clone(),
+            report.model.clone(),
+            report.host_state,
+        )
+    };
+    if configuration(baseline) != configuration(measured) {
+        return Err(OtherConfiguration {
+            baseline: configuration(baseline),
+            measured: configuration(measured),
+        });
+    }
+    let slower = (measured.median_ms > baseline.median_ms * (1.0 + limits.slowdown)).then_some(
+        Regression::Slower {
+            baseline_ms: baseline.median_ms,
+            measured_ms: measured.median_ms,
+        },
+    );
+    let (before, after) = (&baseline.difference, &measured.difference);
+    let less_accurate = (after.mean_relative > before.mean_relative + limits.difference).then_some(
+        Regression::LessAccurate {
+            baseline: before.mean_relative,
+            measured: after.mean_relative,
+        },
+    );
+    let not_finite = (after.non_finite > before.non_finite).then_some(Regression::NotFinite {
+        baseline: before.non_finite,
+        measured: after.non_finite,
+    });
+    Ok([slower, less_accurate, not_finite]
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
 #[derive(Debug, thiserror::Error)]
 enum BenchmarkError {
+    #[error(transparent)]
+    OtherConfiguration(#[from] OtherConfiguration),
+    #[error("this run is worse than its baseline: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Regressed(Vec<Regression>),
     #[error("the video ended after {0} frames")]
     VideoEnded(usize),
     #[error(transparent)]
@@ -216,7 +315,20 @@ fn main() -> Result<(), BenchmarkError> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, &report)?;
     writeln!(stdout)?;
-    Ok(())
+
+    let Some(path) = &args.baseline else {
+        return Ok(());
+    };
+    let baseline: Report = serde_json::from_slice(&std::fs::read(path)?)?;
+    let limits = Limits {
+        slowdown: args.allowed_slowdown,
+        difference: args.allowed_difference,
+    };
+    let regressed = regressions(&baseline, &report, limits)?;
+    if regressed.is_empty() {
+        return Ok(());
+    }
+    Err(BenchmarkError::Regressed(regressed))
 }
 
 /// Decodes the first `count` frames of the video at the model's input size.
@@ -300,5 +412,89 @@ fn difference(
         worst_relative,
         delta1: share(delta1),
         within_one_percent: share(within_one_percent),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn report(median_ms: f64, mean_relative: f64, non_finite: f64) -> Report {
+        Report {
+            provider: "migraphx".into(),
+            model: "s.onnx".into(),
+            host_state: false,
+            load_ms: 1_000.0,
+            first_frame_ms: 60.0,
+            median_ms,
+            p95_ms: median_ms,
+            worst_ms: median_ms,
+            preprocess_ms: 1.0,
+            inference_ms: median_ms - 1.0,
+            difference: Difference {
+                non_finite,
+                mean_relative,
+                worst_relative: 0.1,
+                delta1: 1.0,
+                within_one_percent: 0.9,
+            },
+        }
+    }
+
+    const LIMITS: Limits = Limits {
+        slowdown: 0.15,
+        difference: 0.002,
+    };
+
+    #[rstest]
+    #[case::the_same(report(40.0, 0.003, 0.0), Vec::new())]
+    #[case::within_the_allowed_slowdown(report(45.9, 0.003, 0.0), Vec::new())]
+    #[case::faster_and_closer(report(30.0, 0.001, 0.0), Vec::new())]
+    #[case::slower(
+        report(46.1, 0.003, 0.0),
+        vec![Regression::Slower { baseline_ms: 40.0, measured_ms: 46.1 }]
+    )]
+    #[case::less_accurate(
+        report(40.0, 0.0051, 0.0),
+        vec![Regression::LessAccurate { baseline: 0.003, measured: 0.0051 }]
+    )]
+    #[case::not_finite(
+        report(40.0, 0.003, 0.25),
+        vec![Regression::NotFinite { baseline: 0.0, measured: 0.25 }]
+    )]
+    #[case::slower_and_less_accurate(
+        report(50.0, 0.01, 0.0),
+        vec![
+            Regression::Slower { baseline_ms: 40.0, measured_ms: 50.0 },
+            Regression::LessAccurate { baseline: 0.003, measured: 0.01 },
+        ]
+    )]
+    fn a_report_regresses_only_beyond_the_limits(
+        #[case] measured: Report,
+        #[case] expected: Vec<Regression>,
+    ) {
+        assert_eq!(
+            regressions(&report(40.0, 0.003, 0.0), &measured, LIMITS),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn a_baseline_of_another_configuration_is_refused() {
+        let baseline = Report {
+            provider: "cpu".into(),
+            ..report(40.0, 0.003, 0.0)
+        };
+
+        assert_eq!(
+            regressions(&baseline, &report(40.0, 0.003, 0.0), LIMITS),
+            Err(OtherConfiguration {
+                baseline: ("cpu".into(), "s.onnx".into(), false),
+                measured: ("migraphx".into(), "s.onnx".into(), false),
+            })
+        );
     }
 }
