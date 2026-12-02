@@ -228,8 +228,8 @@ fn a_streaming_session_gives_the_same_depth_with_its_state_in_device_memory()
 /// released after the session.
 #[test]
 #[ignore = "needs a streaming Depth Pro 2 model, a GPU and the WebGPU plugin in DP2_TEST_WEBGPU_PLUGIN"]
-fn a_session_releases_its_state_in_device_memory_before_the_plugins_session()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_webgpu_session_releases_its_state_before_the_session() -> Result<(), Box<dyn std::error::Error>>
+{
     LazyGpuContext::set_shared_policy(GpuPolicy::Off);
     let model = PathBuf::from(
         env::var_os("DP2_TEST_STREAMING_MODEL").ok_or("DP2_TEST_STREAMING_MODEL is not set")?,

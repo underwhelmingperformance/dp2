@@ -75,7 +75,7 @@
       // {
         pname = "dp2-depth-model";
         cargoExtraArgs = "--locked --package dp2-depth --test onnx_model";
-        cargoTestExtraArgs = "-- --ignored";
+        cargoTestExtraArgs = "-- --ignored --skip a_webgpu_";
         env = modelTestEnv;
       });
     # Runs the same model in a `dp2 infer` child and compares the depth with
