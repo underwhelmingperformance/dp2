@@ -223,7 +223,7 @@ fn main() -> Result<(), BenchmarkError> {
 fn decode(args: &Args, count: usize) -> Result<Vec<VideoFrame>, BenchmarkError> {
     let (sender, receiver) = mpsc::channel();
     let playback = GstVideoPlayer.play(
-        &args.video,
+        &std::path::absolute(&args.video)?,
         Dimensions::new(640, 480)?,
         Box::new(move |event| {
             let _ = sender.send(event);
