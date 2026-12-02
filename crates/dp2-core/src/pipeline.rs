@@ -2384,7 +2384,8 @@ pub struct Pipeline<S, K, D, C> {
 }
 
 /// The number of unfinished submissions that the pipeline remembers. An
-/// estimator works on one frame at a time, and a reset can discard a few.
+/// estimator works on one frame at a time and keeps at most one more frame
+/// waiting, and a reset can discard a few.
 const SUBMISSIONS_KEPT: usize = 4;
 
 /// A frame that the estimator took, and when the pipeline submitted it.
@@ -2680,8 +2681,10 @@ where
         Ok(StepOutcome::Processed)
     }
 
-    /// Submits `frame` to the estimator and returns the newest finished depth
-    /// map, or drops the frame and returns why when no depth map is usable.
+    /// Collects the depth maps that finished since the previous frame,
+    /// submits `frame` to the estimator, and returns the newest finished
+    /// depth map. When no depth map is usable, drops the frame and returns
+    /// why.
     fn depth_for(
         &mut self,
         frame: &Arc<VideoFrame>,
@@ -2698,9 +2701,10 @@ where
         }
 
         let t0 = self.clock.now();
-        if let Some(done) = self.estimator.poll()
-            && self.depth_is_current(&done, generation)
-        {
+        while let Some(done) = self.estimator.poll() {
+            if !self.depth_is_current(&done, generation) {
+                continue;
+            }
             let submitted_at = self.take_submission(done.sequence);
             if let Err(err) = self.accept_depth(done, t0, Duration::ZERO, submitted_at) {
                 return Err(self.drop_frame(&err));
@@ -2715,6 +2719,11 @@ where
                 }
             }
             Submission::Taken => self.remember_submission(frame.sequence(), t0),
+            Submission::Replaced { sequence } => {
+                self.submitted
+                    .retain(|submitted| submitted.sequence != sequence);
+                self.remember_submission(frame.sequence(), t0);
+            }
             Submission::Busy | Submission::Completed(_) => {}
         }
         let Some(latest) = &self.depth else {
@@ -3139,12 +3148,18 @@ mod tests {
     }
 
     fn one_metre(sequence: u64) -> Result<CompletedDepth, Box<dyn std::error::Error>> {
+        at_depth(sequence, 1.0)
+    }
+
+    /// A finished depth map for frame `sequence` with every pixel at
+    /// `metres`.
+    fn at_depth(sequence: u64, metres: f32) -> Result<CompletedDepth, Box<dyn std::error::Error>> {
         Ok(CompletedDepth {
             sequence,
             source_generation: Some(SourceGeneration::default()),
             result: Ok(crate::DepthMap::new(
                 Dimensions::new(2, 1)?,
-                vec![1.0; 2],
+                vec![metres; 2],
                 500.0,
             )?),
             inference: Some(Duration::from_millis(40)),
@@ -3275,6 +3290,91 @@ mod tests {
     }
 
     #[test]
+    fn the_depth_age_counts_from_the_frame_that_the_estimator_finished()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frames = (1..=6)
+            .map(|sequence| test_frame(sequence, [1, 2, 3]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = FakeVideoSource::from_frames("cam0", "Test Camera", frames);
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([
+                Submission::Taken,
+                Submission::Taken,
+                Submission::Replaced { sequence: 2 },
+                Submission::Replaced { sequence: 3 },
+                Submission::Replaced { sequence: 4 },
+                Submission::Replaced { sequence: 5 },
+            ]),
+            polls: VecDeque::from([None, None, None, None, None, Some(one_metre(1)?)]),
+            resets: 0,
+        };
+        let clock = FakeClock::with_step(Duration::ZERO);
+        let mut pipeline = Pipeline::new(source, sink, depth, clock.clone(), controller.clone());
+
+        let mut ages = Vec::new();
+        for _ in 0..6 {
+            pipeline.step()?;
+            ages.push(controller.status().depth_age_ms);
+            clock.advance(Duration::from_millis(40));
+        }
+
+        assert_eq!(ages, [None, None, None, None, None, Some(200.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_uses_the_newest_of_the_depth_maps_that_finished_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![test_frame(1, [1, 2, 3])?, test_frame(2, [4, 5, 6])?],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([Submission::Taken, Submission::Taken]),
+            polls: VecDeque::from([None, Some(at_depth(0, 1.0)?), Some(at_depth(1, 4.0)?)]),
+            resets: 0,
+        };
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            depth,
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller,
+        );
+
+        let outcomes = [pipeline.step()?, pipeline.step()?];
+
+        let (_source, sink, _depth) = pipeline.into_parts();
+        assert_eq!(
+            (outcomes, sink.frames()),
+            (
+                [StepOutcome::Dropped, StepOutcome::Processed],
+                &[VideoFrame::packed(
+                    Dimensions::new(2, 1)?,
+                    PixelFormat::Rgb8,
+                    66_000_000,
+                    2,
+                    vec![0; 6],
+                )?][..],
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn the_status_reports_how_often_depth_maps_finish() -> Result<(), Box<dyn std::error::Error>> {
         let frames = (1..=4)
             .map(|sequence| test_frame(sequence, [1, 2, 3]))
@@ -3293,7 +3393,7 @@ mod tests {
                 Submission::Taken,
                 Submission::Busy,
             ]),
-            polls: VecDeque::from([None, Some(one_metre(1)?), None, Some(one_metre(3)?)]),
+            polls: VecDeque::from([None, Some(one_metre(1)?), None, None, Some(one_metre(3)?)]),
             resets: 0,
         };
         let clock = FakeClock::with_step(Duration::ZERO);
