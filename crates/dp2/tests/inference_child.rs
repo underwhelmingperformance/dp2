@@ -33,7 +33,7 @@ use dp2_depth::{
     VariantMaker, VariantOutcome, frame_to_nchw_f32,
 };
 use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuPolicy, LazyGpuContext, Preprocessor};
-use dp2_graph::Model;
+use dp2_graph::{Model, Overflow};
 use dp2_inference::{
     Backoff, ChildVariantMaker, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession,
     VariantWorker,
@@ -379,10 +379,11 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
     ];
     assert_eq!(
         (
-            model.single_precision_nodes(&calibration.magnitudes)?,
-            calibration.single_precision
+            model.single_precision_nodes(&calibration.magnitudes, Overflow::Protected)?,
+            calibration.single_precision,
+            calibration.single_precision_in_range
         ),
-        (expected.clone(), expected)
+        (expected.clone(), expected, Vec::new())
     );
     Ok(())
 }
@@ -415,10 +416,9 @@ fn a_half_precision_variant_passes_only_when_it_is_ten_percent_faster()
                 single_precision,
                 ten_percent_faster(speed.original_median, speed.variant_median)
             ),
-            (
-                vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()],
-                true
-            )
+            // The CPU provider computes the first block's attention scores,
+            // which overflow half precision, in single precision itself.
+            (Vec::<String>::new(), true)
         ),
         VariantOutcome::Rejected(VariantCheck::TooSlow {
             original_median,
@@ -430,6 +430,40 @@ fn a_half_precision_variant_passes_only_when_it_is_ten_percent_faster()
             );
         }
     }
+    Ok(())
+}
+
+/// The scores of Depth Pro 2 Small's first attention block overflow half
+/// precision. `MIGraphX` computes the attention blocks that it compiles as
+/// one kernel in single precision itself, so its variant needs no
+/// single-precision nodes.
+#[test]
+#[ignore = "needs an AMD GPU and AMD's MIGraphX plugin in DP2_TEST_MIGRAPHX_PLUGIN"]
+fn a_migraphx_variant_leaves_the_attention_scores_to_migraphx()
+-> Result<(), Box<dyn std::error::Error>> {
+    let plugin =
+        env::var_os("DP2_TEST_MIGRAPHX_PLUGIN").ok_or("DP2_TEST_MIGRAPHX_PLUGIN is not set")?;
+    let context = GpuContext::new()?;
+    let config = DepthPro2Config {
+        execution_provider: ExecutionProviderPreference::Migraphx,
+        provider_libraries: vec![PathBuf::from(plugin)],
+        compiled_model_dir: env::var_os("DP2_TEST_COMPILED_MODEL_DIR").map(PathBuf::from),
+        gpu_address: context.pci_address(),
+        ..child_config()?
+    };
+    let dir = tempfile::tempdir()?;
+
+    let outcome = ChildVariantMaker::new(dp2_executable()).make(
+        &config,
+        VariantKind::HalfPrecision,
+        &[Arc::new(synthetic_frame())],
+        &dir.path().join("variant.onnx"),
+    )?;
+
+    assert_matches!(
+        outcome,
+        VariantOutcome::Passed { single_precision, .. } if single_precision.is_empty()
+    );
     Ok(())
 }
 

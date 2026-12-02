@@ -16,7 +16,7 @@ use dp2_depth::{
     load_onnx_runtime, state_output_name,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
-use dp2_graph::Model;
+use dp2_graph::{Model, Overflow};
 use pretty_assertions::assert_eq;
 
 /// A 640x480 frame whose red, green and blue channels vary across, down and
@@ -321,7 +321,7 @@ fn calibration_keeps_the_first_attention_block_in_single_precision()
     session.calibrate(&pixels.view(), Some(500.0), &mut magnitudes)?;
 
     assert_eq!(
-        model.single_precision_nodes(&magnitudes)?,
+        model.single_precision_nodes(&magnitudes, Overflow::Protected)?,
         [
             "node_MatMul_250",
             "node_Softmax_251",

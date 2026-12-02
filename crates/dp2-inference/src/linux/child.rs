@@ -19,7 +19,7 @@ use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
     StateMemory, state_output_name,
 };
-use dp2_graph::{GraphError, Model};
+use dp2_graph::{GraphError, Model, Overflow};
 use ndarray::ArrayView4;
 use rustix::net::{AddressFamily, SocketType};
 use tracing::{info, warn};
@@ -423,16 +423,21 @@ impl InferenceInterface {
                 .map_err(calibration_failed)?;
         }
         let single_precision = model
-            .single_precision_nodes(&magnitudes)
+            .single_precision_nodes(&magnitudes, Overflow::Protected)
+            .map_err(calibration_failed)?;
+        let single_precision_in_range = model
+            .single_precision_nodes(&magnitudes, Overflow::LeftToBackend)
             .map_err(calibration_failed)?;
         info!(
             tensors = magnitudes.len(),
             frames,
             ?single_precision,
+            ?single_precision_in_range,
             "calibrated a model"
         );
         Ok(CalibrateReply {
             single_precision,
+            single_precision_in_range,
             magnitudes: magnitudes
                 .into_iter()
                 .map(|(tensor, magnitude)| TensorMagnitude {
