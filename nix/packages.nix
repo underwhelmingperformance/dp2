@@ -79,6 +79,20 @@ _: {
           Restart=on-failure
           RestartSec=2s
           EOF
+
+          cat > "$out/share/systemd/user/dp2-resume.service" <<EOF
+          [Unit]
+          Description=Depth Pro 2 PipeWire Virtual Camera Start at Login
+          Requires=dp2.socket
+          After=dp2.socket pipewire.service wireplumber.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=$out/bin/dp2 resume
+
+          [Install]
+          WantedBy=default.target
+          EOF
         ''}
       '';
       inherit (dp2Unwrapped) meta;

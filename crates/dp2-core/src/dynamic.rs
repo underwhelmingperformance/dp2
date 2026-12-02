@@ -349,6 +349,40 @@ where
         Arc::clone(&self.slot) as Arc<dyn OutputDevice>
     }
 
+    /// Creates the underlying sink now, so its consumers find the device
+    /// before the first frame. A device that is disabled or already open
+    /// stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SinkError`] of the function that creates the sink.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DeferredVideoSink, SinkInfo, testing::SpyVideoSink};
+    ///
+    /// let info = SinkInfo {
+    ///     name: "out".into(),
+    ///     description: "Output".into(),
+    /// };
+    /// let mut sink = DeferredVideoSink::new(info, || Ok(SpyVideoSink::new("out", "Output")));
+    /// sink.open()?;
+    /// assert!(sink.is_open());
+    /// # Ok::<(), dp2_core::SinkError>(())
+    /// ```
+    pub fn open(&mut self) -> Result<(), SinkError> {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*slot, OutputSlot::Closed) {
+            info!(sink = %self.info.name, "opening the output device");
+            *slot = OutputSlot::Open((self.open)()?);
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, OutputSlot<K>> {
         self.slot
             .lock()
@@ -375,14 +409,11 @@ where
     }
 
     fn publish_frame(&mut self, frame: &VideoFrame) -> Result<(), SinkError> {
+        self.open()?;
         let mut slot = self
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*slot, OutputSlot::Closed) {
-            info!(sink = %self.info.name, "opening the output device for the first frame");
-            *slot = OutputSlot::Open((self.open)()?);
-        }
         match &mut *slot {
             OutputSlot::Open(sink) => sink.publish_frame(frame),
             OutputSlot::Disabled | OutputSlot::Closed => Ok(()),
@@ -818,6 +849,26 @@ mod tests {
                 true,
                 CameraState::Streaming
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deferred_sink_opens_on_request_unless_its_device_is_disabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            opens, mut sink, ..
+        } = stoppable_pipeline(1)?;
+
+        sink.open()?;
+        sink.open()?;
+        let opened = (opens.load(Ordering::Acquire), sink.is_open());
+        sink.device().disable();
+        sink.open()?;
+
+        assert_eq!(
+            (opened, opens.load(Ordering::Acquire), sink.is_open()),
+            ((1, true), 1, false)
         );
         Ok(())
     }

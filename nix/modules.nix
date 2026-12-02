@@ -227,6 +227,17 @@ in {
               Environment = ortEnv;
             };
         };
+
+        systemd.user.services.dp2-resume = {
+          description = "Depth Pro 2 PipeWire Virtual Camera Start at Login";
+          wantedBy = ["default.target"];
+          requires = ["dp2.socket"];
+          after = ["dp2.socket" "pipewire.service" "wireplumber.service"];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe cfg.package} resume";
+          };
+        };
       };
     };
 
@@ -290,6 +301,19 @@ in {
             // lib.optionalAttrs (ortEnv != []) {
               Environment = ortEnv;
             };
+        };
+
+        systemd.user.services.dp2-resume = {
+          Unit = {
+            Description = "Depth Pro 2 PipeWire Virtual Camera Start at Login";
+            Requires = ["dp2.socket"];
+            After = ["dp2.socket" "pipewire.service" "wireplumber.service"];
+          };
+          Service = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe cfg.package} resume";
+          };
+          Install.WantedBy = ["default.target"];
         };
       };
     };

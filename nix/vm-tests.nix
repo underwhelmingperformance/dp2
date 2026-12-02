@@ -1694,7 +1694,8 @@
             as_alice("systemctl --user daemon-reload")
             as_alice("systemctl --user restart dp2.service")
 
-            # The daemon starts with the remembered camera switched off.
+            # The camera was on, so the daemon starts it on standby, where it
+            # reads no frames. `Start` opens the webcam without a reader.
             as_alice("dp2 start")
             unread = dp2_await(
                 "status",
@@ -1719,6 +1720,23 @@
 
             as_alice("dp2-consume /dev/null target-object=dp2-depth")
             wait_for_daemon_log("started the inference process again")
+
+        with subtest("a camera that was left on is listed at login without opening the webcam"):
+            as_alice("systemctl --user stop dp2.service")
+            as_alice("dp2-await node dp2-depth --absent")
+            as_alice("systemctl --user start dp2-resume.service")
+            as_alice("dp2-await node dp2-depth")
+            resumed = dp2_await("status")
+            assert (resumed["state"], resumed["frames_processed"], resumed["source_name"]) == (
+                "standby",
+                0,
+                "dp2-test-camera",
+            ), resumed
+
+            as_alice("dp2 stop")
+            as_alice("systemctl --user stop dp2.service")
+            as_alice("systemctl --user start dp2-resume.service")
+            assert as_alice("systemctl --user is-active dp2.service || true").strip() == "inactive"
       '';
     };
   in {
