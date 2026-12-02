@@ -177,9 +177,12 @@ enum Route {
 ///
 /// For `HEAD` or `GET` on revision `main` it answers like the Hub does for a
 /// file stored in LFS: a `302` redirect to [`COMMIT`] that has the
-/// `X-Repo-Commit`, `X-Linked-Size` and `X-Linked-ETag` headers. For
-/// revision [`COMMIT`] it streams the file at a limited rate, from the start
-/// of a `Range: bytes=<n>-` request if there is one. Every request is recorded
+/// `X-Repo-Commit`, `X-Linked-Size` and `X-Linked-ETag` headers. For a
+/// revision that is a full commit hash it streams the file at a limited rate,
+/// from the start of a `Range: bytes=<n>-` request if there is one. The hub
+/// has one version of each file, so every commit has that version, as if the
+/// file had never changed. A client that is pinned to an earlier commit than
+/// [`COMMIT`] can therefore download from the hub. Every request is recorded
 /// so tests can check which ones a client made.
 #[derive(Debug)]
 pub struct TestHub {
@@ -419,11 +422,11 @@ impl TestHub {
                 location: format!("/{owner}/{name}/resolve/{COMMIT}/{file_path}"),
                 file,
             },
-            COMMIT if method == Method::HEAD => Route::Head { file },
-            COMMIT => Route::CdnRedirect {
+            commit if !is_commit(commit) => Route::Status(StatusCode::NOT_FOUND),
+            _ if method == Method::HEAD => Route::Head { file },
+            _ => Route::CdnRedirect {
                 location: format!("/cdn/{owner}/{name}/{file_path}"),
             },
-            _ => Route::Status(StatusCode::NOT_FOUND),
         }
     }
 
@@ -444,6 +447,11 @@ impl TestHub {
             file,
         }
     }
+}
+
+/// Whether `revision` is a full commit hash.
+fn is_commit(revision: &str) -> bool {
+    revision.len() == COMMIT.len() && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Returns where to start the body for `range`: its start for a
@@ -679,6 +687,21 @@ mod tests {
         Method::HEAD,
         "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx"
     )]
+    #[case::get_an_earlier_commit(
+        HubMode::Normal,
+        Method::GET,
+        "/owner/repo/resolve/fedcba9876543210fedcba9876543210fedcba98/onnx/model.onnx"
+    )]
+    #[case::head_an_earlier_commit(
+        HubMode::Normal,
+        Method::HEAD,
+        "/owner/repo/resolve/fedcba9876543210fedcba9876543210fedcba98/onnx/model.onnx"
+    )]
+    #[case::an_abbreviated_commit(
+        HubMode::Normal,
+        Method::GET,
+        "/owner/repo/resolve/fedcba9/onnx/model.onnx"
+    )]
     #[case::offline(
         HubMode::Offline,
         Method::HEAD,
@@ -705,6 +728,8 @@ mod tests {
         hub.set_mode(mode);
         let commit_path =
             "/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/onnx/model.onnx";
+        let earlier_path =
+            "/owner/repo/resolve/fedcba9876543210fedcba9876543210fedcba98/onnx/model.onnx";
         let cdn_path = "/cdn/owner/repo/onnx/model.onnx";
 
         let expected = match (mode, method.as_str(), path) {
@@ -714,8 +739,10 @@ mod tests {
                 location: commit_path.to_owned(),
                 file: file.clone(),
             },
-            (_, "HEAD", p) if p == commit_path => Route::Head { file: file.clone() },
-            (_, "GET", p) if p == commit_path => Route::CdnRedirect {
+            (_, "HEAD", p) if p == commit_path || p == earlier_path => {
+                Route::Head { file: file.clone() }
+            }
+            (_, "GET", p) if p == commit_path || p == earlier_path => Route::CdnRedirect {
                 location: cdn_path.to_owned(),
             },
             (_, "GET", p) if p == cdn_path => Route::Body {
