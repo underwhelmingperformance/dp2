@@ -159,12 +159,15 @@ frame, so while the camera waits for a model, no application can receive the
 unprocessed input. Requesting the effect or the source that is already selected
 leaves the pipeline unchanged.
 
-The daemon saves the active effect and the active model in
-`$XDG_CONFIG_HOME/dp2/settings.toml` whenever either changes, and starts with
-them again. `--model`, and `--effect` with the other effect options, take
-precedence over the saved choices. The daemon ignores a saved effect that it can
-no longer build and a saved model that is no longer in the catalogue. It does
-not save the selected source.
+The daemon saves the active effect, the active model and the camera in use in
+`$XDG_CONFIG_HOME/dp2/settings.toml` whenever one of them changes, and starts
+with them again. `--model`, `--source`, and `--effect` with the other effect
+options, take precedence over the saved choices. The daemon ignores a saved
+effect that it can no longer build and a saved model that is no longer in the
+catalogue, and it opens the default camera when the saved camera has gone. An
+imported video is not saved, because it exists only while the daemon runs. A
+daemon that starts with `--idle` opens no source: it starts with the camera off
+and the saved camera selected, so `Start` opens that camera.
 
 `WatchStatus`, called with `more`, sends the status and sends it again after
 every change. A change to `state`, the effect, the model, the source or

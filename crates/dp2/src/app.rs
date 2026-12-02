@@ -181,24 +181,43 @@ impl Settings {
     }
 }
 
-/// Opens the source that the daemon starts with. A missing default camera
-/// leaves the daemon waiting for a selection, and a missing named source is
-/// an error.
+/// Opens or selects the source that the daemon starts with. `remembered` is
+/// the camera that the daemon used last.
+///
+/// A source that the command line gives must open. Otherwise the remembered
+/// camera takes the place of the default camera, and the default camera is
+/// used if the remembered one has gone. A daemon that starts idle opens no
+/// source: it starts with the camera off and the remembered camera selected,
+/// so `Start` opens that camera.
 fn open_startup_source(
     controller: &PipelineController,
     source: StartupSource,
+    remembered: Option<&SourceName>,
 ) -> Result<(), AppError> {
-    match source {
-        StartupSource::Idle => {}
-        StartupSource::Default => {
-            if let Err(err) = controller.switch_source(&SourceTarget::Default) {
-                warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
-            }
-        }
-        StartupSource::Named(name) => {
+    let select_remembered = |name: &SourceName| {
+        controller
+            .switch_source(&SourceTarget::Named(name.clone()))
+            .inspect_err(|err| {
+                warn!(source = %name, error = %err, "the camera that was used last is not available");
+            })
+            .is_ok()
+    };
+    match (source, remembered) {
+        (StartupSource::Named(name), _) => {
             controller
                 .switch_source(&SourceTarget::Named(name))
                 .map_err(|err| AppError::Pipeline(err.into()))?;
+        }
+        (StartupSource::Idle, None) => {}
+        (StartupSource::Idle, Some(name)) => {
+            controller.stop();
+            select_remembered(name);
+        }
+        (StartupSource::Default, Some(name)) if select_remembered(name) => {}
+        (StartupSource::Default, _) => {
+            if let Err(err) = controller.switch_source(&SourceTarget::Default) {
+                warn!(error = %err, "no initial PipeWire camera available; waiting for selection");
+            }
         }
     }
     Ok(())
@@ -240,12 +259,22 @@ fn initial_effect(
 }
 
 /// The choices to remember while the pipeline's status is `status`: the
-/// active effect, and the active model once a model is active.
+/// active effect, the active model once a model is active, and the source
+/// once the pipeline has one that `is_camera` accepts.
 fn choices_to_remember(
     remembered: &RememberedChoices,
     status: &PipelineStatus,
+    is_camera: impl FnOnce(&SourceName) -> bool,
 ) -> RememberedChoices {
+    let source = status
+        .source
+        .as_ref()
+        .map(|source| &source.name)
+        .filter(|&name| remembered.source.as_ref() == Some(name) || is_camera(name))
+        .or(remembered.source.as_ref())
+        .cloned();
     RememberedChoices {
+        source,
         model: status
             .active_model
             .as_ref()
@@ -266,7 +295,13 @@ async fn remember_choices(
     let mut changes = controller.subscribe_status();
     let mut unsaved = None;
     loop {
-        let choices = choices_to_remember(&remembered, &controller.status());
+        let choices = choices_to_remember(&remembered, &controller.status(), |name| {
+            controller.list_sources().is_ok_and(|sources| {
+                sources.iter().any(|source| {
+                    source.name == *name && source.kind == dp2_core::SourceKind::Camera
+                })
+            })
+        });
         if choices != remembered && unsaved.as_ref() != Some(&choices) {
             match store.remember(&choices) {
                 Ok(()) => {
@@ -274,7 +309,7 @@ async fn remember_choices(
                     unsaved = None;
                 }
                 Err(err) => {
-                    warn!(error = %err, "could not save the active effect and model");
+                    warn!(error = %err, "could not save the active effect, model and camera");
                     unsaved = Some(choices);
                 }
             }
@@ -711,7 +746,11 @@ async fn run_daemon_until_shutdown(
         .end_of_stream(args.end_of_stream())
         .with_shutdown(shutdown.clone())
         .build()?;
-    open_startup_source(&controller, args.startup_source())?;
+    open_startup_source(
+        &controller,
+        args.startup_source(),
+        settings.saved.choices.source.as_ref(),
+    )?;
 
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
@@ -1036,15 +1075,112 @@ mod tests {
         };
         let remembered = RememberedChoices {
             model: Some(ModelId::new("a")),
-            effect: None,
+            ..RememberedChoices::default()
         };
 
         assert_eq!(
-            choices_to_remember(&remembered, &status),
+            choices_to_remember(&remembered, &status, |_| true),
             RememberedChoices {
                 model: expected_model.map(ModelId::new),
                 effect: Some(EffectConfig::Passthrough),
+                source: None,
             }
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::a_camera(Some("cam1"), true, Some("cam1"))]
+    #[case::an_imported_video(Some("video"), false, Some("cam0"))]
+    #[case::no_source(None, true, Some("cam0"))]
+    fn the_camera_in_use_is_remembered(
+        #[case] in_use: Option<&str>,
+        #[case] is_camera: bool,
+        #[case] expected: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        let source = in_use
+            .map(|name| {
+                Ok::<_, Box<dyn std::error::Error>>(SourceInfo {
+                    name: SourceName::new(name)?,
+                    description: "A source".into(),
+                })
+            })
+            .transpose()?;
+        let status = PipelineStatus {
+            source,
+            ..controller.status()
+        };
+        let remembered = RememberedChoices {
+            source: Some(SourceName::new("cam0")?),
+            ..RememberedChoices::default()
+        };
+
+        let choices = choices_to_remember(&remembered, &status, |_| is_camera);
+
+        assert_eq!(choices.source, expected.map(SourceName::new).transpose()?);
+        Ok(())
+    }
+
+    /// A controller whose factory has the cameras `cam0` and `cam1`.
+    fn controller_with_two_cameras() -> Result<PipelineController, Box<dyn std::error::Error>> {
+        let factory = dp2_core::testing::FakeSourceFactory::new();
+        factory.register_empty("cam0", "First camera");
+        factory.register_empty("cam1", "Second camera");
+        Ok(PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )
+        .sources(Arc::new(factory))
+        .build()?)
+    }
+
+    #[rstest::rstest]
+    #[case::idle_selects_the_remembered_camera_and_stays_off(
+        StartupSource::Idle,
+        Some("cam1"),
+        (dp2_core::CameraState::Stopped, Some("cam1"))
+    )]
+    #[case::idle_without_a_remembered_camera(
+        StartupSource::Idle,
+        None,
+        (dp2_core::CameraState::WaitingForSource, None)
+    )]
+    #[case::the_remembered_camera_opens_in_place_of_the_default(
+        StartupSource::Default,
+        Some("cam1"),
+        (dp2_core::CameraState::WaitingForSource, Some("cam1"))
+    )]
+    #[case::a_remembered_camera_that_has_gone_gives_the_default(
+        StartupSource::Default,
+        Some("unplugged"),
+        (dp2_core::CameraState::WaitingForSource, Some("cam0"))
+    )]
+    fn the_daemon_starts_with_the_remembered_camera(
+        #[case] startup: StartupSource,
+        #[case] remembered: Option<&str>,
+        #[case] expected: (dp2_core::CameraState, Option<&str>),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let controller = controller_with_two_cameras()?;
+        let remembered = remembered.map(SourceName::new).transpose()?;
+
+        open_startup_source(&controller, startup, remembered.as_ref())?;
+
+        let status = controller.status();
+        assert_eq!(
+            (status.state, status.source.map(|source| source.name)),
+            (expected.0, expected.1.map(SourceName::new).transpose()?)
         );
         Ok(())
     }

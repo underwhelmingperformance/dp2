@@ -8,7 +8,9 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use dp2_core::{DownloadPolicy, EffectConfig, ErrorCause, ModelId, SettingsStore, UserSettings};
+use dp2_core::{
+    DownloadPolicy, EffectConfig, ErrorCause, ModelId, SettingsStore, SourceName, UserSettings,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -58,6 +60,9 @@ pub(crate) enum SettingsSaveError {
 pub(crate) struct RememberedChoices {
     /// The model that the user selected last.
     pub(crate) model: Option<ModelId>,
+    /// The camera that the daemon used last. Imported videos are not
+    /// remembered, because they exist only while the daemon runs.
+    pub(crate) source: Option<SourceName>,
     /// The effect that the user selected last.
     pub(crate) effect: Option<EffectConfig>,
 }
@@ -273,6 +278,7 @@ mod tests {
         let store = FileSettingsStore::new(&path);
         let choices = RememberedChoices {
             model: Some(ModelId::new("s-stream4")),
+            source: Some(SourceName::new("v4l2_input.camera")?),
             effect: Some(EffectConfig::Custom {
                 id: EffectId::new("background-blur"),
                 parameters: BTreeMap::from([("strength".to_owned(), "0.7".to_owned())]),
@@ -308,8 +314,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.toml");
         let choices = RememberedChoices {
-            model: None,
             effect: Some(effect),
+            ..RememberedChoices::default()
         };
 
         FileSettingsStore::new(&path).remember(&choices)?;
