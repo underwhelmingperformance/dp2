@@ -2,12 +2,17 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use crate::{DepthMap, Dimensions, FrameError, VideoFrame, depth_resize::weighted_depth};
+use crate::{
+    DepthMap, Dimensions, FrameError, PixelFormat, VideoFrame, depth_resize::weighted_depth,
+};
 
 /// Whether effects move each depth map to the frame that they apply it to.
 /// Clones share the setting, so the controller can change it while the
@@ -130,6 +135,8 @@ impl PyramidLayout {
 
 /// The radius of the window of samples that two positions are compared over.
 const WINDOW: isize = 2;
+/// The window's width and height in samples.
+const SIDE: usize = 5;
 
 /// How far, in samples, the search looks around the predicted vector on the
 /// coarsest level and on the other levels. One sample on the coarsest of four
@@ -184,22 +191,108 @@ impl Plane {
         }
     }
 
+    /// Whether every sample of the window around `(x, y)` is inside the
+    /// plane, so the window can be read without clamping positions.
+    const fn contains_window(&self, x: isize, y: isize) -> bool {
+        x >= WINDOW
+            && y >= WINDOW
+            && x + WINDOW < self.width.cast_signed()
+            && y + WINDOW < self.height.cast_signed()
+    }
+
     /// The sum of absolute differences between the window around `(x, y)` in
-    /// this plane and the window around `(x + dx, y + dy)` in `other`.
-    fn difference(&self, other: &Self, x: isize, y: isize, vector: MotionVector) -> u32 {
+    /// this plane and the window around `(x + dx, y + dy)` in `other`. The
+    /// sum stops growing once it has reached `limit`, so a result of `limit`
+    /// or more says only that the true sum is at least `limit`.
+    fn difference(
+        &self,
+        other: &Self,
+        x: isize,
+        y: isize,
+        vector: MotionVector,
+        limit: u32,
+    ) -> u32 {
+        let (there_x, there_y) = (x + isize::from(vector.x), y + isize::from(vector.y));
         let mut sum = 0;
+        if self.contains_window(x, y) && other.contains_window(there_x, there_y) {
+            let here = ((y - WINDOW) * self.width.cast_signed() + x - WINDOW).cast_unsigned();
+            let there =
+                ((there_y - WINDOW) * other.width.cast_signed() + there_x - WINDOW).cast_unsigned();
+            for row in 0..SIDE {
+                let ours: Option<&[u8; SIDE]> =
+                    self.values[here + row * self.width..].first_chunk();
+                let theirs: Option<&[u8; SIDE]> =
+                    other.values[there + row * other.width..].first_chunk();
+                let (Some(ours), Some(theirs)) = (ours, theirs) else {
+                    break;
+                };
+                for (a, b) in ours.iter().zip(theirs) {
+                    sum += u32::from(a.abs_diff(*b));
+                }
+                if sum >= limit {
+                    break;
+                }
+            }
+            return sum;
+        }
         for row in -WINDOW..=WINDOW {
             for column in -WINDOW..=WINDOW {
                 let here = self.at(x + column, y + row);
-                let there = other.at(
-                    x + column + isize::from(vector.x),
-                    y + row + isize::from(vector.y),
-                );
+                let there = other.at(there_x + column, there_y + row);
                 sum += u32::from(here.abs_diff(there));
+            }
+            if sum >= limit {
+                break;
             }
         }
         sum
     }
+}
+
+/// The largest number of threads that one pass over a plane uses. The
+/// estimate runs beside the depth model on the same processor.
+const MAX_THREADS: usize = 4;
+
+/// A plane with fewer samples than this is computed on the calling thread,
+/// because starting threads costs more than they save.
+const THREADED_SAMPLES: usize = 8 * 1024;
+
+/// Computes `rows` rows of `width` values each with `row`, which appends one
+/// row's values. Large planes are split into bands of rows, one for each of
+/// a few threads. The result is the same either way.
+fn in_bands<T: Send>(width: usize, rows: usize, row: impl Fn(usize, &mut Vec<T>) + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_THREADS)
+        .min(rows.max(1));
+    let band = |range: std::ops::Range<usize>| {
+        let mut values = Vec::with_capacity(width * range.len());
+        for y in range {
+            row(y, &mut values);
+        }
+        values
+    };
+    if threads < 2 || width * rows < THREADED_SAMPLES {
+        return band(0..rows);
+    }
+    let rows_each = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let later: Vec<_> = (1..threads)
+            .map(|index| {
+                let range = (index * rows_each).min(rows)..((index + 1) * rows_each).min(rows);
+                scope.spawn(move || band(range))
+            })
+            .collect();
+        let mut values = band(0..rows_each.min(rows));
+        values.reserve(width * rows - values.len());
+        for handle in later {
+            match handle.join() {
+                Ok(part) => values.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        values
+    })
 }
 
 /// A frame's brightness at reduced size and at several scales, which is what
@@ -240,30 +333,32 @@ impl LumaPyramid {
     /// # Ok::<(), dp2_core::FrameError>(())
     /// ```
     pub fn new(frame: &VideoFrame) -> Result<Self, FrameError> {
-        let rgb = frame.to_rgb8()?;
+        let data = frame.data()?;
+        let stride = frame.stride();
+        let bytes = frame.format().bytes_per_pixel();
+        let [red, green, blue] = match frame.format() {
+            PixelFormat::Rgba8 | PixelFormat::Rgb8 => [0, 1, 2],
+            PixelFormat::Bgra8 | PixelFormat::Bgr8 => [2, 1, 0],
+        };
         let layout = PyramidLayout::of(frame.dimensions());
-        let frame_width = frame.dimensions().width() as usize;
         let (width, height) = layout.levels[0];
         let (width, height) = (width as usize, height as usize);
         let (factor_x, factor_y) = (layout.block.0 as usize, layout.block.1 as usize);
         let count = layout.block.0 * layout.block.1;
 
-        let mut values = Vec::with_capacity(width * height);
-        for y in 0..height {
+        let values = in_bands(width, height, |y, values| {
             for x in 0..width {
                 let mut sum = 0_u32;
                 for row in 0..factor_y {
-                    let start = ((y * factor_y + row) * frame_width + x * factor_x) * 3;
-                    sum += rgb[start..start + factor_x * 3]
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|pixel| luma(*pixel))
+                    let start = (y * factor_y + row) * stride + x * factor_x * bytes;
+                    sum += data[start..start + factor_x * bytes]
+                        .chunks_exact(bytes)
+                        .map(|pixel| luma([pixel[red], pixel[green], pixel[blue]]))
                         .sum::<u32>();
                 }
                 values.push(u8::try_from((sum + count / 2) / count).unwrap_or(u8::MAX));
             }
-        }
+        });
 
         let mut levels = vec![Plane {
             width,
@@ -381,8 +476,7 @@ impl MotionField {
             } else {
                 COARSEST_SEARCH
             };
-            let mut vectors = Vec::with_capacity(now.width * now.height);
-            for y in 0..now.height {
+            let vectors = in_bands(now.width, now.height, |y, vectors| {
                 for x in 0..now.width {
                     let predicted = coarser
                         .as_ref()
@@ -391,7 +485,7 @@ impl MotionField {
                         });
                     vectors.push(best_vector(now, then, x, y, predicted, search));
                 }
-            }
+            });
             let found = Self {
                 width: now.width,
                 height: now.height,
@@ -408,8 +502,7 @@ impl MotionField {
     /// matched the right one, and the next finer level can correct a vector
     /// by one sample only.
     fn smoothed(&self) -> Self {
-        let mut vectors = Vec::with_capacity(self.vectors.len());
-        for y in 0..self.height {
+        let vectors = in_bands(self.width, self.height, |y, vectors| {
             for x in 0..self.width {
                 let mut across = [0_i16; 9];
                 let mut down = [0_i16; 9];
@@ -427,7 +520,7 @@ impl MotionField {
                     y: down[4],
                 });
             }
-        }
+        });
         Self {
             width: self.width,
             height: self.height,
@@ -510,10 +603,11 @@ impl MotionField {
         let scale_x = ratio(width, self.width);
         let scale_y = ratio(height, self.height);
 
-        let mut values = Vec::with_capacity(source.len());
-        for y in 0..height {
+        let values = in_bands(width, height, |y, values| {
+            let row = &self.vectors[(y * self.height / height).min(self.height - 1) * self.width..]
+                [..self.width];
             for x in 0..width {
-                let vector = self.nearest(x * self.width / width, y * self.height / height);
+                let vector = row[(x * self.width / width).min(self.width - 1)];
                 if vector == MotionVector::default() {
                     values.push(source[y * width + x]);
                     continue;
@@ -526,8 +620,82 @@ impl MotionField {
                     index_to_f32(y) + f32::from(vector.y) * scale_y,
                 ));
             }
-        }
+        });
         map.with_values(values)
+    }
+}
+
+/// Moves depth maps to later frames on the CPU, for the effects that run
+/// there. It keeps the brightness pyramids of the most recent frames, so it
+/// can compare the frame of an effect with the frame that a map describes,
+/// as `docs/motion-compensated-depth.md` explains.
+#[derive(Debug, Default)]
+pub struct DepthFollower {
+    /// The pyramids of the most recent frames with their sequence numbers,
+    /// oldest first.
+    pyramids: VecDeque<(u64, LumaPyramid)>,
+}
+
+impl DepthFollower {
+    /// The number of frames whose pyramids the follower keeps. A map whose
+    /// frame is older than that is used as it is.
+    pub const FRAMES: usize = 32;
+
+    /// Returns `map` moved by the motion between the frame that it describes
+    /// and `frame`, or `None` when the map is to be used as it is: it does
+    /// not say which frame it describes, that frame is `frame` or is no
+    /// longer kept, or nothing moved.
+    ///
+    /// Each call records `frame`, so the follower has to see every frame
+    /// that a later map can describe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::DownloadFailed`] if `frame` is on a device
+    /// that cannot copy its pixels into host memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DepthFollower, DepthMap, Dimensions, PixelFormat, VideoFrame};
+    ///
+    /// let dimensions = Dimensions::new(4, 2)?;
+    /// let frame = VideoFrame::packed(dimensions, PixelFormat::Rgb8, 0, 1, vec![9; 24])?;
+    /// let map = DepthMap::new(dimensions, vec![1.0; 8], 500.0)?.describing(1);
+    ///
+    /// assert_eq!(DepthFollower::default().follow(&frame, &map)?, None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn follow(
+        &mut self,
+        frame: &VideoFrame,
+        map: &DepthMap,
+    ) -> Result<Option<DepthMap>, FrameError> {
+        let current = LumaPyramid::new(frame)?;
+        let moved = map
+            .frame_sequence()
+            .filter(|described| *described != frame.sequence())
+            .and_then(|described| {
+                self.pyramids
+                    .iter()
+                    .find(|(sequence, _)| *sequence == described)
+            })
+            .and_then(|(_, reference)| MotionField::between(&current, reference))
+            .filter(|field| {
+                field
+                    .vectors()
+                    .iter()
+                    .any(|vector| *vector != MotionVector::default())
+            })
+            .map(|field| field.warp(map));
+
+        self.pyramids
+            .retain(|(sequence, _)| *sequence != frame.sequence());
+        if self.pyramids.len() == Self::FRAMES {
+            self.pyramids.pop_front();
+        }
+        self.pyramids.push_back((frame.sequence(), current));
+        Ok(moved)
     }
 }
 
@@ -544,15 +712,20 @@ fn best_vector(
     let x = x.cast_signed();
     let y = y.cast_signed();
     let mut best = predicted;
-    let mut best_cost = now.difference(then, x, y, predicted);
+    let mut best_cost = now.difference(then, x, y, predicted, u32::MAX);
     for dy in -search..=search {
         for dx in -search..=search {
             if (dx, dy) == (0, 0) {
                 continue;
             }
+            let penalty = DISTANCE_PENALTY * u32::from(dx.unsigned_abs() + dy.unsigned_abs());
+            // A candidate wins only with a lower cost, so its difference
+            // need not be known beyond what the best cost leaves.
+            let Some(limit) = best_cost.checked_sub(penalty).filter(|limit| *limit > 0) else {
+                continue;
+            };
             let candidate = predicted.offset(dx, dy);
-            let distance = u32::from(dx.unsigned_abs() + dy.unsigned_abs());
-            let cost = now.difference(then, x, y, candidate) + DISTANCE_PENALTY * distance;
+            let cost = now.difference(then, x, y, candidate, limit) + penalty;
             if cost < best_cost {
                 best = candidate;
                 best_cost = cost;
@@ -606,7 +779,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{Dimensions, PixelFormat};
+    use crate::Dimensions;
 
     const WIDTH: u32 = 160;
     const HEIGHT: u32 = 96;
@@ -737,6 +910,76 @@ mod tests {
 
         let row = &warped.values_meters()[48 * width..][..width];
         assert_eq!(row[70..100], [[1.0; 16].as_slice(), &[3.0; 14]].concat());
+        Ok(())
+    }
+
+    #[test]
+    fn bands_keep_their_rows_in_order() {
+        let values = in_bands(100, 200, |y, values| {
+            values.extend((0..100).map(|x| y * 100 + x));
+        });
+
+        assert_eq!(values, (0..20_000).collect::<Vec<_>>());
+    }
+
+    /// A frame of the scene moved by `shift` pixels, with sequence number
+    /// `sequence`.
+    fn numbered(sequence: u64, shift: i16) -> Result<VideoFrame, FrameError> {
+        let scene = scene(shift, 0)?;
+        VideoFrame::packed(
+            scene.dimensions(),
+            scene.format(),
+            0,
+            sequence,
+            scene.data()?.to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_follower_moves_a_map_to_the_frames_after_the_one_that_it_describes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dimensions = Dimensions::new(WIDTH, HEIGHT)?;
+        let width = WIDTH as usize;
+        let map = DepthMap::new(
+            dimensions,
+            (0..dimensions.pixel_count())
+                .map(|index| if index % width < 80 { 1.0 } else { 3.0 })
+                .collect(),
+            500.0,
+        )?
+        .describing(1);
+        let (first, second) = (numbered(1, 0)?, numbered(2, 6)?);
+        let expected =
+            MotionField::between(&LumaPyramid::new(&second)?, &LumaPyramid::new(&first)?)
+                .map(|field| field.warp(&map));
+        let mut follower = DepthFollower::default();
+
+        let own_frame = follower.follow(&first, &map)?;
+        let later_frame = follower.follow(&second, &map)?;
+        let unknown_frame = follower.follow(&second, &map.clone().describing(7))?;
+
+        assert_eq!(
+            (own_frame, later_frame.is_some(), later_frame, unknown_frame),
+            (None, true, expected, None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_follower_forgets_frames_older_than_its_ring() -> Result<(), Box<dyn std::error::Error>> {
+        let map = DepthMap::new(Dimensions::new(WIDTH, HEIGHT)?, vec![1.0; 160 * 96], 500.0)?
+            .describing(0);
+        let mut follower = DepthFollower::default();
+        follower.follow(&numbered(0, 0)?, &map)?;
+        let frames = u64::try_from(DepthFollower::FRAMES)?;
+        for sequence in 1..frames {
+            follower.follow(&numbered(sequence, 0)?, &map)?;
+        }
+
+        let within = follower.follow(&numbered(frames, 6)?, &map)?.is_some();
+        let beyond = follower.follow(&numbered(frames + 1, 6)?, &map)?.is_some();
+
+        assert_eq!((within, beyond), (true, false));
         Ok(())
     }
 

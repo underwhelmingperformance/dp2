@@ -115,12 +115,22 @@ computed when the map changes and kept while it only moves.
 On a Radeon 860M at 1280×720, a background blur with a 640×480 depth map takes
 2.0 ms of GPU time without motion compensation and 2.6 ms with it.
 
+An effect that runs on the CPU moves its depth map too. `DepthFollower` in
+`dp2-core` keeps the pyramids of the last 32 frames, as the GPU pass does, and
+the effect's wrapper in `dp2-gpu` calls it for every frame that the CPU
+implementation handles. The search reads windows inside the plane without
+clamping, gives up on a candidate once it cannot beat the best one, and splits
+each large level over up to four threads, none of which changes a vector. For a
+640×480 frame, the pyramid, the estimate and the warp together take 7 to 12 ms
+on the test machine's processor while it runs other work, against 25 ms on one
+thread before. That is a large share of a frame's 33 ms, so on a machine that
+also runs the model on the CPU the setting is the first thing to turn off when
+frames arrive late.
+
 Differences from the proposal:
 
 - The vectors have no confidence, and uncertain areas are not filled. Every
   value of the moved map comes from the map.
-- The CPU effects use each depth map as it is. The CPU estimate takes 25 ms for
-  a frame on one thread, which is too slow for the frame path as it stands.
 - The depth map visualiser uses each map as it is, because its pass has no frame
   to follow.
 - The status reports whether motion compensation is on (`motion_compensation`),

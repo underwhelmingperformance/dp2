@@ -5,10 +5,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dp2_core::{
-    BuiltInEffect, DepthMap, Dimensions, EffectDescriptor, EffectError, FrameEffect,
+    BuiltInEffect, DepthFollower, DepthMap, Dimensions, EffectDescriptor, EffectError, FrameEffect,
     MotionCompensation, OutputPreviewDemand, PixelFormat, VideoFrame,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
@@ -44,6 +44,8 @@ pub struct GpuEffect {
     context: Arc<LazyGpuContext>,
     options: GpuEffectOptions,
     pass: Mutex<PassState>,
+    /// Moves depth maps for the frames that the CPU implementation handles.
+    follower: Mutex<DepthFollower>,
 }
 
 /// The pass for the most recent kind of frame.
@@ -233,6 +235,7 @@ impl GpuEffect {
             context: Arc::clone(context),
             options: options.clone(),
             pass: Mutex::new(PassState::Unbuilt),
+            follower: Mutex::default(),
         })
     }
 
@@ -279,12 +282,7 @@ impl GpuEffect {
             .device()
             .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
             .filter(|gpu| gpu.is_on(context));
-        let moves = self
-            .options
-            .motion_compensation
-            .as_ref()
-            .is_some_and(MotionCompensation::is_on);
-        let depth = if moves {
+        let depth = if self.moves_depth() {
             DepthInput::Tracked {
                 map: depth,
                 frame: input.sequence(),
@@ -299,6 +297,30 @@ impl GpuEffect {
         let output = pass.run(built_in, PassInput::Gpu(gpu), depth)?;
         output.keep_until_written(input.clone());
         Ok(Some(output))
+    }
+
+    /// Whether the effect moves each depth map to the frame that it applies
+    /// the map to.
+    fn moves_depth(&self) -> bool {
+        self.options
+            .motion_compensation
+            .as_ref()
+            .is_some_and(MotionCompensation::is_on)
+    }
+
+    /// Returns `depth` moved to `input` for the CPU implementation, or
+    /// `None` when the map is to be used as it is. The depth map visualiser
+    /// shows each map as the model returned it, on the CPU as on the GPU.
+    fn moved_on_cpu(&self, input: &VideoFrame, depth: &DepthMap) -> Option<DepthMap> {
+        if !self.moves_depth() || matches!(self.built_in, Some(BuiltInEffect::DepthMap(_))) {
+            return None;
+        }
+        let mut follower = self.follower.lock().unwrap_or_else(PoisonError::into_inner);
+        follower
+            .follow(input, depth)
+            .inspect_err(|err| debug!(error = %err, "could not follow the frame's movement"))
+            .ok()
+            .flatten()
     }
 
     fn fail(&self, err: &GpuError) {
@@ -343,10 +365,131 @@ impl FrameEffect for GpuEffect {
                 Err(err) => self.fail(&err),
             }
         }
-        self.cpu.apply(input, depth)
+        let moved = depth.and_then(|depth| self.moved_on_cpu(input, depth));
+        self.cpu.apply(input, moved.as_ref().or(depth))
     }
 
     fn built_in(&self) -> Option<BuiltInEffect> {
         self.built_in.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use dp2_core::{EffectConfig, EffectId, EffectRegistry, LumaPyramid, MotionField};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::GpuPolicy;
+
+    /// The background blur's CPU effect, which also records each depth map
+    /// that it is given and returns the frame as it is.
+    struct Recording {
+        blur: Box<dyn FrameEffect>,
+        seen: Arc<Mutex<Vec<DepthMap>>>,
+    }
+
+    impl FrameEffect for Recording {
+        fn descriptor(&self) -> EffectDescriptor {
+            self.blur.descriptor()
+        }
+
+        fn requires_depth(&self) -> bool {
+            true
+        }
+
+        fn apply(
+            &self,
+            input: &VideoFrame,
+            depth: Option<&DepthMap>,
+        ) -> Result<VideoFrame, EffectError> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(depth.cloned());
+            Ok(input.clone())
+        }
+
+        fn built_in(&self) -> Option<BuiltInEffect> {
+            self.blur.built_in()
+        }
+    }
+
+    /// A frame with detail at several scales, moved right by `shift` pixels.
+    fn frame(sequence: u64, shift: i32) -> Result<VideoFrame, dp2_core::FrameError> {
+        let dimensions = Dimensions::new(160, 96)?;
+        let grey = |x: i32, y: i32| {
+            let sum: u32 = [4, 8, 16, 32]
+                .iter()
+                .map(|size: &i32| {
+                    let cell = x
+                        .div_euclid(*size)
+                        .cast_unsigned()
+                        .wrapping_mul(0x9e37_79b9)
+                        ^ y.div_euclid(*size)
+                            .cast_unsigned()
+                            .wrapping_mul(0x85eb_ca6b)
+                        ^ size.cast_unsigned().wrapping_mul(0x27d4_eb2f);
+                    u32::from((cell.wrapping_mul(0xc2b2_ae35) ^ (cell >> 15)).to_be_bytes()[1])
+                })
+                .sum();
+            u8::try_from(sum / 4).unwrap_or(u8::MAX)
+        };
+        let pixels = (0..96)
+            .flat_map(|y| (0..160).map(move |x| (x - shift, y)))
+            .flat_map(|(x, y)| [grey(x, y), grey(x, y), grey(x, y), 255])
+            .collect();
+        VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, sequence, pixels)
+    }
+
+    /// Without a GPU the effect runs on the CPU, and there it moves each
+    /// depth map as the GPU pass does, when the setting is on.
+    #[rstest]
+    #[case::on(true)]
+    #[case::off(false)]
+    fn an_effect_on_the_cpu_moves_its_depth_map_when_the_setting_is_on(
+        #[case] on: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let blur = EffectRegistry::with_builtin_effects().build(&EffectConfig::Custom {
+            id: EffectId::new("background-blur"),
+            parameters: BTreeMap::new(),
+        })?;
+        let effect = GpuEffect::wrap_with(
+            &Arc::new(LazyGpuContext::new(GpuPolicy::Off)),
+            &GpuEffectOptions {
+                preview_demand: None,
+                motion_compensation: Some(MotionCompensation::new(on)),
+            },
+            Box::new(Recording {
+                blur,
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let (first, second) = (frame(1, 0)?, frame(2, 6)?);
+        let map = DepthMap::new(
+            first.dimensions(),
+            (0..160 * 96)
+                .map(|index| if index % 160 < 80 { 1.0 } else { 3.0 })
+                .collect(),
+            500.0,
+        )?
+        .describing(1);
+        let moved = MotionField::between(&LumaPyramid::new(&second)?, &LumaPyramid::new(&first)?)
+            .map(|field| field.warp(&map))
+            .ok_or("the frames have the same size")?;
+
+        effect.apply(&first, Some(&map))?;
+        effect.apply(&second, Some(&map))?;
+
+        let expected = if on { moved } else { map.clone() };
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            [map, expected]
+        );
+        Ok(())
     }
 }
