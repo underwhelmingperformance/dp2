@@ -16,9 +16,8 @@ mod settings;
 pub use app::{entry, run_command, run_pipeline_with_varlink};
 pub use cli::{
     Cli, Command, CustomEffectArgs, DepthMapEffectArgs, DepthRangeArgs, DownloadsArg,
-    EffectPresetArg, ExtraModel, ExtraModelError, GpuArg, IdleDelay, IdleDelayError,
-    MotionCompensationArg, ParameterArgError, PixelFormatArg, RunArgs, SetEffectCommand,
-    SocketArgs, StartupSource, default_varlink_socket,
+    EffectPresetArg, ExtraModel, ExtraModelError, GpuArg, MotionCompensationArg, ParameterArgError,
+    PixelFormatArg, RunArgs, SetEffectCommand, SocketArgs, StartupSource, default_varlink_socket,
 };
 pub use error::{AppError, RefreshFailure};
 pub use observability::init_tracing;

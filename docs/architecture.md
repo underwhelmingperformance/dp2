@@ -184,9 +184,8 @@ input source, so the webcam's light goes out and no depth is estimated. The
 `dp2-depth` node stays open, so applications still list the camera. When a
 reader appears, the daemon opens the selected source again, and the reader
 receives the first new frame: the sink forgets its last frame when the camera
-goes on standby, so a frame from before the standby is never sent.
-`--standby-after` or `DP2_STANDBY_AFTER` changes the delay in seconds, and
-`never` keeps the camera on. `Stop` switches a camera on standby off.
+goes on standby, so a frame from before the standby is never sent. `Stop`
+switches a camera on standby off.
 
 The daemon loads a model only when a frame needs depth. At start-up it selects
 the remembered model, or the model that the command line gives, without loading
@@ -207,8 +206,16 @@ standby, switched off or without a source, the daemon also stops the inference
 process, which frees the model's memory ([the inference process][release]). The
 model stays the active model. The next frame that needs depth starts a new
 process, and the frames until its first depth map are published without a known
-depth. `--release-model-after` or `DP2_RELEASE_MODEL_AFTER` changes the delay in
-seconds, and `never` keeps the process.
+depth.
+
+Both delays are settings. The status reports them as `standby_after_seconds` and
+`release_model_after_seconds`, where null means never. `SetStandbyAfter` and
+`SetReleaseModelAfter` change them while the daemon runs, as
+`dp2 set-standby-after` and `dp2 set-release-model-after` do, and a new delay
+applies at once. The daemon saves them with the other choices. `--standby-after`
+and `--release-model-after`, or `DP2_STANDBY_AFTER` and
+`DP2_RELEASE_MODEL_AFTER`, decide the delays that the daemon starts with, before
+the saved ones.
 
 [release]: inference-process.md#restarts
 

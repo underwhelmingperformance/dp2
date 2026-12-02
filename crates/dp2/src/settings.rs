@@ -9,7 +9,8 @@ use std::{
 };
 
 use dp2_core::{
-    DownloadPolicy, EffectConfig, ErrorCause, ModelId, SettingsStore, SourceName, UserSettings,
+    DownloadPolicy, EffectConfig, ErrorCause, IdleDelay, ModelId, SettingsStore, SourceName,
+    UserSettings,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -70,6 +71,10 @@ pub(crate) struct RememberedChoices {
     /// Whether the camera was switched on last. A camera on standby is
     /// switched on.
     pub(crate) camera_on: Option<bool>,
+    /// How long the camera stayed on while nothing read it, last.
+    pub(crate) standby_after: Option<IdleDelay>,
+    /// How long the depth model stayed loaded without frames, last.
+    pub(crate) release_model_after: Option<IdleDelay>,
 }
 
 /// Everything in the settings file.
@@ -290,6 +295,8 @@ mod tests {
             }),
             motion_compensation: Some(false),
             camera_on: Some(true),
+            standby_after: Some(IdleDelay::from_seconds(Some(60))),
+            release_model_after: Some(IdleDelay::Never),
         };
 
         store.save(&UserSettings {

@@ -308,6 +308,8 @@ dp2 cancel-job 3
 dp2 watch-job 3   # follow a job started elsewhere until it ends
 dp2 remove-model b
 dp2 set-motion-compensation off  # apply each depth map as it is
+dp2 set-standby-after 60         # release the webcam after a minute without use
+dp2 set-release-model-after never  # keep the depth model loaded
 dp2 stop          # release the camera and remove the virtual camera
 dp2 start         # open the camera again
 dp2 shutdown      # exit the daemon

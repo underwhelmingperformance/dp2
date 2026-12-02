@@ -14,7 +14,7 @@ use std::{
 };
 
 use dp2_core::{
-    EffectConfig, JobHandle, JobId, ModelId, ModelJob, PipelineController, PreviewStage,
+    EffectConfig, IdleDelay, JobHandle, JobId, ModelId, ModelJob, PipelineController, PreviewStage,
     PreviewWidth, SourceName, SourceStop, SourceTarget,
 };
 use futures_util::{
@@ -693,6 +693,18 @@ impl Dp2Interface {
 
     async fn set_motion_compensation(&mut self, enabled: bool) -> AckReply {
         self.controller.set_motion_compensation(enabled);
+        AckReply { ok: true }
+    }
+
+    async fn set_standby_after(&mut self, seconds: Option<u64>) -> AckReply {
+        self.controller
+            .set_standby_after(IdleDelay::from_seconds(seconds));
+        AckReply { ok: true }
+    }
+
+    async fn set_release_model_after(&mut self, seconds: Option<u64>) -> AckReply {
+        self.controller
+            .set_release_model_after(IdleDelay::from_seconds(seconds));
         AckReply { ok: true }
     }
 
