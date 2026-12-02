@@ -17,7 +17,7 @@ use std::{
 use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
-    ModelInput, StateMemory, state_output_name,
+    ModelGrid, ModelInput, StateMemory, state_output_name,
 };
 use dp2_graph::{GraphError, Model, Overflow};
 use ndarray::ArrayView4;
@@ -25,12 +25,13 @@ use rustix::net::{AddressFamily, SocketType};
 use tracing::{info, warn};
 use zlink::{Connection, Server, Service, interface};
 
-use super::{InferenceError, hip::ImportedTensor, measure, slot};
+use super::{InferenceError, fitted_model::FittedModel, hip::ImportedTensor, measure, slot};
 use crate::{
     InferenceServiceError,
     interface::{
-        Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, LoadReply, LoadSettings,
-        MeasureReply, NodeError, ProviderInfo, SizeInfo, TensorBinding, TensorMagnitude,
+        Acknowledged, CalibrateReply, FocalInfo, FocalReply, GridInfo, InferReply, LoadReply,
+        LoadSettings, MeasureReply, NodeError, ProviderInfo, SizeInfo, TensorBinding,
+        TensorMagnitude,
     },
 };
 
@@ -160,6 +161,9 @@ fn config_from(
             .map(ExecutionProvider::from)
             .collect(),
         state_memory: StateMemory::default(),
+        // The child has already given the model its grid.
+        grid: ModelGrid::Exported,
+        frames: None,
     })
 }
 
@@ -195,7 +199,7 @@ const fn size(dimensions: Dimensions) -> SizeInfo {
 )]
 #[interface(
     interface = "uk.org.orangesquash.dp2.Inference",
-    types = [FocalInfo, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude, NodeError]
+    types = [FocalInfo, GridInfo, LoadSettings, ProviderInfo, SizeInfo, TensorMagnitude, NodeError]
 )]
 impl InferenceInterface {
     async fn load(
@@ -210,7 +214,13 @@ impl InferenceInterface {
         let focal_length = fds.get(1).map_or_else(FocalLengthPolicy::default, |fd| {
             FocalLengthPolicy::EstimateWithModel(fd_path(fd))
         });
-        let config = config_from(&settings, fd_path(&fds[0]), focal_length)?;
+        let model = if settings.fit_grid {
+            FittedModel::of(&fd_path(&fds[0]), settings.frames)
+        } else {
+            FittedModel::default()
+        };
+        let model_path = model.rewritten.as_ref().unwrap_or(&fds[0]);
+        let config = config_from(&settings, fd_path(model_path), focal_length)?;
         let gpu_address = config.gpu_address;
         let session =
             DepthSession::load(&config).map_err(|err| InferenceServiceError::LoadFailed {
@@ -226,6 +236,10 @@ impl InferenceInterface {
             },
             focal_model_input: session.focal_model_input().map(size),
             execution_provider: session.execution_provider().into(),
+            exported_grid: model.exported.map(|grid| GridInfo {
+                rows: grid.rows,
+                columns: grid.columns,
+            }),
         };
         info!(session = settings.session, "loaded a model");
         self.sessions.insert(

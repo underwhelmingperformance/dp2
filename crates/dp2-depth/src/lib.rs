@@ -28,7 +28,7 @@ mod variant;
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
-    StateMemory, UnknownExecutionProvider,
+    ModelGrid, StateMemory, UnknownExecutionProvider,
 };
 pub use device_tensor::DeviceTensor;
 pub use manager::{

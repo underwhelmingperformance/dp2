@@ -30,6 +30,13 @@ pub(crate) struct LoadSettings {
     /// Providers that `auto` skips, because they failed with this model
     /// before.
     pub(crate) excluded_providers: Vec<ProviderInfo>,
+    /// Whether the child gives the model a grid of patches of the frames'
+    /// shape, when it can rewrite the model.
+    pub(crate) fit_grid: bool,
+    /// The size of the frames that the model will estimate, when the daemon
+    /// knows it. Without it, a child that fits the grid keeps the exported
+    /// grid and reports it.
+    pub(crate) frames: Option<SizeInfo>,
 }
 
 /// How a graph handles the camera's focal length.
@@ -51,6 +58,16 @@ pub(crate) struct SizeInfo {
     pub(crate) width: u32,
     /// The height in pixels.
     pub(crate) height: u32,
+}
+
+/// A grid of patches: the model's input is `columns` patches wide and `rows`
+/// patches high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub(crate) struct GridInfo {
+    /// The number of patches from top to bottom.
+    pub(crate) rows: u32,
+    /// The number of patches from left to right.
+    pub(crate) columns: u32,
 }
 
 /// An ONNX Runtime execution provider, as the child reports it.
@@ -108,6 +125,10 @@ pub(crate) struct LoadReply {
     pub(crate) focal_model_input: Option<SizeInfo>,
     /// The execution provider that runs the model.
     pub(crate) execution_provider: ProviderInfo,
+    /// The grid that the model was exported with, when `Load` asked the
+    /// child to fit the grid and the model has one. The daemon works out
+    /// from it whether frames of another shape need another grid.
+    pub(crate) exported_grid: Option<GridInfo>,
 }
 
 /// The result of `Infer`. The depth is in the output slot, or in the output

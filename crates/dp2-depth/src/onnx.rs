@@ -341,6 +341,19 @@ pub trait TensorSession: Send {
         self.infer(pixels, focal_length_px)
     }
 
+    /// Prepares the session for frames of `frames`. A session that can give
+    /// its model another grid of patches loads the model again for a grid of
+    /// the frames' shape, and [`TensorSession::graph_spec`] then reports the
+    /// new input size. Any other session does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DepthError`] when the model cannot be loaded again.
+    fn fit(&mut self, frames: Dimensions) -> Result<(), DepthError> {
+        let _ = frames;
+        Ok(())
+    }
+
     /// Whether the session can write the depth into a [`SharedTensor`].
     /// When it can, the estimator offers it a buffer on the GPU for each
     /// frame.
@@ -1103,6 +1116,8 @@ pub struct OnnxDepthPro2Estimator<S = DepthSession> {
     focal: FocalSource,
     preprocessing: Preprocessing,
     output: DepthOutput,
+    /// The size of the frames that the session was last asked to fit.
+    fitted_frames: Option<Dimensions>,
     last_timings: Option<StageTimings>,
 }
 
@@ -1159,6 +1174,7 @@ impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
             focal,
             preprocessing: Preprocessing::detect(),
             output: DepthOutput::detect(),
+            fitted_frames: None,
             last_timings: None,
         }
     }
@@ -1271,6 +1287,11 @@ impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
 
 impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
     fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+        if self.fitted_frames.replace(frame.dimensions()) != Some(frame.dimensions())
+            && let Err(err) = self.session.fit(frame.dimensions())
+        {
+            warn!(error = %err, "the model keeps its grid, because the session could not fit it to the frames");
+        }
         let model_dims = self.session.graph_spec().input_dimensions;
         let _span = info_span!(
             "depth_pro_2_infer",
@@ -2099,6 +2120,8 @@ mod tests {
         reads_shared: bool,
         shared_output: SharedOutput,
         calls: Vec<(&'static str, bool)>,
+        /// The frame sizes that the estimator asked the session to fit.
+        fits: Vec<Dimensions>,
     }
 
     /// What a session does with a buffer that the estimator offers it for
@@ -2158,6 +2181,11 @@ mod tests {
             Ok(self.depth())
         }
 
+        fn fit(&mut self, frames: Dimensions) -> Result<(), DepthError> {
+            self.fits.push(frames);
+            Ok(())
+        }
+
         fn writes_shared_tensors(&self) -> bool {
             self.shared_output != SharedOutput::Unsupported
         }
@@ -2208,7 +2236,35 @@ mod tests {
             reads_shared,
             shared_output: SharedOutput::Unsupported,
             calls: Vec::new(),
+            fits: Vec::new(),
         })
+    }
+
+    #[test]
+    fn the_estimator_fits_its_session_once_to_each_run_of_frames_of_one_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
+        let mut estimator = OnnxDepthPro2Estimator::with_session(
+            recording_session(false)?,
+            &FocalLengthPolicy::FixedPx(500.0),
+        );
+        let (small, large) = (Dimensions::new(4, 2)?, Dimensions::new(8, 4)?);
+        let frame = |dimensions: Dimensions| {
+            VideoFrame::packed(
+                dimensions,
+                PixelFormat::Rgb8,
+                0,
+                0,
+                vec![0; dimensions.pixel_count() * 3],
+            )
+        };
+
+        for dimensions in [small, small, large, large, small] {
+            estimator.estimate(&frame(dimensions)?)?;
+        }
+
+        assert_eq!(estimator.session.fits, [small, large, small]);
+        Ok(())
     }
 
     /// An estimator for 4x2 frames whose session treats an offered buffer as
@@ -2364,6 +2420,7 @@ mod tests {
             reads_shared: false,
             shared_output: SharedOutput::Unsupported,
             calls: Vec::new(),
+            fits: Vec::new(),
         };
         let mut estimator =
             OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
@@ -2394,6 +2451,7 @@ mod tests {
             reads_shared: false,
             shared_output: SharedOutput::Unsupported,
             calls: Vec::new(),
+            fits: Vec::new(),
         };
         let mut estimator =
             OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
