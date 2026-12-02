@@ -203,7 +203,7 @@ fn main() -> Result<(), MotionError> {
 fn decode(args: &Args) -> Result<Vec<VideoFrame>, MotionError> {
     let (sender, receiver) = mpsc::channel();
     let playback = GstVideoPlayer.play(
-        &args.video,
+        &std::path::absolute(&args.video)?,
         Dimensions::new(640, 480)?,
         Box::new(move |event| {
             let _ = sender.send(event);

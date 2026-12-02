@@ -181,7 +181,7 @@ fn main() -> Result<(), ActivationsError> {
 
     let (sender, receiver) = mpsc::channel();
     let playback = GstVideoPlayer.play(
-        &args.video,
+        &std::path::absolute(&args.video)?,
         dimensions,
         Box::new(move |event| {
             let _ = sender.send(event);
