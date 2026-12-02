@@ -39,7 +39,10 @@ learning, and IPC adapters through dependency-injection traits:
   `Reset` and `Unload`. `RemoteSession` starts the child, loads a model in it,
   and runs it through `dp2-depth`'s `TensorSession`. The tensors travel through
   sealed memfds, and the `inference-child` check compares the child's depth with
-  the depth that the same model gives in-process. The daemon loads models
+  the depth that the same model gives in-process. A child on MIGraphX reads the
+  input tensor and writes the depth on the GPU, in DMA-BUFs that the daemon
+  exports and the child imports after `BindTensor` and `BindOutput`
+  ([inference-tensors.md](inference-tensors.md)). The daemon loads models
   through `SupervisedSession`. When the child exits, its connection fails, or it
   misses its deadline, the frame gets an error and the session starts a new
   child on a later frame. MIGraphX gets 20 minutes for the first inference,
@@ -63,10 +66,11 @@ learning, and IPC adapters through dependency-injection traits:
 - `crates/dp2-gpu`: the Vulkan compute passes of the GPU frame path, written
   with `ash`, as [gpu-frame-path.md](gpu-frame-path.md) describes. The passes
   import captured frames, write the depth model's input tensor, resize each
-  depth map to the frame, and run the effects. The shaders are WGSL, and
-  `build.rs` compiles them to SPIR-V with `naga`. The tests compare each pass
-  with the CPU code for the same step and run on lavapipe in the `gpu-passes`
-  check.
+  depth map to the frame, and run the effects. A depth map that the inference
+  process wrote into a `DepthBuffer` is copied on the GPU and never read in host
+  memory. The shaders are WGSL, and `build.rs` compiles them to SPIR-V with
+  `naga`. The tests compare each pass with the CPU code for the same step and
+  run on lavapipe in the `gpu-passes` check.
 - `crates/dp2-vaapi`: a Motion JPEG decoder on VA-API, through `cros-libva`. It
   decodes on a thread of its own into linear surfaces, and the GPU importer
   reads the surfaces as DMA-BUFs. It builds on Linux only.
@@ -439,6 +443,12 @@ frame takes more than 15% longer than the baseline's, if the mean relative
 difference from the reference depth grew by more than 0.002, or if more depths
 are not finite. `--allowed-slowdown` and `--allowed-difference` change the two
 limits. A baseline that was recorded with another provider or model is refused.
+
+`--child path/to/dp2` runs the measured model in a `dp2 infer` child, as the
+daemon does. Only then does MIGraphX read the input tensor and write the depth
+on the GPU. `--host-depth` returns the depth through host memory, to measure
+what the depth buffer saves, and the report says which share of the depth maps
+stayed on the GPU.
 
 ## Running the daemon manually
 
