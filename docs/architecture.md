@@ -61,10 +61,16 @@ learning, and IPC adapters through dependency-injection traits:
   `OOMPolicy=continue`, so an out-of-memory kill stops only the child. Outside
   systemd, as with `dp2 run` in a terminal, the child stays in the daemon's
   cgroup.
-- `crates/dp2-gpu`: Vulkan compute passes for the GPU frame path, written with
-  `ash`. The first pass converts NV12 frames to the depth model's input tensor
-  and produces the same tensor as the CPU path. Its tests run on lavapipe in the
-  `gpu-passes` check.
+- `crates/dp2-gpu`: the Vulkan compute passes of the GPU frame path, written
+  with `ash`, as [gpu-frame-path.md](gpu-frame-path.md) describes. The passes
+  import captured frames, write the depth model's input tensor, resize each
+  depth map to the frame, and run the effects. The shaders are WGSL, and
+  `build.rs` compiles them to SPIR-V with `naga`. The tests compare each pass
+  with the CPU code for the same step and run on lavapipe in the `gpu-passes`
+  check.
+- `crates/dp2-vaapi`: a Motion JPEG decoder on VA-API, through `cros-libva`. It
+  decodes on a thread of its own into linear surfaces, and the GPU importer
+  reads the surfaces as DMA-BUFs. It builds on Linux only.
 - `crates/dp2-graph`: ONNX graph inspection and rewriting in Rust, built on
   `prost` and a vendored `onnx.proto`. It extracts subgraphs, exposes
   intermediate tensors as outputs, and converts a model to half precision while
@@ -85,6 +91,10 @@ learning, and IPC adapters through dependency-injection traits:
   plain Rust with unit tests on every platform. The GTK interface builds on
   Linux, follows the daemon's streams on a thread of its own, and makes every
   request through an application action, which `GApplication` exports on D-Bus.
+- `crates/dp2-shell-preview`: the preview that the GNOME Shell extension shows.
+  It consumes the daemon's PipeWire preview streams on the Shell's GLib main
+  context and exposes a Cogl texture through a GObject and a typelib. It builds
+  on Linux only.
 - `crates/dp2-wire-ts`: generates the GNOME Shell extension's wire types and
   decoders from the service's interface description, so the extension decodes
   each reply as the daemon describes it. `just ts-generate` writes the module,
@@ -353,3 +363,29 @@ dp2 run \
 Without `--source`, the daemon opens the default camera if one is available.
 Otherwise, the daemon waits for a client to select a camera or import a video
 over Varlink. Use `--idle` to start without opening any camera.
+
+### Execution provider plugins
+
+ONNX Runtime 1.23 and later also load execution providers from plugin libraries,
+such as the WebGPU provider, which runs on any GPU with a Vulkan driver. Use
+`--provider-library` or the colon-separated list in `DP2_PROVIDER_LIBRARIES` to
+register plugin libraries. `dp2` also registers known plugins in the same
+directory as the ONNX Runtime library. A GPU device from a plugin comes before
+the built-in providers. When you choose a provider with `--execution-provider`,
+`dp2` uses a plugin's device for that provider if one is registered, such as
+AMD's MIGraphX plugin, `libmigraphx-ep.so`. When registering a renamed MIGraphX
+library from the command line, pass
+`--provider-library migraphx-ep=/path/to/library.so`.
+
+### Consumers on WirePlumber 0.5.14
+
+On WirePlumber 0.5.14, a capture stream must specify `media.type=Video` to link
+to the virtual camera. The requirement applies whether the consumer selects the
+camera by `node.name` or by `object.serial`. For example, this pipeline reads
+three frames from the default dp2 output:
+
+```sh
+gst-launch-1.0 pipewiresrc target-object=dp2-depth num-buffers=3 \
+  stream-properties="props,media.type=Video,media.category=Capture,media.role=Camera" \
+  ! fakesink
+```

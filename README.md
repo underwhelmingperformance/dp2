@@ -43,7 +43,8 @@ camera icon appears in the top bar while apps can receive the camera.
 application. Its Effects page has the output preview and the effect's options,
 its Input page has the camera's own preview, the cameras and video files, and
 its Models page downloads, uses and removes depth models. The background service
-starts automatically when you turn the camera on or open the settings.
+starts automatically when you turn the camera on or open the settings. `dp2`
+remembers your camera, effect and model, and starts with them the next time.
 
 |                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
 | :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |
@@ -190,15 +191,17 @@ provided. Both install the settings application unless `installSettings` is
 Extensions and open Quick Settings.
 
 Until a depth model is downloaded, the menu offers to set up depth effects: it
-downloads the Small model from Hugging Face into `~/.cache/dp2/models` and
-checks the file against its published SHA-256 before using it. The top-bar
-indicator shows the download's progress. The settings' Models page offers the
-Small and Base models, **Steady Depth**, which smooths depth over several frames
-at some cost in speed and memory, and **Allow Model Downloads**. The previous
-model keeps running until a new one has loaded, and a download in progress can
-be cancelled. `dp2` checks for enough free disk space before it starts a
-download. **Check Now** downloads a cached model again only when Hugging Face
-publishes a different version.
+downloads the Small model from Hugging Face into `~/.cache/dp2/models`. Each
+version of `dp2` downloads one fixed version of each model and checks the file
+against the SHA-256 that `dp2` itself contains, so a change on Hugging Face does
+not reach your machine unasked. The top-bar indicator shows the download's
+progress. The settings' Models page offers the Small and Base models, **Steady
+Depth**, which smooths depth over several frames at some cost in speed and
+memory, and **Allow Model Downloads**. The previous model keeps running until a
+new one has loaded, and a download in progress can be cancelled. `dp2` checks
+for enough free disk space before it starts a download. **Check Now** asks
+Hugging Face for newer versions of the models that you have and downloads the
+ones that changed. `dp2` then stays on those versions until you check again.
 
 If a download fails, for example because you are offline or low on disk space,
 the indicator shows a badge until you open the menu, and a notification appears
@@ -233,51 +236,38 @@ the system.
 [wireplumber-camera-seat]:
   https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/video.html#logind-integration
 
-On WirePlumber 0.5.14, a capture stream must specify `media.type=Video` to link
-to the virtual camera. The requirement applies whether the consumer selects the
-camera by `node.name` or by `object.serial`. For example, this pipeline reads
-three frames from the default dp2 output:
-
-```sh
-gst-launch-1.0 pipewiresrc target-object=dp2-depth num-buffers=3 \
-  stream-properties="props,media.type=Video,media.category=Capture,media.role=Camera" \
-  ! fakesink
-```
-
 To use an NVIDIA or AMD GPU on NixOS, pass a GPU-enabled ONNX Runtime package
 via `services.dp2.onnxruntimePackage` (for example
 `pkgs.onnxruntime.override { cudaSupport = true; }`). `dp2` detects CUDA,
 MIGraphX, OpenVINO, WebGPU, and CoreML automatically and falls back to CPU when
 no GPU runtime is present.
 
-ONNX Runtime 1.23 and later also load execution providers from plugin libraries,
-such as the WebGPU provider, which runs on any GPU with a Vulkan driver. Use
-`--provider-library` or the colon-separated list in `DP2_PROVIDER_LIBRARIES` to
-register plugin libraries. `dp2` also registers known plugins in the same
-directory as the ONNX Runtime library. A GPU device from a plugin comes before
-the built-in providers. When you choose a provider with `--execution-provider`,
-`dp2` uses a plugin's device for that provider if one is registered, such as
-AMD's MIGraphX plugin, `libmigraphx-ep.so`.
-
-The NixOS and Home Manager modules can register the packaged plugins with
-`services.dp2.executionProviders.migraphx.enable` and
+Two more GPU runtimes come as plugins: AMD's MIGraphX, and WebGPU, which runs on
+any GPU with a Vulkan driver. The NixOS and Home Manager modules register the
+packaged plugins with `services.dp2.executionProviders.migraphx.enable` and
 `services.dp2.executionProviders.webgpu.enable`. Both options default to
 `false`. Set `services.dp2.executionProvider` to `migraphx` or `webgpu` to
-select a provider explicitly.
+select a provider explicitly. [The architecture notes][plugins-doc] describe how
+to register a plugin library by hand.
+
+[plugins-doc]: docs/architecture.md#execution-provider-plugins
 
 The MIGraphX package supports AMD `gfx1152` and `gfx1151` on x86-64 Linux. Set
 `services.dp2.executionProviders.migraphx.gpuTarget` for the host GPU. On NixOS,
 add accounts that run the daemon outside an active local session to
 `services.dp2.executionProviders.migraphx.users`. The NixOS module grants those
 accounts membership in the `render` group. With Home Manager, the host must
-grant the user access to `/dev/kfd` and the GPU's render node. When registering
-a renamed MIGraphX library from the command line, pass
-`--provider-library migraphx-ep=/path/to/library.so`.
+grant the user access to `/dev/kfd` and the GPU's render node.
 
 MIGraphX compiles a model before its first frame, which takes a few minutes.
 `dp2` keeps the compiled program in `$XDG_CACHE_HOME/dp2/compiled`, or in the
 directory given by `--compiled-model-dir`, so later loads of the same model skip
 the compilation.
+
+On MIGraphX, CUDA and WebGPU, `dp2` also prepares a half-precision copy of each
+model the first time that the model runs, checks that its depth matches the
+original, and switches to it. Depth starts on the original model at once and
+becomes faster when the copy is ready.
 
 ### From the command line
 
@@ -319,13 +309,17 @@ It defaults to `https://huggingface.co` and accepts a Hugging Face mirror URL.
 
 ## Performance notes
 
-Frame rate depends on your hardware and chosen Depth Pro 2 model size:
+The virtual camera always runs at your camera's own frame rate. Depth is
+estimated at its own rate, and each frame uses the newest depth map, so a slower
+depth model shows as depth that trails fast movement, not as a slower camera.
+How often depth updates depends on your hardware and the model:
 
-| Hardware and mode                     | Typical frame rate | Notes                                                          |
-| ------------------------------------- | ------------------ | -------------------------------------------------------------- |
-| CPU only (Depth Pro 2 Small, 640×480) | Native camera FPS  | Depth updates 2 to 4 times a second, around 2 in a software VM |
-| NVIDIA GPU (ONNX Runtime CUDA FP16)   | 85 to 114 FPS      | Around 87 FPS in streaming mode on an RTX 3090                 |
-| Passthrough                           | Native camera FPS  | Skips depth estimation completely                              |
+| Hardware and mode                                         | Depth updates per second | Notes                                      |
+| --------------------------------------------------------- | ------------------------ | ------------------------------------------ |
+| CPU only (Depth Pro 2 Small)                              | 2 to 4                   | Around 2 in a software VM                  |
+| AMD Radeon 860M, integrated (MIGraphX, Depth Pro 2 Small) | About 20                 | With or without Steady Depth               |
+| NVIDIA GPU (ONNX Runtime CUDA FP16)                       | 85 to 114                | Around 87 with Steady Depth on an RTX 3090 |
+| Passthrough                                               | None                     | Skips depth estimation completely          |
 
 ## Contributing and internals
 
