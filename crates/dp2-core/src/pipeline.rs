@@ -1809,13 +1809,13 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn stop(&self) {
-        let input_open = {
+        let (input_open, stopped) = {
             let device = lock(&self.inner.output_device);
             let (stopped, queued) = self.inner.source.stop();
             drop(queued);
-            if !stopped {
+            let Some(stopped) = stopped else {
                 return;
-            }
+            };
             if let Some(device) = device.as_deref() {
                 device.disable();
             }
@@ -1824,7 +1824,7 @@ impl PipelineController {
             if !input_open {
                 self.inner.input_preview.clear();
             }
-            input_open
+            (input_open, stopped)
         };
         self.update_status(|status| {
             status.current_fps = None;
@@ -1834,7 +1834,7 @@ impl PipelineController {
             }
             true
         });
-        self.publish_state();
+        stopped.publish(|| self.publish_state());
         info!(input_open, "stopped the camera");
     }
 
@@ -2023,8 +2023,8 @@ impl PipelineController {
             let device = lock(&self.inner.output_device);
             self.inner.source.resume_camera(device.as_deref())
         };
-        if resumed {
-            self.publish_state();
+        if let Some(resumed) = resumed {
+            resumed.publish(|| self.publish_state());
             info!("started the camera with the input that a preview kept open");
             return Ok(());
         }
@@ -2046,13 +2046,13 @@ impl PipelineController {
             let device = lock(&self.inner.output_device);
             self.inner.source.start(opened, device.as_deref())
         };
-        if !started {
+        let Some(started) = started else {
             return Ok(());
-        }
+        };
         if let Some(info) = info {
             self.show_source(&info);
         }
-        self.publish_state();
+        started.publish(|| self.publish_state());
         info!("started the camera");
         Ok(())
     }
@@ -2152,7 +2152,11 @@ impl PipelineController {
 
     /// Decides what [`crate::DynamicVideoSource`] does next with its source.
     pub(crate) fn next_source_step(&self, has_current: bool) -> SourceStep {
-        self.inner.source.next_step(has_current)
+        let (step, changed) = self.inner.source.next_step(has_current);
+        if let Some(changed) = changed {
+            changed.publish(|| self.publish_state());
+        }
+        step
     }
 
     /// Records that a frame arrived from the source, which reports `rate` as
@@ -2172,13 +2176,15 @@ impl PipelineController {
             status.input_format = format;
             changed
         };
-        if self.inner.source.set_live(generation) {
-            self.publish_state_with(|status| {
-                if generation != self.current_source_generation() {
-                    return false;
-                }
-                let had_error = status.source_error.take().is_some();
-                record(status) || had_error
+        if let Some(live) = self.inner.source.set_live(generation) {
+            live.publish(|| {
+                self.publish_state_with(|status| {
+                    if generation != self.current_source_generation() {
+                        return false;
+                    }
+                    let had_error = status.source_error.take().is_some();
+                    record(status) || had_error
+                });
             });
             return;
         }
@@ -2191,21 +2197,20 @@ impl PipelineController {
     pub(crate) fn source_switched(&self) {
         self.mark_depth_stale();
         self.interrupt_frame_stream();
-        self.publish_state();
     }
 
     pub(crate) fn source_released(&self) {
-        self.inner.source.released();
+        let released = self.inner.source.released();
         self.interrupt_frame_stream();
-        self.publish_state();
+        released.publish(|| self.publish_state());
     }
 
     /// Records that the source of `generation` ended and returns whether the
     /// pipeline waits for another source.
     pub(crate) fn source_ended(&self, generation: SourceGeneration) -> bool {
-        let wait = self.inner.source.ended(generation);
+        let (wait, ended) = self.inner.source.ended(generation);
         self.interrupt_frame_stream();
-        self.publish_state();
+        ended.publish(|| self.publish_state());
         wait
     }
 
@@ -2214,10 +2219,12 @@ impl PipelineController {
     /// that ended.
     pub(crate) fn source_failed(&self, generation: SourceGeneration, error: &SourceError) -> bool {
         let reason = error.to_string();
-        let wait = self.inner.source.ended(generation);
+        let (wait, ended) = self.inner.source.ended(generation);
         self.interrupt_frame_stream();
-        self.publish_state_with(|status| {
-            status.source_error.replace(reason.clone()) != Some(reason)
+        ended.publish(|| {
+            self.publish_state_with(|status| {
+                status.source_error.replace(reason.clone()) != Some(reason)
+            });
         });
         wait
     }
@@ -2318,10 +2325,11 @@ impl PipelineController {
 
     /// Records that the pipeline loop has ended.
     fn exited(&self) {
-        self.inner.source.exit();
-        self.publish_state_with(|status| {
-            let had_depth_fps = status.depth_fps.take().is_some();
-            status.current_fps.take().is_some() || had_depth_fps
+        self.inner.source.exit().publish(|| {
+            self.publish_state_with(|status| {
+                let had_depth_fps = status.depth_fps.take().is_some();
+                status.current_fps.take().is_some() || had_depth_fps
+            });
         });
     }
 
