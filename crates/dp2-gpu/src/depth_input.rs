@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_core::DepthMap;
+use zerocopy::IntoBytes;
 
 use crate::resources::HostBuffer;
 
@@ -87,12 +88,7 @@ impl UploadedDepth {
         {
             return;
         }
-        let bytes: Vec<u8> = depth
-            .values()
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        buffer.write(0, &bytes);
+        buffer.write(0, depth.values().as_bytes());
         self.0 = match depth {
             DepthInput::Map(map) => Some(map.clone()),
             DepthInput::Values(_) => None,
