@@ -10,13 +10,7 @@ use tracing_subscriber::{EnvFilter, fmt::format::FmtSpan};
 ///
 /// Interactive terminals receive human-readable pretty output; non-interactive
 /// streams receive structured JSON events.
-///
-/// # Examples
-///
-/// ```
-/// dp2::init_tracing(Some("warn"));
-/// ```
-pub fn init_tracing(filter_directive: Option<&str>) {
+pub(crate) fn init_tracing(filter_directive: Option<&str>) {
     let filter = filter_directive.map_or_else(|| EnvFilter::new("info"), EnvFilter::new);
 
     let builder = tracing_subscriber::fmt()

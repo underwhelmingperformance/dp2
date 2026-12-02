@@ -27,7 +27,7 @@ use zlink::introspect;
 macro_rules! wire_enum {
     (
         $(#[$meta:meta])*
-        $wire:ident = $core:ident as $name:literal {
+        $vis:vis $wire:ident = $core:ident as $name:literal {
             $( $(#[$variant_meta:meta])* $variant:ident ),+ $(,)?
         }
     ) => {
@@ -35,7 +35,7 @@ macro_rules! wire_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
         #[serde(rename_all = "snake_case")]
         #[zlink(rename = $name, rename_all = "snake_case")]
-        pub enum $wire {
+        $vis enum $wire {
             $( $(#[$variant_meta])* $variant ),+
         }
 
@@ -49,13 +49,13 @@ macro_rules! wire_enum {
     };
     (
         $(#[$meta:meta])*
-        $wire:ident <=> $core:ident as $name:literal {
+        $vis:vis $wire:ident <=> $core:ident as $name:literal {
             $( $(#[$variant_meta:meta])* $variant:ident ),+ $(,)?
         }
     ) => {
         wire_enum! {
             $(#[$meta])*
-            $wire = $core as $name {
+            $vis $wire = $core as $name {
                 $( $(#[$variant_meta])* $variant ),+
             }
         }
@@ -125,7 +125,7 @@ impl From<EffectDescriptor> for EffectInfo {
 
 wire_enum! {
     /// Varlink wire representation of an [`EffectGroup`].
-    EffectGroupInfo = EffectGroup as "EffectGroup" {
+    pub EffectGroupInfo = EffectGroup as "EffectGroup" {
         /// Effects that change what is behind the subject.
         Background,
         /// Effects that restyle the whole scene.
@@ -367,7 +367,7 @@ impl From<VideoDeviceDescriptor> for SourceDeviceInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`ModelTier`].
-    ModelTierInfo = ModelTier as "ModelTier" {
+    pub ModelTierInfo = ModelTier as "ModelTier" {
         /// Depth Pro 2 S.
         Small,
         /// Depth Pro 2 B.
@@ -409,7 +409,7 @@ pub struct ModelInfo {
 
 wire_enum! {
     /// Varlink wire representation of an [`ExecutionProvider`].
-    ExecutionProviderInfo = ExecutionProvider as "ExecutionProvider" {
+    pub ExecutionProviderInfo = ExecutionProvider as "ExecutionProvider" {
         /// The CPU.
         Cpu,
         /// NVIDIA CUDA.
@@ -433,7 +433,7 @@ wire_enum! {
 
 wire_enum! {
     /// Varlink wire representation of a [`ComputeDevice`].
-    ComputeDeviceInfo = ComputeDevice as "ComputeDevice" {
+    pub ComputeDeviceInfo = ComputeDevice as "ComputeDevice" {
         /// The CPU.
         Cpu,
         /// A GPU.
@@ -464,7 +464,7 @@ impl From<ExecutionProvider> for AcceleratorInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`CameraState`].
-    CameraStateInfo = CameraState as "CameraState" {
+    pub CameraStateInfo = CameraState as "CameraState" {
         /// The camera was stopped: the input source is released and the virtual
         /// camera is closed.
         Stopped,
@@ -530,7 +530,7 @@ impl From<ModelJobOutcome> for ModelJobOutcomeInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`ModelState`].
-    ModelStateInfo = ModelState as "ModelState" {
+    pub ModelStateInfo = ModelState as "ModelState" {
         /// The weights are on disk, so selecting the model only loads it.
         Local,
         /// Selecting the model downloads the weights first.
@@ -581,7 +581,7 @@ impl From<PreviewFrame> for PreviewFrameInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`CameraDiscoveryIssue`].
-    CameraDiscoveryIssueInfo = CameraDiscoveryIssue as "CameraDiscoveryIssue" {
+    pub CameraDiscoveryIssueInfo = CameraDiscoveryIssue as "CameraDiscoveryIssue" {
         /// The user has no active local seat session and no cameras are visible.
         NoActiveSeat,
     }
@@ -702,30 +702,30 @@ impl From<&PipelineStatus> for StatusSnapshot {
 
 /// Reply payload for `GetStatus` and `WatchStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct StatusReply {
+pub(crate) struct StatusReply {
     /// Current pipeline status snapshot.
-    pub status: StatusSnapshot,
+    pub(crate) status: StatusSnapshot,
 }
 
 /// Reply payload for `ListEffects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct EffectsReply {
+pub(crate) struct EffectsReply {
     /// Registered effects available for runtime switching.
-    pub effects: Vec<EffectInfo>,
+    pub(crate) effects: Vec<EffectInfo>,
 }
 
 /// Reply payload for `GetEffect` and `SetEffect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct EffectReply {
+pub(crate) struct EffectReply {
     /// Active effect settings.
-    pub effect: EffectSettings,
+    pub(crate) effect: EffectSettings,
 }
 
 /// Reply payload for `ListSources`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct SourcesReply {
+pub(crate) struct SourcesReply {
     /// Discovered PipeWire video sources and imported looping videos.
-    pub sources: Vec<SourceDeviceInfo>,
+    pub(crate) sources: Vec<SourceDeviceInfo>,
 }
 
 /// Reply payload for `SetSource` and `ImportVideo`.
@@ -739,7 +739,7 @@ pub struct SourceReply {
 
 wire_enum! {
     /// Varlink wire representation of a [`CaptureFormat`].
-    InputFormatInfo = CaptureFormat as "InputFormat" {
+    pub InputFormatInfo = CaptureFormat as "InputFormat" {
         /// Red, green, blue and alpha bytes.
         Rgba,
         /// Red, green and blue bytes and an unused byte.
@@ -765,7 +765,7 @@ wire_enum! {
 
 wire_enum! {
     /// Varlink wire representation of a [`DownloadPolicy`].
-    DownloadPolicyInfo = DownloadPolicy as "DownloadPolicy" {
+    pub DownloadPolicyInfo = DownloadPolicy as "DownloadPolicy" {
         /// Models are downloaded when they are needed.
         Allowed,
         /// The user turned downloads off, and `SetDownloadsAllowed` can turn
@@ -810,7 +810,7 @@ pub struct ModelsReply {
 
 wire_enum! {
     /// Varlink wire representation of a [`ModelRefreshStatus`].
-    RefreshStatusInfo = ModelRefreshStatus as "RefreshStatus" {
+    pub RefreshStatusInfo = ModelRefreshStatus as "RefreshStatus" {
         /// A newer version was downloaded and installed.
         Updated,
         /// The cached file already matches the remote version.
@@ -845,7 +845,7 @@ impl From<ModelRefreshReport> for ModelRefreshInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`JobKind`].
-    JobKindInfo = JobKind as "JobKind" {
+    pub JobKindInfo = JobKind as "JobKind" {
         /// Download the model if necessary, load it, and make it active.
         SelectModel,
         /// Download the model, and make it active only if no model is active.
@@ -862,7 +862,7 @@ wire_enum! {
 
 wire_enum! {
     /// Varlink wire representation of a [`JobState`].
-    JobStateInfo = JobState as "JobState" {
+    pub JobStateInfo = JobState as "JobState" {
         /// Queued behind another job.
         Waiting,
         /// In progress.
@@ -874,7 +874,7 @@ wire_enum! {
 
 wire_enum! {
     /// Varlink wire representation of a [`JobResult`].
-    JobResultInfo = JobResult as "JobResult" {
+    pub JobResultInfo = JobResult as "JobResult" {
         /// The job completed its work.
         Done,
         /// The job failed. The job's `message` explains why.
@@ -932,27 +932,27 @@ impl From<ModelJob> for ModelJobInfo {
 
 /// Reply payload for `SetModel` and `RefreshModels`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct JobReply {
+pub(crate) struct JobReply {
     /// The queued job, or its latest state when following it.
-    pub job: ModelJobInfo,
+    pub(crate) job: ModelJobInfo,
 }
 
 /// Reply payload for `ListJobs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct JobsReply {
+pub(crate) struct JobsReply {
     /// Unfinished model jobs.
-    pub jobs: Vec<ModelJobInfo>,
+    pub(crate) jobs: Vec<ModelJobInfo>,
 }
 
 /// Reply payload for `GetPreview` and `WatchPreview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct PreviewReply {
+pub(crate) struct PreviewReply {
     /// Downsampled RGBA8 preview frame, or `None` while the stage has no
     /// frame.
-    pub frame: Option<PreviewFrameInfo>,
+    pub(crate) frame: Option<PreviewFrameInfo>,
     /// PipeWire node for a client that requested a video stream.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<PreviewStreamInfo>,
+    pub(crate) stream: Option<PreviewStreamInfo>,
 }
 
 /// The PipeWire node and dimensions of a preview stream.
@@ -966,7 +966,7 @@ pub struct PreviewStreamInfo {
 
 wire_enum! {
     /// Varlink wire representation of a [`PreviewStage`].
-    PreviewStageInfo <=> PreviewStage as "PreviewStage" {
+    pub(crate) PreviewStageInfo <=> PreviewStage as "PreviewStage" {
         /// The frames that the source delivers.
         Input,
         /// The frames that the virtual camera publishes.
@@ -976,15 +976,15 @@ wire_enum! {
 
 /// Reply payload for state-mutating control operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct AckReply {
+pub(crate) struct AckReply {
     /// Always `true` when the request was accepted.
-    pub ok: bool,
+    pub(crate) ok: bool,
 }
 
 wire_enum! {
     /// Varlink wire representation of a [`Colormap`]. Its names are
     /// [`Colormap::name`].
-    ColormapInfo <=> Colormap as "Colormap" {
+    pub ColormapInfo <=> Colormap as "Colormap" {
         /// The Turbo palette.
         Turbo,
         /// The Viridis palette.

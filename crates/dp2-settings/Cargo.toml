@@ -20,11 +20,11 @@ workspace = true
 
 [dependencies]
 dp2-core.workspace = true
-dp2-varlink.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+dp2-varlink.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
 
@@ -32,6 +32,7 @@ rstest.workspace = true
 adw.workspace = true
 async-channel.workspace = true
 base64.workspace = true
+dp2-varlink.workspace = true
 futures-util.workspace = true
 gettext-rs.workspace = true
 gstreamer.workspace = true

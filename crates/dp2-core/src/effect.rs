@@ -336,7 +336,8 @@ pub enum BuiltInEffect {
 
 /// Wraps each effect that an [`EffectRegistry`] builds, for example to run
 /// it on a GPU.
-pub type EffectDecorator = Box<dyn Fn(Box<dyn FrameEffect>) -> Box<dyn FrameEffect> + Send + Sync>;
+pub(crate) type EffectDecorator =
+    Box<dyn Fn(Box<dyn FrameEffect>) -> Box<dyn FrameEffect> + Send + Sync>;
 
 /// A frame transformation that can be swapped at runtime inside the pipeline.
 pub trait FrameEffect: Send + Sync {
@@ -370,7 +371,7 @@ pub trait FrameEffect: Send + Sync {
 }
 
 /// Constructs configured [`FrameEffect`] instances from an [`EffectConfig`].
-pub trait EffectFactory: Send + Sync {
+pub(crate) trait EffectFactory: Send + Sync {
     /// Returns the descriptor of the effect that this factory builds.
     fn descriptor(&self) -> EffectDescriptor;
 
@@ -455,18 +456,7 @@ impl EffectRegistry {
 
     /// Registers a new effect factory, replacing any existing factory with the
     /// same identifier.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::{DepthMapConfig, EffectConfig, EffectRegistry};
-    ///
-    /// let registry = EffectRegistry::with_builtin_effects();
-    /// let effect = registry.build(&EffectConfig::DepthMap(DepthMapConfig::default()))?;
-    /// assert!(effect.requires_depth());
-    /// # Ok::<(), dp2_core::EffectError>(())
-    /// ```
-    pub fn register(&mut self, factory: Box<dyn EffectFactory>) {
+    fn register(&mut self, factory: Box<dyn EffectFactory>) {
         let id = factory.descriptor().id;
         self.factories.insert(id, factory);
     }

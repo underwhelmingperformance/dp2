@@ -21,26 +21,18 @@ const DEFAULT_DEPTH_MAP: DepthMapSettings = DepthMapSettings {
 
 /// Effects in one group of the effect list, in the daemon's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectGroupView<'a> {
+pub(crate) struct EffectGroupView<'a> {
     /// The group, or `None` for effects listed on their own, such as No
     /// Effect.
-    pub group: Option<EffectGroupInfo>,
+    pub(crate) group: Option<EffectGroupInfo>,
     /// The effects.
-    pub effects: Vec<&'a EffectInfo>,
+    pub(crate) effects: Vec<&'a EffectInfo>,
 }
 
 /// Groups `effects` for the effect list: the background, scene and depth
 /// view groups in that order, then the effects without a group.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_settings::effect_groups;
-///
-/// assert!(effect_groups(&[]).is_empty());
-/// ```
 #[must_use]
-pub fn effect_groups(effects: &[EffectInfo]) -> Vec<EffectGroupView<'_>> {
+pub(crate) fn effect_groups(effects: &[EffectInfo]) -> Vec<EffectGroupView<'_>> {
     [
         Some(EffectGroupInfo::Background),
         Some(EffectGroupInfo::Scene),
@@ -82,29 +74,11 @@ fn depth_map_field(
 }
 
 /// Returns the value of `parameter` in `settings`, or its default.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_settings::parameter_value;
-/// use dp2_varlink::{EffectParameterInfo, EffectSettings, ParameterKindInfo};
-///
-/// let strength = EffectParameterInfo {
-///     key: "strength".into(),
-///     label: "Blur Strength".into(),
-///     default: "medium".into(),
-///     kind: ParameterKindInfo::Choice,
-///     choices: Vec::new(),
-/// };
-/// let settings = EffectSettings {
-///     id: "background-blur".into(),
-///     depth_map: None,
-///     parameters: None,
-/// };
-/// assert_eq!(parameter_value(&settings, &strength), "medium");
-/// ```
 #[must_use]
-pub fn parameter_value(settings: &EffectSettings, parameter: &EffectParameterInfo) -> String {
+pub(crate) fn parameter_value(
+    settings: &EffectSettings,
+    parameter: &EffectParameterInfo,
+) -> String {
     let Some(field) = depth_map_field(settings, parameter) else {
         return settings
             .parameters
@@ -122,30 +96,8 @@ pub fn parameter_value(settings: &EffectSettings, parameter: &EffectParameterInf
 
 /// Returns a copy of `settings` with `parameter` set to `value`, or `None`
 /// if `value` is not a colour map that the depth map knows.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_settings::{parameter_value, with_parameter};
-/// use dp2_varlink::{EffectParameterInfo, EffectSettings, ParameterKindInfo};
-///
-/// let strength = EffectParameterInfo {
-///     key: "strength".into(),
-///     label: "Blur Strength".into(),
-///     default: "medium".into(),
-///     kind: ParameterKindInfo::Choice,
-///     choices: Vec::new(),
-/// };
-/// let settings = EffectSettings {
-///     id: "background-blur".into(),
-///     depth_map: None,
-///     parameters: None,
-/// };
-/// let changed = with_parameter(&settings, &strength, "strong").expect("a plain parameter");
-/// assert_eq!(parameter_value(&changed, &strength), "strong");
-/// ```
 #[must_use]
-pub fn with_parameter(
+pub(crate) fn with_parameter(
     settings: &EffectSettings,
     parameter: &EffectParameterInfo,
     value: &str,
@@ -257,6 +209,27 @@ mod tests {
                 value.to_owned()
             ))
         );
+    }
+
+    #[rstest]
+    #[case::not_set(None, "medium")]
+    #[case::set(Some(BTreeMap::from([("strength".to_owned(), "strong".to_owned())])), "strong")]
+    fn a_parameter_without_a_value_has_its_default(
+        #[case] parameters: Option<BTreeMap<String, String>>,
+        #[case] expected: &str,
+    ) {
+        let settings = EffectSettings {
+            id: "background-blur".into(),
+            depth_map: None,
+            parameters,
+        };
+
+        let value = parameter_value(
+            &settings,
+            &parameter("strength", ParameterKindInfo::Choice, "medium"),
+        );
+
+        assert_eq!(value, expected);
     }
 
     #[test]

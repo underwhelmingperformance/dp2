@@ -41,9 +41,10 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use tracing::{error, info, warn};
 
 use crate::{
-    AppError, Cli, Command, MotionCompensationArg, RefreshFailure, RunArgs, StartupSource,
-    default_varlink_socket, init_tracing,
+    AppError, RefreshFailure,
+    cli::{Cli, Command, MotionCompensationArg, RunArgs, StartupSource, default_varlink_socket},
     lifecycle::Lifecycle,
+    observability::init_tracing,
     settings::{
         FileSettingsStore, NoSettingsDirectory, RememberedChoices, SavedSettings,
         startup_download_policy,
@@ -99,21 +100,7 @@ pub fn entry() -> ExitCode {
 ///
 /// Returns [`AppError`] when configuration, PipeWire, depth inference, or
 /// Varlink IPC fails.
-///
-/// # Examples
-///
-/// ```no_run
-/// use clap::Parser;
-/// use dp2::{Cli, run_command};
-///
-/// # async fn example() -> Result<(), dp2::AppError> {
-/// let cli = Cli::try_parse_from(["dp2", "status", "--socket", "/tmp/dp2.sock"]).unwrap();
-/// let mut out = Vec::new();
-/// run_command(cli, None, &mut out).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn run_command<W: Write>(
+async fn run_command<W: Write>(
     cli: Cli,
     xdg_runtime_dir: Option<&Path>,
     writer: &mut W,
@@ -1180,7 +1167,7 @@ mod tests {
     use super::*;
 
     fn run_args(flags: &[&str]) -> Result<RunArgs, clap::Error> {
-        let cli = crate::Cli::try_parse_from(["dp2", "run"].iter().chain(flags))?;
+        let cli = Cli::try_parse_from(["dp2", "run"].iter().chain(flags))?;
         let Command::Run(args) = cli.command else {
             panic!("expected run")
         };

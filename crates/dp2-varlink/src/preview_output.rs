@@ -12,7 +12,7 @@ use dp2_core::{
 };
 use tokio_util::task::TaskTracker;
 
-use crate::{Dp2ServiceError, PreviewReply, PreviewStreamInfo, work::DeferredDrop};
+use crate::{Dp2ServiceError, PreviewStreamInfo, types::PreviewReply, work::DeferredDrop};
 
 #[derive(Default)]
 pub(crate) struct PreviewOutputs {

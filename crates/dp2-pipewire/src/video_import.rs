@@ -108,21 +108,8 @@ pub trait VideoPlayer: Send + Sync {
 }
 
 /// Converts a video file path into a deterministic PipeWire `node.name` slug.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::Path;
-///
-/// use dp2_pipewire::slugify_video_node_name;
-///
-/// assert_eq!(
-///     slugify_video_node_name(Path::new("/tmp/My Flower (1).webm")),
-///     "dp2-video-my-flower-1"
-/// );
-/// ```
 #[must_use]
-pub fn slugify_video_node_name(path: &Path) -> String {
+pub(crate) fn slugify_video_node_name(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
 
     let mut slug = String::from("dp2-video-");

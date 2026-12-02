@@ -22,9 +22,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::{
-    CONVERSION_VERSION, CheckEnvironment, Commit, Download, ExecutionProviderPreference,
-    ModelMetadata, ModelSource, RemoteError, RemoteFile, RemoteRevision, Sha256Digest,
-    VariantCheck, VariantKind,
+    CheckEnvironment, Commit, Download, ExecutionProviderPreference, ModelMetadata, ModelSource,
+    RemoteError, RemoteFile, RemoteRevision, Sha256Digest, VariantCheck, VariantKind,
+    variant::CONVERSION_VERSION,
 };
 
 /// A partial download is kept so the next attempt can resume it. One that
@@ -284,23 +284,8 @@ pub enum ModelStoreError {
 /// of space or that a disk quota was exceeded. The standard library maps
 /// `ENOSPC` to [`io::ErrorKind::StorageFull`] and `EDQUOT` to
 /// [`io::ErrorKind::QuotaExceeded`] on every Unix platform.
-///
-/// # Examples
-///
-/// ```
-/// use std::io;
-///
-/// use dp2_depth::is_disk_full_error;
-///
-/// let enospc = io::Error::new(io::ErrorKind::StorageFull, "no space left");
-/// assert!(is_disk_full_error(&enospc));
-/// assert!(!is_disk_full_error(&io::Error::new(
-///     io::ErrorKind::NotFound,
-///     "missing"
-/// )));
-/// ```
 #[must_use]
-pub fn is_disk_full_error(err: &io::Error) -> bool {
+pub(crate) fn is_disk_full_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded

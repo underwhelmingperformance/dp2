@@ -9,16 +9,20 @@ mod helpers;
 mod tests;
 
 pub use blur::{
-    BackdropStyle, BackgroundBlurConfig, BackgroundBlurEffect, BackgroundBlurEffectFactory,
-    BackgroundReplaceConfig, BackgroundReplaceEffect, BackgroundReplaceEffectFactory,
-    DepthOfFieldConfig, DepthOfFieldEffect, DepthOfFieldEffectFactory,
+    BackdropStyle, BackgroundBlurConfig, BackgroundBlurEffect, BackgroundReplaceConfig,
+    BackgroundReplaceEffect, DepthOfFieldConfig, DepthOfFieldEffect,
+};
+pub(crate) use blur::{
+    BackgroundBlurEffectFactory, BackgroundReplaceEffectFactory, DepthOfFieldEffectFactory,
 };
 pub use creative::{
-    Anaglyph3dConfig, Anaglyph3dEffect, Anaglyph3dEffectFactory, AnaglyphStrength, ColourPopConfig,
-    ColourPopEffect, ColourPopEffectFactory, ColourPopStyle, ContourSpacing, ContourStyle,
-    DepthContoursConfig, DepthContoursEffect, DepthContoursEffectFactory, DepthFogConfig,
-    DepthFogEffect, DepthFogEffectFactory, DepthRelightConfig, DepthRelightEffect,
-    DepthRelightEffectFactory, FogDensity, FogTint, RelightPreset, SplitViewConfig,
-    SplitViewEffect, SplitViewEffectFactory,
+    Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, ColourPopConfig, ColourPopEffect,
+    ColourPopStyle, ContourSpacing, ContourStyle, DepthContoursConfig, DepthContoursEffect,
+    DepthFogConfig, DepthFogEffect, DepthRelightConfig, DepthRelightEffect, FogDensity, FogTint,
+    RelightPreset, SplitViewConfig, SplitViewEffect,
 };
-pub use helpers::{auto_subject_depth_meters, box_blur_rgb8, parse_hex_rgb};
+pub(crate) use creative::{
+    Anaglyph3dEffectFactory, ColourPopEffectFactory, DepthContoursEffectFactory,
+    DepthFogEffectFactory, DepthRelightEffectFactory, SplitViewEffectFactory,
+};
+pub use helpers::auto_subject_depth_meters;

@@ -51,8 +51,6 @@ pub use gpu_frame::{GpuFrame, PassInput};
 pub use importer::GpuImporter;
 pub use lazy_context::{GpuPolicy, LazyGpuContext};
 #[cfg(target_os = "linux")]
-pub use mapped_memfd::MappedMemfd;
-#[cfg(target_os = "linux")]
 pub use output_memory::GpuOutputAllocator;
 pub use preprocess::Preprocessor;
 pub use subject_depth::SubjectDepthPass;

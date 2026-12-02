@@ -9,9 +9,9 @@ use super::helpers::{
     output_frame, require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
-    BuiltInEffect, Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory,
-    EffectGroup, EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
-    effect::colormap_spec,
+    BuiltInEffect, Colormap, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectGroup,
+    EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
+    effect::{EffectFactory, colormap_spec},
 };
 
 #[expect(
@@ -236,7 +236,7 @@ impl FrameEffect for ColourPopEffect {
 
 /// Built-in factory for [`ColourPopEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ColourPopEffectFactory;
+pub(crate) struct ColourPopEffectFactory;
 
 impl EffectFactory for ColourPopEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -513,7 +513,7 @@ impl FrameEffect for DepthFogEffect {
 
 /// Built-in factory for [`DepthFogEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DepthFogEffectFactory;
+pub(crate) struct DepthFogEffectFactory;
 
 impl EffectFactory for DepthFogEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -793,7 +793,7 @@ impl FrameEffect for DepthContoursEffect {
 
 /// Built-in factory for [`DepthContoursEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DepthContoursEffectFactory;
+pub(crate) struct DepthContoursEffectFactory;
 
 impl EffectFactory for DepthContoursEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -1046,7 +1046,7 @@ impl FrameEffect for DepthRelightEffect {
 
 /// Built-in factory for [`DepthRelightEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DepthRelightEffectFactory;
+pub(crate) struct DepthRelightEffectFactory;
 
 impl EffectFactory for DepthRelightEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -1271,7 +1271,7 @@ impl FrameEffect for Anaglyph3dEffect {
 
 /// Built-in factory for [`Anaglyph3dEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Anaglyph3dEffectFactory;
+pub(crate) struct Anaglyph3dEffectFactory;
 
 impl EffectFactory for Anaglyph3dEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -1411,7 +1411,7 @@ impl FrameEffect for SplitViewEffect {
 
 /// Built-in factory for [`SplitViewEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SplitViewEffectFactory;
+pub(crate) struct SplitViewEffectFactory;
 
 impl EffectFactory for SplitViewEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {

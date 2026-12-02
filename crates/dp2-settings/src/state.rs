@@ -9,13 +9,13 @@ use dp2_varlink::{
 };
 
 use crate::{
-    ModelsView, PerformanceWarning,
-    performance::{loading_model, performance_warning},
+    models::ModelsView,
+    performance::{PerformanceWarning, loading_model, performance_warning},
 };
 
 /// Whether the app is connected to the daemon.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Connection {
+pub(crate) enum Connection {
     /// The app is connecting.
     #[default]
     Connecting,
@@ -27,7 +27,7 @@ pub enum Connection {
 
 /// Something that the daemon or the connection reported.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Event {
+pub(crate) enum Event {
     /// The app connected and listed the daemon's effects.
     Connected {
         /// The effects that the daemon offers.
@@ -67,7 +67,7 @@ pub enum Event {
 /// The part of the state that an event changed, so a view redraws only what
 /// depends on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
+pub(crate) enum Change {
     /// The connection, and with it everything else.
     Connection,
     /// The status.
@@ -85,7 +85,7 @@ pub enum Change {
 /// Everything that the settings window shows, as the daemon last reported
 /// it.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct SettingsState {
+pub(crate) struct SettingsState {
     connection: Connection,
     effects: Vec<EffectInfo>,
     status: Option<StatusSnapshot>,
@@ -101,22 +101,7 @@ impl SettingsState {
     /// When the connection is lost the previews are cleared, because no new
     /// frames arrive. The rest is kept, so the window can show the last known
     /// state behind the reconnection prompt.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::{Change, Connection, Event, SettingsState};
-    ///
-    /// let mut state = SettingsState::default();
-    /// let change = state.apply(Event::Connected {
-    ///     effects: Vec::new(),
-    /// });
-    /// assert_eq!(
-    ///     (change, state.connection()),
-    ///     (Change::Connection, Connection::Connected)
-    /// );
-    /// ```
-    pub fn apply(&mut self, event: Event) -> Change {
+    pub(crate) fn apply(&mut self, event: Event) -> Change {
         match event {
             Event::Connected { effects } => {
                 self.connection = Connection::Connected;
@@ -164,76 +149,32 @@ impl SettingsState {
     }
 
     /// Returns whether the app is connected.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::{Connection, SettingsState};
-    ///
-    /// assert_eq!(
-    ///     SettingsState::default().connection(),
-    ///     Connection::Connecting
-    /// );
-    /// ```
     #[must_use]
-    pub const fn connection(&self) -> Connection {
+    pub(crate) const fn connection(&self) -> Connection {
         self.connection
     }
 
     /// Returns the effects that the daemon offers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert!(SettingsState::default().effects().is_empty());
-    /// ```
     #[must_use]
-    pub fn effects(&self) -> &[EffectInfo] {
+    pub(crate) fn effects(&self) -> &[EffectInfo] {
         &self.effects
     }
 
     /// Returns the daemon's status, once it has reported one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert_eq!(SettingsState::default().status(), None);
-    /// ```
     #[must_use]
-    pub const fn status(&self) -> Option<&StatusSnapshot> {
+    pub(crate) const fn status(&self) -> Option<&StatusSnapshot> {
         self.status.as_ref()
     }
 
     /// Returns the cameras and imported videos.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert!(SettingsState::default().sources().is_empty());
-    /// ```
     #[must_use]
-    pub fn sources(&self) -> &[SourceDeviceInfo] {
+    pub(crate) fn sources(&self) -> &[SourceDeviceInfo] {
         &self.sources
     }
 
     /// Returns the newest frame of `stage`, if there is one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::PreviewStage;
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert_eq!(SettingsState::default().preview(PreviewStage::Input), None);
-    /// ```
     #[must_use]
-    pub const fn preview(&self, stage: PreviewStage) -> Option<&PreviewFrameInfo> {
+    pub(crate) const fn preview(&self, stage: PreviewStage) -> Option<&PreviewFrameInfo> {
         match stage {
             PreviewStage::Input => self.input_preview.as_ref(),
             PreviewStage::Output => self.output_preview.as_ref(),
@@ -242,16 +183,8 @@ impl SettingsState {
 
     /// Returns the model rows, the Steady Depth switch and the download
     /// policy, once the daemon has reported its models.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert_eq!(SettingsState::default().models(), None);
-    /// ```
     #[must_use]
-    pub fn models(&self) -> Option<ModelsView> {
+    pub(crate) fn models(&self) -> Option<ModelsView> {
         let active = self
             .status
             .as_ref()
@@ -263,16 +196,8 @@ impl SettingsState {
 
     /// Whether the daemon moves each depth map along with the picture, once
     /// the daemon's status is known.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert_eq!(SettingsState::default().motion_compensation(), None);
-    /// ```
     #[must_use]
-    pub fn motion_compensation(&self) -> Option<bool> {
+    pub(crate) fn motion_compensation(&self) -> Option<bool> {
         self.status
             .as_ref()
             .map(|status| status.motion_compensation)
@@ -280,16 +205,8 @@ impl SettingsState {
 
     /// Whether the active effect has no depth because its model is loading:
     /// for the first time, or again after the daemon unloaded it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert!(!SettingsState::default().loading_model());
-    /// ```
     #[must_use]
-    pub fn loading_model(&self) -> bool {
+    pub(crate) fn loading_model(&self) -> bool {
         let jobs = self.models.as_ref().map_or(&[][..], |models| &models.jobs);
         self.status
             .as_ref()
@@ -299,16 +216,8 @@ impl SettingsState {
     /// Returns the warning to show under the previews when depth estimation
     /// runs on the CPU or cannot keep up with the input. While the model
     /// loads, depth has no speed to judge.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::SettingsState;
-    ///
-    /// assert_eq!(SettingsState::default().performance_warning(), None);
-    /// ```
     #[must_use]
-    pub fn performance_warning(&self) -> Option<PerformanceWarning> {
+    pub(crate) fn performance_warning(&self) -> Option<PerformanceWarning> {
         if self.loading_model() {
             return None;
         }
@@ -328,7 +237,137 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::testing::{frame, status};
+    use crate::testing::{catalogue, effects, frame, status};
+
+    fn camera() -> SourceDeviceInfo {
+        SourceDeviceInfo {
+            name: "cam0".into(),
+            description: "Camera".into(),
+            is_imported_video: false,
+            video_path: None,
+        }
+    }
+
+    #[test]
+    fn a_new_state_is_connecting_and_empty() {
+        let state = SettingsState::default();
+
+        assert_eq!(
+            (
+                state.connection(),
+                state.effects(),
+                state.status(),
+                state.sources(),
+                state.preview(PreviewStage::Input),
+                state.preview(PreviewStage::Output),
+                state.models(),
+                state.loading_model(),
+                state.performance_warning(),
+            ),
+            (
+                Connection::Connecting,
+                &[][..],
+                None,
+                &[][..],
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn the_state_keeps_what_the_daemon_reports() {
+        let mut state = SettingsState::default();
+
+        let changes = [
+            Event::Connected { effects: effects() },
+            Event::Status(Box::new(status())),
+            Event::Sources(vec![camera()]),
+            Event::Models(catalogue(&[])),
+        ]
+        .map(|event| state.apply(event));
+
+        assert_eq!(
+            (
+                changes,
+                state.connection(),
+                state.effects(),
+                state.status(),
+                state.sources(),
+                state.models(),
+            ),
+            (
+                [
+                    Change::Connection,
+                    Change::Status,
+                    Change::Sources,
+                    Change::Models,
+                ],
+                Connection::Connected,
+                &effects()[..],
+                Some(&status()),
+                &[camera()][..],
+                Some(ModelsView::new(&catalogue(&[]), None)),
+            )
+        );
+    }
+
+    #[test]
+    fn connecting_again_after_a_lost_connection_shows_the_app_as_connecting() {
+        let mut state = SettingsState::default();
+        state.apply(Event::Lost);
+
+        let change = state.apply(Event::Reconnecting);
+
+        assert_eq!(
+            (change, state.connection()),
+            (Change::Connection, Connection::Connecting)
+        );
+    }
+
+    #[test]
+    fn a_failed_request_reports_its_message_and_changes_nothing() {
+        let mut state = SettingsState::default();
+
+        let change = state.apply(Event::Failed {
+            message: "offline".into(),
+        });
+
+        assert_eq!(
+            (change, state),
+            (Change::Failed("offline".into()), SettingsState::default())
+        );
+    }
+
+    #[test]
+    fn a_new_preview_stream_clears_the_frame_of_its_stage() {
+        let mut state = SettingsState::default();
+        state.apply(Event::Preview {
+            stage: PreviewStage::Input,
+            frame: Some(frame(1)),
+        });
+        state.apply(Event::Preview {
+            stage: PreviewStage::Output,
+            frame: Some(frame(2)),
+        });
+
+        let change = state.apply(Event::PreviewStream {
+            stage: PreviewStage::Input,
+            stream: None,
+        });
+
+        assert_eq!(
+            (
+                change,
+                state.preview(PreviewStage::Input),
+                state.preview(PreviewStage::Output),
+            ),
+            (Change::Preview(PreviewStage::Input), None, Some(&frame(2)))
+        );
+    }
 
     #[test]
     fn losing_the_connection_clears_the_previews_and_keeps_the_rest() {

@@ -10,7 +10,7 @@ use dp2_varlink::{
 /// A model size that the settings offer. Each size has a steady file, which
 /// smooths depth over several frames, and a faster single-frame file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelSize {
+pub(crate) enum ModelSize {
     /// The fastest size.
     Small,
     /// More detail, slower.
@@ -19,7 +19,7 @@ pub enum ModelSize {
 
 impl ModelSize {
     /// Every size, in the order that the settings list them.
-    pub const ALL: [Self; 2] = [Self::Small, Self::Base];
+    pub(crate) const ALL: [Self; 2] = [Self::Small, Self::Base];
 
     const fn tier(self) -> ModelTierInfo {
         match self {
@@ -35,7 +35,7 @@ impl ModelSize {
 
 /// What a size's row offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SizeState {
+pub(crate) enum SizeState {
     /// The wanted file is not downloaded.
     Remote,
     /// A job downloads or loads one of the size's files.
@@ -63,54 +63,34 @@ pub enum SizeState {
 
 /// One size's row on the Models page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SizeRow {
+pub(crate) struct SizeRow {
     /// The size.
-    pub size: ModelSize,
+    pub(crate) size: ModelSize,
     /// The file to download or use for the Steady Depth setting.
-    pub wanted: String,
+    pub(crate) wanted: String,
     /// What the row offers.
-    pub state: SizeState,
+    pub(crate) state: SizeState,
     /// The size's files that can be removed now.
-    pub removable: Vec<String>,
+    pub(crate) removable: Vec<String>,
     /// The size's files.
-    pub files: Vec<ModelFile>,
+    pub(crate) files: Vec<ModelFile>,
 }
 
 /// One file of a size.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelFile {
+pub(crate) struct ModelFile {
     /// The model's id.
-    pub id: String,
+    pub(crate) id: String,
     /// Whether the file is the steady one.
-    pub steady: bool,
+    pub(crate) steady: bool,
     /// Whether the file is downloaded.
-    pub local: bool,
+    pub(crate) local: bool,
 }
 
 impl SizeRow {
     /// Returns the file of this size for the Steady Depth setting `steady`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::{ModelFile, ModelSize, SizeRow, SizeState};
-    ///
-    /// let file = ModelFile {
-    ///     id: "s-stream4".into(),
-    ///     steady: true,
-    ///     local: false,
-    /// };
-    /// let row = SizeRow {
-    ///     size: ModelSize::Small,
-    ///     wanted: file.id.clone(),
-    ///     state: SizeState::Remote,
-    ///     removable: Vec::new(),
-    ///     files: vec![file.clone()],
-    /// };
-    /// assert_eq!(row.file(true), Some(&file));
-    /// ```
     #[must_use]
-    pub fn file(&self, steady: bool) -> Option<&ModelFile> {
+    pub(crate) fn file(&self, steady: bool) -> Option<&ModelFile> {
         self.files.iter().find(|file| file.steady == steady)
     }
 }
@@ -119,14 +99,14 @@ impl SizeRow {
 /// track shows the setting of the running model, so the two differ while the
 /// other file of the active size downloads or loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SteadySwitch {
+pub(crate) struct SteadySwitch {
     /// The requested setting.
-    pub requested: bool,
+    pub(crate) requested: bool,
     /// The setting of the active model.
-    pub running: bool,
+    pub(crate) running: bool,
     /// The job that switches to the requested setting, if one is
     /// unfinished. Cancelling it turns the knob back.
-    pub job: Option<u64>,
+    pub(crate) job: Option<u64>,
 }
 
 /// Steady Depth is on until the user turns it off.
@@ -134,44 +114,27 @@ const DEFAULT_STEADY: bool = true;
 
 /// What the Models page and the guided setup show.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelsView {
+pub(crate) struct ModelsView {
     /// One row per size.
-    pub sizes: Vec<SizeRow>,
+    pub(crate) sizes: Vec<SizeRow>,
     /// The Steady Depth switch.
-    pub steady: SteadySwitch,
+    pub(crate) steady: SteadySwitch,
     /// The size of the active model, if a model is active.
-    pub active: Option<ModelSize>,
+    pub(crate) active: Option<ModelSize>,
     /// Whether any size has a downloaded file. Without one, effects that need
     /// depth offer the guided setup.
-    pub any_local: bool,
+    pub(crate) any_local: bool,
     /// Whether the daemon may download models.
-    pub downloads: DownloadPolicyInfo,
+    pub(crate) downloads: DownloadPolicyInfo,
     /// Whether a job checks the downloaded models for newer versions.
-    pub refreshing: bool,
+    pub(crate) refreshing: bool,
 }
 
 impl ModelsView {
     /// Derives the view from the daemon's models and jobs and the id of the
     /// active model.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::ModelsView;
-    /// use dp2_varlink::{DownloadPolicyInfo, ModelsStateReply};
-    ///
-    /// let view = ModelsView::new(
-    ///     &ModelsStateReply {
-    ///         models: Vec::new(),
-    ///         jobs: Vec::new(),
-    ///         downloads: DownloadPolicyInfo::Allowed,
-    ///     },
-    ///     None,
-    /// );
-    /// assert!(!view.any_local);
-    /// ```
     #[must_use]
-    pub fn new(models: &ModelsStateReply, active: Option<&str>) -> Self {
+    pub(crate) fn new(models: &ModelsStateReply, active: Option<&str>) -> Self {
         let active_model = models
             .models
             .iter()
@@ -204,25 +167,8 @@ impl ModelsView {
     }
 
     /// Returns the row of `size`, if the daemon offers it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_settings::{ModelSize, ModelsView};
-    /// use dp2_varlink::{DownloadPolicyInfo, ModelsStateReply};
-    ///
-    /// let view = ModelsView::new(
-    ///     &ModelsStateReply {
-    ///         models: Vec::new(),
-    ///         jobs: Vec::new(),
-    ///         downloads: DownloadPolicyInfo::Allowed,
-    ///     },
-    ///     None,
-    /// );
-    /// assert_eq!(view.size(ModelSize::Small), None);
-    /// ```
     #[must_use]
-    pub fn size(&self, size: ModelSize) -> Option<&SizeRow> {
+    pub(crate) fn size(&self, size: ModelSize) -> Option<&SizeRow> {
         self.sizes.iter().find(|row| row.size == size)
     }
 }
@@ -341,6 +287,28 @@ mod tests {
                 local: false,
             },
         ]
+    }
+
+    #[rstest]
+    #[case::steady(true, "s-stream4")]
+    #[case::plain(false, "s")]
+    fn a_row_gives_the_file_for_the_steady_depth_setting(#[case] steady: bool, #[case] id: &str) {
+        let row = SizeRow {
+            size: ModelSize::Small,
+            wanted: "s-stream4".into(),
+            state: SizeState::Remote,
+            removable: Vec::new(),
+            files: remote_files("s"),
+        };
+
+        assert_eq!(
+            row.file(steady),
+            Some(&ModelFile {
+                id: id.into(),
+                steady,
+                local: false,
+            })
+        );
     }
 
     #[test]

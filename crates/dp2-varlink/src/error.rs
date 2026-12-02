@@ -229,7 +229,7 @@ impl From<ModelControlError> for Dp2ServiceError {
 }
 
 /// Transport, protocol, and service errors returned by
-/// [`crate::Dp2VarlinkClient`] and [`crate::serve_on_socket`].
+/// [`crate::Dp2VarlinkClient`] and [`crate::serve_on_listener`].
 #[derive(Debug, Error)]
 pub enum VarlinkError {
     /// Underlying Varlink transport or framing error.

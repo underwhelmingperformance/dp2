@@ -12,10 +12,13 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, Dp2ServiceError, EffectInfo, EffectReply, EffectSettings, EffectsReply, JobReply,
-    JobStateInfo, JobsReply, ModelJobInfo, ModelsReply, ModelsStateReply, PreviewFrameInfo,
-    PreviewReply, PreviewStageInfo, PreviewStreamInfo, SourceDeviceInfo, SourceReply, SourcesReply,
-    StatusReply, StatusSnapshot, VarlinkError,
+    Dp2ServiceError, EffectInfo, EffectSettings, JobStateInfo, ModelJobInfo, ModelsReply,
+    ModelsStateReply, PreviewFrameInfo, PreviewStreamInfo, SourceDeviceInfo, SourceReply,
+    StatusSnapshot, VarlinkError,
+    types::{
+        AckReply, EffectReply, EffectsReply, JobReply, JobsReply, PreviewReply, PreviewStageInfo,
+        SourcesReply, StatusReply,
+    },
 };
 
 #[proxy("uk.org.orangesquash.dp2")]
@@ -1168,7 +1171,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        DownloadPolicyInfo, JobKindInfo, JobResultInfo, serve_on_listener, serve_on_socket,
+        DownloadPolicyInfo, JobKindInfo, JobResultInfo, serve_on_listener, service::serve_on_socket,
     };
 
     #[tokio::test]

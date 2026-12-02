@@ -31,16 +31,19 @@ use zlink::{
 };
 
 use crate::{
-    AckReply, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo, ComputeDeviceInfo,
-    DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError,
-    EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
-    ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
-    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
-    ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
-    PreviewFrameInfo, PreviewReply, PreviewStageInfo, PreviewStreamInfo, RefreshStatusInfo,
-    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot, VarlinkError,
+    CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo, ComputeDeviceInfo, DepthMapSettings,
+    DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, Dp2ServiceError, EffectGroupInfo,
+    EffectInfo, EffectParameterInfo, EffectSettings, ExecutionProviderInfo, InputFormatInfo,
+    JobKindInfo, JobResultInfo, JobStateInfo, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo,
+    ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
+    ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewStreamInfo, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, StatusSnapshot, VarlinkError,
     preview_output::{PreviewOutputs, no_preview_output},
     transport::{ClientSocket, ShutdownAck},
+    types::{
+        AckReply, EffectReply, EffectsReply, JobReply, JobsReply, PreviewReply, PreviewStageInfo,
+        SourcesReply, StatusReply,
+    },
     work::{self, DeferredDrop, WorkLifetime, WorkQueue},
 };
 
@@ -913,27 +916,7 @@ where
 /// # Errors
 ///
 /// Returns [`VarlinkError`] if binding the socket or serving connections fails.
-///
-/// # Examples
-///
-/// ```no_run
-/// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
-/// use dp2_varlink::serve_on_socket;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let controller = PipelineController::new(
-///     EffectRegistry::with_builtin_effects(),
-///     EffectConfig::default(),
-///     SinkInfo {
-///         name: "out".into(),
-///         description: "Out".into(),
-///     },
-/// )?;
-/// serve_on_socket("/tmp/dp2-example.sock", controller, std::future::pending()).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn serve_on_socket<P, F>(
+pub(crate) async fn serve_on_socket<P, F>(
     socket_path: P,
     controller: PipelineController,
     shutdown: F,

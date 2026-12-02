@@ -10,10 +10,11 @@ use dp2_varlink::{CameraStateInfo, EffectGroupInfo, EffectInfo, ParameterKindInf
 
 use super::{model_size_label, size_row_suffix};
 use crate::{
-    Change, ModelSize, PerformanceAction, PerformanceHint, PerformanceProblem, PerformanceWarning,
-    SettingsState, effect_groups,
+    effects::{effect_groups, parameter_value},
     linux::{i18n::gettext, preview::PreviewView},
-    parameter_value,
+    models::ModelSize,
+    performance::{PerformanceAction, PerformanceHint, PerformanceProblem, PerformanceWarning},
+    state::{Change, SettingsState},
 };
 
 /// The Effects page: the output preview, the effect list and the active

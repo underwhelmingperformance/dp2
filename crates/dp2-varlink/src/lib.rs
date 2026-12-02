@@ -17,15 +17,13 @@ pub use client::Dp2VarlinkClient;
 pub use error::{Dp2ServiceError, VarlinkError};
 pub use service::{
     INTERFACE_NAME, interface_description, serve_from_systemd_or_socket, serve_on_listener,
-    serve_on_socket,
 };
 pub use types::{
-    AcceleratorInfo, AckReply, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo,
-    ComputeDeviceInfo, DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo,
-    EffectGroupInfo, EffectInfo, EffectParameterInfo, EffectReply, EffectSettings, EffectsReply,
-    ExecutionProviderInfo, InputFormatInfo, JobKindInfo, JobReply, JobResultInfo, JobStateInfo,
-    JobsReply, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo,
-    ModelTierInfo, ModelsReply, ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo,
-    PreviewFrameInfo, PreviewReply, PreviewStageInfo, PreviewStreamInfo, RefreshStatusInfo,
-    SourceDeviceInfo, SourceReply, SourcesReply, StatusReply, StatusSnapshot,
+    AcceleratorInfo, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo, ComputeDeviceInfo,
+    DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, EffectGroupInfo,
+    EffectInfo, EffectParameterInfo, EffectSettings, ExecutionProviderInfo, InputFormatInfo,
+    JobKindInfo, JobResultInfo, JobStateInfo, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo,
+    ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
+    ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewStreamInfo, RefreshStatusInfo,
+    SourceDeviceInfo, SourceReply, StatusSnapshot,
 };

@@ -21,8 +21,8 @@ use dp2_core::{
 use tracing::warn;
 
 use crate::{
-    ExportedMemory, GpuContext, GpuError, GpuFrame, GpuWork, LazyGpuContext, MappedMemfd,
-    MemoryPurpose,
+    ExportedMemory, GpuContext, GpuError, GpuFrame, GpuWork, LazyGpuContext, MemoryPurpose,
+    mapped_memfd::MappedMemfd,
     pass::{Binding, DescriptorSet, Pipeline},
     resources::HostBuffer,
     thumbnail::Thumbnailer,
@@ -33,7 +33,8 @@ const PIXELS_PER_WORKGROUP: u32 = 64 * 4;
 const WORKGROUPS_PER_ROW: u32 = 1024;
 
 /// An [`OutputMemoryAllocator`] that creates [`ExportedMemory`] on the shared
-/// GPU, when the GPU can export DMA-BUFs and fences, and [`MappedMemfd`]s.
+/// GPU, when the GPU can export DMA-BUFs and fences, and memfds that it maps
+/// for the CPU.
 pub struct GpuOutputAllocator {
     context: Arc<LazyGpuContext>,
 }

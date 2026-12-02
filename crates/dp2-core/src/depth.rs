@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DepthError, Dimensions, resize_depth_bilinear};
+use crate::{DepthError, Dimensions, depth_resize::resize_depth_bilinear};
 
 /// Validated inclusive metric depth range in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -262,10 +262,9 @@ impl DepthMap {
         }
     }
 
-    /// Returns the map at `dimensions`, resized with
-    /// [`resize_depth_bilinear`](crate::resize_depth_bilinear). The map keeps
-    /// the latest resized copy, so the frames that use one depth map resize
-    /// it once. At the map's own dimensions this is a clone.
+    /// Returns the map at `dimensions`, resized with bilinear interpolation.
+    /// The map keeps the latest resized copy, so the frames that use one
+    /// depth map resize it once. At the map's own dimensions this is a clone.
     ///
     /// # Examples
     ///
@@ -509,7 +508,7 @@ mod tests {
             (
                 DepthMap::new(
                     frame,
-                    crate::resize_depth_bilinear(&[1.0, 3.0], native, frame),
+                    crate::depth_resize::resize_depth_bilinear(&[1.0, 3.0], native, frame),
                     500.0
                 )?,
                 true,

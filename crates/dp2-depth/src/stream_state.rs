@@ -14,7 +14,10 @@ use ort::{
 };
 use tracing::{debug, warn};
 
-use crate::{OnnxError, OnnxModel, StateDtype, StateTensorSpec};
+use crate::{
+    StateDtype, StateTensorSpec,
+    onnx_error::{OnnxError, OnnxModel},
+};
 
 /// The temporal state of a streaming graph between frames.
 ///

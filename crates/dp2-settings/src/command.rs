@@ -9,7 +9,7 @@ use dp2_varlink::EffectSettings;
 
 /// A request from the settings window to the daemon or to the connection.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Command {
+pub(crate) enum Command {
     /// Apply the effect settings.
     SetEffect(EffectSettings),
     /// Read the named source.

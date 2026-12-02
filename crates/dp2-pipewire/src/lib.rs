@@ -24,7 +24,4 @@ pub use linux::{GstVideoPlayer, PipeWireConnection, PipeWireVideoSink, PipeWireV
 pub use manager::PipeWireSourceManager;
 #[cfg(not(target_os = "linux"))]
 pub use stub::{GstVideoPlayer, PipeWireConnection, PipeWireVideoSink, PipeWireVideoSource};
-pub use video_import::{
-    Playback, PlaybackCallback, PlaybackEvent, VideoDecodeError, VideoPlayer,
-    slugify_video_node_name,
-};
+pub use video_import::{Playback, PlaybackCallback, PlaybackEvent, VideoDecodeError, VideoPlayer};

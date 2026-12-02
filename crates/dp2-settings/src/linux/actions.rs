@@ -19,7 +19,12 @@ use super::{
     pages::{model_size_label, size_label_for},
     window::Page,
 };
-use crate::{Change, Command, ModelSize, SettingsState, with_parameter};
+use crate::{
+    command::Command,
+    effects::with_parameter,
+    models::ModelSize,
+    state::{Change, SettingsState},
+};
 
 /// Actions whose state or availability follows the daemon.
 pub(crate) struct Actions {
@@ -425,7 +430,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Event,
+        state::Event,
         testing::{catalogue, job, status},
     };
 

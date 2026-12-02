@@ -6,41 +6,36 @@ use dp2_core::ExecutionProvider;
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
 
-/// The name of the Varlink interface that the child serves. Its version is
-/// part of the name, so a daemon and a child from different builds fail at
-/// the first call.
-pub const INTERFACE_NAME: &str = "uk.org.orangesquash.dp2.Inference";
-
 /// How the child loads a model. `Load` passes the model, and the focal
 /// length model when `focal_model` is true, as file descriptors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-pub struct LoadSettings {
+pub(crate) struct LoadSettings {
     /// The name by which later calls refer to the session.
-    pub session: String,
+    pub(crate) session: String,
     /// The execution provider preference, as `--execution-provider` takes it.
-    pub execution_provider: String,
+    pub(crate) execution_provider: String,
     /// Execution provider plugin libraries to register.
-    pub provider_libraries: Vec<String>,
+    pub(crate) provider_libraries: Vec<String>,
     /// The ONNX Runtime library to load, or `None` for the default.
-    pub ort_dylib: Option<String>,
+    pub(crate) ort_dylib: Option<String>,
     /// Where execution providers keep the models that they compile.
-    pub compiled_model_dir: Option<String>,
+    pub(crate) compiled_model_dir: Option<String>,
     /// The number of threads for ONNX Runtime's operators.
-    pub intra_threads: Option<u32>,
+    pub(crate) intra_threads: Option<u32>,
     /// Whether `Load` also passes a focal length model.
-    pub focal_model: bool,
+    pub(crate) focal_model: bool,
     /// The PCI address of the daemon's GPU, in the form `dddd:bb:dd.f`, so the
     /// child runs the model on the same GPU.
-    pub gpu_address: Option<String>,
+    pub(crate) gpu_address: Option<String>,
     /// Providers that `auto` skips, because they failed with this model
     /// before.
-    pub excluded_providers: Vec<ProviderInfo>,
+    pub(crate) excluded_providers: Vec<ProviderInfo>,
 }
 
 /// How a graph handles the camera's focal length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "snake_case")]
-pub enum FocalInfo {
+pub(crate) enum FocalInfo {
     /// The graph takes the focal length as an input.
     Input,
     /// The graph estimates the focal length and returns it.
@@ -51,17 +46,17 @@ pub enum FocalInfo {
 
 /// A size in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-pub struct SizeInfo {
+pub(crate) struct SizeInfo {
     /// The width in pixels.
-    pub width: u32,
+    pub(crate) width: u32,
     /// The height in pixels.
-    pub height: u32,
+    pub(crate) height: u32,
 }
 
 /// An ONNX Runtime execution provider, as the child reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "snake_case")]
-pub enum ProviderInfo {
+pub(crate) enum ProviderInfo {
     /// The CPU provider.
     Cpu,
     /// NVIDIA CUDA.
@@ -104,59 +99,58 @@ impl From<ProviderInfo> for ExecutionProvider {
 
 /// What the child loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct LoadReply {
+pub(crate) struct LoadReply {
     /// The model's input size.
-    pub input: SizeInfo,
+    pub(crate) input: SizeInfo,
     /// How the graph handles the focal length.
-    pub focal: FocalInfo,
+    pub(crate) focal: FocalInfo,
     /// The focal length model's input size, when one is loaded.
-    pub focal_model_input: Option<SizeInfo>,
+    pub(crate) focal_model_input: Option<SizeInfo>,
     /// The execution provider that runs the model.
-    pub execution_provider: ProviderInfo,
+    pub(crate) execution_provider: ProviderInfo,
 }
 
 /// The result of `Infer`. The depth is in the output slot.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct InferReply {
+pub(crate) struct InferReply {
     /// The focal length in pixels at the model's input size, when the graph
     /// estimates it.
-    pub focal_length_px: Option<f32>,
+    pub(crate) focal_length_px: Option<f32>,
     /// Nanoseconds from reading the input tensor to producing the depth.
-    pub elapsed_ns: u64,
+    pub(crate) elapsed_ns: u64,
 }
 
 /// The result of `EstimateFocalLength`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct FocalReply {
+pub(crate) struct FocalReply {
     /// The focal length in pixels at the focal length model's input size, or
     /// `None` when no focal length model is loaded.
-    pub focal_length_px: Option<f32>,
+    pub(crate) focal_length_px: Option<f32>,
 }
 
 /// The largest magnitude of one tensor while `Calibrate` ran the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
-pub struct TensorMagnitude {
+pub(crate) struct TensorMagnitude {
     /// The tensor's name in the graph.
-    pub tensor: String,
+    pub(crate) tensor: String,
     /// The largest magnitude, or `None` when a value was not a number.
-    pub magnitude: Option<f64>,
+    pub(crate) magnitude: Option<f64>,
 }
 
 /// The result of `Calibrate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct CalibrateReply {
+pub(crate) struct CalibrateReply {
     /// Each float tensor of the model and its largest magnitude.
-    pub magnitudes: Vec<TensorMagnitude>,
+    pub(crate) magnitudes: Vec<TensorMagnitude>,
     /// The nodes that a half-precision variant must keep in single
     /// precision, as `dp2-graph` selects them from the magnitudes.
-    pub single_precision: Vec<String>,
+    pub(crate) single_precision: Vec<String>,
     /// The nodes to keep in single precision when the tensors that exceeded
     /// half precision's range are left to the backend. The list equals
     /// `single_precision` when no tensor exceeded the range.
-    pub single_precision_in_range: Vec<String>,
+    pub(crate) single_precision_in_range: Vec<String>,
 }
 
-#[cfg(target_os = "linux")]
 /// The largest relative peak error of a node on the target provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::CustomType)]
 pub(crate) struct NodeError {
@@ -166,7 +160,6 @@ pub(crate) struct NodeError {
     pub(crate) relative_peak: Option<f64>,
 }
 
-#[cfg(target_os = "linux")]
 /// The result of `Measure`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub(crate) struct MeasureReply {
@@ -176,17 +169,17 @@ pub(crate) struct MeasureReply {
 
 /// The result of `BindTensor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct TensorBinding {
+pub(crate) struct TensorBinding {
     /// Whether the child imported the DMA-BUF into its device, so `Infer`
     /// can read the input tensor from it.
-    pub imported: bool,
+    pub(crate) imported: bool,
 }
 
 /// The reply to a call that returns nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-pub struct Acknowledged {
+pub(crate) struct Acknowledged {
     /// Always `true`.
-    pub ok: bool,
+    pub(crate) ok: bool,
 }
 
 /// The errors that the child returns.

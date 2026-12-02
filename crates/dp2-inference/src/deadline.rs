@@ -14,36 +14,24 @@ use dp2_core::ExecutionProvider;
 /// not contribute to the running average. A session on `MIGraphX` has a
 /// longer deadline for that first inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline {
+pub(crate) struct Deadline {
     first: Option<Duration>,
     typical: Option<Duration>,
 }
 
 impl Deadline {
     /// The usual limit before the session has a timing sample.
-    pub const FIRST: Duration = Duration::from_secs(300);
+    pub(crate) const FIRST: Duration = Duration::from_secs(300);
 
     /// The shortest limit.
-    pub const SHORTEST: Duration = Duration::from_secs(2);
+    pub(crate) const SHORTEST: Duration = Duration::from_secs(2);
 
     /// The limit as a multiple of the typical inference time.
-    pub const MULTIPLE: u32 = 8;
+    pub(crate) const MULTIPLE: u32 = 8;
 
     /// Starts the deadline for a session on `provider`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::ExecutionProvider;
-    /// use dp2_inference::Deadline;
-    ///
-    /// assert_eq!(
-    ///     Deadline::for_provider(ExecutionProvider::Cpu).limit(),
-    ///     Deadline::FIRST
-    /// );
-    /// ```
     #[must_use]
-    pub fn for_provider(provider: ExecutionProvider) -> Self {
+    pub(crate) fn for_provider(provider: ExecutionProvider) -> Self {
         let first = match provider {
             ExecutionProvider::Migraphx => Duration::from_mins(20),
             _ => Self::FIRST,
@@ -55,20 +43,7 @@ impl Deadline {
     }
 
     /// Records that a call took `elapsed`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    ///
-    /// use dp2_inference::Deadline;
-    ///
-    /// let mut deadline = Deadline::default();
-    /// deadline.record(Duration::from_secs(80));
-    /// deadline.record(Duration::from_secs(1));
-    /// assert_eq!(deadline.limit(), Duration::from_secs(8));
-    /// ```
-    pub fn record(&mut self, elapsed: Duration) {
+    pub(crate) fn record(&mut self, elapsed: Duration) {
         if self.first.take().is_some() {
             return;
         }
@@ -80,16 +55,8 @@ impl Deadline {
     }
 
     /// The limit for the next call.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_inference::Deadline;
-    ///
-    /// assert_eq!(Deadline::default().limit(), Deadline::FIRST);
-    /// ```
     #[must_use]
-    pub fn limit(&self) -> Duration {
+    pub(crate) fn limit(&self) -> Duration {
         self.typical
             .map_or(self.first.unwrap_or(Self::FIRST), |typical| {
                 typical.saturating_mul(Self::MULTIPLE).max(Self::SHORTEST)

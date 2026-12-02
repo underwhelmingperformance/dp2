@@ -5,7 +5,11 @@
 use adw::prelude::*;
 use dp2_varlink::DownloadPolicyInfo;
 
-use crate::{ModelSize, ModelsView, SettingsState, SizeRow, SizeState, linux::i18n::gettext};
+use crate::{
+    linux::i18n::gettext,
+    models::{ModelSize, ModelsView, SizeRow, SizeState},
+    state::SettingsState,
+};
 
 /// The name of `size`.
 pub(crate) fn model_size_label(size: ModelSize) -> String {

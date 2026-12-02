@@ -7,7 +7,7 @@ use dp2_varlink::{
     JobStateInfo, ModelJobInfo, StatusSnapshot,
 };
 
-use crate::{ModelSize, ModelsView, SizeState};
+use crate::models::{ModelSize, ModelsView, SizeState};
 
 /// Depth estimation keeps up when it finishes depth maps for at least this
 /// share of the frames that arrive.
@@ -15,7 +15,7 @@ const KEEPS_UP: f64 = 0.6;
 
 /// Why depth estimation is slow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PerformanceProblem {
+pub(crate) enum PerformanceProblem {
     /// Depth runs on the CPU.
     OnCpu,
     /// Depth runs on a GPU or an unknown device and processes too few
@@ -25,7 +25,7 @@ pub enum PerformanceProblem {
 
 /// What the warning suggests, after saying how fast depth runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PerformanceHint {
+pub(crate) enum PerformanceHint {
     /// A supported graphics card would be much faster.
     GraphicsCard,
     /// A smaller model or turning off Steady Depth would help.
@@ -40,7 +40,7 @@ pub enum PerformanceHint {
 
 /// A button that the warning offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PerformanceAction {
+pub(crate) enum PerformanceAction {
     /// Switch to the downloaded Small model.
     UseSmall,
     /// Open the Models page to download the Small model.
@@ -51,21 +51,21 @@ pub enum PerformanceAction {
 
 /// The warning under the previews.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PerformanceWarning {
+pub(crate) struct PerformanceWarning {
     /// Why depth estimation is slow.
-    pub problem: PerformanceProblem,
+    pub(crate) problem: PerformanceProblem,
     /// The execution provider that runs the model.
-    pub provider: ExecutionProviderInfo,
+    pub(crate) provider: ExecutionProviderInfo,
     /// The depth maps that depth estimation finishes each second.
-    pub processing_fps: f64,
+    pub(crate) processing_fps: f64,
     /// The frames that arrive from the input each second.
-    pub input_fps: f64,
+    pub(crate) input_fps: f64,
     /// Whether the input is a video file, as opposed to a camera.
-    pub source_is_video: bool,
+    pub(crate) source_is_video: bool,
     /// What the warning suggests.
-    pub hint: PerformanceHint,
+    pub(crate) hint: PerformanceHint,
     /// The buttons that the warning offers.
-    pub actions: Vec<PerformanceAction>,
+    pub(crate) actions: Vec<PerformanceAction>,
 }
 
 /// Whether `status`'s effect needs depth.

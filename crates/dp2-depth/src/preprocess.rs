@@ -51,16 +51,8 @@ pub fn focal_length_from_fov(width: u32, horizontal_fov_deg: f32) -> Result<f32,
 }
 
 /// Scales a horizontal focal length from `input_width` to `model_width`.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_depth::scale_focal_length;
-///
-/// assert!((scale_focal_length(1280.0, 1280, 640) - 640.0).abs() < 1e-5);
-/// ```
 #[must_use]
-pub fn scale_focal_length(f_px_for_input: f32, input_width: u32, model_width: u32) -> f32 {
+pub(crate) fn scale_focal_length(f_px_for_input: f32, input_width: u32, model_width: u32) -> f32 {
     if input_width == model_width || input_width == 0 {
         return f_px_for_input;
     }
@@ -245,6 +237,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::a_narrower_model(1280, 640, 640.0)]
+    #[case::a_wider_model(640, 1280, 2560.0)]
+    #[case::the_same_width(1280, 1280, 1280.0)]
+    #[case::no_input_width(0, 640, 1280.0)]
+    fn a_focal_length_scales_with_the_width(
+        #[case] input_width: u32,
+        #[case] model_width: u32,
+        #[case] expected: f32,
+    ) {
+        let scaled = scale_focal_length(1280.0, input_width, model_width);
+
+        assert!(
+            (scaled - expected).abs() < 1e-5,
+            "{scaled} is not {expected}"
+        );
+    }
 
     #[rstest]
     #[case::zero_width(0, 60.0)]

@@ -28,15 +28,17 @@ use ort::{
 use tracing::{debug, info, info_span, warn};
 
 use crate::{
-    DEFAULT_FOV_DEGREES, DepthPro2Config, DeviceTensor, FocalLengthPolicy, OnnxError, OnnxModel,
-    SharedTensor, StateMemory, default_ort_dylib_name,
+    DEFAULT_FOV_DEGREES, DepthPro2Config, DeviceTensor, FocalLengthPolicy, SharedTensor,
+    StateMemory,
+    config::default_ort_dylib_name,
     device_tensor::DeviceMemory,
     focal_length_from_fov, frame_to_nchw_f32,
+    onnx_error::{OnnxError, OnnxModel},
     pixel_input::Preprocessing,
+    preprocess::scale_focal_length,
     provider_library::{
         choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
     },
-    scale_focal_length,
     stream_state::StreamState,
 };
 
@@ -94,7 +96,7 @@ pub enum GraphFocal {
 /// Why an ONNX graph's inputs and outputs do not describe a Depth Pro 2
 /// model that dp2 can run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum GraphSpecError {
+pub(crate) enum GraphSpecError {
     /// The graph has no `pixel_values` input.
     #[error("the ONNX graph has no 'pixel_values' input")]
     MissingPixelValues,
@@ -154,29 +156,7 @@ impl GraphSpec {
     /// Returns [`GraphSpecError`] if `pixel_values` is missing or has an
     /// invalid shape, if a streaming state tensor has no matching output or a
     /// dynamic or unsupported shape or type, or if the graph has no outputs.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_core::Dimensions;
-    /// use dp2_depth::{GraphFocal, GraphSpec, StateDtype};
-    ///
-    /// let inputs = vec![
-    ///     (
-    ///         "pixel_values".to_string(),
-    ///         vec![1, 3, 480, 640],
-    ///         Some(StateDtype::F32),
-    ///     ),
-    ///     ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
-    /// ];
-    /// let outputs = vec!["depth_meters".to_string()];
-    /// let spec = GraphSpec::from_signatures(&inputs, &outputs)?;
-    /// assert_eq!(spec.input_dimensions, Dimensions::new(640, 480)?);
-    /// assert_eq!(spec.focal, GraphFocal::Input);
-    /// assert!(spec.state_specs.is_empty());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn from_signatures(
+    fn from_signatures(
         inputs: &[(String, Vec<i64>, Option<StateDtype>)],
         outputs: &[String],
     ) -> Result<Self, GraphSpecError> {
@@ -254,28 +234,8 @@ impl GraphSpec {
 
     /// Returns `true` if this graph maintains temporal state tensors across
     /// frames.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_depth::{GraphSpec, StateDtype};
-    ///
-    /// let inputs = vec![
-    ///     (
-    ///         "pixel_values".to_string(),
-    ///         vec![1, 3, 480, 640],
-    ///         Some(StateDtype::F32),
-    ///     ),
-    ///     ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
-    ///     ("past_k".to_string(), vec![1, 4, 8], Some(StateDtype::F16)),
-    /// ];
-    /// let outputs = vec!["depth_meters".to_string(), "present_k".to_string()];
-    /// let spec = GraphSpec::from_signatures(&inputs, &outputs)?;
-    /// assert!(spec.is_streaming());
-    /// # Ok::<(), dp2_core::DepthError>(())
-    /// ```
     #[must_use]
-    pub fn is_streaming(&self) -> bool {
+    fn is_streaming(&self) -> bool {
         !self.state_specs.is_empty()
     }
 }
@@ -581,9 +541,9 @@ impl DepthSession {
     ///
     /// # Errors
     ///
-    /// Returns [`OnnxError::NoDeviceMemory`] for a session on a built-in GPU
-    /// provider, [`OnnxError::DeviceTensorLength`] when `pixels` does not
-    /// have the input's size, and a [`DepthError`] when the model cannot run.
+    /// Returns a [`DepthError`] for a session on a built-in GPU provider, when
+    /// `pixels` does not have the input's size, and when the model cannot
+    /// run.
     ///
     /// # Examples
     ///
