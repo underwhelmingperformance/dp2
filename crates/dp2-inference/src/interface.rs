@@ -110,7 +110,8 @@ pub(crate) struct LoadReply {
     pub(crate) execution_provider: ProviderInfo,
 }
 
-/// The result of `Infer`. The depth is in the output slot.
+/// The result of `Infer`. The depth is in the output slot, or in the output
+/// buffer when `Infer` asked for one.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub(crate) struct InferReply {
     /// The focal length in pixels at the model's input size, when the graph
@@ -167,11 +168,11 @@ pub(crate) struct MeasureReply {
     pub(crate) errors: Vec<NodeError>,
 }
 
-/// The result of `BindTensor`.
+/// The result of `BindTensor` and `BindOutput`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub(crate) struct TensorBinding {
     /// Whether the child imported the DMA-BUF into its device, so `Infer`
-    /// can read the input tensor from it.
+    /// can read the input tensor from it or write the depth into it.
     pub(crate) imported: bool,
 }
 
@@ -208,6 +209,13 @@ pub enum InferenceServiceError {
     NoImportedTensor {
         /// The session.
         session: String,
+    },
+    /// `Infer` asked for an output buffer that the session has not imported.
+    NoOutputBuffer {
+        /// The session.
+        session: String,
+        /// The buffer's number.
+        buffer: u32,
     },
     /// The execution provider preference is not one that dp2 knows.
     UnknownExecutionProvider {
@@ -261,6 +269,12 @@ impl std::fmt::Display for InferenceServiceError {
             Self::NotBound { session } => write!(f, "the session {session:?} has no slots yet"),
             Self::NoImportedTensor { session } => {
                 write!(f, "the session {session:?} has imported no input tensor")
+            }
+            Self::NoOutputBuffer { session, buffer } => {
+                write!(
+                    f,
+                    "the session {session:?} has not imported output buffer {buffer}"
+                )
             }
             Self::UnknownExecutionProvider { execution_provider } => {
                 write!(

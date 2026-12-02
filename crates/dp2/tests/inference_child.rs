@@ -25,14 +25,18 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    DepthError, DepthEstimator, Dimensions, PixelFormat, SourceStop, VideoFrame, testing::FakeClock,
+    Colormap, DepthError, DepthEstimator, DepthMap, DepthMapConfig, DeviceDepth, Dimensions,
+    PixelFormat, SourceStop, VideoFrame, testing::FakeClock,
 };
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy, OnnxDepthPro2Estimator,
-    RawDepth, RestartObserver, SharedTensor, TensorSession, VariantCheck, VariantKind,
+    RawDepth, RestartObserver, SharedDepth, SharedTensor, TensorSession, VariantCheck, VariantKind,
     VariantMaker, VariantOutcome, frame_to_nchw_f32,
 };
-use dp2_gpu::{Frame, FrameLayout, GpuContext, GpuPolicy, LazyGpuContext, Preprocessor};
+use dp2_gpu::{
+    DepthBufferPool, DepthMapPass, Frame, FrameLayout, GpuContext, GpuPolicy, LazyGpuContext,
+    Preprocessor,
+};
 use dp2_graph::{Model, Overflow};
 use dp2_inference::{
     Backoff, ChildVariantMaker, InferenceError, OutcomeRecorder, RemoteSession, SupervisedSession,
@@ -196,6 +200,93 @@ fn a_migraphx_child_reads_the_tensor_from_the_daemons_gpu() -> Result<(), Box<dy
             from_slot.focal_length_px,
             true,
             true,
+        )
+    );
+    Ok(())
+}
+
+/// Runs Depth Pro 2 Small on `MIGraphX` and has it write the depth into
+/// depth buffers of the daemon's GPU: twice, into two buffers, and once with
+/// a regular file in place of a buffer, which HIP cannot import. A pass then
+/// reads the first buffer on the GPU.
+#[test]
+#[ignore = "needs an AMD GPU and AMD's MIGraphX plugin in DP2_TEST_MIGRAPHX_PLUGIN"]
+fn a_migraphx_child_writes_the_depth_into_the_daemons_gpu() -> Result<(), Box<dyn std::error::Error>>
+{
+    let plugin =
+        env::var_os("DP2_TEST_MIGRAPHX_PLUGIN").ok_or("DP2_TEST_MIGRAPHX_PLUGIN is not set")?;
+    let context = GpuContext::new()?;
+    let config = DepthPro2Config {
+        execution_provider: ExecutionProviderPreference::Migraphx,
+        provider_libraries: vec![PathBuf::from(plugin)],
+        compiled_model_dir: env::var_os("DP2_TEST_COMPILED_MODEL_DIR").map(PathBuf::from),
+        gpu_address: context.pci_address(),
+        ..child_config()?
+    };
+    let mut session = RemoteSession::start(&dp2_executable(), &config)?;
+    let size = Dimensions::new(640, 480)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), size)?;
+    let pixels = pixels.view();
+    let mut pool = DepthBufferPool::new(&context, size)?;
+    let not_a_dma_buf = tempfile::tempfile()?;
+    not_a_dma_buf.set_len(640 * 480 * 4)?;
+    let focal_length_px = Some(500.0);
+    let from_slot = session.try_infer(&pixels, focal_length_px)?;
+
+    // The test keeps the first buffer, so the pool lends another.
+    let first = pool.lend()?.ok_or("no depth buffer is free")?;
+    let output = SharedTensor::new(first.dma_buf(), first.byte_len());
+    let written = session.try_infer_to_shared(&pixels, None, output, focal_length_px)?;
+    pool.take_back(&first)?;
+    let second = pool.lend()?.ok_or("no second depth buffer is free")?;
+    let output = SharedTensor::new(second.dma_buf(), second.byte_len());
+    let written_again = session.try_infer_to_shared(&pixels, None, output, focal_length_px)?;
+    pool.take_back(&second)?;
+    let offered = TensorSession::writes_shared_tensors(&session);
+    let output = SharedTensor::new(not_a_dma_buf.as_fd(), 640 * 480 * 4);
+    let declined = session.try_infer_to_shared(&pixels, None, output, focal_length_px)?;
+
+    let in_buffer = |buffer: &dyn DeviceDepth| RawDepth {
+        values_meters: buffer.download(),
+        focal_length_px: from_slot.focal_length_px,
+    };
+    let (in_first, in_second) = (in_buffer(first.as_ref()), in_buffer(second.as_ref()));
+    // The pass copies the first map on the GPU and uploads the second from
+    // host memory.
+    let colours = DepthMapConfig {
+        colormap: Colormap::Turbo,
+        range: None,
+        invert: false,
+    };
+    let on_device = DepthMap::on_device(size, first, 500.0)?;
+    let in_host = DepthMap::from_shared(size, in_first.values_meters.clone(), 500.0)?;
+    let mut pass = DepthMapPass::new(&context, FrameLayout::Rgba8, size)?;
+    let copied = pass.run(&on_device, &colours)?.bytes()?.to_vec();
+    let uploaded = pass.run(&in_host, &colours)?.bytes()?.to_vec();
+
+    let written_focal = SharedDepth::Written {
+        focal_length_px: from_slot.focal_length_px,
+    };
+    // A diff of two whole depth maps would need hundreds of gigabytes.
+    assert_eq!(
+        (
+            (written, written_again),
+            (offered, TensorSession::writes_shared_tensors(&session)),
+            centimetre_grid(&in_first.values_meters),
+            (close(&in_first, &from_slot), close(&in_second, &from_slot)),
+            matches!(&declined, SharedDepth::Host(depth) if close(depth, &from_slot)),
+            (
+                copied == uploaded,
+                copied.iter().any(|byte| *byte != copied[0])
+            ),
+        ),
+        (
+            (written_focal.clone(), written_focal),
+            (true, false),
+            centimetre_grid(&from_slot.values_meters),
+            (true, true),
+            true,
+            (true, true),
         )
     );
     Ok(())

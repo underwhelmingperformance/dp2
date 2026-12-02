@@ -90,7 +90,17 @@ pub(crate) enum OnnxError {
         actual: usize,
     },
 
-    /// An input or state tensor could not be created.
+    /// The model's depth output cannot be written into a tensor in device
+    /// memory.
+    #[error(
+        "the model does not declare its '{output}' output as float32 values of the input's size"
+    )]
+    NoDeviceOutput {
+        /// The output's name.
+        output: String,
+    },
+
+    /// An input, output or state tensor could not be created.
     #[error("could not create the {tensor} tensor")]
     Tensor {
         /// The tensor's name.

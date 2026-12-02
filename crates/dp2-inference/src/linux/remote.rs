@@ -19,7 +19,7 @@ use dp2_core::{
     DepthError, Dimensions, ErrorCause, ExecutionProvider, SourceStop, StopRegistration,
 };
 use dp2_depth::{
-    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, SharedTensor,
+    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, SharedDepth, SharedTensor,
     TensorSession,
 };
 use ndarray::ArrayView4;
@@ -54,11 +54,18 @@ pub(super) trait InferenceProxy {
         session: &str,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<TensorBinding, InferenceServiceError>>;
+    async fn bind_output(
+        &mut self,
+        session: &str,
+        buffer: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<TensorBinding, InferenceServiceError>>;
     async fn infer(
         &mut self,
         session: &str,
         focal_length_px: Option<f32>,
         device_input: bool,
+        device_output: Option<u32>,
     ) -> zlink::Result<Result<InferReply, InferenceServiceError>>;
     async fn estimate_focal_length(
         &mut self,
@@ -236,6 +243,26 @@ enum DeviceInput {
     Bound(BufferIdentity),
 }
 
+/// Whether the child writes the depth into the daemon's depth buffers,
+/// which it imported into its GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceOutput {
+    /// The child writes the output slot, because its provider cannot import
+    /// a depth buffer, or an import or a run into a buffer failed.
+    Declined,
+    /// The child's provider can import depth buffers.
+    Offered {
+        /// The buffers that the child has imported. A buffer's position is
+        /// its number in the child.
+        bound: Vec<BufferIdentity>,
+        /// The number that the next buffer replaces once `bound` is full.
+        next: usize,
+    },
+}
+
+/// The largest number of depth buffers that the child imports.
+const OUTPUT_BUFFERS: usize = 8;
+
 /// The device and inode of a DMA-BUF. The kernel gives each DMA-BUF a new
 /// inode number, so a new buffer never has the identity of an earlier one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +298,7 @@ pub struct RemoteSession {
     output: OwnedFd,
     focal_input: Option<OwnedFd>,
     device_input: DeviceInput,
+    device_output: DeviceOutput,
 }
 
 impl RemoteSession {
@@ -366,6 +394,14 @@ impl RemoteSession {
                 DeviceInput::Unbound
             } else {
                 DeviceInput::Declined
+            },
+            device_output: if execution_provider == ExecutionProvider::Migraphx {
+                DeviceOutput::Offered {
+                    bound: Vec::new(),
+                    next: 0,
+                }
+            } else {
+                DeviceOutput::Declined
             },
         })
     }
@@ -491,9 +527,78 @@ impl RemoteSession {
             result => result.map(|(depth, _)| depth),
         }
     }
+
+    /// Runs the model as [`RemoteSession::try_infer_shared`] does. When the
+    /// child can import `output`, a DMA-BUF with room for the depth, it
+    /// writes the depth into that DMA-BUF on its GPU and the depth never
+    /// reaches host memory. The child imports each DMA-BUF once.
+    ///
+    /// When the import or a run into the DMA-BUF fails, the session runs
+    /// the frame again and returns the depth in host memory, and writes the
+    /// output slot from then on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`RemoteSession::try_infer`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{os::fd::AsFd, path::Path};
+    ///
+    /// use dp2_depth::{DepthPro2Config, SharedTensor};
+    /// use dp2_inference::RemoteSession;
+    /// use ndarray::Array4;
+    ///
+    /// let mut session = RemoteSession::start(
+    ///     Path::new("/proc/self/exe"),
+    ///     &DepthPro2Config::new("model.onnx"),
+    /// )?;
+    /// let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    /// let dma_buf = std::fs::File::open("/dev/null")?;
+    /// let output = SharedTensor::new(dma_buf.as_fd(), 480 * 640 * 4);
+    /// let _depth = session.try_infer_to_shared(&pixels.view(), None, output, None)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_infer_to_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        output: SharedTensor<'_>,
+        focal_length_px: Option<f32>,
+    ) -> Result<SharedDepth, InferenceError> {
+        let Some(buffer) = self.bind_output(output)? else {
+            return self
+                .try_infer_shared(pixels, shared, focal_length_px)
+                .map(SharedDepth::Host);
+        };
+        let device_input = match shared {
+            Some(shared) => self.bind_shared(shared)?,
+            None => false,
+        };
+        if !device_input {
+            write_pixels(self.input.as_fd(), pixels)?;
+        }
+        match self.request(focal_length_px, device_input, Some(buffer)) {
+            Err(InferenceError::Service(err)) => {
+                warn!(error = %err, "reading the depth from its slot, because the run into the depth buffer failed");
+                self.device_output = DeviceOutput::Declined;
+                self.try_infer_shared(pixels, shared, focal_length_px)
+                    .map(SharedDepth::Host)
+            }
+            reply => reply.map(|reply| SharedDepth::Written {
+                focal_length_px: reply.focal_length_px,
+            }),
+        }
+    }
 }
 
 impl RemoteSession {
+    /// Whether the child can still write the depth into a depth buffer.
+    pub(super) fn writes_shared_tensors(&self) -> bool {
+        self.device_output != DeviceOutput::Declined
+    }
+
     /// Makes sure that the child has imported `shared`, and returns whether
     /// it has. A child that cannot import it is not asked again.
     fn bind_shared(&mut self, shared: SharedTensor<'_>) -> Result<bool, InferenceError> {
@@ -521,6 +626,62 @@ impl RemoteSession {
         Ok(binding.imported)
     }
 
+    /// Makes sure that the child has imported `output`, and returns the
+    /// buffer's number in the child, or `None` when the child writes the
+    /// output slot. A child that cannot import a buffer is not asked again.
+    fn bind_output(&mut self, output: SharedTensor<'_>) -> Result<Option<u32>, InferenceError> {
+        let DeviceOutput::Offered { bound, next } = &mut self.device_output else {
+            return Ok(None);
+        };
+        let identity = BufferIdentity::of(output.dma_buf())?;
+        if let Some(buffer) = bound.iter().position(|bound| *bound == identity) {
+            return Ok(u32::try_from(buffer).ok());
+        }
+        let buffer = if bound.len() < OUTPUT_BUFFERS {
+            bound.len()
+        } else {
+            *next
+        };
+        let Ok(number) = u32::try_from(buffer) else {
+            return Ok(None);
+        };
+        let fds = vec![output.dma_buf().try_clone_to_owned()?];
+        let binding = self.child.reply(
+            self.runtime
+                .block_on(self.connection.bind_output(SESSION, number, fds)),
+        )?;
+        if !binding.imported {
+            self.device_output = DeviceOutput::Declined;
+            return Ok(None);
+        }
+        if buffer < bound.len() {
+            bound[buffer] = identity;
+            *next = (buffer + 1) % OUTPUT_BUFFERS;
+        } else {
+            bound.push(identity);
+        }
+        Ok(Some(number))
+    }
+
+    /// Asks the child to run the model on the input slot, or on the imported
+    /// tensor when `device_input` is true, and to write the depth to the
+    /// output slot, or into the depth buffer with the number `device_output`.
+    fn request(
+        &mut self,
+        focal_length_px: Option<f32>,
+        device_input: bool,
+        device_output: Option<u32>,
+    ) -> Result<InferReply, InferenceError> {
+        let request = self
+            .connection
+            .infer(SESSION, focal_length_px, device_input, device_output);
+        self.runtime.block_on(Self::infer_reply(
+            &mut self.child,
+            &mut self.deadline,
+            request,
+        ))?
+    }
+
     /// Asks the child to run the model on the input slot, or on the imported
     /// tensor when `device_input` is true, and reads the depth from the
     /// output slot.
@@ -529,14 +690,7 @@ impl RemoteSession {
         focal_length_px: Option<f32>,
         device_input: bool,
     ) -> Result<(RawDepth, Duration), InferenceError> {
-        let request = self
-            .connection
-            .infer(SESSION, focal_length_px, device_input);
-        let reply = self.runtime.block_on(Self::infer_reply(
-            &mut self.child,
-            &mut self.deadline,
-            request,
-        ))??;
+        let reply = self.request(focal_length_px, device_input, None)?;
         // The depth map takes these shared values as they are, so the slot
         // is read straight into them.
         let mut values_meters: Arc<[f32]> =
@@ -708,6 +862,21 @@ impl TensorSession for RemoteSession {
         focal_length_px: Option<f32>,
     ) -> Result<RawDepth, DepthError> {
         self.try_infer_shared(pixels, shared, focal_length_px)
+            .map_err(depth_error)
+    }
+
+    fn writes_shared_tensors(&self) -> bool {
+        self.writes_shared_tensors()
+    }
+
+    fn infer_to_shared(
+        &mut self,
+        pixels: &ArrayView4<'_, f32>,
+        shared: Option<SharedTensor<'_>>,
+        output: SharedTensor<'_>,
+        focal_length_px: Option<f32>,
+    ) -> Result<SharedDepth, DepthError> {
+        self.try_infer_to_shared(pixels, shared, output, focal_length_px)
             .map_err(depth_error)
     }
 

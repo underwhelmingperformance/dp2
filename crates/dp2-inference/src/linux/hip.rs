@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Imports the daemon's preprocessed tensor into HIP, so the `MIGraphX` plugin
-//! reads it on the GPU, as `docs/inference-tensors.md` describes.
+//! Imports the daemon's preprocessed tensor and its depth buffers into HIP,
+//! so the `MIGraphX` plugin reads the input and writes the depth on the GPU,
+//! as `docs/inference-tensors.md` describes.
 //!
 //! The child calls the HIP runtime that the plugin has already loaded. A
 //! second copy of the runtime in the process would have its own contexts and
@@ -116,6 +117,7 @@ struct Hip {
     destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
     get_device: unsafe extern "C" fn(*mut c_int) -> c_int,
+    synchronize: unsafe extern "C" fn() -> c_int,
     pci_bus_id: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     // Dropped last, after the functions are no longer called.
@@ -143,6 +145,7 @@ impl Hip {
                 destroy: symbol(&library, c"hipDestroyExternalMemory")?,
                 free: symbol(&library, c"hipFree")?,
                 get_device: symbol(&library, c"hipGetDevice")?,
+                synchronize: symbol(&library, c"hipDeviceSynchronize")?,
                 pci_bus_id: symbol(&library, c"hipDeviceGetPCIBusId")?,
                 error_string: symbol(&library, c"hipGetErrorString")?,
                 _library: library,
@@ -301,6 +304,34 @@ impl ImportedTensor {
         // calls `Infer`, and it preprocesses the next frame only after `Infer`
         // replies.
         Some(unsafe { DeviceTensor::new(self.pointer, values) })
+    }
+}
+
+impl ImportedTensor {
+    /// The first `values` floats of the import as a tensor that a session
+    /// writes, or `None` when the import is shorter.
+    pub(crate) fn output_tensor(&self, values: usize) -> Option<DeviceTensor> {
+        if values.checked_mul(4)? > self.len {
+            return None;
+        }
+        // SAFETY: the pointer refers to at least `values` floats in the
+        // memory of HIP's device, which `import` checked is the session's GPU,
+        // and the memory lives as long as `self`. The daemon lends the buffer
+        // to this process before it calls `Infer`, and neither reads nor
+        // writes it until `Infer` replies.
+        Some(unsafe { DeviceTensor::new(self.pointer, values) })
+    }
+
+    /// Waits until HIP's device has finished the work that this process
+    /// gave it. The daemon reads the import's memory through Vulkan once
+    /// `Infer` replies, and Vulkan does not wait for HIP.
+    pub(crate) fn synchronize(&self) -> Result<(), HipError> {
+        self.hip.check(
+            // SAFETY: the call takes no arguments and waits for the device
+            // that the calling thread uses.
+            unsafe { (self.hip.synchronize)() },
+            "hipDeviceSynchronize",
+        )
     }
 }
 
