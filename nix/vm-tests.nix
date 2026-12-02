@@ -651,15 +651,15 @@
             as_alice("gsettings set org.gnome.shell disable-user-extensions false")
             as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
             wait_for_extension_active()
-            found = shell_json(f"({{toggle: Boolean({TOGGLE}), checked: {TOGGLE}.checked, indicator: {INDICATOR}.visible}})")
-            assert found == {"toggle": True, "checked": False, "indicator": False}, found
+            assert shell_json(f"Boolean({TOGGLE})")
             assert_no_extension_errors(since)
 
-        with subtest("opening the menu leaves dp2 stopped"):
-            open_menu()
-            state = as_alice("systemctl --user is-active dp2.service || true").strip()
-            assert state == "inactive", f"opening the menu started dp2.service: {state}"
-            assert accept_queue() == 0, "opening the menu connected to dp2"
+        with subtest("the extension starts dp2 through its socket"):
+            # Nothing else has connected. A daemon that has never run starts
+            # with the camera on and no input, which the toggle shows.
+            shell_await("object", MENU_BUTTON, "--has", "checked")
+            assert as_alice("systemctl --user is-active dp2.service").strip() == "active"
+            assert not shell_json(f"{INDICATOR}.visible")
 
         with subtest("the toggle follows the camera, and the open menu shows the preview"):
             as_alice("test ! -w /dev/udmabuf")
@@ -813,14 +813,6 @@
           shell_await("object", "Overview", "--has", "showing")
           shell_eval("Main.overview.hide(); 'ok'")
           shell_await("object", "Overview", "--lacks", "showing")
-
-      def accept_queue() -> int:
-          # The listening socket's receive queue holds the connections that
-          # dp2 has not accepted.
-          for line in machine.succeed("ss -xlH").splitlines():
-              if "uk.org.orangesquash.dp2" in line:
-                  return int(line.split()[2])
-          raise AssertionError("dp2 socket is not listening")
     '';
 
     extensionErrorsPython = ''
@@ -1721,22 +1713,20 @@
             as_alice("dp2-consume /dev/null target-object=dp2-depth")
             wait_for_daemon_log("started the inference process again")
 
-        with subtest("a camera that was left on is listed at login without opening the webcam"):
+        with subtest("a camera that was left on is listed again when the daemon starts"):
             as_alice("systemctl --user stop dp2.service")
-            as_alice("dp2-await node dp2-depth --absent")
-            as_alice("systemctl --user start dp2-resume.service")
+            # The request starts the daemon through its socket.
+            started = dp2_await("status")
             as_alice("dp2-await node dp2-depth")
-            resumed = dp2_await("status")
-            assert (resumed["state"], resumed["frames_processed"], resumed["source_name"]) == (
+            assert (started["state"], started["frames_processed"], started["source_name"]) == (
                 "standby",
                 0,
                 "dp2-test-camera",
-            ), resumed
+            ), started
 
             as_alice("dp2 stop")
             as_alice("systemctl --user stop dp2.service")
-            as_alice("systemctl --user start dp2-resume.service")
-            assert as_alice("systemctl --user is-active dp2.service || true").strip() == "inactive"
+            assert dp2_await("status")["state"] == "stopped"
       '';
     };
   in {

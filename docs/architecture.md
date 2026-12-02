@@ -202,9 +202,9 @@ The daemon saves whether the camera is switched on, and a camera on standby is
 switched on. A daemon that starts idle puts a camera that was on straight on
 standby: it opens the `dp2-depth` node before any frame exists and leaves the
 source closed, so applications list the camera and the webcam stays off until
-one of them reads it. `dp2-resume.service` runs `dp2 resume` at login. That
-command reads the settings file and connects to the daemon's socket, which
-starts the daemon, only if the camera was left on with a camera selected.
+one of them reads it. Nothing but socket activation starts the daemon. The GNOME
+extension sends one request to the socket when it starts and finds the unit
+stopped, so in a GNOME session the daemon runs from login.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame. Requesting the effect or the source that is already selected leaves the

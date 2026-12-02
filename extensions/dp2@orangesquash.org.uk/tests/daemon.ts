@@ -123,8 +123,6 @@ export const EFFECTS = [
 ];
 
 /** A running daemon that reported `parts`. */
-export function daemon(
-  parts: Partial<Omit<DaemonState, "presence">>,
-): DaemonState {
+export function daemon(parts: Partial<DaemonState>): DaemonState {
   return { ...applyEvent(INITIAL_STATE, { kind: "started" }), ...parts };
 }

@@ -180,11 +180,6 @@ pub enum Command {
     Stop(SocketArgs),
     /// Start a stopped camera, opening the selected source again.
     Start(SocketArgs),
-    /// Start the daemon if the camera was switched on when the daemon last
-    /// ran. The camera then starts on standby: applications list it, and
-    /// the webcam stays closed until one of them reads it.
-    /// `dp2-resume.service` runs this command at login.
-    Resume(SocketArgs),
     /// Request clean shutdown of a running daemon over Varlink.
     Shutdown(SocketArgs),
 }

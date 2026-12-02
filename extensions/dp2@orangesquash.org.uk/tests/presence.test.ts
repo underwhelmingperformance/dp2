@@ -15,7 +15,7 @@ describe("presenceOf", () => {
   it.each<[string, DaemonPresence]>([
     ["active", "running"],
     ["reloading", "running"],
-    ["activating", "stopped"],
+    ["activating", "starting"],
     ["deactivating", "stopped"],
     ["inactive", "stopped"],
     ["failed", "stopped"],
@@ -30,6 +30,7 @@ describe("DaemonPresenceMonitor", () => {
     const calls: DaemonPresence[] = [];
     const monitor = new DaemonPresenceMonitor(unit, {
       running: () => calls.push("running"),
+      starting: () => calls.push("starting"),
       stopped: () => calls.push("stopped"),
     });
 
@@ -47,7 +48,7 @@ describe("DaemonPresenceMonitor", () => {
       unfollowed: unit.unfollowed,
       current: monitor.current,
     }).toStrictEqual({
-      calls: ["stopped", "running", "stopped"],
+      calls: ["stopped", "starting", "running", "stopped"],
       unfollowed: 1,
       current: null,
     });

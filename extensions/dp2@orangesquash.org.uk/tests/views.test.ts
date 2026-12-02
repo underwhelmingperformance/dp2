@@ -20,6 +20,11 @@ it.each([
     { checked: false, subtitle: { kind: "off" } },
   ],
   [
+    "the daemon is starting",
+    { presence: "starting" as const },
+    { checked: false, subtitle: { kind: "starting" } },
+  ],
+  [
     "the camera is stopped",
     { status: status({ state: "stopped" }) },
     { checked: false, subtitle: { kind: "off" } },

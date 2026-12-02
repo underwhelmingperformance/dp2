@@ -5,18 +5,23 @@
 /** The systemd user unit that runs the daemon. Socket activation starts it. */
 export const DAEMON_UNIT = "dp2.service";
 
-/** Whether the daemon is running. */
-export type DaemonPresence = "running" | "stopped";
+/** Whether the daemon is running, or on its way to running. */
+export type DaemonPresence = "running" | "starting" | "stopped";
 
 /**
  * Maps a systemd `ActiveState` to whether the daemon is running. A unit that
- * is still activating has not opened its socket yet, so it counts as stopped
- * until it becomes active.
+ * is activating does not serve its interface yet.
  */
 export function presenceOf(activeState: string): DaemonPresence {
-  return activeState === "active" || activeState === "reloading"
-    ? "running"
-    : "stopped";
+  switch (activeState) {
+    case "active":
+    case "reloading":
+      return "running";
+    case "activating":
+      return "starting";
+    default:
+      return "stopped";
+  }
 }
 
 /** Reports a systemd unit's `ActiveState` as it changes. */
@@ -28,15 +33,16 @@ export interface UnitStateSource {
   follow(onChange: (activeState: string) => void): () => void;
 }
 
-/** What happens when the daemon starts or stops running. */
+/** What happens when the daemon's presence changes. */
 export interface PresenceHandlers {
   running(): void;
+  starting(): void;
   stopped(): void;
 }
 
 /**
- * Follows whether the daemon runs, from its systemd unit, and calls
- * `running` or `stopped` when that changes. The first state counts as a
+ * Follows whether the daemon runs, from its systemd unit, and calls the
+ * handler of the new presence when that changes. The first state counts as a
  * change, so exactly one handler runs when the monitor starts.
  */
 export class DaemonPresenceMonitor {
@@ -75,10 +81,6 @@ export class DaemonPresenceMonitor {
       return;
     }
     this.presence = presence;
-    if (presence === "running") {
-      this.handlers.running();
-    } else {
-      this.handlers.stopped();
-    }
+    this.handlers[presence]();
   }
 }
