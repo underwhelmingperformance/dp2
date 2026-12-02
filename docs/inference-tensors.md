@@ -219,10 +219,14 @@ HIP imports it.
   and replies. Vulkan and HIP share no fences, so the reply is what tells the
   daemon that the depth is complete.
 - The pool takes the buffer back, and the estimator returns a `DepthMap` that
-  refers to it through `dp2-core`'s `DeviceDepth` trait. A GPU pass copies the
-  values on the device, with `vkCmdCopyBuffer`, into the buffer that its
-  shaders, its resampler or its motion pass read. The copy leaves the passes'
-  descriptor sets as they are. An effect on the CPU calls
+  refers to it through `dp2-core`'s `DeviceDepth` trait. A GPU pass reads the
+  buffer where it is. The map has the model's input size, so the pass resizes it
+  to the frame, and moves it first when it follows the scene's motion. The pass
+  points the descriptor of its resampler, or of its motion pass, at the buffer,
+  and neither a copy nor host memory is involved. Only a map that already has
+  the frame's size and is used as it is gets copied, on the GPU with
+  `vkCmdCopyBuffer`, because every descriptor set of a pass binds the
+  frame-sized depth buffer. An effect on the CPU calls
   `DepthMap::values_meters`, which copies the values out of the buffer's mapping
   once for the map and its clones.
 - Every failure leads back to the slot: a provider other than MIGraphX, a failed
@@ -256,8 +260,8 @@ Measured on the Radeon 860M with kernel 7.3.5, RADV from Mesa 26.3.1, MIGraphX
 - `a_migraphx_child_writes_the_depth_into_the_daemons_gpu` in
   `crates/dp2/tests/inference_child.rs` passes. The depth in two buffers is
   within 10 µm of the depth from the slot, and `DepthMapPass` gives the same
-  image from a buffer that it copies on the GPU as from the same values uploaded
-  from host memory.
+  image from a buffer as from the same values uploaded from host memory, both at
+  the map's size and at 1280x720, where its resampler reads the buffer.
 - The `benchmark` example with `--child` runs the model in a `dp2 infer` child,
   as the daemon does. Over 30 frames of the half-precision streaming model, the
   mean relative difference from the CPU reference is 0.003183 with the depth on

@@ -214,12 +214,7 @@ impl MotionCompensator {
         };
         let pyramids = storage(SLOTS * samples as usize)?;
         let fields = storage(2 * vectors as usize)?;
-        let reference = HostBuffer::new(
-            context,
-            map.pixel_count() * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryPurpose::Upload,
-        )?;
+        let reference = storage(map.pixel_count())?;
 
         // The reduce stage reads a frame's pixels, which `set_source` binds
         // for each frame. Until then the binding refers to a buffer of the
@@ -316,10 +311,20 @@ impl MotionCompensator {
         self.map
     }
 
-    /// The buffer with the map to move, for a caller that writes the map on
-    /// the GPU.
-    pub(crate) const fn map_buffer(&self) -> vk::Buffer {
-        self.reference.buffer
+    /// Makes the pass move the depth map in `map`, a buffer on the GPU with
+    /// a depth map of the pass's map dimensions, or the map in its own
+    /// buffer for `None`.
+    ///
+    /// # Safety
+    ///
+    /// No submission that uses the pass may be pending, and `map` must be a
+    /// live storage buffer of the pass's device, which lives until the
+    /// submissions that read it have finished.
+    pub(crate) unsafe fn read_map_from(&self, device: &ash::Device, map: Option<vk::Buffer>) {
+        let map = map.unwrap_or(self.reference.buffer);
+        // SAFETY: the caller guarantees that the set is idle and that the
+        // buffer is live.
+        unsafe { self.warp.descriptors.set_storage(device, 0, map) };
     }
 
     /// Uploads `values`, a depth map of the pass's map dimensions, as the

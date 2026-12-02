@@ -27,8 +27,8 @@ use crate::{
 /// uploaded last, so frames that use the same depth map do not upload it
 /// again. A depth map can have another size than the frame, and the pass
 /// then resizes it on the GPU. A depth map whose values are in a
-/// `DepthBuffer` of the pass's device is copied on the device, and its
-/// values are never read in host memory.
+/// `DepthBuffer` of the pass's device is read where it is, and its values
+/// never reach host memory.
 ///
 /// A tracked depth map describes an earlier frame than the frame that the
 /// pass runs on. The pass estimates the motion between the two frames and
@@ -100,8 +100,9 @@ pub(crate) enum DepthChange {
     /// The submission copies the values, which have the frame's size, from
     /// the map's buffer on the device with [`FrameDepth::record_update`].
     Copied,
-    /// The values have the map's own size, and the submission resizes them
-    /// with [`FrameDepth::record_update`].
+    /// The values have the map's own size, in the resampler's buffer or in
+    /// the map's buffer on the device, and the submission resizes them with
+    /// [`FrameDepth::record_update`].
     Resized,
     /// The submission moves the map to the frame with
     /// [`FrameDepth::record_update`], and resizes it afterwards when
@@ -147,7 +148,10 @@ const fn device_values(_context: &Arc<GpuContext>, _map: &DepthMap) -> Option<vk
 }
 
 /// A copy of a depth map's values from the map's buffer on the device into
-/// the buffer that a pass or one of its stages reads.
+/// the buffer that a pass's shaders read. Only a map that has the frame's
+/// size and is used as it is needs the copy, because every descriptor set of
+/// a pass binds that buffer. The resampler and the motion pass read a map's
+/// buffer where it is.
 #[derive(Debug, Clone, Copy)]
 struct DeviceCopy {
     source: vk::Buffer,
@@ -330,13 +334,15 @@ impl FrameDepth {
             self.fit_resampler(map)?;
         }
         let change = match (device, resized, &mut self.resampler) {
-            (Some(source), true, Some(resampler)) => {
-                let target = resampler.source_buffer();
-                self.copy_from(map, source, target);
-                DepthChange::Resized
-            }
-            (None, true, Some(resampler)) => {
-                resampler.write(map.values_meters());
+            (source, true, Some(resampler)) => {
+                // SAFETY: the caller has waited for the submissions that
+                // use the resampler. A buffer in `source` has `map`'s
+                // values, and `self.current` keeps the map until the next
+                // call that replaces it, which waits again first.
+                unsafe { resampler.read_from(self.context.device(), source) };
+                if source.is_none() {
+                    resampler.write(map.values_meters());
+                }
                 DepthChange::Resized
             }
             (Some(source), ..) => {
@@ -388,15 +394,8 @@ impl FrameDepth {
             )?);
         }
         let map_changed = !(reusable && self.moved && self.has(map));
-        if let Some(motion) = &mut self.motion {
-            match device {
-                Some(source) if map_changed => {
-                    let target = motion.map_buffer();
-                    self.copy_from(map, source, target);
-                }
-                None if map_changed => motion.write_map(map.values_meters()),
-                _ => {}
-            }
+        if map_changed {
+            self.read_moved_map(map, device, resized);
         }
         if let Some(motion) = &mut self.motion {
             motion.prepare(frame, reference);
@@ -407,6 +406,29 @@ impl FrameDepth {
             map_changed,
             resized,
         })
+    }
+
+    /// Makes the motion pass read `map` from `device`, or from its own
+    /// buffer with the map's values uploaded when the map is in host memory.
+    /// With `resized`, the resampler reads what the motion pass wrote.
+    fn read_moved_map(&mut self, map: &DepthMap, device: Option<vk::Buffer>, resized: bool) {
+        if let (true, Some(resampler)) = (resized, &self.resampler) {
+            // SAFETY: the caller of `prepare` has waited for the
+            // submissions that use the resampler, which reads its own
+            // buffer again.
+            unsafe { resampler.read_from(self.context.device(), None) };
+        }
+        let Some(motion) = &mut self.motion else {
+            return;
+        };
+        // SAFETY: the caller of `prepare` has waited for the submissions
+        // that use the motion pass. A buffer in `device` has `map`'s values,
+        // and `self.current` keeps the map until the next call that
+        // replaces it, which waits again first.
+        unsafe { motion.read_map_from(self.context.device(), device) };
+        if device.is_none() {
+            motion.write_map(map.values_meters());
+        }
     }
 
     /// Points the pass that moves depth maps at the pixels of the frame
@@ -426,8 +448,9 @@ impl FrameDepth {
     }
 
     /// Records what `change` says that the submission does to the depth
-    /// buffer: the copy of a map from its buffer on the device, the move of
-    /// a tracked map and the resize of a map of another size. The caller
+    /// buffer: the copy of a map of the frame's size from its buffer on the
+    /// device, the move of a tracked map and the resize of a map of another
+    /// size. The caller
     /// records a barrier between these writes of the buffer and the shaders
     /// that read it.
     pub(crate) fn record_update(
@@ -466,55 +489,87 @@ mod tests {
     use super::*;
     use crate::pass::Submission;
 
-    /// Depths in metres that differ from pixel to pixel.
-    fn depths(dimensions: Dimensions) -> Vec<f32> {
+    /// Depths in metres that differ from pixel to pixel and from one `seed`
+    /// to the next.
+    fn depths(dimensions: Dimensions, seed: u8) -> Vec<f32> {
         (0..dimensions.pixel_count())
-            .map(|index| 0.5 + f32::from(u8::try_from(index % 251).unwrap_or(0)) / 16.0)
+            .map(|index| {
+                0.5 + f32::from(seed) + f32::from(u8::try_from(index % 251).unwrap_or(0)) / 16.0
+            })
             .collect()
     }
 
-    /// What the depth buffer of a pass for `frame` contains after one
-    /// submission with `map`. With `on_device`, the pass copies the map's
-    /// values from a buffer on the device, and otherwise it uploads them.
-    /// With `tracked`, the pass moves the map to a frame that equals the
-    /// frame that the map describes.
-    fn buffer_after(
-        frame: Dimensions,
-        map: &DepthMap,
-        on_device: bool,
-        tracked: bool,
-    ) -> Result<Vec<f32>, GpuError> {
-        let context = GpuContext::new()?;
-        let host = |bytes: usize, usage| {
-            HostBuffer::new(
-                &context,
-                bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER | usage,
-                MemoryPurpose::Upload,
-            )
-        };
-        let mut values = host(
-            size_of_val(map.values_meters()),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-        )?;
-        values.write(0, map.values_meters().as_bytes());
-        let pixels = host(frame.pixel_count() * 4, vk::BufferUsageFlags::empty())?;
-        let mut depth = FrameDepth::new(&context, frame, Some(FrameLayout::Rgba8))?;
-        let device = on_device.then_some(values.buffer);
+    /// A pass's depth buffer for frames of one size, with what a test needs
+    /// to run submissions on it.
+    struct Rig {
+        context: Arc<GpuContext>,
+        depth: FrameDepth,
+        pixels: HostBuffer,
+        submission: Submission,
+    }
 
-        let change = if tracked {
-            depth.prepare_moved(map, device, FrameLayout::Rgba8, 7, 7)?
-        } else {
-            depth.prepare_map(map, device)?
-        };
-        // SAFETY: nothing has been submitted, and `pixels` outlives the
-        // submission below, which finishes inside `record_and_run`.
-        unsafe { depth.set_source(context.device(), pixels.buffer) };
-        let mut submission = Submission::record(&context, |_, _| {})?;
-        submission.record_and_run(|device, command_buffer| {
-            depth.record_update(device, command_buffer, change);
-        })?;
-        Ok(depth.buffer.floats().to_vec())
+    impl Rig {
+        fn new(frame: Dimensions) -> Result<Self, GpuError> {
+            let context = GpuContext::new()?;
+            Ok(Self {
+                depth: FrameDepth::new(&context, frame, Some(FrameLayout::Rgba8))?,
+                pixels: HostBuffer::new(
+                    &context,
+                    frame.pixel_count() * 4,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryPurpose::Upload,
+                )?,
+                submission: Submission::record(&context, |_, _| {})?,
+                context,
+            })
+        }
+
+        /// A buffer on the device with `map`'s values, as a depth buffer
+        /// that another API wrote has them.
+        fn on_device(&self, map: &DepthMap) -> Result<HostBuffer, GpuError> {
+            let mut values = HostBuffer::new(
+                &self.context,
+                size_of_val(map.values_meters()),
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryPurpose::Upload,
+            )?;
+            values.write(0, map.values_meters().as_bytes());
+            Ok(values)
+        }
+
+        /// What the depth buffer contains after one submission with `map`.
+        /// The pass reads the map's values from `device` when it is given,
+        /// and otherwise uploads them. With `tracked`, the pass moves the
+        /// map to a frame that equals the frame that the map describes.
+        fn run(
+            &mut self,
+            map: &DepthMap,
+            device: Option<&HostBuffer>,
+            tracked: bool,
+        ) -> Result<Vec<f32>, GpuError> {
+            self.submission.wait_for_previous()?;
+            let device = device.map(|values| values.buffer);
+            let Self {
+                context,
+                depth,
+                pixels,
+                submission,
+            } = self;
+            depth.copy = None;
+            let change = if tracked {
+                depth.prepare_moved(map, device, FrameLayout::Rgba8, 7, 7)?
+            } else {
+                depth.prepare_map(map, device)?
+            };
+            // SAFETY: the previous submission has finished, and `pixels`
+            // outlives the submission below, which finishes inside
+            // `record_and_run`.
+            unsafe { depth.set_source(context.device(), pixels.buffer) };
+            submission.record_and_run(|device, command_buffer| {
+                depth.record_update(device, command_buffer, change);
+            })?;
+            Ok(depth.buffer.floats().to_vec())
+        }
     }
 
     #[rstest]
@@ -523,22 +578,68 @@ mod tests {
     #[case::moved((160, 96), (160, 96), true)]
     #[case::moved_and_resized((160, 96), (64, 40), true)]
     #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
-    fn a_map_copied_on_the_device_gives_the_depth_that_an_uploaded_map_gives(
+    fn a_map_on_the_device_gives_the_depth_that_an_uploaded_map_gives(
         #[case] frame: (u32, u32),
         #[case] map: (u32, u32),
         #[case] tracked: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let frame = Dimensions::new(frame.0, frame.1)?;
         let dimensions = Dimensions::new(map.0, map.1)?;
-        let map = DepthMap::new(dimensions, depths(dimensions), 500.0)?;
+        let map = DepthMap::new(dimensions, depths(dimensions, 0), 500.0)?;
 
-        let uploaded = buffer_after(frame, &map, false, tracked)?;
-        let copied = buffer_after(frame, &map, true, tracked)?;
+        let uploaded = Rig::new(frame)?.run(&map, None, tracked)?;
+        let mut rig = Rig::new(frame)?;
+        let values = rig.on_device(&map)?;
+        let read = rig.run(&map, Some(&values), tracked)?;
 
         assert_eq!(
-            (copied.len(), copied == uploaded, uploaded.contains(&0.0)),
+            (read.len(), read == uploaded, uploaded.contains(&0.0)),
             (frame.pixel_count(), true, false)
         );
+        Ok(())
+    }
+
+    /// One pass reads maps on the device and in host memory in turn, as
+    /// they are and moved, so every step has to point the resampler and the
+    /// motion pass at the right buffer again.
+    #[rstest]
+    #[case::resized((160, 96), (64, 40))]
+    #[case::at_the_frames_size((160, 96), (160, 96))]
+    #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+    fn a_pass_reads_each_map_from_where_its_values_are(
+        #[case] frame: (u32, u32),
+        #[case] map: (u32, u32),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let frame = Dimensions::new(frame.0, frame.1)?;
+        let dimensions = Dimensions::new(map.0, map.1)?;
+        let maps = [
+            DepthMap::new(dimensions, depths(dimensions, 0), 500.0)?,
+            DepthMap::new(dimensions, depths(dimensions, 40), 500.0)?,
+        ];
+        // Each step: which map, whether it is on the device, and whether
+        // the pass moves it.
+        let steps = [
+            (0, true, false),
+            (0, true, true),
+            (1, false, true),
+            (1, true, false),
+            (0, false, false),
+            (1, true, true),
+            (0, true, true),
+        ];
+
+        let mut rig = Rig::new(frame)?;
+        let on_device = [rig.on_device(&maps[0])?, rig.on_device(&maps[1])?];
+        let mut wrong = Vec::new();
+        for (step, (map, device, tracked)) in steps.into_iter().enumerate() {
+            let read = rig.run(&maps[map], device.then_some(&on_device[map]), tracked)?;
+            let expected = Rig::new(frame)?.run(&maps[map], None, tracked)?;
+            if read != expected {
+                wrong.push(step);
+            }
+        }
+
+        assert_eq!(wrong, Vec::<usize>::new());
         Ok(())
     }
 }
