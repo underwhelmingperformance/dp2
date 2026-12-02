@@ -420,6 +420,27 @@ just record-demo # rebuild the 60 fps GNOME 50 screencast and all effect screens
 nix fmt          # format Rust, Nix, TypeScript, CSS, JSON, Markdown, and shell scripts
 ```
 
+### Benchmark
+
+The `benchmark` example measures depth inference with one execution provider and
+one model on the frames of a video. It prints a JSON report with the time to
+load the model, the frame times, the time of each stage, and how far the depth
+is from the depth that the CPU provider gives.
+
+```sh
+cargo run --release -p dp2 --example benchmark -- \
+    --video testdata/flower.webm --model depthpro2-s-stream4.onnx \
+    --provider migraphx --provider-library migraphx-ep=libdp2-migraphx.so
+```
+
+Timings belong to one machine, so the repository has no recorded numbers. To
+catch a regression, save a report on the machine and pass it to later runs with
+`--baseline report.json`. The program then exits with an error if the median
+frame takes more than 15% longer than the baseline's, if the mean relative
+difference from the reference depth grew by more than 0.002, or if more depths
+are not finite. `--allowed-slowdown` and `--allowed-difference` change the two
+limits. A baseline that was recorded with another provider or model is refused.
+
 ## Running the daemon manually
 
 ```sh
