@@ -9,6 +9,8 @@
 mod box_blur;
 mod context;
 mod depth_bounds;
+#[cfg(target_os = "linux")]
+mod depth_buffer;
 mod depth_input;
 mod depth_map;
 mod depth_resample;
@@ -36,6 +38,8 @@ mod thumbnail;
 mod work;
 
 pub use context::GpuContext;
+#[cfg(target_os = "linux")]
+pub use depth_buffer::{DepthBuffer, DepthBufferPool};
 pub use depth_input::DepthInput;
 pub use depth_map::DepthMapPass;
 pub use effect_pass::{

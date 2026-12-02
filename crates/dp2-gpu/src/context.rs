@@ -359,10 +359,18 @@ fn rank(device_type: vk::PhysicalDeviceType) -> u8 {
 
 /// Whether the device can import a DMA-BUF as a storage buffer, as
 /// `vkGetPhysicalDeviceExternalBufferProperties` reports it.
+/// How a buffer with exported memory is used: passes write it and read it,
+/// and copies go into it and out of it.
+pub(crate) fn exported_buffer_usage() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_DST
+        | vk::BufferUsageFlags::TRANSFER_SRC
+}
+
 /// Whether `physical` can export a storage buffer's memory as a DMA-BUF.
 fn exports_dma_buf_storage(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
     let info = vk::PhysicalDeviceExternalBufferInfo::default()
-        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+        .usage(exported_buffer_usage())
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut properties = vk::ExternalBufferProperties::default();
     // SAFETY: `physical` came from this instance, and the structures outlive

@@ -16,7 +16,10 @@ use std::{
 
 use ash::vk;
 
-use crate::{GpuContext, GpuError, GpuWork, MemoryPurpose, output_memory::OutputState};
+use crate::{
+    GpuContext, GpuError, GpuWork, MemoryPurpose, context::exported_buffer_usage,
+    output_memory::OutputState,
+};
 
 /// A host-visible GPU buffer whose memory is exported as a linear DMA-BUF,
 /// which a consumer imports or maps, so the GPU's writes reach the consumer
@@ -66,7 +69,7 @@ impl ExportedMemory {
         let size = len.max(1).div_ceil(4) * 4;
         let info = vk::BufferCreateInfo::default()
             .size(size as u64)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(exported_buffer_usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut external_info);
         // SAFETY: the create infos outlive the call.

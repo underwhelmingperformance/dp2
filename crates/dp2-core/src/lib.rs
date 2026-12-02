@@ -40,7 +40,7 @@ pub use capture::{
     FrameImporter, ImportError, YuvMatrix, YuvRange,
 };
 pub use changes::{ChangeNotifier, ChangeSubscription};
-pub use depth::{DepthMap, DepthRange};
+pub use depth::{DepthMap, DepthRange, DeviceDepth};
 pub use depth_resize::sample_axis;
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
