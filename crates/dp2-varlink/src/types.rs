@@ -17,6 +17,59 @@ use dp2_core::{
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
 
+/// Defines the Varlink wire representation of an enum of `dp2-core` whose
+/// variants it repeats, with the conversion from the core enum. The wire
+/// enum has the Varlink name after `as` and writes its variants in snake
+/// case. With `<=>` in place of `=`, the wire enum also converts back.
+///
+/// A variant that the core enum gains makes the conversion fail to compile,
+/// until the wire enum has the variant too.
+macro_rules! wire_enum {
+    (
+        $(#[$meta:meta])*
+        $wire:ident = $core:ident as $name:literal {
+            $( $(#[$variant_meta:meta])* $variant:ident ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+        #[serde(rename_all = "snake_case")]
+        #[zlink(rename = $name, rename_all = "snake_case")]
+        pub enum $wire {
+            $( $(#[$variant_meta])* $variant ),+
+        }
+
+        impl From<$core> for $wire {
+            fn from(value: $core) -> Self {
+                match value {
+                    $( $core::$variant => Self::$variant ),+
+                }
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $wire:ident <=> $core:ident as $name:literal {
+            $( $(#[$variant_meta:meta])* $variant:ident ),+ $(,)?
+        }
+    ) => {
+        wire_enum! {
+            $(#[$meta])*
+            $wire = $core as $name {
+                $( $(#[$variant_meta])* $variant ),+
+            }
+        }
+
+        impl From<$wire> for $core {
+            fn from(value: $wire) -> Self {
+                match value {
+                    $( $wire::$variant => Self::$variant ),+
+                }
+            }
+        }
+    };
+}
+
 /// Varlink wire representation of video frame dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct DimensionsInfo {
@@ -70,26 +123,15 @@ impl From<EffectDescriptor> for EffectInfo {
     }
 }
 
-/// Varlink wire representation of an [`EffectGroup`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "EffectGroup", rename_all = "snake_case")]
-pub enum EffectGroupInfo {
-    /// Effects that change what is behind the subject.
-    Background,
-    /// Effects that restyle the whole scene.
-    Scene,
-    /// Effects that show the depth map itself.
-    DepthView,
-}
-
-impl From<EffectGroup> for EffectGroupInfo {
-    fn from(value: EffectGroup) -> Self {
-        match value {
-            EffectGroup::Background => Self::Background,
-            EffectGroup::Scene => Self::Scene,
-            EffectGroup::DepthView => Self::DepthView,
-        }
+wire_enum! {
+    /// Varlink wire representation of an [`EffectGroup`].
+    EffectGroupInfo = EffectGroup as "EffectGroup" {
+        /// Effects that change what is behind the subject.
+        Background,
+        /// Effects that restyle the whole scene.
+        Scene,
+        /// Effects that show the depth map itself.
+        DepthView,
     }
 }
 
@@ -323,32 +365,19 @@ impl From<VideoDeviceDescriptor> for SourceDeviceInfo {
     }
 }
 
-/// Varlink wire representation of a [`ModelTier`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "ModelTier", rename_all = "snake_case")]
-pub enum ModelTierInfo {
-    /// Depth Pro 2 S.
-    Small,
-    /// Depth Pro 2 B.
-    Base,
-    /// Depth Pro 2 L.
-    Large,
-    /// Depth Pro 2 H+.
-    Huge,
-    /// A model whose size is unknown.
-    Custom,
-}
-
-impl From<ModelTier> for ModelTierInfo {
-    fn from(value: ModelTier) -> Self {
-        match value {
-            ModelTier::Small => Self::Small,
-            ModelTier::Base => Self::Base,
-            ModelTier::Large => Self::Large,
-            ModelTier::Huge => Self::Huge,
-            ModelTier::Custom => Self::Custom,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`ModelTier`].
+    ModelTierInfo = ModelTier as "ModelTier" {
+        /// Depth Pro 2 S.
+        Small,
+        /// Depth Pro 2 B.
+        Base,
+        /// Depth Pro 2 L.
+        Large,
+        /// Depth Pro 2 H+.
+        Huge,
+        /// A model whose size is unknown.
+        Custom,
     }
 }
 
@@ -378,64 +407,39 @@ pub struct ModelInfo {
     pub removable: bool,
 }
 
-/// Varlink wire representation of an [`ExecutionProvider`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "ExecutionProvider", rename_all = "snake_case")]
-pub enum ExecutionProviderInfo {
-    /// The CPU.
-    Cpu,
-    /// NVIDIA CUDA.
-    Cuda,
-    /// AMD `MIGraphX`.
-    Migraphx,
-    /// Intel `OpenVINO`.
-    #[serde(rename = "openvino")]
-    #[zlink(rename = "openvino")]
-    OpenVino,
-    /// The cross-vendor `WebGPU` provider.
-    #[serde(rename = "webgpu")]
-    #[zlink(rename = "webgpu")]
-    WebGpu,
-    /// Apple `CoreML`.
-    #[serde(rename = "coreml")]
-    #[zlink(rename = "coreml")]
-    CoreMl,
-}
-
-impl From<ExecutionProvider> for ExecutionProviderInfo {
-    fn from(value: ExecutionProvider) -> Self {
-        match value {
-            ExecutionProvider::Cpu => Self::Cpu,
-            ExecutionProvider::Cuda => Self::Cuda,
-            ExecutionProvider::Migraphx => Self::Migraphx,
-            ExecutionProvider::OpenVino => Self::OpenVino,
-            ExecutionProvider::WebGpu => Self::WebGpu,
-            ExecutionProvider::CoreMl => Self::CoreMl,
-        }
+wire_enum! {
+    /// Varlink wire representation of an [`ExecutionProvider`].
+    ExecutionProviderInfo = ExecutionProvider as "ExecutionProvider" {
+        /// The CPU.
+        Cpu,
+        /// NVIDIA CUDA.
+        Cuda,
+        /// AMD `MIGraphX`.
+        Migraphx,
+        /// Intel `OpenVINO`.
+        #[serde(rename = "openvino")]
+        #[zlink(rename = "openvino")]
+        OpenVino,
+        /// The cross-vendor `WebGPU` provider.
+        #[serde(rename = "webgpu")]
+        #[zlink(rename = "webgpu")]
+        WebGpu,
+        /// Apple `CoreML`.
+        #[serde(rename = "coreml")]
+        #[zlink(rename = "coreml")]
+        CoreMl,
     }
 }
 
-/// Varlink wire representation of a [`ComputeDevice`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "ComputeDevice", rename_all = "snake_case")]
-pub enum ComputeDeviceInfo {
-    /// The CPU.
-    Cpu,
-    /// A GPU.
-    Gpu,
-    /// The provider chooses the device and does not report it.
-    Unknown,
-}
-
-impl From<ComputeDevice> for ComputeDeviceInfo {
-    fn from(value: ComputeDevice) -> Self {
-        match value {
-            ComputeDevice::Cpu => Self::Cpu,
-            ComputeDevice::Gpu => Self::Gpu,
-            ComputeDevice::Unknown => Self::Unknown,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`ComputeDevice`].
+    ComputeDeviceInfo = ComputeDevice as "ComputeDevice" {
+        /// The CPU.
+        Cpu,
+        /// A GPU.
+        Gpu,
+        /// The provider chooses the device and does not report it.
+        Unknown,
     }
 }
 
@@ -458,33 +462,20 @@ impl From<ExecutionProvider> for AcceleratorInfo {
     }
 }
 
-/// Varlink wire representation of a [`CameraState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "CameraState", rename_all = "snake_case")]
-pub enum CameraStateInfo {
-    /// The camera was stopped: the input source is released and the virtual
-    /// camera is closed.
-    Stopped,
-    /// No source delivers frames.
-    WaitingForSource,
-    /// Frames arrive, and the active effect waits for a depth model.
-    WaitingForModel,
-    /// Processed frames are being published.
-    Streaming,
-    /// The pipeline loop has ended, and the daemon is exiting.
-    Exited,
-}
-
-impl From<CameraState> for CameraStateInfo {
-    fn from(value: CameraState) -> Self {
-        match value {
-            CameraState::Stopped => Self::Stopped,
-            CameraState::WaitingForSource => Self::WaitingForSource,
-            CameraState::WaitingForModel => Self::WaitingForModel,
-            CameraState::Streaming => Self::Streaming,
-            CameraState::Exited => Self::Exited,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`CameraState`].
+    CameraStateInfo = CameraState as "CameraState" {
+        /// The camera was stopped: the input source is released and the virtual
+        /// camera is closed.
+        Stopped,
+        /// No source delivers frames.
+        WaitingForSource,
+        /// Frames arrive, and the active effect waits for a depth model.
+        WaitingForModel,
+        /// Processed frames are being published.
+        Streaming,
+        /// The pipeline loop has ended, and the daemon is exiting.
+        Exited,
     }
 }
 
@@ -533,23 +524,13 @@ impl From<ModelJobOutcome> for ModelJobOutcomeInfo {
     }
 }
 
-/// Varlink wire representation of a [`ModelState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "ModelState", rename_all = "snake_case")]
-pub enum ModelStateInfo {
-    /// The weights are on disk, so selecting the model only loads it.
-    Local,
-    /// Selecting the model downloads the weights first.
-    Remote,
-}
-
-impl From<ModelState> for ModelStateInfo {
-    fn from(value: ModelState) -> Self {
-        match value {
-            ModelState::Local => Self::Local,
-            ModelState::Remote => Self::Remote,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`ModelState`].
+    ModelStateInfo = ModelState as "ModelState" {
+        /// The weights are on disk, so selecting the model only loads it.
+        Local,
+        /// Selecting the model downloads the weights first.
+        Remote,
     }
 }
 
@@ -594,20 +575,11 @@ impl From<PreviewFrame> for PreviewFrameInfo {
     }
 }
 
-/// Varlink wire representation of a [`CameraDiscoveryIssue`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "CameraDiscoveryIssue", rename_all = "snake_case")]
-pub enum CameraDiscoveryIssueInfo {
-    /// The user has no active local seat session and no cameras are visible.
-    NoActiveSeat,
-}
-
-impl From<CameraDiscoveryIssue> for CameraDiscoveryIssueInfo {
-    fn from(value: CameraDiscoveryIssue) -> Self {
-        match value {
-            CameraDiscoveryIssue::NoActiveSeat => Self::NoActiveSeat,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`CameraDiscoveryIssue`].
+    CameraDiscoveryIssueInfo = CameraDiscoveryIssue as "CameraDiscoveryIssue" {
+        /// The user has no active local seat session and no cameras are visible.
+        NoActiveSeat,
     }
 }
 
@@ -750,71 +722,42 @@ pub struct SourceReply {
     pub description: String,
 }
 
-/// Varlink wire representation of a [`CaptureFormat`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "InputFormat", rename_all = "snake_case")]
-pub enum InputFormatInfo {
-    /// Red, green, blue and alpha bytes.
-    Rgba,
-    /// Red, green and blue bytes and an unused byte.
-    Rgbx,
-    /// Blue, green, red and alpha bytes.
-    Bgra,
-    /// Blue, green and red bytes and an unused byte.
-    Bgrx,
-    /// Red, green and blue bytes.
-    Rgb,
-    /// Blue, green and red bytes.
-    Bgr,
-    /// Packed YUV 4:2:2.
-    Yuy2,
-    /// Planar YUV 4:2:0.
-    I420,
-    /// Semi-planar YUV 4:2:0.
-    Nv12,
-    /// One JPEG image for each frame.
-    Mjpeg,
-}
-
-impl From<CaptureFormat> for InputFormatInfo {
-    fn from(value: CaptureFormat) -> Self {
-        match value {
-            CaptureFormat::Rgba => Self::Rgba,
-            CaptureFormat::Rgbx => Self::Rgbx,
-            CaptureFormat::Bgra => Self::Bgra,
-            CaptureFormat::Bgrx => Self::Bgrx,
-            CaptureFormat::Rgb => Self::Rgb,
-            CaptureFormat::Bgr => Self::Bgr,
-            CaptureFormat::Yuy2 => Self::Yuy2,
-            CaptureFormat::I420 => Self::I420,
-            CaptureFormat::Nv12 => Self::Nv12,
-            CaptureFormat::Mjpeg => Self::Mjpeg,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`CaptureFormat`].
+    InputFormatInfo = CaptureFormat as "InputFormat" {
+        /// Red, green, blue and alpha bytes.
+        Rgba,
+        /// Red, green and blue bytes and an unused byte.
+        Rgbx,
+        /// Blue, green, red and alpha bytes.
+        Bgra,
+        /// Blue, green and red bytes and an unused byte.
+        Bgrx,
+        /// Red, green and blue bytes.
+        Rgb,
+        /// Blue, green and red bytes.
+        Bgr,
+        /// Packed YUV 4:2:2.
+        Yuy2,
+        /// Planar YUV 4:2:0.
+        I420,
+        /// Semi-planar YUV 4:2:0.
+        Nv12,
+        /// One JPEG image for each frame.
+        Mjpeg,
     }
 }
 
-/// Varlink wire representation of a [`DownloadPolicy`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "DownloadPolicy", rename_all = "snake_case")]
-pub enum DownloadPolicyInfo {
-    /// Models are downloaded when they are needed.
-    Allowed,
-    /// The user turned downloads off, and `SetDownloadsAllowed` can turn
-    /// them on again.
-    Off,
-    /// Downloads are off and cannot be turned on.
-    Locked,
-}
-
-impl From<DownloadPolicy> for DownloadPolicyInfo {
-    fn from(value: DownloadPolicy) -> Self {
-        match value {
-            DownloadPolicy::Allowed => Self::Allowed,
-            DownloadPolicy::Off => Self::Off,
-            DownloadPolicy::Locked => Self::Locked,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`DownloadPolicy`].
+    DownloadPolicyInfo = DownloadPolicy as "DownloadPolicy" {
+        /// Models are downloaded when they are needed.
+        Allowed,
+        /// The user turned downloads off, and `SetDownloadsAllowed` can turn
+        /// them on again.
+        Off,
+        /// Downloads are off and cannot be turned on.
+        Locked,
     }
 }
 
@@ -850,29 +793,17 @@ pub struct ModelsReply {
     pub downloads: DownloadPolicyInfo,
 }
 
-/// Varlink wire representation of a [`ModelRefreshStatus`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "RefreshStatus", rename_all = "snake_case")]
-pub enum RefreshStatusInfo {
-    /// A newer version was downloaded and installed.
-    Updated,
-    /// The cached file already matches the remote version.
-    UpToDate,
-    /// The refresh failed and the previously cached file remains in use.
-    FallbackCached,
-    /// The refresh failed and no usable cached file exists.
-    Failed,
-}
-
-impl From<ModelRefreshStatus> for RefreshStatusInfo {
-    fn from(value: ModelRefreshStatus) -> Self {
-        match value {
-            ModelRefreshStatus::Updated => Self::Updated,
-            ModelRefreshStatus::UpToDate => Self::UpToDate,
-            ModelRefreshStatus::FallbackCached => Self::FallbackCached,
-            ModelRefreshStatus::Failed => Self::Failed,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`ModelRefreshStatus`].
+    RefreshStatusInfo = ModelRefreshStatus as "RefreshStatus" {
+        /// A newer version was downloaded and installed.
+        Updated,
+        /// The cached file already matches the remote version.
+        UpToDate,
+        /// The refresh failed and the previously cached file remains in use.
+        FallbackCached,
+        /// The refresh failed and no usable cached file exists.
+        Failed,
     }
 }
 
@@ -897,79 +828,44 @@ impl From<ModelRefreshReport> for ModelRefreshInfo {
     }
 }
 
-/// Varlink wire representation of a [`JobKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "JobKind", rename_all = "snake_case")]
-pub enum JobKindInfo {
-    /// Download the model if necessary, load it, and make it active.
-    SelectModel,
-    /// Download the model, and make it active only if no model is active.
-    DownloadModel,
-    /// Refresh every cached model from its remote source.
-    RefreshModels,
-    /// Start the process that runs the installed model again after it failed.
-    RestartModel,
-    /// Make a variant of the installed model for its backend, and switch to
-    /// it once it passes its check.
-    MakeVariant,
-}
-
-impl From<JobKind> for JobKindInfo {
-    fn from(value: JobKind) -> Self {
-        match value {
-            JobKind::SelectModel => Self::SelectModel,
-            JobKind::DownloadModel => Self::DownloadModel,
-            JobKind::RefreshModels => Self::RefreshModels,
-            JobKind::RestartModel => Self::RestartModel,
-            JobKind::MakeVariant => Self::MakeVariant,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`JobKind`].
+    JobKindInfo = JobKind as "JobKind" {
+        /// Download the model if necessary, load it, and make it active.
+        SelectModel,
+        /// Download the model, and make it active only if no model is active.
+        DownloadModel,
+        /// Refresh every cached model from its remote source.
+        RefreshModels,
+        /// Start the process that runs the installed model again after it failed.
+        RestartModel,
+        /// Make a variant of the installed model for its backend, and switch to
+        /// it once it passes its check.
+        MakeVariant,
     }
 }
 
-/// Varlink wire representation of a [`JobState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "JobState", rename_all = "snake_case")]
-pub enum JobStateInfo {
-    /// Queued behind another job.
-    Waiting,
-    /// In progress.
-    Running,
-    /// Complete. The job's `result` says how it ended.
-    Finished,
-}
-
-impl From<JobState> for JobStateInfo {
-    fn from(value: JobState) -> Self {
-        match value {
-            JobState::Waiting => Self::Waiting,
-            JobState::Running => Self::Running,
-            JobState::Finished => Self::Finished,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`JobState`].
+    JobStateInfo = JobState as "JobState" {
+        /// Queued behind another job.
+        Waiting,
+        /// In progress.
+        Running,
+        /// Complete. The job's `result` says how it ended.
+        Finished,
     }
 }
 
-/// Varlink wire representation of a [`JobResult`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "JobResult", rename_all = "snake_case")]
-pub enum JobResultInfo {
-    /// The job completed its work.
-    Done,
-    /// The job failed. The job's `message` explains why.
-    Failed,
-    /// The job was cancelled or replaced by a newer request.
-    Canceled,
-}
-
-impl From<JobResult> for JobResultInfo {
-    fn from(value: JobResult) -> Self {
-        match value {
-            JobResult::Done => Self::Done,
-            JobResult::Failed => Self::Failed,
-            JobResult::Canceled => Self::Canceled,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`JobResult`].
+    JobResultInfo = JobResult as "JobResult" {
+        /// The job completed its work.
+        Done,
+        /// The job failed. The job's `message` explains why.
+        Failed,
+        /// The job was cancelled or replaced by a newer request.
+        Canceled,
     }
 }
 
@@ -1053,32 +949,13 @@ pub struct PreviewStreamInfo {
     pub size: DimensionsInfo,
 }
 
-/// Varlink wire representation of a [`PreviewStage`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "PreviewStage", rename_all = "snake_case")]
-pub enum PreviewStageInfo {
-    /// The frames that the source delivers.
-    Input,
-    /// The frames that the virtual camera publishes.
-    Output,
-}
-
-impl From<PreviewStageInfo> for PreviewStage {
-    fn from(value: PreviewStageInfo) -> Self {
-        match value {
-            PreviewStageInfo::Input => Self::Input,
-            PreviewStageInfo::Output => Self::Output,
-        }
-    }
-}
-
-impl From<PreviewStage> for PreviewStageInfo {
-    fn from(value: PreviewStage) -> Self {
-        match value {
-            PreviewStage::Input => Self::Input,
-            PreviewStage::Output => Self::Output,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`PreviewStage`].
+    PreviewStageInfo <=> PreviewStage as "PreviewStage" {
+        /// The frames that the source delivers.
+        Input,
+        /// The frames that the virtual camera publishes.
+        Output,
     }
 }
 
@@ -1089,41 +966,18 @@ pub struct AckReply {
     pub ok: bool,
 }
 
-/// Varlink wire representation of a [`Colormap`]. Its names are
-/// [`Colormap::name`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "snake_case")]
-#[zlink(rename = "Colormap", rename_all = "snake_case")]
-pub enum ColormapInfo {
-    /// The Turbo palette.
-    Turbo,
-    /// The Viridis palette.
-    Viridis,
-    /// The Magma palette.
-    Magma,
-    /// Linear greyscale.
-    Grayscale,
-}
-
-impl From<Colormap> for ColormapInfo {
-    fn from(value: Colormap) -> Self {
-        match value {
-            Colormap::Turbo => Self::Turbo,
-            Colormap::Viridis => Self::Viridis,
-            Colormap::Magma => Self::Magma,
-            Colormap::Grayscale => Self::Grayscale,
-        }
-    }
-}
-
-impl From<ColormapInfo> for Colormap {
-    fn from(value: ColormapInfo) -> Self {
-        match value {
-            ColormapInfo::Turbo => Self::Turbo,
-            ColormapInfo::Viridis => Self::Viridis,
-            ColormapInfo::Magma => Self::Magma,
-            ColormapInfo::Grayscale => Self::Grayscale,
-        }
+wire_enum! {
+    /// Varlink wire representation of a [`Colormap`]. Its names are
+    /// [`Colormap::name`].
+    ColormapInfo <=> Colormap as "Colormap" {
+        /// The Turbo palette.
+        Turbo,
+        /// The Viridis palette.
+        Viridis,
+        /// The Magma palette.
+        Magma,
+        /// Linear greyscale.
+        Grayscale,
     }
 }
 
