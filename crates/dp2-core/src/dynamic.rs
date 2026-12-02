@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_effect_publishes_nothing_until_a_model_is_installed()
+    fn a_depth_effect_runs_without_a_known_depth_until_a_model_is_installed()
     -> Result<(), Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 1)?;
         let frame = |seq| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq, vec![9; 6]);
@@ -566,18 +566,15 @@ mod tests {
         let after = (pipeline.step()?, controller.status().state);
 
         let (_source, sink, _estimator) = pipeline.into_parts();
+        // Without a known depth the depth map is black, and the model's
+        // depth of one metre is white.
+        let output = |seq, grey| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq, vec![grey; 6]);
         assert_eq!(
             (before, after, sink.frames()),
             (
-                (StepOutcome::Dropped, CameraState::WaitingForModel),
+                (StepOutcome::Processed, CameraState::WaitingForModel),
                 (StepOutcome::Processed, CameraState::Streaming),
-                &[VideoFrame::packed(
-                    dims,
-                    PixelFormat::Rgb8,
-                    0,
-                    2,
-                    vec![255; 6]
-                )?][..],
+                &[output(1, 0)?, output(2, 255)?][..],
             )
         );
         Ok(())
@@ -1003,29 +1000,31 @@ mod tests {
             controller.clone(),
         );
 
+        let preview = |controller: &PipelineController| {
+            controller
+                .preview_frame(PreviewStage::Output, PreviewWidth::MIN)
+                .map(|frame| frame.map(|frame| frame.rgba))
+        };
         let before_stop = pipeline.step()?;
         controller.stop();
         controller.start()?;
         let after_start = pipeline.step()?;
         let stale_result = pipeline.step()?;
-        let stale_preview = controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?;
+        let stale_preview = preview(&controller)?;
         let fresh_result = pipeline.step()?;
+        let fresh_preview = preview(&controller)?;
 
+        // The estimator's depth of one metre is white. A frame without a
+        // known depth is black, which is what the frame shows while the only
+        // finished result describes a frame from before the restart.
+        let grey = |level: u8| Some([level, level, level, 255].repeat(2));
         assert_eq!(
             (
-                before_stop,
-                after_start,
-                stale_result,
+                [before_stop, after_start, stale_result, fresh_result],
                 stale_preview,
-                fresh_result
+                fresh_preview
             ),
-            (
-                StepOutcome::Dropped,
-                StepOutcome::Dropped,
-                StepOutcome::Dropped,
-                None,
-                StepOutcome::Processed
-            )
+            ([StepOutcome::Processed; 4], grey(0), grey(255))
         );
         Ok(())
     }

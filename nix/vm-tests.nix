@@ -297,6 +297,8 @@
             assert imported["name"] == "dp2-video-flower", f"unexpected imported source: {imported}"
 
             dp2_await("status", 'status["source_name"] == "dp2-video-flower"')
+            # Frames have no known depth until the first depth map finishes.
+            dp2_await("status", 'status["last_inference_ms"] is not None')
 
             preview = dp2_await("preview", "--max-width", "160")
             assert preview["width"] == 160

@@ -132,17 +132,25 @@ varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash
 systemd's `ActiveState`, `state` includes the transitional states, and a change
 that is still pending is a model job:
 
-| `state`              | Meaning                                                                  |
-| -------------------- | ------------------------------------------------------------------------ |
-| `stopped`            | `Stop` released the input source and closed the virtual camera.          |
-| `waiting_for_source` | No source delivers frames: none is selected, it is opening, or it ended. |
-| `waiting_for_model`  | Frames arrive, but the active effect needs a model and none is loaded.   |
-| `streaming`          | Processed frames are being published.                                    |
+| `state`              | Meaning                                                                                         |
+| -------------------- | ----------------------------------------------------------------------------------------------- |
+| `stopped`            | `Stop` released the input source and closed the virtual camera.                                 |
+| `waiting_for_source` | No source delivers frames: none is selected, it is opening, or it ended.                        |
+| `waiting_for_model`  | The active effect needs a model and none is loaded. Frames are published without a known depth. |
+| `streaming`          | Processed frames are being published.                                                           |
 
 `SetEffect` changes `active_effect` between two frames. An effect that needs
 depth fails with `ModelRequired` until a model is installed, so the camera waits
 for a model only at start-up, while the daemon installs its first model in the
 background.
+
+An effect that needs depth runs from the first frame. Until a model is loaded
+and the estimator has finished its first depth map, the pipeline gives the
+effect `DepthMap::unknown()`, a map in which no depth is known. The built-in
+effects treat a pixel without a known depth as background, so a background blur
+blurs the whole picture and a background replacement shows only its backdrop.
+The camera therefore delivers frames while a model loads, and it never shows
+what the effect is meant to hide.
 
 The daemon runs the depth estimator on a thread of its own (`ThreadedDepth`).
 The pipeline offers every frame to that thread. While the estimator works on a
@@ -151,10 +159,11 @@ that frame as soon as it finishes, so the rate of depth maps depends on the
 inference time and not on when the camera's frames arrive. The pipeline applies
 the newest finished depth map to every frame, so the camera keeps its own frame
 rate and a depth map can be a few frames older than the frame that it is applied
-to. Until the first depth map finishes, frames that need depth are dropped. If a
-depth result or the effect fails, the pipeline drops that frame, reports the
-reason as `frame_error` until a frame is published again, and continues with the
-next frame. `frames_dropped` counts the frames that were read and not published.
+to. If a depth result or the effect fails, the pipeline drops that frame and
+continues with the next frame. It reports the reason as `frame_error` until a
+frame is published with everything that its effect asks for: the frames without
+a known depth that follow a failed depth result leave the error in the status.
+`frames_dropped` counts the frames that were read and not published.
 
 If the source fails, for example because its camera is unplugged, the pipeline
 treats it as ended: `state` becomes `waiting_for_source`, and `source_error`
@@ -165,9 +174,8 @@ reporting an error. When the lost source appears in the source list again while
 the camera is on, the daemon opens it again.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
-frame, so while the camera waits for a model, no application can receive the
-unprocessed input. Requesting the effect or the source that is already selected
-leaves the pipeline unchanged.
+frame. Requesting the effect or the source that is already selected leaves the
+pipeline unchanged.
 
 The daemon saves the active effect, the active model and the camera in use in
 `$XDG_CONFIG_HOME/dp2/settings.toml` whenever one of them changes, and starts

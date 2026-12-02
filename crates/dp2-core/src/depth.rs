@@ -180,6 +180,37 @@ impl DepthMap {
         })
     }
 
+    /// A depth map in which no depth is known. It has one infinite value,
+    /// which an effect resizes to its frame like any other map.
+    ///
+    /// The built-in effects treat a pixel without a known depth as
+    /// background. A frame processed with this map therefore shows the
+    /// effect with nothing in the foreground: a background blur blurs the
+    /// whole picture, and a background replacement shows only its backdrop.
+    /// The pipeline uses this map until the estimator has finished a map of
+    /// its own, so the camera delivers frames while a model loads and never
+    /// shows what the effect is meant to hide.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::DepthMap;
+    ///
+    /// let unknown = DepthMap::unknown();
+    /// assert_eq!(unknown.values_meters(), [f32::INFINITY]);
+    /// assert_eq!(unknown.finite_bounds(), None);
+    /// ```
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self {
+            dimensions: Dimensions::ONE,
+            values_meters: Arc::new([f32::INFINITY]),
+            focal_length_px: 1.0,
+            frame_sequence: None,
+            resized: ResizedValues::default(),
+        }
+    }
+
     /// Records that the map describes the frame with the sequence number
     /// `sequence`. The pipeline applies a map to later frames too, and an
     /// effect that follows the motion between the two frames needs to know
