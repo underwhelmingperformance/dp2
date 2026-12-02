@@ -11,9 +11,11 @@ mod error;
 mod extract;
 mod float16;
 mod gemm;
+mod grid;
 mod model;
 mod proto;
 
 pub use calibration::{CALIBRATION_LIMIT, HALF_MAX, Overflow};
 pub use error::GraphError;
+pub use grid::PatchGrid;
 pub use model::{Model, NodeSummary, TensorSummary};

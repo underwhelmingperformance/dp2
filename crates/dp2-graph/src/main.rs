@@ -4,10 +4,13 @@
 
 //! Command-line access to `dp2_graph`.
 
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use clap::{Parser, Subcommand};
-use dp2_graph::{GraphError, Model};
+use dp2_graph::{GraphError, Model, PatchGrid};
 
 #[derive(Debug, Parser)]
 struct Cli {
@@ -72,6 +75,20 @@ enum Command {
         #[arg(long = "half-precision")]
         half_precision: Vec<String>,
     },
+    /// Writes a copy of a model for another grid of patches, such as 22
+    /// rows of 40 for a 16:9 picture. Both numbers must be even.
+    PatchGrid {
+        /// The model file.
+        model: PathBuf,
+        /// Where to write the model.
+        output: PathBuf,
+        /// The number of patches from top to bottom.
+        #[arg(long)]
+        rows: u32,
+        /// The number of patches from left to right.
+        #[arg(long)]
+        columns: u32,
+    },
     /// Transposes constant Gemm weights for WebGPU.
     TransposeGemmWeights {
         /// The model file.
@@ -100,32 +117,35 @@ enum CliError {
     Io(#[from] std::io::Error),
 }
 
+fn inspect(model: &Path, stdout: &mut impl Write) -> Result<(), CliError> {
+    let model = Model::load(model)?;
+    let (inputs, outputs) = model.interface()?;
+    for input in inputs {
+        writeln!(
+            stdout,
+            "input {} {} {:?}",
+            input.name, input.element_type, input.shape
+        )?;
+    }
+    for output in outputs {
+        writeln!(
+            stdout,
+            "output {} {} {:?}",
+            output.name, output.element_type, output.shape
+        )?;
+    }
+    for (operator, count) in model.operator_counts()? {
+        writeln!(stdout, "{operator} {count}")?;
+    }
+    let intermediate = model.intermediate_tensors()?;
+    writeln!(stdout, "typed intermediate tensors: {}", intermediate.len())?;
+    Ok(())
+}
+
 fn main() -> Result<(), CliError> {
     let mut stdout = std::io::stdout().lock();
     match Cli::parse().command {
-        Command::Inspect { model } => {
-            let model = Model::load(&model)?;
-            let (inputs, outputs) = model.interface()?;
-            for input in inputs {
-                writeln!(
-                    stdout,
-                    "input {} {} {:?}",
-                    input.name, input.element_type, input.shape
-                )?;
-            }
-            for output in outputs {
-                writeln!(
-                    stdout,
-                    "output {} {} {:?}",
-                    output.name, output.element_type, output.shape
-                )?;
-            }
-            for (operator, count) in model.operator_counts()? {
-                writeln!(stdout, "{operator} {count}")?;
-            }
-            let intermediate = model.intermediate_tensors()?;
-            writeln!(stdout, "typed intermediate tensors: {}", intermediate.len())?;
-        }
+        Command::Inspect { model } => inspect(&model, &mut stdout)?,
         Command::Nodes { model } => {
             for node in Model::load(&model)?.nodes()? {
                 writeln!(
@@ -173,6 +193,16 @@ fn main() -> Result<(), CliError> {
             let half_precision: Vec<&str> = half_precision.iter().map(String::as_str).collect();
             Model::load(&model)?
                 .to_float16_with_boundary(&single_precision, &half_precision)?
+                .save(&output)?;
+        }
+        Command::PatchGrid {
+            model,
+            output,
+            rows,
+            columns,
+        } => {
+            Model::load(&model)?
+                .to_patch_grid(PatchGrid { rows, columns })?
                 .save(&output)?;
         }
         Command::TransposeGemmWeights { model, output } => {

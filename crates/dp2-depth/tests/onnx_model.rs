@@ -16,7 +16,7 @@ use dp2_depth::{
     load_onnx_runtime, state_output_name,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
-use dp2_graph::{Model, Overflow};
+use dp2_graph::{Model, Overflow, PatchGrid};
 use pretty_assertions::assert_eq;
 
 /// A 640x480 frame whose red, green and blue channels vary across, down and
@@ -131,6 +131,87 @@ fn fused_attention_gives_the_same_depth_on_the_cpu() -> Result<(), Box<dyn std::
     assert!(
         max_relative_error <= 1e-4,
         "maximum relative depth error was {max_relative_error}"
+    );
+    Ok(())
+}
+
+/// Rewrites both models for a 16:9 grid of patches, and the first model
+/// back to its own grid. The round trip must give the recorded depth, which
+/// shows that the rewrite computes the position tables as the exporter did
+/// and restores every size. The synthetic frame has no depth cues, so the
+/// test does not compare the depth at the two grids.
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+fn a_model_rewritten_for_another_grid_and_back_gives_the_recorded_depth()
+-> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let source = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let streaming = PathBuf::from(
+        env::var_os("DP2_TEST_STREAMING_MODEL").ok_or("DP2_TEST_STREAMING_MODEL is not set")?,
+    );
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(source)
+    };
+    let widescreen = PatchGrid {
+        rows: 22,
+        columns: 40,
+    };
+    let dir = tempfile::tempdir()?;
+    let (wide_path, back_path, wide_stream_path) = (
+        dir.path().join("wide.onnx"),
+        dir.path().join("back.onnx"),
+        dir.path().join("wide-stream.onnx"),
+    );
+    let model = Model::load(&config.model_path)?;
+    let exported = model.patch_grid()?;
+    let wide = model.to_patch_grid(widescreen)?;
+    wide.save(&wide_path)?;
+    wide.to_patch_grid(exported)?.save(&back_path)?;
+    Model::load(&streaming)?
+        .to_patch_grid(widescreen)?
+        .save(&wide_stream_path)?;
+    drop((model, wide));
+
+    load_onnx_runtime(&config)?;
+    let frame = synthetic_frame();
+    let depth_of = |model_path: PathBuf| {
+        OnnxDepthPro2Estimator::from_config(&DepthPro2Config {
+            model_path,
+            ..config.clone()
+        })?
+        .estimate(&frame)
+    };
+    let back = depth_of(back_path)?;
+    let wide = depth_of(wide_path)?;
+    let (streamed, _) = streamed_depths(&wide_stream_path, StateMemory::Host)?;
+
+    let usable = |values: &[f32]| {
+        values
+            .iter()
+            .all(|metres| metres.is_finite() && *metres > 0.0)
+    };
+    let streamed: Vec<(usize, bool)> = streamed
+        .iter()
+        .map(|depth| (depth.values_meters.len(), usable(&depth.values_meters)))
+        .collect();
+    assert_eq!(
+        (
+            exported,
+            centimetre_grid(back.values_meters()),
+            (wide.dimensions(), usable(wide.values_meters())),
+            streamed,
+        ),
+        (
+            PatchGrid {
+                rows: 30,
+                columns: 40
+            },
+            vec![67, 72, 77, 79, 68, 73, 77, 80, 69, 73, 78, 81],
+            (Dimensions::new(640, 352)?, true),
+            vec![(640 * 352, true); 6],
+        )
     );
     Ok(())
 }
