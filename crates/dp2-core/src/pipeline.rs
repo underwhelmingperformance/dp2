@@ -2233,10 +2233,15 @@ impl PipelineController {
         lock(&self.inner.output).pending_estimator.take()
     }
 
-    fn output_effect(&self) -> Option<Arc<dyn FrameEffect>> {
-        lock(&self.inner.output)
-            .output()
-            .map(|output| Arc::clone(&output.effect))
+    /// The requested effect, and whether an estimator can give it depth. An
+    /// effect that needs depth runs without a known depth until a model is
+    /// installed.
+    fn frame_effect(&self) -> (Arc<dyn FrameEffect>, bool) {
+        let output = lock(&self.inner.output);
+        (
+            Arc::clone(&output.requested.effect),
+            output.can_run(&output.requested),
+        )
     }
 
     /// Applies `change` to the output state and notifies the observer if the
@@ -2356,10 +2361,10 @@ impl PipelineController {
                 .status
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let recovered = metrics.complete && status.frame_error.take().is_some();
             let changed = metrics.interval.is_none()
                 || status.frame_dimensions != Some(dimensions)
-                || status.frame_error.is_some();
-            status.frame_error = None;
+                || recovered;
             status.frames_processed += 1;
             if let Some(interval) = metrics.interval.filter(|interval| !interval.is_zero()) {
                 let seconds = interval.as_secs_f64();
@@ -2531,6 +2536,8 @@ pub struct Pipeline<S, K, D, C> {
     /// Depth maps per second, measured between the two newest depth maps and
     /// not yet reported in the status.
     depth_rate: Option<f64>,
+    /// The map that frames use until the estimator has finished one.
+    unknown_depth: Arc<DepthMap>,
 }
 
 /// The number of unfinished submissions that the pipeline remembers. An
@@ -2569,6 +2576,10 @@ struct FrameMetrics {
     interval: Option<Duration>,
     effect_ms: f64,
     depth: Option<DepthMetrics>,
+    /// Whether the frame had everything that its effect asks for. A frame
+    /// whose effect ran without a known depth does not clear the error of
+    /// the depth estimator.
+    complete: bool,
 }
 
 /// When the previous frame was published, and which uninterrupted run of
@@ -2616,13 +2627,7 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub const fn new(
-        source: S,
-        sink: K,
-        estimator: D,
-        clock: C,
-        controller: PipelineController,
-    ) -> Self {
+    pub fn new(source: S, sink: K, estimator: D, clock: C, controller: PipelineController) -> Self {
         Self {
             source,
             sink,
@@ -2635,6 +2640,7 @@ where
             submitted: VecDeque::new(),
             last_depth_at: None,
             depth_rate: None,
+            unknown_depth: Arc::new(DepthMap::unknown()),
         }
     }
 
@@ -2777,19 +2783,17 @@ where
         )
         .entered();
 
-        let Some(effect) = self.controller.output_effect() else {
-            debug!("no effect can produce output yet; dropping the frame");
-            self.controller.record_dropped(self.clock.now());
-            return Ok(StepOutcome::Dropped);
-        };
-        let (depth, depth_metrics) = if effect.requires_depth() {
+        let (effect, has_estimator) = self.controller.frame_effect();
+        let (depth, depth_metrics) = if !effect.requires_depth() {
+            self.controller.mark_depth_stale();
+            (None, None)
+        } else if has_estimator {
             match self.depth_for(&frame, generation) {
-                Ok((map, metrics)) => (Some(map), Some(metrics)),
+                Ok((map, metrics)) => (Some(map), metrics),
                 Err(outcome) => return Ok(outcome),
             }
         } else {
-            self.controller.mark_depth_stale();
-            (None, None)
+            (Some(Arc::clone(&self.unknown_depth)), None)
         };
 
         let t0 = self.clock.now();
@@ -2825,6 +2829,7 @@ where
                 interval,
                 effect_ms,
                 depth: depth_metrics,
+                complete: depth.is_none() || depth_metrics.is_some(),
             },
         );
 
@@ -2833,13 +2838,14 @@ where
 
     /// Collects the depth maps that finished since the previous frame,
     /// submits `frame` to the estimator, and returns the newest finished
-    /// depth map. When no depth map is usable, drops the frame and returns
+    /// depth map, or the map without a known depth until the estimator has
+    /// finished one. When the estimator failed, drops the frame and returns
     /// why.
     fn depth_for(
         &mut self,
         frame: &Arc<VideoFrame>,
         generation: SourceGeneration,
-    ) -> Result<(Arc<DepthMap>, DepthMetrics), StepOutcome> {
+    ) -> Result<(Arc<DepthMap>, Option<DepthMetrics>), StepOutcome> {
         let previous = self.depth_source.replace(generation);
         if self.controller.take_stale_depth() || previous.is_some_and(|old| old != generation) {
             debug!("resetting depth estimator temporal state");
@@ -2877,9 +2883,7 @@ where
             Submission::Busy | Submission::Completed(_) => {}
         }
         let Some(latest) = &self.depth else {
-            debug!("no depth map has finished yet; dropping the frame");
-            self.controller.record_dropped(self.clock.now());
-            return Err(StepOutcome::Dropped);
+            return Ok((Arc::clone(&self.unknown_depth), None));
         };
         let metrics = DepthMetrics {
             inference_ms: latest.inference_ms,
@@ -2889,7 +2893,7 @@ where
             focal_length_px: latest.map.focal_length_px(),
             rate: self.depth_rate.take(),
         };
-        Ok((Arc::clone(&latest.map), metrics))
+        Ok((Arc::clone(&latest.map), Some(metrics)))
     }
 
     fn depth_is_current(&self, done: &CompletedDepth, generation: SourceGeneration) -> bool {
@@ -3389,15 +3393,18 @@ mod tests {
                 vec![255; 6],
             )
         };
+        let unknown = VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Rgb8,
+            33_000_000,
+            1,
+            vec![0; 6],
+        )?;
         assert_eq!(
             (outcomes, sink.frames(), depth.resets),
             (
-                [
-                    StepOutcome::Dropped,
-                    StepOutcome::Processed,
-                    StepOutcome::Processed
-                ],
-                &[output(2)?, output(3)?][..],
+                [StepOutcome::Processed; 3],
+                &[unknown, output(2)?, output(3)?][..],
                 0,
             )
         );
@@ -3434,6 +3441,54 @@ mod tests {
             });
             self.inner.apply(input, depth)
         }
+    }
+
+    #[test]
+    fn frames_before_the_first_depth_map_are_published_with_no_depth_known()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![test_frame(1, [1, 2, 3])?, test_frame(2, [4, 5, 6])?],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            grey_depth_map(false),
+            sink.info(),
+        )?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([Submission::Taken, Submission::Busy]),
+            polls: VecDeque::from([None, Some(one_metre(1)?)]),
+            resets: 0,
+        };
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            depth,
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller.clone(),
+        );
+
+        let outcomes = [pipeline.step()?, pipeline.step()?];
+
+        let (_source, sink, _depth) = pipeline.into_parts();
+        let published: Vec<Vec<u8>> = sink
+            .frames()
+            .iter()
+            .map(|frame| frame.data().map(<[u8]>::to_vec))
+            .collect::<Result<_, _>>()?;
+        // The depth map effect draws unknown depth as black and, with one
+        // depth for the whole map, the known depth as white.
+        assert_eq!(
+            (outcomes, published, controller.status().frames_dropped),
+            (
+                [StepOutcome::Processed, StepOutcome::Processed],
+                vec![vec![0; 6], vec![255; 6]],
+                0
+            )
+        );
+        Ok(())
     }
 
     #[test]
@@ -3475,11 +3530,11 @@ mod tests {
             pipeline.step()?;
         }
 
-        let applied = |frame| Applied {
-            frame,
-            depth_of: Some(1),
-        };
-        assert_eq!(*lock(&seen), [applied(2), applied(3)]);
+        let applied = |frame, depth_of| Applied { frame, depth_of };
+        assert_eq!(
+            *lock(&seen),
+            [applied(1, None), applied(2, Some(1)), applied(3, Some(1))]
+        );
         Ok(())
     }
 
@@ -3582,23 +3637,33 @@ mod tests {
             sink,
             depth,
             FakeClock::with_step(Duration::from_millis(1)),
-            controller,
+            controller.clone(),
         );
 
         let outcomes = [pipeline.step()?, pipeline.step()?];
 
         let (_source, sink, _depth) = pipeline.into_parts();
+        // The first frame has no depth yet, and the second is four metres
+        // away, which is the far end of the range. Both are black.
+        let black = |sequence: u64| {
+            VideoFrame::packed(
+                Dimensions::new(2, 1)?,
+                PixelFormat::Rgb8,
+                sequence * 33_000_000,
+                sequence,
+                vec![0; 6],
+            )
+        };
         assert_eq!(
-            (outcomes, sink.frames()),
             (
-                [StepOutcome::Dropped, StepOutcome::Processed],
-                &[VideoFrame::packed(
-                    Dimensions::new(2, 1)?,
-                    PixelFormat::Rgb8,
-                    66_000_000,
-                    2,
-                    vec![0; 6],
-                )?][..],
+                outcomes,
+                sink.frames(),
+                controller.status().last_inference_ms
+            ),
+            (
+                [StepOutcome::Processed; 2],
+                &[black(1)?, black(2)?][..],
+                Some(40.0),
             )
         );
         Ok(())
@@ -3685,9 +3750,11 @@ mod tests {
                 depth.resets,
                 controller.status().frame_error
             ),
+            // The next frame is published without a known depth, and the
+            // estimator's error stays in the status.
             (
-                [StepOutcome::Dropped, StepOutcome::Dropped],
-                0,
+                [StepOutcome::Dropped, StepOutcome::Processed],
+                1,
                 1,
                 Some("no Depth Pro 2 model is loaded".to_owned()),
             )

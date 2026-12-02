@@ -144,6 +144,12 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
+    /// One pixel.
+    pub(crate) const ONE: Self = Self {
+        width: 1,
+        height: 1,
+    };
+
     /// Creates validated non-zero frame dimensions.
     ///
     /// # Errors

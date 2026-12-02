@@ -211,9 +211,12 @@ version. An interrupted or cancelled download keeps its partial file in the
 cache, and the next download of the same version continues where it stopped.
 `dp2` deletes a partial file that has not been resumed for seven days.
 
-Effects that need depth can be chosen once a model has loaded. Until then, the
-start-up effect publishes no frames and the virtual camera does not appear. With
-`--no-auto-download`, downloads stay off and the settings cannot turn them on.
+Effects that need depth can be chosen once a model has loaded. While the model
+loads, the camera already works: the effect treats the whole picture as
+background, so Background Blur blurs everything and Virtual Background shows
+only its backdrop, and the real effect takes over when the first depth estimate
+arrives. With `--no-auto-download`, downloads stay off and the settings cannot
+turn them on.
 
 Turning the toggle off releases your webcam and removes the virtual camera.
 `dp2` keeps running with its effect and model loaded, so turning it back on is
