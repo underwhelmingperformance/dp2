@@ -17,6 +17,7 @@ use std::{
 use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
+    StateMemory,
 };
 use dp2_graph::Model;
 use ndarray::ArrayView4;
@@ -132,6 +133,7 @@ fn config_from(
             .copied()
             .map(ExecutionProvider::from)
             .collect(),
+        state_memory: StateMemory::default(),
     })
 }
 

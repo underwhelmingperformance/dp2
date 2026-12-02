@@ -120,10 +120,6 @@ pub enum OnnxError {
         model: OnnxModel,
     },
 
-    /// A streaming model's state tensor is missing.
-    #[error("there is no streaming state '{0}'")]
-    MissingState(String),
-
     /// The focal length policy needs a focal length model, and none is
     /// loaded.
     #[error("no focal length model is loaded")]

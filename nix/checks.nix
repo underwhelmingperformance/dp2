@@ -65,6 +65,7 @@
       });
     modelTestEnv = {
       DP2_TEST_MODEL = config.dp2.testModels.small;
+      DP2_TEST_STREAMING_MODEL = config.dp2.testModels.smallStream4;
       ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
       ORT_DISABLE_TELEMETRY = "1";
     };

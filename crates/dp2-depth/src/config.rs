@@ -179,6 +179,20 @@ impl Default for FocalLengthPolicy {
     }
 }
 
+/// Where a streaming session keeps its temporal state between frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StateMemory {
+    /// In the memory of the device that runs the session, when the session
+    /// can describe that memory. The provider then writes each frame's state
+    /// where the next frame reads it. A session that cannot describe its
+    /// device's memory keeps the state in host memory.
+    #[default]
+    Device,
+    /// In host memory. ONNX Runtime copies the state from the device after
+    /// every frame and back to the device before the next one.
+    Host,
+}
+
 /// Configuration for [`crate::OnnxDepthPro2Estimator`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthPro2Config {
@@ -213,6 +227,8 @@ pub struct DepthPro2Config {
     /// Providers that `Auto` skips, because they failed with this model
     /// before. The CPU provider is never skipped.
     pub excluded_providers: Vec<ExecutionProvider>,
+    /// Where a streaming graph's temporal state stays between frames.
+    pub state_memory: StateMemory,
 }
 
 impl DepthPro2Config {
@@ -267,6 +283,7 @@ impl DepthPro2Config {
             compiled_model_dir: None,
             gpu_address: None,
             excluded_providers: Vec::new(),
+            state_memory: StateMemory::default(),
         }
     }
 

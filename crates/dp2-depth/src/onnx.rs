@@ -15,7 +15,7 @@ use dp2_core::{
 };
 use dp2_gpu::LazyGpuContext;
 use half::f16;
-use ndarray::{Array1, ArrayD, ArrayView4, IxDyn};
+use ndarray::{Array1, ArrayView4};
 use ort::{
     AsPointer,
     device::Device,
@@ -28,7 +28,7 @@ use tracing::{debug, info, info_span, warn};
 
 use crate::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, DeviceTensor, FocalLengthPolicy, OnnxError, OnnxModel,
-    SharedTensor, default_ort_dylib_name,
+    SharedTensor, StateMemory, default_ort_dylib_name,
     device_tensor::DeviceMemory,
     focal_length_from_fov, frame_to_nchw_f32,
     pixel_input::Preprocessing,
@@ -36,6 +36,7 @@ use crate::{
         choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
     },
     resize_depth_bilinear, scale_focal_length,
+    stream_state::StreamState,
 };
 
 /// Element type of a streaming temporal state tensor carried between frames.
@@ -296,7 +297,7 @@ pub struct DepthSession {
     execution_provider: ExecutionProvider,
     device_memory: DeviceMemory,
     focal_model: Option<FocalSession>,
-    state: BTreeMap<String, DynValue>,
+    state: StreamState,
 }
 
 /// A loaded Depth Pro 2 model that turns input tensors into raw depth at
@@ -436,7 +437,11 @@ impl DepthSession {
             }
             FocalLengthPolicy::FixedPx(_) | FocalLengthPolicy::HorizontalFovDegrees(_) => None,
         };
-        let state = zero_state_map(&spec.state_specs)?;
+        let state_memory = match config.state_memory {
+            StateMemory::Device => device_memory.info(),
+            StateMemory::Host => None,
+        };
+        let state = StreamState::new(&spec.state_specs, state_memory)?;
 
         info!(
             model = %config.model_path.display(),
@@ -444,6 +449,7 @@ impl DepthSession {
             model_height = spec.input_dimensions.height(),
             streaming = spec.is_streaming(),
             state_tensors = spec.state_specs.len(),
+            state_in_device_memory = state.is_in_device_memory(),
             %execution_provider,
             "loaded Depth Pro 2 ONNX model"
         );
@@ -625,6 +631,7 @@ impl DepthSession {
         focal_length_px: Option<f32>,
         inspect_outputs: impl FnOnce(&SessionOutputs<'_>) -> Result<(), DepthError>,
     ) -> Result<RawDepth, DepthError> {
+        let run_options = self.state.run_options(&self.session);
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + self.spec.state_specs.len());
         inputs.push(("pixel_values".to_string(), pixel_input));
@@ -642,18 +649,15 @@ impl DepthSession {
             inputs.push(("f_px".to_string(), SessionInputValue::from(f_tensor)));
         }
 
-        for spec in &self.spec.state_specs {
-            let state_val = self
-                .state
-                .get(&spec.past_name)
-                .ok_or_else(|| OnnxError::MissingState(spec.past_name.clone()))?;
-            inputs.push((spec.past_name.clone(), SessionInputValue::from(state_val)));
+        for (name, value) in self.state.inputs() {
+            inputs.push((name.to_owned(), SessionInputValue::from(value)));
         }
 
-        let mut outputs = self
-            .session
-            .run(inputs)
-            .map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
+        let ran = match &run_options {
+            Some(options) => self.session.run_with_options(inputs, options),
+            None => self.session.run(inputs),
+        };
+        let mut outputs = ran.map_err(|source| OnnxError::Run(OnnxModel::Depth, source))?;
         inspect_outputs(&outputs)?;
 
         let depth_val = outputs
@@ -677,20 +681,7 @@ impl DepthSession {
             None
         };
 
-        let mut next_state = BTreeMap::new();
-        for spec in &self.spec.state_specs {
-            let updated =
-                outputs
-                    .remove(&spec.present_name)
-                    .ok_or_else(|| OnnxError::MissingOutput {
-                        model: OnnxModel::Depth,
-                        output: spec.present_name.clone(),
-                    })?;
-            next_state.insert(spec.past_name.clone(), updated);
-        }
-        if !self.spec.state_specs.is_empty() {
-            self.state = next_state;
-        }
+        self.state.advance(&mut outputs)?;
 
         let expected = self.spec.input_dimensions.pixel_count();
         if values_meters.len() != expected {
@@ -834,6 +825,33 @@ impl DepthSession {
         Ok(Some(extract_scalar_f32(out_val, OnnxModel::FocalLength)?))
     }
 
+    /// Where the session keeps a streaming graph's temporal state. A session
+    /// that was asked for [`StateMemory::Device`] reports
+    /// [`StateMemory::Host`] when it cannot describe or allocate its device's
+    /// memory.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, DepthSession, StateMemory};
+    ///
+    /// let config = DepthPro2Config {
+    ///     state_memory: StateMemory::Host,
+    ///     ..DepthPro2Config::new("model.onnx")
+    /// };
+    /// let session = DepthSession::load(&config)?;
+    /// assert_eq!(session.state_memory(), StateMemory::Host);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub const fn state_memory(&self) -> StateMemory {
+        if self.state.is_in_device_memory() {
+            StateMemory::Device
+        } else {
+            StateMemory::Host
+        }
+    }
+
     /// Forgets the temporal state of a streaming graph.
     ///
     /// # Examples
@@ -846,9 +864,7 @@ impl DepthSession {
     /// # Ok::<(), dp2_core::DepthError>(())
     /// ```
     pub fn reset(&mut self) {
-        if let Ok(fresh) = zero_state_map(&self.spec.state_specs) {
-            self.state = fresh;
-        }
+        self.state.reset();
     }
 }
 
@@ -1683,44 +1699,6 @@ const fn map_element_type(ty: TensorElementType) -> Option<StateDtype> {
         TensorElementType::Bool => Some(StateDtype::Bool),
         _ => None,
     }
-}
-
-fn zero_state_map(specs: &[StateTensorSpec]) -> Result<BTreeMap<String, DynValue>, DepthError> {
-    let mut map = BTreeMap::new();
-    for spec in specs {
-        let value: DynValue = match spec.dtype {
-            StateDtype::F32 => Tensor::from_array(ArrayD::<f32>::zeros(IxDyn(&spec.shape)))
-                .map_err(|source| OnnxError::Tensor {
-                    tensor: spec.past_name.clone(),
-                    source,
-                })?
-                .into_dyn(),
-            StateDtype::F16 => {
-                Tensor::from_array(ArrayD::<f16>::from_elem(IxDyn(&spec.shape), f16::ZERO))
-                    .map_err(|source| OnnxError::Tensor {
-                        tensor: spec.past_name.clone(),
-                        source,
-                    })?
-                    .into_dyn()
-            }
-            StateDtype::I64 => Tensor::from_array(ArrayD::<i64>::zeros(IxDyn(&spec.shape)))
-                .map_err(|source| OnnxError::Tensor {
-                    tensor: spec.past_name.clone(),
-                    source,
-                })?
-                .into_dyn(),
-            StateDtype::Bool => {
-                Tensor::from_array(ArrayD::<bool>::from_elem(IxDyn(&spec.shape), false))
-                    .map_err(|source| OnnxError::Tensor {
-                        tensor: spec.past_name.clone(),
-                        source,
-                    })?
-                    .into_dyn()
-            }
-        };
-        map.insert(spec.past_name.clone(), value);
-    }
-    Ok(map)
 }
 
 fn extract_depth_vec(value: &DynValue) -> Result<Vec<f32>, DepthError> {

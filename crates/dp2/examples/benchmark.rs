@@ -21,7 +21,8 @@ use clap::Parser;
 use dp2::GpuArg;
 use dp2_core::{DepthEstimator, Dimensions, VideoFrame};
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, load_onnx_runtime,
+    DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, StateMemory,
+    load_onnx_runtime,
 };
 use dp2_gpu::LazyGpuContext;
 use dp2_pipewire::{GstVideoPlayer, PlaybackEvent, VideoPlayer};
@@ -60,12 +61,17 @@ struct Args {
     /// Which Vulkan devices preprocess frames for the model.
     #[arg(long, value_enum, default_value_t = GpuArg::Hardware)]
     gpu: GpuArg,
+    /// Keep a streaming model's temporal state in host memory, to measure
+    /// what keeping it in the device's memory saves.
+    #[arg(long)]
+    host_state: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct Report {
     provider: String,
     model: PathBuf,
+    host_state: bool,
     load_ms: f64,
     first_frame_ms: f64,
     median_ms: f64,
@@ -123,7 +129,14 @@ fn main() -> Result<(), BenchmarkError> {
         compiled_model_dir: args.compiled_model_dir.clone(),
         ..DepthPro2Config::new(model)
     };
-    let measured = config(&args.model, args.provider);
+    let measured = DepthPro2Config {
+        state_memory: if args.host_state {
+            StateMemory::Host
+        } else {
+            StateMemory::Device
+        },
+        ..config(&args.model, args.provider)
+    };
     // ONNX Runtime must load before anything opens Vulkan, because the
     // Vulkan driver can bring an older libstdc++ into the process.
     load_onnx_runtime(&measured)?;
@@ -161,6 +174,7 @@ fn main() -> Result<(), BenchmarkError> {
     let report = Report {
         provider: args.provider.as_str().to_owned(),
         model: args.model.clone(),
+        host_state: args.host_state,
         load_ms,
         first_frame_ms,
         median_ms: percentile(&sorted, 0.5),
