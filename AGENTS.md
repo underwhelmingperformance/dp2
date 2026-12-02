@@ -50,9 +50,12 @@ Use British English for project-owned prose.
   `dp2-gpu`), which it imports through the HIP runtime that the plugin has
   loaded. `RemoteSession` kills a child that misses its `Deadline`, and
   `SupervisedSession` starts a new child when the child or its connection fails,
-  after a delay that `Backoff` doubles with each failure in a row. When the
-  daemon runs as a systemd user service, each child runs in a transient scope
-  unit, which the daemon creates with `zbus`. It builds on Linux only.
+  after a delay that `Backoff` doubles with each failure in a row. The child
+  rewrites a model for a grid of patches of the frames' shape when it loads it,
+  and `SupervisedSession` also starts a new child when frames of another shape
+  arrive (`docs/model-grid.md`). When the daemon runs as a systemd user service,
+  each child runs in a transient scope unit, which the daemon creates with
+  `zbus`. It builds on Linux only.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors
