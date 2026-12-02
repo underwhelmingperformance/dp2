@@ -9,20 +9,15 @@ use crate::{
     ParameterSpec, VideoFrame,
 };
 
-/// Extracts validated RGB8 bytes and matching depth map for an effect.
-pub(crate) fn require_depth<'a>(
+/// The frame's RGB8 bytes and the depth map at the frame's size, for an
+/// effect that needs depth.
+pub(crate) fn require_depth(
     input: &VideoFrame,
-    depth: Option<&'a DepthMap>,
-) -> Result<(Vec<u8>, &'a DepthMap), EffectError> {
-    let depth = depth.ok_or(EffectError::MissingDepthMap)?;
-    if depth.dimensions() != input.dimensions() {
-        return Err(EffectError::DimensionMismatch {
-            frame_width: input.dimensions().width(),
-            frame_height: input.dimensions().height(),
-            depth_width: depth.dimensions().width(),
-            depth_height: depth.dimensions().height(),
-        });
-    }
+    depth: Option<&DepthMap>,
+) -> Result<(Vec<u8>, DepthMap), EffectError> {
+    let depth = depth
+        .ok_or(EffectError::MissingDepthMap)?
+        .at(input.dimensions());
     Ok((input.to_rgb8()?, depth))
 }
 

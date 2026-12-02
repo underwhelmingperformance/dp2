@@ -283,21 +283,6 @@ pub enum EffectError {
     #[error("effect requires a depth map")]
     MissingDepthMap,
 
-    /// Input frame dimensions do not match depth map dimensions.
-    #[error(
-        "depth map dimensions {depth_width}x{depth_height} do not match frame dimensions {frame_width}x{frame_height}"
-    )]
-    DimensionMismatch {
-        /// Width of the input video frame.
-        frame_width: u32,
-        /// Height of the input video frame.
-        frame_height: u32,
-        /// Width of the depth map.
-        depth_width: u32,
-        /// Height of the depth map.
-        depth_height: u32,
-    },
-
     /// Effect identifier is not registered in the effect registry.
     #[error("unknown effect: {0}")]
     UnknownEffect(EffectId),

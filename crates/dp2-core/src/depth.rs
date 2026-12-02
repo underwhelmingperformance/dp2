@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DepthError, Dimensions};
+use crate::{DepthError, Dimensions, resize_depth_bilinear};
 
 /// Validated inclusive metric depth range in metres.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -101,13 +101,35 @@ impl DepthRange {
     }
 }
 
+/// The latest copy of a depth map's values at another size. Clones of the
+/// map share it. It does not take part in comparisons, because it only
+/// repeats what the map's own values say.
+#[derive(Debug, Clone, Default)]
+struct ResizedValues(Arc<Mutex<Option<Resized>>>);
+
+/// A depth map's values at `dimensions`.
+#[derive(Debug)]
+struct Resized {
+    dimensions: Dimensions,
+    values: Arc<[f32]>,
+}
+
+impl PartialEq for ResizedValues {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Per-pixel metric depth estimate in metres along the camera viewing
-/// direction.
+/// direction. An estimator returns the map at the size of its model's
+/// input, which can differ from the size of the frame that the map
+/// describes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthMap {
     dimensions: Dimensions,
     values_meters: Arc<[f32]>,
     focal_length_px: f32,
+    resized: ResizedValues,
 }
 
 impl DepthMap {
@@ -152,7 +174,53 @@ impl DepthMap {
             dimensions,
             values_meters: values_meters.into(),
             focal_length_px,
+            resized: ResizedValues::default(),
         })
+    }
+
+    /// Returns the map at `dimensions`, resized with
+    /// [`resize_depth_bilinear`](crate::resize_depth_bilinear). The map keeps
+    /// the latest resized copy, so the frames that use one depth map resize
+    /// it once. At the map's own dimensions this is a clone.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DepthMap, Dimensions};
+    ///
+    /// let map = DepthMap::new(Dimensions::new(2, 1)?, vec![1.0, 3.0], 500.0)?;
+    /// let frame_sized = map.at(Dimensions::new(4, 1)?);
+    /// assert_eq!(frame_sized.values_meters(), [1.0, 1.5, 2.5, 3.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn at(&self, dimensions: Dimensions) -> Self {
+        if dimensions == self.dimensions {
+            return self.clone();
+        }
+        let mut resized = self
+            .resized
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let values_meters = match &*resized {
+            Some(cached) if cached.dimensions == dimensions => Arc::clone(&cached.values),
+            _ => {
+                let values: Arc<[f32]> =
+                    resize_depth_bilinear(&self.values_meters, self.dimensions, dimensions).into();
+                *resized = Some(Resized {
+                    dimensions,
+                    values: Arc::clone(&values),
+                });
+                values
+            }
+        };
+        Self {
+            dimensions,
+            values_meters,
+            focal_length_px: self.focal_length_px,
+            resized: ResizedValues::default(),
+        }
     }
 
     /// Returns the dimensions of the depth map.
@@ -211,8 +279,8 @@ impl DepthMap {
         Arc::ptr_eq(&self.values_meters, &other.values_meters)
     }
 
-    /// Returns the horizontal focal length in pixels associated with this depth
-    /// map.
+    /// Returns the horizontal focal length, in pixels of the frame that this
+    /// depth map describes.
     ///
     /// # Examples
     ///
@@ -334,6 +402,34 @@ mod tests {
                 map == equal
             ),
             (true, false, true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_map_at_another_size_is_resized_once() -> Result<(), Box<dyn std::error::Error>> {
+        let native = Dimensions::new(2, 1)?;
+        let frame = Dimensions::new(4, 1)?;
+        let map = DepthMap::new(native, vec![1.0, 3.0], 500.0)?;
+
+        let resized = map.at(frame);
+        let again = map.clone().at(frame);
+
+        assert_eq!(
+            (
+                resized.clone(),
+                resized.shares_values_with(&again),
+                map.at(native).shares_values_with(&map),
+            ),
+            (
+                DepthMap::new(
+                    frame,
+                    crate::resize_depth_bilinear(&[1.0, 3.0], native, frame),
+                    500.0
+                )?,
+                true,
+                true,
+            )
         );
         Ok(())
     }
