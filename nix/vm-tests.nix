@@ -475,6 +475,12 @@
             as_alice(f"ln -s ${pkgs.onnxruntime}/lib/libonnxruntime.so {ort}")
             as_alice(f"systemctl --user set-environment ORT_DYLIB_PATH={ort}")
             as_alice("timeout 10 systemctl --user start dp2.service")
+            # The daemon starts with the effect that was active before, which
+            # an earlier subtest left as passthrough. A replacement child
+            # starts only while an effect needs depth, and the depth map can
+            # be selected once a model has loaded.
+            dp2_await("status", 'status["active_model"] is not None')
+            as_alice("dp2 set-effect depth-map")
             as_alice("dp2 import-video ${testVideo}")
             dp2_await("status", 'status["frames_processed"] > 0')
             scope = inference_scope()
