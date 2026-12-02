@@ -43,7 +43,12 @@ _: {
           ]
           ++ config.dp2.commonArgs.nativeBuildInputs;
 
-        buildInputs = previous.buildInputs or [] ++ config.dp2.commonArgs.buildInputs;
+        # The video player's tests encode their fixture videos with elements
+        # from gst-plugins-good.
+        buildInputs =
+          previous.buildInputs or []
+          ++ config.dp2.commonArgs.buildInputs
+          ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.gst_all_1.gst-plugins-good;
 
         RUSTFMT = rustfmtBin;
         ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/${ortLibName}";
