@@ -23,9 +23,10 @@ Use British English for project-owned prose.
   `HardwareJpegDecoder`, `DepthEstimator`, `EstimatorSink`, `ModelControl`,
   `FrameEffect`, `EffectFactory`, `Clock`), the `CpuImporter` of captured
   buffers, the `EffectRegistry` of built-in effects, the `JobBoard` of model
-  jobs, and the pipeline engine with its `PipelineController`. It has no OS,
-  PipeWire, ONNX, or IPC dependencies, and all unit tests run without side
-  effects.
+  jobs, the motion estimate that moves a depth map to a later frame
+  (`LumaPyramid`, `MotionField`), and the pipeline engine with its
+  `PipelineController`. It has no OS, PipeWire, ONNX, or IPC dependencies, and
+  all unit tests run without side effects.
 - `dp2-depth` implements `DepthEstimator` with Depth Pro 2 ONNX models via `ort`
   dynamic loading. Preprocessing and postprocessing are pure functions with unit
   tests that require no model files. The crate also contains the model
@@ -33,10 +34,12 @@ Use British English for project-owned prose.
   downloads from the Hugging Face Hub), and `ModelManager`, which implements
   `ModelControl` by running model jobs one at a time.
 - `dp2-gpu` contains the Vulkan compute passes of the GPU frame path
-  (`docs/gpu-frame-path.md`), written with `ash`. Its shaders are WGSL, which
-  `build.rs` compiles to SPIR-V with `naga`. Most of the workspace's `unsafe`
-  code is here. The tests compare each pass with the CPU code that it replaces;
-  they need a Vulkan device, and the `gpu-passes` check runs them on lavapipe.
+  (`docs/gpu-frame-path.md`), written with `ash`, including the pass that moves
+  each depth map with the scene (`docs/motion-compensated-depth.md`). Its
+  shaders are WGSL, which `build.rs` compiles to SPIR-V with `naga`. Most of the
+  workspace's `unsafe` code is here. The tests compare each pass with the CPU
+  code that it replaces; they need a Vulkan device, and the `gpu-passes` check
+  runs them on lavapipe.
 - `dp2-inference` runs the depth model in a child process, as
   `docs/inference-process.md` describes. The child is `dp2 infer`, which serves
   the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
