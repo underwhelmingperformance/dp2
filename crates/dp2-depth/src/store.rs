@@ -1066,11 +1066,34 @@ impl<S> ModelCache<S> {
             .manifest_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut manifest = self.load_manifest();
+        let mut manifest = self.load_manifest_for_update();
         if change(&mut manifest) {
             self.save_manifest(&manifest)?;
         }
         Ok(())
+    }
+
+    /// Reads the manifest before an update. An update replaces the file, so
+    /// a manifest that cannot be parsed is first copied to
+    /// `manifest.json.unreadable`, where its records can still be recovered.
+    fn load_manifest_for_update(&self) -> CacheManifest {
+        let path = self.manifest_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return CacheManifest::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|err| {
+            let kept = path.with_extension("json.unreadable");
+            warn!(
+                manifest = %path.display(),
+                kept = %kept.display(),
+                error = %err,
+                "the model cache's manifest cannot be read, so the cache starts a new one"
+            );
+            if let Err(err) = fs::copy(&path, &kept) {
+                warn!(error = %err, "could not keep a copy of the unreadable manifest");
+            }
+            CacheManifest::default()
+        })
     }
 
     fn manifest_path(&self) -> PathBuf {

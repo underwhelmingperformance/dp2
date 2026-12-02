@@ -556,6 +556,27 @@ fn partial_files_are_recognised_by_their_name(
 }
 
 #[tokio::test]
+async fn an_unreadable_manifest_is_kept_beside_the_new_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model-v1-bytes", "c1"));
+    let cache = cache_with(dir.path(), &source, Arc::new(OsStagingStorage));
+    let id = ModelId::new("s");
+    fs::write(dir.path().join("manifest.json"), b"{ not a manifest")?;
+
+    cache.ensure_model(&id, &no_progress).await?;
+
+    assert_eq!(
+        (
+            fs::read(dir.path().join("manifest.json.unreadable"))?,
+            cache.cached_path(&id).is_some(),
+        ),
+        (b"{ not a manifest".to_vec(), true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_variant_is_kept_for_the_model_file_that_it_came_from()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
