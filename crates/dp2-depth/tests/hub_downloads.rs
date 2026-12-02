@@ -31,6 +31,7 @@ fn spec() -> KnownModelSpec {
             repository: "owner/repo".into(),
             path: "onnx/model.onnx".into(),
         },
+        pinned: None,
     }
 }
 

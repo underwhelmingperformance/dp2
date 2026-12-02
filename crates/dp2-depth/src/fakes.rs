@@ -39,6 +39,7 @@ pub(crate) fn spec(id: &str) -> KnownModelSpec {
             repository: "owner/repo".into(),
             path: format!("onnx/{id}.onnx"),
         },
+        pinned: None,
     }
 }
 
@@ -83,6 +84,9 @@ impl Remote {
 
 pub(crate) struct FakeSource {
     remote: Mutex<Remote>,
+    /// The body of every revision that the source has served, by commit, so
+    /// a fetch of an earlier revision gets that revision's bytes.
+    history: Mutex<HashMap<Commit, Vec<u8>>>,
     /// Remotes that replace `remote` for single files, keyed by path.
     files: Mutex<HashMap<String, Remote>>,
     resolves: AtomicUsize,
@@ -94,8 +98,11 @@ pub(crate) struct FakeSource {
 
 impl FakeSource {
     pub(crate) fn new(remote: Remote) -> Arc<Self> {
+        let history = Mutex::new(HashMap::new());
+        remember(&history, &remote);
         Arc::new(Self {
             remote: Mutex::new(remote),
+            history,
             files: Mutex::new(HashMap::new()),
             resolves: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
@@ -112,6 +119,7 @@ impl FakeSource {
     }
 
     pub(crate) fn set(&self, remote: Remote) {
+        remember(&self.history, &remote);
         *self
             .remote
             .lock()
@@ -162,6 +170,16 @@ impl FakeSource {
     }
 }
 
+/// Records the body that `remote` serves under its commit.
+fn remember(history: &Mutex<HashMap<Commit, Vec<u8>>>, remote: &Remote) {
+    if let Remote::Serves { revision, body } = remote {
+        history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(revision.commit.clone(), body.clone());
+    }
+}
+
 fn offline() -> RemoteError {
     RemoteError::Status {
         url: "https://hub.invalid/owner/repo".into(),
@@ -184,7 +202,7 @@ impl ModelSource for Arc<FakeSource> {
     fn fetch(
         &self,
         file: &RemoteFile,
-        _revision: &RemoteRevision,
+        revision: &RemoteRevision,
         offset: u64,
     ) -> impl Future<Output = Result<Download, RemoteError>> + Send {
         self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -198,7 +216,17 @@ impl ModelSource for Arc<FakeSource> {
             offset
         };
         let skip = usize::try_from(start).unwrap_or(usize::MAX);
-        let response = match self.current(file) {
+        let earlier = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&revision.commit)
+            .cloned();
+        let current = match (self.current(file), earlier) {
+            (Remote::Serves { revision, .. }, Some(body)) => Remote::Serves { revision, body },
+            (current, _) => current,
+        };
+        let response = match current {
             Remote::Serves { body, .. } => {
                 let chunks: Vec<Result<Bytes, RemoteError>> = body
                     .get(skip..)

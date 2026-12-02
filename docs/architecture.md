@@ -250,6 +250,17 @@ the camera is off, the job ends without making a variant, and the daemon queues
 it again when the input delivers its first frame. Refreshing the active model to
 a new version queues the job for the new file.
 
+Each built-in model is pinned to one commit of its repository, with the SHA-256
+and size of its file at that commit. Selecting a model that is not downloaded
+fetches the pinned revision and checks the bytes against the pinned SHA-256, so
+a change to the repository does not reach a machine by itself. `RefreshModels`
+is the request to move on: it asks the repository for its newest revision,
+downloads it if it differs, and records it in the cache's manifest as the locked
+revision of that model. Later downloads of the model take the locked revision,
+also after `RemoveModel` has deleted the file. A refresh trusts the repository
+at that moment, because it verifies the download against the SHA-256 that the
+repository reports.
+
 `ListModels` lists every known model, including the ones that are not
 downloaded, and reports whether the daemon may download models in `downloads`:
 
