@@ -76,7 +76,7 @@ struct Report {
     stale: Difference,
     compensated: Difference,
     /// The median time to estimate the motion of one frame and move the
-    /// depth map, on one CPU thread.
+    /// depth map on the CPU.
     compensation_ms: f64,
 }
 
