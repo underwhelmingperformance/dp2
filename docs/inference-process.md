@@ -15,6 +15,9 @@ below:
   values. [The inference tensors note][tensors] records the decision.
 - Depth at its own rate. The pipeline offers every frame, and the estimator's
   thread keeps the newest one and starts it when the estimator finishes.
+- The resize of the depth map. The estimator returns the map at the model's
+  size. A GPU effect resizes it to the frame in its own submission, and a CPU
+  effect resizes it once for each map.
 
 [tensors]: inference-tensors.md
 

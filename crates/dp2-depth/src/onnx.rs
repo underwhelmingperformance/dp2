@@ -12,7 +12,7 @@ use std::{
 
 use dp2_core::{
     DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, PciAddress,
-    VideoFrame, resize_depth_bilinear,
+    VideoFrame,
 };
 use dp2_gpu::LazyGpuContext;
 use half::f16;
@@ -910,13 +910,12 @@ pub struct StageTimings {
     /// Running the model in the session, which for a session in another
     /// process includes passing the tensors to it and back.
     pub inference: Duration,
-    /// Resizing the depth to the frame.
-    pub resize: Duration,
 }
 
 /// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading. It
-/// turns each frame into the model's input tensor, runs the model in a
-/// [`TensorSession`], and resizes the depth to the frame.
+/// turns each frame into the model's input tensor and runs the model in a
+/// [`TensorSession`]. The depth map that it returns has the size of the
+/// model's input, and its focal length is in pixels of the frame.
 pub struct OnnxDepthPro2Estimator<S = DepthSession> {
     session: S,
     focal: FocalSource,
@@ -1104,20 +1103,17 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
             (None, None) => focal_length_from_fov(input_dims.width(), DEFAULT_FOV_DEGREES)?,
         };
 
-        let resized = resize_depth_bilinear(&raw.values_meters, model_dims, input_dims);
         let timings = StageTimings {
             preprocess: preprocessed.duration_since(started),
             inference: inferred.duration_since(preprocessed),
-            resize: inferred.elapsed(),
         };
         debug!(
             preprocess_ms = timings.preprocess.as_secs_f64() * 1_000.0,
             inference_ms = timings.inference.as_secs_f64() * 1_000.0,
-            resize_ms = timings.resize.as_secs_f64() * 1_000.0,
             "estimated depth"
         );
         self.last_timings = Some(timings);
-        DepthMap::new(input_dims, resized, resolved_focal_px)
+        DepthMap::new(model_dims, raw.values_meters, resolved_focal_px)
     }
 
     fn reset(&mut self) {
@@ -1898,6 +1894,37 @@ mod tests {
         estimator.estimate(&frame)?;
 
         assert_eq!(estimator.session.calls, [("infer_shared", false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_estimator_returns_depth_at_the_models_size() -> Result<(), Box<dyn std::error::Error>> {
+        LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
+        let inputs = vec![
+            (
+                "pixel_values".to_string(),
+                vec![1, 3, 2, 4],
+                Some(StateDtype::F32),
+            ),
+            ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
+        ];
+        let spec = GraphSpec::from_signatures(&inputs, &["depth_meters".to_string()])?;
+        let session = RecordingSession {
+            spec,
+            reads_shared: false,
+            calls: Vec::new(),
+        };
+        let mut estimator =
+            OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
+        let frame =
+            VideoFrame::packed(Dimensions::new(8, 4)?, PixelFormat::Rgb8, 0, 0, vec![0; 96])?;
+
+        let depth = estimator.estimate(&frame)?;
+
+        assert_eq!(
+            (depth.dimensions(), depth.focal_length_px()),
+            (Dimensions::new(4, 2)?, 500.0)
+        );
         Ok(())
     }
 
