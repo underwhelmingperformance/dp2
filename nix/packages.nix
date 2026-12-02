@@ -57,7 +57,6 @@ _: {
           cat > "$out/share/systemd/user/dp2.socket" <<'EOF'
           [Unit]
           Description=Depth Pro 2 PipeWire Virtual Camera Varlink Socket
-          PartOf=graphical-session.target
 
           [Socket]
           ListenStream=%t/uk.org.orangesquash.dp2
