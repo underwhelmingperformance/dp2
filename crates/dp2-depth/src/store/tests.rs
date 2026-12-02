@@ -19,8 +19,8 @@ use rstest::rstest;
 use tokio::io::AsyncWrite;
 
 use super::{
-    ModelCache, ModelStoreError, OsStagingStorage, PartialFile, RefreshOutcome, StagingFile,
-    StagingStorage, is_disk_full_error,
+    KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, PartialFile, RefreshOutcome,
+    StagingFile, StagingStorage, is_disk_full_error,
 };
 use crate::{
     CheckEnvironment, RemoteRevision, StagingMode, VariantCheck, VariantKind,
@@ -553,6 +553,84 @@ fn partial_files_are_recognised_by_their_name(
         (parsed.as_ref().map(PartialFile::file_name), parsed),
         (expected.as_ref().map(|_| name.to_owned()), expected)
     );
+}
+
+/// A cache for model `s`, pinned to the revision that `source` serves now.
+fn pinned_cache(
+    dir: &Path,
+    source: &Arc<FakeSource>,
+    pinned: &[u8],
+    commit: &str,
+) -> ModelCache<Arc<FakeSource>> {
+    let pinned = RemoteRevision {
+        commit: test_commit(commit),
+        sha256: sha256_of(pinned),
+        size: pinned.len() as u64,
+    };
+    ModelCache::new(
+        dir,
+        vec![KnownModelSpec {
+            pinned: Some(pinned),
+            ..spec("s")
+        }],
+        Arc::clone(source),
+        Arc::new(OsStagingStorage),
+    )
+}
+
+#[tokio::test]
+async fn a_pinned_model_is_first_downloaded_at_its_pin_without_asking_for_the_newest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"pinned-bytes", "c1"));
+    let cache = pinned_cache(dir.path(), &source, b"pinned-bytes", "c1");
+    source.set(Remote::serving(b"newer-bytes", "c2"));
+
+    let path = cache.ensure_model(&ModelId::new("s"), &no_progress).await?;
+
+    assert_eq!(
+        (fs::read(path)?, source.requests()),
+        (b"pinned-bytes".to_vec(), (0, 1))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_that_differs_from_the_pin_is_rejected() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"tampered-bytes", "c1"));
+    let cache = pinned_cache(dir.path(), &source, b"pinned-bytes!!", "c1");
+    let id = ModelId::new("s");
+
+    let result = cache.ensure_model(&id, &no_progress).await;
+
+    assert_matches!(result, Err(ModelStoreError::ChecksumMismatch { .. }));
+    assert_eq!(cache.cached_path(&id), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refresh_moves_the_lock_and_later_downloads_use_the_locked_revision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"pinned-bytes", "c1"));
+    let cache = pinned_cache(dir.path(), &source, b"pinned-bytes", "c1");
+    let id = ModelId::new("s");
+    cache.ensure_model(&id, &no_progress).await?;
+
+    source.set(Remote::serving(b"refreshed-bytes", "c2"));
+    let refreshed = cache.refresh_model(&id, &no_progress).await?;
+    let after_refresh = fs::read(refreshed.path())?;
+    cache.remove_model(&id)?;
+    source.set(Remote::serving(b"newest-bytes", "c3"));
+    let path = cache.ensure_model(&id, &no_progress).await?;
+
+    assert_eq!(
+        (after_refresh, fs::read(path)?),
+        (b"refreshed-bytes".to_vec(), b"refreshed-bytes".to_vec())
+    );
+    Ok(())
 }
 
 #[tokio::test]

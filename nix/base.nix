@@ -150,17 +150,17 @@
       testModels = {
         small = pkgs.fetchurl {
           name = "depthpro2-s.onnx";
-          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/feb41e6075fd295590ea47619c039aef59cfb929/onnx/model.onnx";
           hash = "sha256-hihlV45D9bIS8ANAD2HOahjr70Dj/hlhssR+QcwPXy8=";
         };
         smallStream4 = pkgs.fetchurl {
           name = "depthpro2-s-stream4.onnx";
-          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/main/onnx/model_stream4.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/feb41e6075fd295590ea47619c039aef59cfb929/onnx/model_stream4.onnx";
           hash = "sha256-kijf8FyIh1TdJMZ0h+zZDOOy+FhxGbn+ZyPQEjUeTkU=";
         };
         base = pkgs.fetchurl {
           name = "depthpro2-b.onnx";
-          url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/main/onnx/model.onnx";
+          url = "https://huggingface.co/christianengel/DepthPro2-B-ONNX/resolve/ff8dceef904da6e026011760bc162bede72bbf61/onnx/model.onnx";
           hash = "sha256-OgvyUNCrdVxpozQDE7Y7/CaF8zt5CEd+EfCJmBGgnkk=";
         };
       };

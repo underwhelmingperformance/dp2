@@ -57,6 +57,11 @@ pub struct KnownModelSpec {
     pub description: String,
     /// File in a Hugging Face repository that provides the ONNX graph.
     pub remote: RemoteFile,
+    /// The revision that the cache downloads when it has no file and no
+    /// locked revision for the model. A refresh moves the model to the
+    /// newest revision and locks that. Without a pinned revision, every
+    /// download takes the newest revision.
+    pub pinned: Option<RemoteRevision>,
 }
 
 impl KnownModelSpec {
@@ -98,15 +103,26 @@ impl KnownModelSpec {
 /// ```
 #[must_use]
 pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
+    const SMALL_COMMIT: &str = "feb41e6075fd295590ea47619c039aef59cfb929";
+    const BASE_COMMIT: &str = "ff8dceef904da6e026011760bc162bede72bbf61";
     let spec = |id: &str,
                 tier: ModelTier,
                 streaming: bool,
                 repository: &str,
                 path: &str,
-                description: &str| {
+                description: &str,
+                (commit, sha256, size): (&str, &str, u64)| {
         let (letter, size_label) = match tier {
             ModelTier::Base => ("B", "97M"),
             _ => ("S", "24M"),
+        };
+        let pinned = match (commit.parse(), sha256.parse()) {
+            (Ok(commit), Ok(sha256)) => Some(RemoteRevision {
+                commit,
+                sha256,
+                size,
+            }),
+            _ => None,
         };
         let suffix = if streaming { " (Streaming)" } else { "" };
         KnownModelSpec {
@@ -121,6 +137,7 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
                 repository: repository.into(),
                 path: path.into(),
             },
+            pinned,
         }
     };
     vec![
@@ -131,6 +148,11 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             "christianengel/DepthPro2-S-ONNX",
             "onnx/model.onnx",
             "Fast 24M-parameter Depth Pro 2 model",
+            (
+                SMALL_COMMIT,
+                "862865578e43f5b212f003400f61ce6a18ebef40e3fe1961b2c47e41cc0f5f2f",
+                98_538_392,
+            ),
         ),
         spec(
             "s-stream4",
@@ -139,6 +161,11 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             "christianengel/DepthPro2-S-ONNX",
             "onnx/model_stream4.onnx",
             "Temporally consistent streaming 24M Depth Pro 2 model",
+            (
+                SMALL_COMMIT,
+                "9228dff05c888754dd24c67487ecd90ce3b2f8587119b9fe6723d012351e4e45",
+                97_931_001,
+            ),
         ),
         spec(
             "b",
@@ -147,6 +174,11 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             "christianengel/DepthPro2-B-ONNX",
             "onnx/model.onnx",
             "Balanced 97M-parameter Depth Pro 2 model",
+            (
+                BASE_COMMIT,
+                "3a0bf250d0ab755c69a3340313b63bfc2685f33b7908477e11f0899811a09e49",
+                387_313_356,
+            ),
         ),
         spec(
             "b-stream4",
@@ -155,6 +187,11 @@ pub fn builtin_model_specs() -> Vec<KnownModelSpec> {
             "christianengel/DepthPro2-B-ONNX",
             "onnx/model_stream4.onnx",
             "Temporally consistent streaming 97M Depth Pro 2 model",
+            (
+                BASE_COMMIT,
+                "009a438f550652fb4c6263c0f15f46d8880562283597bfe8f5756da7b229a8e7",
+                386_705_965,
+            ),
         ),
     ]
 }
@@ -472,10 +509,43 @@ impl RefreshOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct CacheManifest {
     models: BTreeMap<ModelId, CachedModelMetadata>,
+    /// The revision that a refresh installed for each model. A later
+    /// download of the model takes this revision, also after the model's
+    /// file has been removed.
+    #[serde(default)]
+    locked: BTreeMap<ModelId, LockedRevision>,
     #[serde(default)]
     variants: BTreeMap<ModelId, Vec<CachedVariant>>,
     #[serde(default)]
     variant_rejections: BTreeMap<ModelId, Vec<CachedRejection>>,
+}
+
+/// A [`RemoteRevision`] as the manifest records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LockedRevision {
+    commit: Commit,
+    sha256: Sha256Digest,
+    size_bytes: u64,
+}
+
+impl From<&RemoteRevision> for LockedRevision {
+    fn from(revision: &RemoteRevision) -> Self {
+        Self {
+            commit: revision.commit.clone(),
+            sha256: revision.sha256,
+            size_bytes: revision.size,
+        }
+    }
+}
+
+impl From<LockedRevision> for RemoteRevision {
+    fn from(locked: LockedRevision) -> Self {
+        Self {
+            commit: locked.commit,
+            sha256: locked.sha256,
+            size: locked.size_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -514,6 +584,16 @@ struct CachedModelMetadata {
     #[serde(default)]
     commit: Option<Commit>,
     updated_unix_secs: u64,
+}
+
+/// Which revision of a model the cache obtains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Revision {
+    /// The revision that the manifest has locked, or else the pinned
+    /// revision of the model's specification, or else the newest.
+    Locked,
+    /// The newest revision in the repository, which the manifest then locks.
+    Newest,
 }
 
 /// Atomic local cache and safe refresher for Depth Pro 2 ONNX models.
@@ -1202,7 +1282,7 @@ impl<S: ModelSource> ModelCache<S> {
         if let Some(existing) = self.cached_path(id) {
             return Ok(existing);
         }
-        let outcome = self.refresh_model(id, progress).await?;
+        let outcome = self.obtain(id, Revision::Locked, progress).await?;
         Ok(outcome.path().to_path_buf())
     }
 
@@ -1246,6 +1326,17 @@ impl<S: ModelSource> ModelCache<S> {
         id: &ModelId,
         progress: ProgressFn<'_>,
     ) -> Result<RefreshOutcome, ModelStoreError> {
+        self.obtain(id, Revision::Newest, progress).await
+    }
+
+    /// Brings the cached file for `id` to the `wanted` revision, as
+    /// [`ModelCache::refresh_model`] describes.
+    async fn obtain(
+        &self,
+        id: &ModelId,
+        wanted: Revision,
+        progress: ProgressFn<'_>,
+    ) -> Result<RefreshOutcome, ModelStoreError> {
         let _guard = self.lock.lock().await;
 
         let spec = self
@@ -1257,7 +1348,7 @@ impl<S: ModelSource> ModelCache<S> {
         let existing = self.cached_path(id).is_some();
 
         let attempt = self
-            .try_refresh(&spec, &target_path, existing, progress)
+            .try_refresh(&spec, &target_path, existing, wanted, progress)
             .await;
         match attempt {
             Ok(outcome) => Ok(outcome),
@@ -1283,13 +1374,26 @@ impl<S: ModelSource> ModelCache<S> {
         spec: &KnownModelSpec,
         target_path: &Path,
         existing: bool,
+        wanted: Revision,
         progress: ProgressFn<'_>,
     ) -> Result<RefreshOutcome, ModelStoreError> {
         fs::create_dir_all(&self.cache_dir)
             .map_err(|err| classify_io_error(&self.cache_dir, err))?;
         self.remove_stale_staging_files();
 
-        let revision = self.source.resolve(&spec.remote).await?;
+        let locked = match wanted {
+            Revision::Newest => None,
+            Revision::Locked => self
+                .load_manifest()
+                .locked
+                .remove(&spec.id)
+                .map(RemoteRevision::from)
+                .or_else(|| spec.pinned.clone()),
+        };
+        let revision = match locked {
+            Some(revision) => revision,
+            None => self.source.resolve(&spec.remote).await?,
+        };
 
         if existing {
             let manifest = self.load_manifest();
@@ -1320,6 +1424,11 @@ impl<S: ModelSource> ModelCache<S> {
         };
         if let Err(err) = self.update_manifest(|manifest| {
             self.record_model(manifest, &spec.id, entry);
+            if wanted == Revision::Newest {
+                manifest
+                    .locked
+                    .insert(spec.id.clone(), LockedRevision::from(&revision));
+            }
             true
         }) {
             warn!(model = %spec.id, error = %err, "failed to persist model cache manifest");

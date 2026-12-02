@@ -36,7 +36,7 @@ pub enum ModelOrigin {
     File(PathBuf),
     /// A built-in model, which the model cache downloads from the Hugging
     /// Face Hub and can remove again.
-    Hub(KnownModelSpec),
+    Hub(Box<KnownModelSpec>),
 }
 
 /// A Depth Pro 2 ONNX model that a daemon can select.
@@ -180,7 +180,7 @@ impl ModelCatalog {
                 .entry(spec.id.clone())
                 .or_insert_with(|| ModelEntry {
                     metadata: spec.metadata(),
-                    origin: ModelOrigin::Hub(spec.clone()),
+                    origin: ModelOrigin::Hub(Box::new(spec.clone())),
                 });
         }
         self
