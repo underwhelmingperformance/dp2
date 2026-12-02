@@ -162,12 +162,20 @@ impl DynamicDepthEstimator {
     }
 }
 
-impl DepthEstimator for DynamicDepthEstimator {
-    fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+impl DynamicDepthEstimator {
+    /// Makes an estimator that was installed since the last call the current
+    /// one.
+    fn adopt_installed(&mut self) {
         if let Some(replacement) = self.controller.take_pending_estimator() {
             info!("activated switched depth estimator model");
             self.current = Some(replacement);
         }
+    }
+}
+
+impl DepthEstimator for DynamicDepthEstimator {
+    fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+        self.adopt_installed();
 
         let Some(ref mut estimator) = self.current else {
             return Err(DepthError::NoModelLoaded);
@@ -179,6 +187,15 @@ impl DepthEstimator for DynamicDepthEstimator {
     fn reset(&mut self) {
         if let Some(ref mut estimator) = self.current {
             estimator.reset();
+        }
+    }
+
+    fn release(&mut self) {
+        // An installed estimator has already loaded its model, and the
+        // estimator that it replaces is dropped here.
+        self.adopt_installed();
+        if let Some(ref mut estimator) = self.current {
+            estimator.release();
         }
     }
 }
@@ -391,10 +408,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        AsyncDepthEstimator, CameraState, Colormap, CompletedDepth, DepthMapConfig, DepthRange,
-        Dimensions, EffectConfig, EffectRegistry, EndOfStream, ErrorCause, ModelId, Pipeline,
-        PipelineBuilder, PixelFormat, PreviewStage, PreviewWidth, SinkInfo, SourceName,
-        SourceTarget, StepOutcome, Submission,
+        ActiveModel, AsyncDepthEstimator, CameraState, Colormap, CompletedDepth, DepthMapConfig,
+        DepthRange, Dimensions, EffectConfig, EffectRegistry, EndOfStream, ErrorCause,
+        EstimatorSink, ExecutionProvider, ModelId, Pipeline, PipelineBuilder, PixelFormat,
+        PreviewStage, PreviewWidth, SinkInfo, SourceName, SourceTarget, StepOutcome, Submission,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -998,6 +1015,55 @@ mod tests {
                 1,
                 CameraState::Stopped
             )
+        );
+        Ok(())
+    }
+
+    /// An estimator that counts its releases under `name`.
+    struct Releasable {
+        name: &'static str,
+        released: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl DepthEstimator for Releasable {
+        fn estimate(&mut self, _: &VideoFrame) -> Result<DepthMap, DepthError> {
+            Err(DepthError::NoModelLoaded)
+        }
+
+        fn reset(&mut self) {}
+
+        fn release(&mut self) {
+            self.released
+                .lock()
+                .expect("the release list is not poisoned")
+                .push(self.name);
+        }
+    }
+
+    #[test]
+    fn a_release_reaches_the_estimator_that_was_installed_last()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable { controller, .. } = stoppable_pipeline(1)?;
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let estimator = |name| -> Box<dyn DepthEstimator> {
+            Box::new(Releasable {
+                name,
+                released: Arc::clone(&released),
+            })
+        };
+        let model = ActiveModel {
+            id: ModelId::new("s"),
+            execution_provider: ExecutionProvider::Cpu,
+        };
+        let mut dynamic = DynamicDepthEstimator::new(Some(estimator("first")), controller.clone());
+
+        dynamic.release();
+        controller.install_estimator(model, estimator("second"));
+        dynamic.release();
+
+        assert_eq!(
+            *released.lock().expect("the release list is not poisoned"),
+            ["first", "second"]
         );
         Ok(())
     }

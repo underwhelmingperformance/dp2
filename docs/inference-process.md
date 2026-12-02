@@ -277,10 +277,16 @@ crashes on a model is not retried at every login. It limits the child's core
 dumps, because a dump of several gigabytes delays both the restart and the
 report.
 
+The daemon also stops the child on purpose. Once the camera has published no
+frames for five minutes, the daemon asks the estimator to release what it can
+load again, and `SupervisedSession` drops its child, which frees the model's
+memory. The next inference starts a child without a backoff, because nothing
+failed. The model remains the active model while no child runs.
+
 A restart is a model job, like any other change of model, so the daemon's status
-and the clients see it. The proxy estimator's `Drop` closes the connection and
-leaves reaping to the event loop, so dropping it never blocks the pipeline
-thread.
+and the clients see it. Starting a child after a release is reported as the same
+job. The proxy estimator's `Drop` closes the connection and leaves reaping to
+the event loop, so dropping it never blocks the pipeline thread.
 
 Process isolation does not isolate the GPU. A GPU reset caused by the child's
 work can also lose the daemon's Vulkan device, so `dp2-gpu` needs device-lost

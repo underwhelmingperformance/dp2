@@ -46,8 +46,11 @@ its Models page downloads, uses and removes depth models, and has the **Follow
 Movement** switch. The background service starts automatically when you turn the
 camera on or open the settings. While the camera is on and no app uses it, `dp2`
 releases your webcam after ten seconds, and opens it again when an app starts
-using the camera. `dp2` remembers your camera, effect and model, and starts with
-them the next time.
+using the camera. After five minutes without use it also unloads the depth
+model. The model then takes a few seconds to load when an app next uses the
+camera, and until it has loaded the effect treats the whole picture as
+background. `dp2` remembers your camera, effect and model, and starts with them
+the next time.
 
 |                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
 | :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |
