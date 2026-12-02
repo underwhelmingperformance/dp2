@@ -1496,6 +1496,94 @@ impl InputFrames for LateFrames {
     }
 }
 
+/// A [`VariantMaker`] that fails its first attempt and then passes.
+struct FailsOnce {
+    attempts: Mutex<usize>,
+}
+
+impl VariantMaker for FailsOnce {
+    fn make(
+        &self,
+        _config: &DepthPro2Config,
+        _kind: VariantKind,
+        _frames: &[Arc<VideoFrame>],
+        output: &Path,
+    ) -> Result<VariantOutcome, DepthError> {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *attempts += 1;
+        if *attempts == 1 {
+            return Err(DepthError::NoModelLoaded);
+        }
+        std::fs::write(output, b"variant")
+            .map_err(|err| DepthError::Inference(dp2_core::ErrorCause::new(err)))?;
+        Ok(VariantOutcome::Passed {
+            single_precision: Vec::new(),
+            speed: VARIANT_SPEED,
+        })
+    }
+
+    fn environment(&self, _config: &DepthPro2Config) -> CheckEnvironment {
+        CheckEnvironment("fake".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn selecting_the_active_model_again_retries_a_variant_that_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let loader = Arc::new(FakeLoader {
+        execution_provider: ExecutionProvider::Migraphx,
+        ..FakeLoader::default()
+    });
+    let maker = Arc::new(FailsOnce {
+        attempts: Mutex::new(0),
+    });
+    let (manager, mut task, sink) = manager_with_variants(
+        dir.path(),
+        &source,
+        &["s"],
+        (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
+        loader.clone(),
+        Some(VariantSupport {
+            maker: maker.clone(),
+            frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
+        }),
+    );
+    let id = ModelId::new("s");
+    let files = || {
+        loader
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+
+    manager.select_model(&id)?;
+    task.run_pending(sink.clone()).await;
+    let after_the_failure = files();
+    manager.select_model(&id)?;
+    task.run_pending(sink.clone()).await;
+    let after_the_retry = files();
+    manager.select_model(&id)?;
+    task.run_pending(sink.clone()).await;
+
+    let model = dir.path().join("depthpro2-s.onnx");
+    let variant = dir.path().join("depthpro2-s.fp16.migraphx.onnx");
+    assert_eq!(
+        (after_the_failure, after_the_retry, files()),
+        (
+            vec![model.clone()],
+            vec![model.clone(), variant.clone()],
+            vec![model, variant],
+        )
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn refreshing_the_active_model_makes_its_variant_again()
 -> Result<(), Box<dyn std::error::Error>> {
