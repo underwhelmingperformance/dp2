@@ -87,7 +87,7 @@ const PARALLEL_RESIZE_PIXELS: usize = 512 * 512;
 /// that is infinite, zero, negative or not a number is left out. With no
 /// usable sample, the result is infinite if a sample was infinite, and
 /// otherwise zero.
-fn weighted_depth(samples: [(f32, f32); 4]) -> f32 {
+pub(crate) fn weighted_depth(samples: [(f32, f32); 4]) -> f32 {
     let mut weighted_sum = 0.0_f32;
     let mut weight_total = 0.0_f32;
     let mut any_inf = false;

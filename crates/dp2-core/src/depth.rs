@@ -178,6 +178,18 @@ impl DepthMap {
         })
     }
 
+    /// A map of the same size and focal length with other values. The
+    /// caller passes one value for each pixel.
+    pub(crate) fn with_values(&self, values_meters: Vec<f32>) -> Self {
+        debug_assert_eq!(values_meters.len(), self.dimensions.pixel_count());
+        Self {
+            dimensions: self.dimensions,
+            values_meters: values_meters.into(),
+            focal_length_px: self.focal_length_px,
+            resized: ResizedValues::default(),
+        }
+    }
+
     /// Returns the map at `dimensions`, resized with
     /// [`resize_depth_bilinear`](crate::resize_depth_bilinear). The map keeps
     /// the latest resized copy, so the frames that use one depth map resize
