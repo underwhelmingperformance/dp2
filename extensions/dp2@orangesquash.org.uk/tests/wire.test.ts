@@ -86,6 +86,30 @@ describe("reply shapes", () => {
   });
 });
 
+describe("values from a newer daemon", () => {
+  it("leaves out a list item whose enum value this build does not know", () => {
+    const reply = METHODS.ListJobs.decode(
+      { jobs: [job, { ...job, id: 8, kind: "a_kind_from_a_newer_daemon" }] },
+      "ListJobs",
+    );
+
+    expect(reply.jobs.map((decoded) => decoded.id)).toStrictEqual([7]);
+  });
+
+  it("still rejects a list item of the wrong shape", () => {
+    const error = thrown(() =>
+      METHODS.ListJobs.decode({ jobs: [{ ...job, id: "seven" }] }, "ListJobs"),
+    );
+
+    expect(
+      error instanceof ReplyShapeError && {
+        path: error.path,
+        expected: error.expected,
+      },
+    ).toStrictEqual({ path: "ListJobs.jobs[0].id", expected: { kind: "int" } });
+  });
+});
+
 describe("error replies", () => {
   it.each([
     [
