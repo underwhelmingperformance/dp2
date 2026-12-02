@@ -1430,11 +1430,11 @@ impl PipelineController {
         Ok(job)
     }
 
-    /// Asks for the selected model to load, because a frame needs depth and
-    /// no estimator is installed.
-    fn load_selected_model(&self) {
+    /// Asks for the selected model to load, because a frame of `frames`
+    /// needs depth and no estimator is installed.
+    fn load_selected_model(&self, frames: Dimensions) {
         if let Some(models) = &self.inner.model_control {
-            models.load_selected();
+            models.load_selected(frames);
         }
     }
 
@@ -3111,7 +3111,7 @@ where
                 Err(outcome) => return Ok(outcome),
             }
         } else {
-            self.controller.load_selected_model();
+            self.controller.load_selected_model(frame.dimensions());
             (Some(Arc::clone(&self.unknown_depth)), None)
         };
 

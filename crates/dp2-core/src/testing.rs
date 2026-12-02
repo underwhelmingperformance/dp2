@@ -1357,7 +1357,7 @@ impl ModelControl for FakeModelControl {
         Ok(None)
     }
 
-    fn load_selected(&self) {
+    fn load_selected(&self, _frames: Dimensions) {
         let Some(selected) = lock(&self.selected).clone() else {
             return;
         };

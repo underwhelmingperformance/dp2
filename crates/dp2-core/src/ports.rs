@@ -14,7 +14,7 @@ use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActiveModel, CaptureFormat, ChangeSubscription, DepthError, DepthMap, ErrorCause,
+    ActiveModel, CaptureFormat, ChangeSubscription, DepthError, DepthMap, Dimensions, ErrorCause,
     ExecutionProvider, FrameRate, JobEnd, JobHandle, JobId, ModelControlError, ModelsSnapshot,
     SinkError, SourceError, SourceStop, VideoFrame,
 };
@@ -544,8 +544,9 @@ pub trait ModelControl: Send + Sync {
     /// Loads the model that [`ModelControl::select_model_on_demand`]
     /// selected, unless a model has loaded or a job is loading one. The
     /// pipeline calls this for each frame that needs depth while no model is
-    /// loaded, so the call has to be cheap.
-    fn load_selected(&self);
+    /// loaded, so the call has to be cheap. `frames` is the size of that
+    /// frame, which lets the model load for frames of that shape at once.
+    fn load_selected(&self, frames: Dimensions);
 
     /// Downloads `id` without changing the active model, and returns the job
     /// with a subscription to its later states. The model becomes active only
