@@ -1247,6 +1247,28 @@ impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
     }
 }
 
+impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
+    /// Makes the estimator return every depth map in host memory, also when
+    /// its session could leave the depth in a buffer on the GPU. The
+    /// benchmark uses this to measure what the buffer saves.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?
+    ///     .with_depth_in_host_memory();
+    /// # let _ = estimator;
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub fn with_depth_in_host_memory(mut self) -> Self {
+        self.output = DepthOutput::host();
+        self
+    }
+}
+
 impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
     fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
         let model_dims = self.session.graph_spec().input_dimensions;

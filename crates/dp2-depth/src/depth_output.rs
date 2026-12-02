@@ -54,6 +54,11 @@ impl DepthOutput {
         }
     }
 
+    /// Leaves every depth in host memory.
+    pub(crate) const fn host() -> Self {
+        Self { buffers: None }
+    }
+
     #[cfg(test)]
     pub(crate) fn with(buffers: Box<dyn OutputBuffers>) -> Self {
         Self {
