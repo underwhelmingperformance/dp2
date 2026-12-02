@@ -135,7 +135,7 @@ impl PixelEffectPass {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let depth = FrameDepth::new(context, dimensions)?;
+        let depth = FrameDepth::new(context, dimensions, Some(layout))?;
         let settings = buffer(
             settings_len,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -223,6 +223,7 @@ impl PixelEffectPass {
         let thumbnail = unsafe {
             self.descriptors.set_storage(device, 0, source);
             self.descriptors.set_storage(device, 3, output.buffer());
+            self.depth.set_source(device, source);
             for blur in &self.blurs {
                 blur.set_source(device, source);
             }
@@ -345,8 +346,9 @@ impl EffectRecording<'_> {
                 );
             }
         }
-        if self.depth_change == DepthChange::Resized {
-            self.depth.record_resize(device, command_buffer);
+        if self.depth_change.writes_buffer() {
+            self.depth
+                .record_update(device, command_buffer, self.depth_change);
             let resized = [buffer_barrier(
                 self.depth.buffer(),
                 vk::AccessFlags::SHADER_WRITE,
@@ -366,7 +368,7 @@ impl EffectRecording<'_> {
                 );
             }
         }
-        if self.depth_change != DepthChange::Unchanged {
+        if self.depth_change.map_changed() {
             self.statistics.record(device, command_buffer);
         }
         let to_effect = [buffer_barrier(

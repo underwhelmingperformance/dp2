@@ -6,15 +6,32 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dp2_core::{
     BuiltInEffect, DepthMap, Dimensions, EffectDescriptor, EffectError, FrameEffect,
-    OutputPreviewDemand, PixelFormat, VideoFrame,
+    MotionCompensation, OutputPreviewDemand, PixelFormat, VideoFrame,
 };
 use tracing::warn;
 
 use crate::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
-    DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError, GpuFrame,
-    LazyGpuContext, PassInput, RelightPass, SplitViewPass, effect_pass::PreviewThumbnails,
+    DepthInput, DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError,
+    GpuFrame, LazyGpuContext, PassInput, RelightPass, SplitViewPass,
+    effect_pass::PreviewThumbnails,
 };
+
+/// How a [`GpuEffect`] runs its passes.
+#[derive(Debug, Clone, Default)]
+pub struct GpuEffectOptions {
+    /// The watchers of the output preview. The effect makes a preview
+    /// thumbnail of an output frame only while the demand has a watcher, so
+    /// no thumbnail is rendered while no preview of the output is shown.
+    /// Without a demand, every output frame gets a thumbnail.
+    pub preview_demand: Option<OutputPreviewDemand>,
+    /// The setting that says whether the effect moves each depth map to the
+    /// frame that it applies the map to, as
+    /// `docs/motion-compensated-depth.md` describes. The map has to say
+    /// which frame it describes. Without a setting, the effect applies each
+    /// map as it is.
+    pub motion_compensation: Option<MotionCompensation>,
+}
 
 /// A built-in effect that runs on the GPU and falls back to its CPU
 /// implementation. The GPU handles RGBA and BGRA frames that come with a
@@ -25,9 +42,7 @@ pub struct GpuEffect {
     cpu: Box<dyn FrameEffect>,
     built_in: Option<BuiltInEffect>,
     context: Arc<LazyGpuContext>,
-    /// The watchers of the output preview. Without it, every output frame
-    /// gets a preview thumbnail.
-    preview_demand: Option<OutputPreviewDemand>,
+    options: GpuEffectOptions,
     pass: Mutex<PassState>,
 }
 
@@ -120,7 +135,7 @@ impl EffectPass {
         &mut self,
         built_in: &BuiltInEffect,
         input: PassInput<'_>,
-        depth: &DepthMap,
+        depth: DepthInput<'_>,
     ) -> Result<GpuFrame, GpuError> {
         match (self, built_in) {
             (Self::DepthMap(pass), BuiltInEffect::DepthMap(config)) => pass.run(depth, config),
@@ -179,41 +194,33 @@ impl GpuEffect {
         context: &Arc<LazyGpuContext>,
         effect: Box<dyn FrameEffect>,
     ) -> Box<dyn FrameEffect> {
-        Self::wrapped(context, None, effect)
+        Self::wrap_with(context, &GpuEffectOptions::default(), effect)
     }
 
-    /// Wraps `effect` as [`GpuEffect::wrap`] does. The effect then makes a
-    /// preview thumbnail of an output frame only while `demand` has a
-    /// watcher, so no thumbnail is rendered while no preview of the output
-    /// is shown.
+    /// Wraps `effect` as [`GpuEffect::wrap`] does, with `options`.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use std::sync::Arc;
     ///
-    /// use dp2_core::{EffectConfig, EffectRegistry, OutputPreviewDemand};
-    /// use dp2_gpu::{GpuEffect, GpuPolicy, LazyGpuContext};
+    /// use dp2_core::{EffectConfig, EffectRegistry, MotionCompensation, OutputPreviewDemand};
+    /// use dp2_gpu::{GpuEffect, GpuEffectOptions, GpuPolicy, LazyGpuContext};
     ///
     /// let context = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
-    /// let demand = OutputPreviewDemand::default();
+    /// let options = GpuEffectOptions {
+    ///     preview_demand: Some(OutputPreviewDemand::default()),
+    ///     motion_compensation: Some(MotionCompensation::new(true)),
+    /// };
     /// let registry = EffectRegistry::with_builtin_effects()
-    ///     .with_decorator(move |effect| GpuEffect::wrap_on_demand(&context, &demand, effect));
+    ///     .with_decorator(move |effect| GpuEffect::wrap_with(&context, &options, effect));
     /// let _effect = registry.build(&EffectConfig::Passthrough)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn wrap_on_demand(
+    pub fn wrap_with(
         context: &Arc<LazyGpuContext>,
-        demand: &OutputPreviewDemand,
-        effect: Box<dyn FrameEffect>,
-    ) -> Box<dyn FrameEffect> {
-        Self::wrapped(context, Some(demand.clone()), effect)
-    }
-
-    fn wrapped(
-        context: &Arc<LazyGpuContext>,
-        preview_demand: Option<OutputPreviewDemand>,
+        options: &GpuEffectOptions,
         effect: Box<dyn FrameEffect>,
     ) -> Box<dyn FrameEffect> {
         let built_in = effect.built_in();
@@ -224,7 +231,7 @@ impl GpuEffect {
             cpu: effect,
             built_in,
             context: Arc::clone(context),
-            preview_demand,
+            options: options.clone(),
             pass: Mutex::new(PassState::Unbuilt),
         })
     }
@@ -263,7 +270,8 @@ impl GpuEffect {
             return Ok(None);
         };
         pass.thumbnails().set_thumbnails(
-            self.preview_demand
+            self.options
+                .preview_demand
                 .as_ref()
                 .is_none_or(OutputPreviewDemand::is_watched),
         );
@@ -271,6 +279,19 @@ impl GpuEffect {
             .device()
             .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
             .filter(|gpu| gpu.is_on(context));
+        let moves = self
+            .options
+            .motion_compensation
+            .as_ref()
+            .is_some_and(MotionCompensation::is_on);
+        let depth = if moves {
+            DepthInput::Tracked {
+                map: depth,
+                frame: input.sequence(),
+            }
+        } else {
+            DepthInput::Map(depth)
+        };
         let Some(gpu) = on_device else {
             let frame = Frame::new(layout, dimensions, input.data()?)?;
             return Ok(Some(pass.run(built_in, frame.into(), depth)?));

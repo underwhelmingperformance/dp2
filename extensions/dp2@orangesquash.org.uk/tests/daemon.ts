@@ -33,6 +33,7 @@ export function status(fields: Record<string, unknown> = {}): StatusSnapshot {
       active_effect: { id: "passthrough" },
       frames_processed: 0,
       frames_dropped: 0,
+      motion_compensation: true,
       ...fields,
     },
     "status",

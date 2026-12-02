@@ -179,6 +179,13 @@ imported video is not saved, because it exists only while the daemon runs. A
 daemon that starts with `--idle` opens no source: it starts with the camera off
 and the saved camera selected, so `Start` opens that camera.
 
+`SetMotionCompensation` turns motion-compensated depth on or off for the frames
+after the call, as [motion-compensated-depth.md](motion-compensated-depth.md)
+describes, and the status reports the setting as `motion_compensation`. The
+daemon saves it with the choices above, and `--motion-compensation` takes
+precedence over the saved setting. `dp2 set-motion-compensation on|off` makes
+the same call.
+
 `WatchStatus`, called with `more`, sends the status and sends it again after
 every change. A change to `state`, the effect, the model, the source or
 `frame_error` is sent at once. While frames are processed, the metrics

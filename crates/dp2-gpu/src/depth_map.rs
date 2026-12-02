@@ -85,7 +85,7 @@ impl DepthMapPass {
             return Err(GpuError::UnsupportedLayout(layout));
         }
         let len = dimensions.pixel_count();
-        let depth = FrameDepth::new(context, dimensions)?;
+        let depth = FrameDepth::new(context, dimensions, None)?;
         let bounds = HostBuffer::new(
             context,
             2 * size_of::<u32>(),
@@ -252,8 +252,9 @@ impl Recording<'_> {
                 );
             }
         };
-        if self.depth_change == DepthChange::Resized {
-            self.depth.record_resize(device, command_buffer);
+        if self.depth_change.writes_buffer() {
+            self.depth
+                .record_update(device, command_buffer, self.depth_change);
             barrier(
                 self.depth.buffer(),
                 vk::AccessFlags::SHADER_WRITE,
@@ -262,7 +263,7 @@ impl Recording<'_> {
                 vk::PipelineStageFlags::COMPUTE_SHADER,
             );
         }
-        if self.depth_change != DepthChange::Unchanged {
+        if self.depth_change.map_changed() {
             // SAFETY: the command buffer is recording, and the bounds buffer
             // was created with TRANSFER_DST.
             unsafe {

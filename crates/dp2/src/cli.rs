@@ -125,6 +125,16 @@ pub enum Command {
         /// Whether downloads are allowed.
         downloads: DownloadsArg,
     },
+    /// Turn motion compensation on or off in a running daemon: whether
+    /// effects move each depth map to the frame that they apply it to. The
+    /// daemon saves the choice.
+    SetMotionCompensation {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// Whether effects move depth maps.
+        motion_compensation: MotionCompensationArg,
+    },
     /// Remove a downloaded model from the model cache of a running daemon.
     RemoveModel {
         /// Shared Varlink socket option.
@@ -270,6 +280,14 @@ pub struct RunArgs {
     /// selectable and can be removed.
     #[arg(long, default_value_t = false)]
     pub no_auto_download: bool,
+
+    /// Whether an effect on the GPU moves each depth map by the motion
+    /// between the frame that the map describes and the frame that it is
+    /// applied to, so depth follows a moving subject between two maps.
+    /// Without this option, the daemon starts with the setting that was in
+    /// use before, and with motion compensation on the first time.
+    #[arg(long, value_enum)]
+    pub motion_compensation: Option<MotionCompensationArg>,
 
     /// Base URL of the Hugging Face Hub or a compatible mirror, used for
     /// model downloads.
@@ -771,6 +789,32 @@ impl DownloadsArg {
     /// ```
     #[must_use]
     pub const fn allows(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+/// CLI selector for motion-compensated depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MotionCompensationArg {
+    /// Move each depth map to the frame that it is applied to.
+    On,
+    /// Apply each depth map as the model returned it.
+    Off,
+}
+
+impl MotionCompensationArg {
+    /// Whether this value turns motion compensation on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2::MotionCompensationArg;
+    ///
+    /// assert!(MotionCompensationArg::On.is_on());
+    /// assert!(!MotionCompensationArg::Off.is_on());
+    /// ```
+    #[must_use]
+    pub const fn is_on(self) -> bool {
         matches!(self, Self::On)
     }
 }

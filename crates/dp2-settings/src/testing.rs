@@ -39,6 +39,7 @@ pub(crate) fn status() -> StatusSnapshot {
         frame_dimensions: None,
         frame_error: None,
         source_error: None,
+        motion_compensation: false,
     }
 }
 

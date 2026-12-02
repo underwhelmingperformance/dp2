@@ -2,18 +2,131 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::{DepthMap, FrameError, VideoFrame, depth_resize::weighted_depth};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use crate::{DepthMap, Dimensions, FrameError, VideoFrame, depth_resize::weighted_depth};
+
+/// Whether effects move each depth map to the frame that they apply it to.
+/// Clones share the setting, so the controller can change it while the
+/// effects read it for each frame.
+#[derive(Debug, Clone)]
+pub struct MotionCompensation {
+    on: Arc<AtomicBool>,
+}
+
+impl MotionCompensation {
+    /// A setting that starts as `on`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::MotionCompensation;
+    ///
+    /// assert!(MotionCompensation::new(true).is_on());
+    /// ```
+    #[must_use]
+    pub fn new(on: bool) -> Self {
+        Self {
+            on: Arc::new(AtomicBool::new(on)),
+        }
+    }
+
+    /// Whether effects move depth maps.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::MotionCompensation;
+    ///
+    /// assert!(!MotionCompensation::new(false).is_on());
+    /// ```
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// Turns the setting on or off for this value and its clones.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::MotionCompensation;
+    ///
+    /// let setting = MotionCompensation::new(true);
+    /// let effects = setting.clone();
+    /// setting.set(false);
+    /// assert!(!effects.is_on());
+    /// ```
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+    }
+}
 
 /// The width that a frame's brightness is reduced to before motion is
 /// estimated. A frame is reduced by a whole factor, so the reduced image can
 /// be narrower than this.
-const MOTION_WIDTH: usize = 320;
+const MOTION_WIDTH: u32 = 320;
 
 /// The most levels that a pyramid has.
 const MAX_LEVELS: usize = 4;
 
 /// The shortest side that a pyramid level can have.
-const MIN_LEVEL_SIDE: usize = 12;
+const MIN_LEVEL_SIDE: u32 = 12;
+
+/// The sizes of the levels of a frame's [`LumaPyramid`]. The estimate on the
+/// CPU and the GPU pass in `dp2-gpu` both take them from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyramidLayout {
+    /// The width and height, in frame pixels, of the block that one sample
+    /// of the finest level averages.
+    pub block: (u32, u32),
+    /// The width and height of each level in samples, finest first.
+    pub levels: Vec<(u32, u32)>,
+}
+
+impl PyramidLayout {
+    /// The layout of the pyramid of a frame of `frame` dimensions.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, PyramidLayout};
+    ///
+    /// let layout = PyramidLayout::of(Dimensions::new(1280, 720)?);
+    /// assert_eq!(
+    ///     layout,
+    ///     PyramidLayout {
+    ///         block: (4, 4),
+    ///         levels: vec![(320, 180), (160, 90), (80, 45), (40, 22)],
+    ///     }
+    /// );
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub fn of(frame: Dimensions) -> Self {
+        let factor = frame.width().div_ceil(MOTION_WIDTH);
+        let width = (frame.width() / factor).max(1);
+        let height = (frame.height() / factor).max(1);
+        let mut levels = vec![(width, height)];
+        while levels.len() < MAX_LEVELS {
+            let Some((width, height)) = levels
+                .last()
+                .map(|(width, height)| (width / 2, height / 2))
+                .filter(|(width, height)| *width.min(height) >= MIN_LEVEL_SIDE)
+            else {
+                break;
+            };
+            levels.push((width, height));
+        }
+        Self {
+            block: (frame.width() / width, frame.height() / height),
+            levels,
+        }
+    }
+}
 
 /// The radius of the window of samples that two positions are compared over.
 const WINDOW: isize = 2;
@@ -47,14 +160,10 @@ impl Plane {
     }
 
     /// The plane at half the size, where each sample is the mean of two by
-    /// two samples, or `None` when a side would be shorter than
-    /// [`MIN_LEVEL_SIDE`].
-    fn halved(&self) -> Option<Self> {
+    /// two samples.
+    fn halved(&self) -> Self {
         let width = self.width / 2;
         let height = self.height / 2;
-        if width.min(height) < MIN_LEVEL_SIDE {
-            return None;
-        }
         let mut values = Vec::with_capacity(width * height);
         for y in 0..height {
             let top = &self.values[2 * y * self.width..][..2 * width];
@@ -68,11 +177,11 @@ impl Plane {
                 u8::try_from((sum + 2) / 4).unwrap_or(u8::MAX)
             }));
         }
-        Some(Self {
+        Self {
             width,
             height,
             values,
-        })
+        }
     }
 
     /// The sum of absolute differences between the window around `(x, y)` in
@@ -132,14 +241,12 @@ impl LumaPyramid {
     /// ```
     pub fn new(frame: &VideoFrame) -> Result<Self, FrameError> {
         let rgb = frame.to_rgb8()?;
+        let layout = PyramidLayout::of(frame.dimensions());
         let frame_width = frame.dimensions().width() as usize;
-        let frame_height = frame.dimensions().height() as usize;
-        let factor = frame_width.div_ceil(MOTION_WIDTH);
-        let width = (frame_width / factor).max(1);
-        let height = (frame_height / factor).max(1);
-        let factor_x = frame_width / width;
-        let factor_y = frame_height / height;
-        let count = u32::try_from(factor_x * factor_y).unwrap_or(u32::MAX);
+        let (width, height) = layout.levels[0];
+        let (width, height) = (width as usize, height as usize);
+        let (factor_x, factor_y) = (layout.block.0 as usize, layout.block.1 as usize);
+        let count = layout.block.0 * layout.block.1;
 
         let mut values = Vec::with_capacity(width * height);
         for y in 0..height {
@@ -163,8 +270,8 @@ impl LumaPyramid {
             height,
             values,
         }];
-        while levels.len() < MAX_LEVELS {
-            let Some(next) = levels.last().and_then(Plane::halved) else {
+        for _ in 1..layout.levels.len() {
+            let Some(next) = levels.last().map(Plane::halved) else {
                 break;
             };
             levels.push(next);
@@ -334,6 +441,25 @@ impl MotionField {
         let x = x.min(self.width - 1);
         let y = y.min(self.height - 1);
         self.vectors[y * self.width + x]
+    }
+
+    /// The width and height of the field in samples, which are those of the
+    /// finest pyramid level.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{Dimensions, LumaPyramid, MotionField, PixelFormat, VideoFrame};
+    ///
+    /// let frame = VideoFrame::packed(Dimensions::new(4, 2)?, PixelFormat::Rgb8, 0, 0, vec![9; 24])?;
+    /// let pyramid = LumaPyramid::new(&frame)?;
+    /// let field = MotionField::between(&pyramid, &pyramid).expect("the sizes are equal");
+    /// assert_eq!(field.dimensions(), (4, 2));
+    /// # Ok::<(), dp2_core::FrameError>(())
+    /// ```
+    #[must_use]
+    pub const fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
     }
 
     /// The vectors in row-major order.

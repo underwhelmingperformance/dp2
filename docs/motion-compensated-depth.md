@@ -6,11 +6,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Motion-compensated depth
 
-Status: in progress. `dp2-core` has the motion estimate and the warp on the CPU
-(`LumaPyramid` and `MotionField`), and the first measurements are under
-[Evaluation](#evaluation). The pipeline does not use them yet: the GPU pass, the
-filling of uncertain areas, the status fields and the setting are still to do.
-This note extends [gpu-frame-path.md](gpu-frame-path.md) and
+Status: implemented for the effects on the GPU, as
+[What was built](#what-was-built) describes. The fill of uncertain areas and the
+CPU path are still to do. This note extends
+[gpu-frame-path.md](gpu-frame-path.md) and
 [inference-process.md](inference-process.md).
 
 ## Context
@@ -84,6 +83,55 @@ becomes the new reference.
 - A setting turns motion compensation off, for comparison and as a fallback if a
   driver mishandles the pass.
 
+## What was built
+
+The estimate and the warp exist twice, with the same arithmetic: `LumaPyramid`
+and `MotionField` in `dp2-core` on the CPU, and `MotionCompensator` in `dp2-gpu`
+as compute shaders. The tests compare the two on lavapipe. The estimate is in
+whole numbers, so both give the same vectors.
+
+- The finest pyramid level is the frame reduced by a whole factor to at most 320
+  samples wide. Up to three more levels each have half the size.
+- The search compares five by five windows by their sum of absolute differences.
+  It looks two samples around zero motion on the coarsest level and one sample
+  around the coarser level's vector on each finer level, so with four levels it
+  finds movements of up to 23 samples, which is 7% of the frame's width. A
+  candidate away from the prediction costs a little more, which keeps the
+  prediction in areas without texture.
+- After each level, every vector is replaced by the median of the three by three
+  vectors around it. A finer level corrects a vector by one sample only, so it
+  cannot recover from a larger error of the level before it.
+- The warp reads the depth map at the position that each vector points to. It
+  works at the map's own size, and the existing resize to the frame follows.
+
+The pipeline records in each depth map which frame it describes
+(`DepthMap::frame_sequence`). Each effect pass on the GPU keeps the pyramids of
+the last 32 frames, so it finds the pyramid of the map's frame by its sequence
+number and needs no notice of which frames the pipeline submitted. For a map
+whose frame is older than that, the pass leaves the map where it is. The values
+that a pass derives from a whole depth map, such as the subject's depth, are
+computed when the map changes and kept while it only moves.
+
+On a Radeon 860M at 1280×720, a background blur with a 640×480 depth map takes
+2.0 ms of GPU time without motion compensation and 2.6 ms with it.
+
+Differences from the proposal:
+
+- The vectors have no confidence, and uncertain areas are not filled. Every
+  value of the moved map comes from the map.
+- The CPU effects use each depth map as it is. The CPU estimate takes 25 ms for
+  a frame on one thread, which is too slow for the frame path as it stands.
+- The depth map visualiser uses each map as it is, because its pass has no frame
+  to follow.
+- The status reports whether motion compensation is on (`motion_compensation`),
+  and not whether the depth of a particular frame was moved.
+
+The setting is on by default. `SetMotionCompensation` and
+`dp2 set-motion-compensation on|off` change it while the daemon runs, the
+settings application has a switch for it, and the daemon saves it with the other
+remembered choices. `dp2 run --motion-compensation on|off` decides it for one
+start of the daemon.
+
 ## Evaluation
 
 The question is whether a warped map is closer to the depth of the current frame
@@ -120,9 +168,8 @@ of the map: the difference near edges falls by a fifth with two frames between
 maps and by two fifths with six.
 
 The numbers come from one clip, and they include the model's own variation from
-frame to frame, which no warp removes. The estimate is the plain one that this
-note describes, without the fill of uncertain areas. On one CPU thread it takes
-25 ms for a frame, which is too slow for the CPU path as it is.
+frame to frame, which no warp removes. Nobody has yet judged the result by eye
+on a camera during fast movement, which the list above asks for.
 
 ## Testing
 

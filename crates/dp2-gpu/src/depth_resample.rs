@@ -83,6 +83,12 @@ impl DepthResampler {
         self.source_dimensions
     }
 
+    /// The buffer that the resampler reads a depth map from, for a pass that
+    /// writes the map on the GPU.
+    pub(crate) const fn source_buffer(&self) -> vk::Buffer {
+        self.source.buffer
+    }
+
     /// Uploads `values`, a depth map of the source dimensions, for the next
     /// submission to resize. The caller has waited for the submissions that
     /// read the previous map.

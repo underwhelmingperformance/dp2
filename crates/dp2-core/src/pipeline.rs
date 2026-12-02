@@ -20,10 +20,10 @@ use crate::{
     CompletedDepth, DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
     FrameError, FrameRate, InputFrames, InputPreviewDemand, JobHandle, JobId, ModelControl,
-    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, OutputDevice, OutputPreviewDemand,
-    OutputPreviewWatch, PipelineError, PreviewFrame, PreviewOutputFactory, PreviewStage,
-    PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo, SourceName,
-    SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, MotionCompensation, OutputDevice,
+    OutputPreviewDemand, OutputPreviewWatch, PipelineError, PreviewFrame, PreviewOutputFactory,
+    PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
+    SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
     VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
 };
@@ -129,6 +129,9 @@ pub struct PipelineStatus {
     /// Why the most recent source failed, until a source delivers a frame
     /// again. A source fails when, for example, its camera is unplugged.
     pub source_error: Option<String>,
+    /// Whether effects move each depth map to the frame that they apply it
+    /// to, where they can.
+    pub motion_compensation: bool,
 }
 
 impl PipelineStatus {
@@ -282,6 +285,7 @@ struct ControllerInner {
     input_preview: PreviewSlot,
     output_preview: PreviewSlot,
     output_demand: OutputPreviewDemand,
+    motion_compensation: MotionCompensation,
     frame_epoch: AtomicU64,
     depth_continuity: Mutex<DepthContinuity>,
     status_changes: ChangeNotifier,
@@ -314,9 +318,42 @@ pub struct PipelineBuilder {
     shutdown: SourceStop,
     input_preview: InputPreviewDemand,
     output_preview: OutputPreviewDemand,
+    motion_compensation: MotionCompensation,
 }
 
 impl PipelineBuilder {
+    /// Uses `setting` as the controller's motion compensation setting, which
+    /// the caller also gives to the effects that move depth maps. Without
+    /// one, the setting starts off.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{
+    ///     EffectConfig, EffectRegistry, MotionCompensation, PipelineController, SinkInfo,
+    /// };
+    ///
+    /// let setting = MotionCompensation::new(true);
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .motion_compensation(setting.clone())
+    /// .build()?;
+    ///
+    /// controller.set_motion_compensation(false);
+    /// assert!(!setting.is_on());
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn motion_compensation(mut self, setting: MotionCompensation) -> Self {
+        self.motion_compensation = setting;
+        self
+    }
+
     /// Counts the watchers of the output preview in `demand`, which the
     /// caller also gives to whatever makes preview thumbnails of the output
     /// frames.
@@ -628,6 +665,7 @@ impl PipelineBuilder {
             frame_dimensions: None,
             frame_error: None,
             source_error: None,
+            motion_compensation: self.motion_compensation.is_on(),
         };
         let depth = if self.model_control.is_some() {
             DepthSupply::Models(None)
@@ -656,6 +694,7 @@ impl PipelineBuilder {
                 input_preview: PreviewSlot::default(),
                 output_preview: PreviewSlot::default(),
                 output_demand: self.output_preview,
+                motion_compensation: self.motion_compensation,
                 frame_epoch: AtomicU64::new(0),
                 depth_continuity: Mutex::new(DepthContinuity::Continuous),
                 status_changes: ChangeNotifier::new(),
@@ -704,6 +743,7 @@ impl PipelineController {
             shutdown: SourceStop::new(),
             input_preview: InputPreviewDemand::default(),
             output_preview: OutputPreviewDemand::default(),
+            motion_compensation: MotionCompensation::new(false),
         }
     }
 
@@ -1599,6 +1639,33 @@ impl PipelineController {
         self.update_status(|status| {
             std::mem::replace(&mut status.camera_discovery_issue, issue) != issue
         });
+    }
+
+    /// Turns motion compensation on or off for the frames after this call,
+    /// and reports the setting in the status.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let mut changes = controller.subscribe_status();
+    /// controller.set_motion_compensation(true);
+    /// futures_executor::block_on(changes.changed());
+    /// assert!(controller.status().motion_compensation);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_motion_compensation(&self, on: bool) {
+        self.inner.motion_compensation.set(on);
+        self.update_status(|status| std::mem::replace(&mut status.motion_compensation, on) != on);
     }
 
     /// Lists all effects registered in the pipeline's [`EffectRegistry`].
@@ -2826,7 +2893,7 @@ where
         elapsed: Duration,
         submitted_at: Option<Duration>,
     ) -> Result<(), DepthError> {
-        let map = done.result?;
+        let map = done.result?.describing(done.sequence);
         let inference = done.inference.unwrap_or(elapsed);
         if let Some(previous) = self.last_depth_at.replace(now) {
             let interval = now.saturating_sub(previous).as_secs_f64();
@@ -3145,6 +3212,7 @@ mod tests {
                 frame_dimensions: Some(Dimensions::new(2, 1)?),
                 frame_error: None,
                 source_error: None,
+                motion_compensation: false,
             }
         );
         let published: Vec<(CameraState, String, u64)> = observer
@@ -3317,6 +3385,85 @@ mod tests {
                 0,
             )
         );
+        Ok(())
+    }
+
+    /// The sequence number of a frame that an effect processed, and the
+    /// sequence number of the frame that its depth map describes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Applied {
+        frame: u64,
+        depth_of: Option<u64>,
+    }
+
+    /// Records each frame that an effect processes.
+    struct DepthFrames {
+        inner: Box<dyn FrameEffect>,
+        seen: Arc<Mutex<Vec<Applied>>>,
+    }
+
+    impl FrameEffect for DepthFrames {
+        fn descriptor(&self) -> EffectDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn apply(
+            &self,
+            input: &VideoFrame,
+            depth: Option<&crate::DepthMap>,
+        ) -> Result<VideoFrame, EffectError> {
+            lock(&self.seen).push(Applied {
+                frame: input.sequence(),
+                depth_of: depth.and_then(crate::DepthMap::frame_sequence),
+            });
+            self.inner.apply(input, depth)
+        }
+    }
+
+    #[test]
+    fn an_effect_learns_which_frame_its_depth_map_describes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = FakeVideoSource::from_frames(
+            "cam0",
+            "Test Camera",
+            vec![
+                test_frame(1, [1, 2, 3])?,
+                test_frame(2, [4, 5, 6])?,
+                test_frame(3, [7, 8, 9])?,
+            ],
+        );
+        let sink = SpyVideoSink::new("dp2-out", "Depth Camera");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let registry = EffectRegistry::with_builtin_effects().with_decorator(move |inner| {
+            Box::new(DepthFrames {
+                inner,
+                seen: Arc::clone(&recorded),
+            })
+        });
+        let controller = PipelineController::new(registry, grey_depth_map(false), sink.info())?;
+        let depth = ScriptedDepth {
+            submissions: VecDeque::from([Submission::Taken, Submission::Busy, Submission::Busy]),
+            polls: VecDeque::from([None, Some(one_metre(1)?), None]),
+            resets: 0,
+        };
+        let mut pipeline = Pipeline::new(
+            source,
+            sink,
+            depth,
+            FakeClock::with_step(Duration::from_millis(1)),
+            controller,
+        );
+
+        for _ in 0..3 {
+            pipeline.step()?;
+        }
+
+        let applied = |frame| Applied {
+            frame,
+            depth_of: Some(1),
+        };
+        assert_eq!(*lock(&seen), [applied(2), applied(3)]);
         Ok(())
     }
 

@@ -129,6 +129,7 @@ pub struct DepthMap {
     dimensions: Dimensions,
     values_meters: Arc<[f32]>,
     focal_length_px: f32,
+    frame_sequence: Option<u64>,
     resized: ResizedValues,
 }
 
@@ -174,8 +175,47 @@ impl DepthMap {
             dimensions,
             values_meters: values_meters.into(),
             focal_length_px,
+            frame_sequence: None,
             resized: ResizedValues::default(),
         })
+    }
+
+    /// Records that the map describes the frame with the sequence number
+    /// `sequence`. The pipeline applies a map to later frames too, and an
+    /// effect that follows the motion between the two frames needs to know
+    /// which frame the map came from.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DepthMap, Dimensions};
+    ///
+    /// let map = DepthMap::new(Dimensions::new(1, 1)?, vec![2.0], 500.0)?;
+    /// assert_eq!(map.frame_sequence(), None);
+    /// assert_eq!(map.describing(7).frame_sequence(), Some(7));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn describing(mut self, sequence: u64) -> Self {
+        self.frame_sequence = Some(sequence);
+        self
+    }
+
+    /// The sequence number of the frame that the map describes, when the
+    /// map's maker recorded it with [`DepthMap::describing`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{DepthMap, Dimensions};
+    ///
+    /// let map = DepthMap::new(Dimensions::new(1, 1)?, vec![2.0], 500.0)?.describing(3);
+    /// assert_eq!(map.frame_sequence(), Some(3));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub const fn frame_sequence(&self) -> Option<u64> {
+        self.frame_sequence
     }
 
     /// A map of the same size and focal length with other values. The
@@ -186,6 +226,7 @@ impl DepthMap {
             dimensions: self.dimensions,
             values_meters: values_meters.into(),
             focal_length_px: self.focal_length_px,
+            frame_sequence: self.frame_sequence,
             resized: ResizedValues::default(),
         }
     }
@@ -231,6 +272,7 @@ impl DepthMap {
             dimensions,
             values_meters,
             focal_length_px: self.focal_length_px,
+            frame_sequence: self.frame_sequence,
             resized: ResizedValues::default(),
         }
     }
