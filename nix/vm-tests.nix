@@ -1601,17 +1601,16 @@
 
         with subtest("preview streams send the same frames as the byte previews"):
             for stage in ("input", "output"):
-                preview = dp2_await("preview", "--stage", stage, "--max-width", "640")
-                expected = base64.b64decode(preview["rgba_base64"])
-                streamed = dp2_await("preview-stream", "--stage", stage)
+                streamed = dp2_await("preview-stream", "--stage", stage, "--max-width", "640")
                 node = f"dp2-preview-stream-{stage}"
-                assert (streamed["name"], streamed["class"], streamed["size"]) == (
-                    node,
-                    "Stream/Output/Video",
-                    {"width": preview["width"], "height": preview["height"]},
-                )
-                pixels = base64.b64decode(streamed["pixels"])
-                assert pixels == expected * 3, (stage, len(pixels), len(expected))
+                assert streamed == {
+                    "name": node,
+                    "class": "Stream/Output/Video",
+                    "size": streamed["preview_size"],
+                    "preview_size": streamed["preview_size"],
+                    "frames": 3,
+                    "frames_equal_to_preview": 3,
+                }, streamed
                 as_alice(f"dp2-await node {node} --absent")
 
         with subtest("a camera that sends only Motion JPEG is decoded"):

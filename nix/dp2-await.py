@@ -58,8 +58,16 @@ def frames(count, parameters):
     sys.exit("the WatchPreview stream ended early")
 
 
-def preview_stream(stage):
-    """Reads frames from the PipeWire node while a WatchPreview lease is open."""
+def preview_stream(stage, max_width):
+    """Reads frames from the PipeWire node while a WatchPreview lease is open,
+    and compares them with a byte preview of the same stage.
+
+    The comparison runs here because the frames are too large to send to the
+    test driver: the guest's console has dropped part of a reply of that size.
+    """
+    with closing(replies("WatchPreview", {"stage": stage, "max_width": max_width})) as updates:
+        byte_preview = next(update["frame"] for update in updates if update.get("frame"))
+    expected = base64.b64decode(byte_preview["rgba_base64"])
     request = {"stage": stage, "stream": True}
     for reply in replies("WatchPreview", request):
         stream = reply.get("stream")
@@ -84,11 +92,14 @@ def preview_stream(stage):
             "dp2-consume", "/dev/stdout", f"target-object={serial}",
             "client-name=dp2-preview-stream-test", f"stream-properties={properties}",
         ])
+        streamed = [pixels[i:i + len(expected)] for i in range(0, len(pixels), len(expected))]
         print(json.dumps({
             "name": node["node.name"],
             "class": node["media.class"],
             "size": stream["size"],
-            "pixels": base64.b64encode(pixels).decode(),
+            "preview_size": {"width": byte_preview["width"], "height": byte_preview["height"]},
+            "frames": len(streamed),
+            "frames_equal_to_preview": sum(frame == expected for frame in streamed),
         }))
         return
     sys.exit("the WatchPreview stream ended before a PipeWire node was published")
@@ -176,6 +187,7 @@ def main():
     preview.add_argument("condition", nargs="?", default="True")
     stream = commands.add_parser("preview-stream")
     stream.add_argument("--stage", required=True)
+    stream.add_argument("--max-width", type=int, required=True)
     node = commands.add_parser("node")
     node.add_argument("name")
     node.add_argument("--absent", action="store_true")
@@ -200,7 +212,7 @@ def main():
             args.condition,
         )
     elif args.command == "preview-stream":
-        preview_stream(args.stage)
+        preview_stream(args.stage, args.max_width)
     elif args.command == "node":
         wait_for_node(args.name, not args.absent)
     else:
