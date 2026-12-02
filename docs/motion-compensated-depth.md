@@ -6,7 +6,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Motion-compensated depth
 
-Status: proposed. This note extends [gpu-frame-path.md](gpu-frame-path.md) and
+Status: in progress. `dp2-core` has the motion estimate and the warp on the CPU
+(`LumaPyramid` and `MotionField`), and the first measurements are under
+[Evaluation](#evaluation). The pipeline does not use them yet: the GPU pass, the
+filling of uncertain areas, the status fields and the setting are still to do.
+This note extends [gpu-frame-path.md](gpu-frame-path.md) and
 [inference-process.md](inference-process.md).
 
 ## Context
@@ -96,6 +100,29 @@ than the stale map is.
   synthetic scenes with known depth.
 - Live: a run on bonington's camera with background blur, judged by eye during
   fast movement, with only the metrics kept.
+
+### First results
+
+`cargo run --release -p dp2 --example motion` makes the offline comparison. On
+the first 60 frames of `testdata/flower.webm` at 640×480, with Depth Pro 2 Small
+on the CPU, the mean relative difference from each frame's own depth map is:
+
+| Frames between two maps | Stale map, near edges | Moved map, near edges | Stale map, all pixels | Moved map, all pixels |
+| ----------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
+| 2                       | 5.9%                  | 4.6%                  | 4.2%                  | 3.9%                  |
+| 3                       | 8.4%                  | 5.9%                  | 5.7%                  | 5.1%                  |
+| 6                       | 14.2%                 | 8.1%                  | 8.3%                  | 6.7%                  |
+
+"Near edges" covers the pixels within eight pixels of a place where neighbouring
+depths differ by more than 10%, which is a quarter of this clip. The moved map
+is closer to the frame's own map in every case, and the gain grows with the age
+of the map: the difference near edges falls by a fifth with two frames between
+maps and by two fifths with six.
+
+The numbers come from one clip, and they include the model's own variation from
+frame to frame, which no warp removes. The estimate is the plain one that this
+note describes, without the fill of uncertain areas. On one CPU thread it takes
+25 ms for a frame, which is too slow for the CPU path as it is.
 
 ## Testing
 
