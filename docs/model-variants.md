@@ -81,6 +81,34 @@ compile the model ("'tosa.reduce_max' op can't trace the reduction output to a
 kernel result"). Depth Pro 2 Small therefore keeps three nodes of its first
 block in single precision.
 
+### Tensors that the backend protects itself
+
+Some backends compute part of a half-precision graph in a wider type. MIGraphX
+2.19 computes the attention kernels in single precision unless
+`MIGRAPHX_DISABLE_FP32_SOFTMAX` is set, so it returns correct depth for a copy
+of Depth Pro 2 Small with every node in half precision. With that variable set,
+the same copy returns NaN for every pixel. On such a backend the
+single-precision nodes around the first block's scores only add casts, and they
+keep MIGraphX from compiling the block as one kernel. On a Radeon 860M the
+streaming Small model takes 40 ms per frame with every node in half precision
+and 48 ms with the three single-precision nodes, at the same accuracy (0.32%
+mean relative difference from the CPU in both cases).
+
+Calibration therefore gives two lists of single-precision nodes. The second is
+the list above. The first leaves out the tensors whose magnitude exceeded 65504
+during calibration. Such a tensor overflows in every half-precision computation
+of the calibration frames, so a backend that still returns the reference depth
+for those frames computes the tensor in a wider type itself. A tensor between a
+sixteenth of 65504 and 65504 stays on the first list: it fits in half precision
+for the calibration frames, so they cannot show what the backend does when
+another input makes it overflow.
+
+The variant worker checks the candidate from the first list first, when the
+lists differ, and uses it if it passes validation on the backend. Otherwise it
+continues with the second list. A backend that computes everything in half
+precision fails the first candidate with non-finite depth, which costs one
+conversion and one model load.
+
 ### Measuring operators on the backend
 
 If the calibrated variant fails the depth comparison, the variant worker exposes
@@ -175,6 +203,8 @@ backend that is not in the list uses the single-precision model.
 
 - Whether the calibration margin of sixteen is enough for every input that a
   camera can produce, or too cautious for other models.
+- Whether CUDA or WebGPU compute the first block's scores in a wider type. The
+  first candidate decides it on each machine.
 - How the larger Depth Pro 2 models behave in half precision.
 - Whether every runtime keeps the casts around single-precision nodes. MIGraphX
   removes a cast to half precision that is followed by a cast back, so a variant

@@ -21,7 +21,9 @@ use ndarray::{Array4, ArrayView4};
 use serde::Serialize;
 use tracing::info;
 
-use super::{InferenceError, RemoteSession, VariantWorker, remote::ChildSettings};
+use super::{
+    InferenceError, RemoteSession, VariantWorker, remote::ChildSettings, worker::Calibration,
+};
 use crate::{ChildMemoryMax, FileVersion};
 
 /// The software that a variant's check depends on. A file that cannot be read
@@ -124,6 +126,13 @@ struct ValidationFrames<'a> {
     expected: &'a [f32],
 }
 
+/// A candidate that passed the accuracy check, loaded on the backend.
+struct Accurate {
+    session: RemoteSession,
+    check: VariantCheck,
+    single_precision: Vec<String>,
+}
+
 impl ChildVariantMaker {
     fn check_candidate(
         &self,
@@ -149,6 +158,103 @@ impl ChildVariantMaker {
         let check = VariantCheck::compare(validation.expected, &actual);
         info!(provider = %variant.execution_provider(), single_precision = kept.len(), ?check, "checked model variant accuracy");
         Ok((variant, check))
+    }
+
+    /// Checks candidates until one is accurate on the backend, and returns
+    /// it, or else the check that the last candidate failed.
+    ///
+    /// The first candidate leaves the tensors that overflow half precision
+    /// to the backend. It has the fewest casts, and it is accurate only on a
+    /// backend that computes those tensors in a wider type itself. The
+    /// second keeps single-precision nodes around every tensor that
+    /// calibration found at risk. The candidates after it also keep the
+    /// operators that the backend computes least accurately in half
+    /// precision.
+    fn accurate_candidate(
+        &self,
+        config: &DepthPro2Config,
+        output: &Path,
+        worker: &mut VariantWorker,
+        calibration: Calibration,
+        validation: &ValidationFrames<'_>,
+    ) -> Result<Result<Accurate, VariantCheck>, DepthError> {
+        if calibration.single_precision_in_range != calibration.single_precision {
+            let single_precision = calibration.single_precision_in_range;
+            match self.check_candidate(config, output, worker, &single_precision, validation) {
+                Ok((session, check)) if check.passed() => {
+                    return Ok(Ok(Accurate {
+                        session,
+                        check,
+                        single_precision,
+                    }));
+                }
+                Ok((_, check)) => info!(
+                    ?check,
+                    "the backend overflows in half precision, so the next candidate protects \
+                     the tensors at risk"
+                ),
+                Err(error) => info!(
+                    %error,
+                    "the backend cannot run a variant that leaves overflowing tensors to it"
+                ),
+            }
+        }
+
+        let mut single_precision = calibration.single_precision;
+        let (session, mut check) =
+            self.check_candidate(config, output, worker, &single_precision, validation)?;
+        let provider = session.execution_provider();
+        if check.passed() {
+            return Ok(Ok(Accurate {
+                session,
+                check,
+                single_precision,
+            }));
+        }
+        drop(session);
+
+        let target = DepthPro2Config {
+            execution_provider: provider.into(),
+            ..config.clone()
+        };
+        let errors = worker
+            .measure(
+                &target,
+                validation.frames,
+                validation.focal_length_px,
+                &single_precision,
+            )
+            .map_err(inference)?;
+        let mut selected: BTreeSet<_> = single_precision.iter().cloned().collect();
+        for threshold in [0.004, 0.002, 0.001, 0.0005] {
+            let previous = selected.len();
+            selected.extend(
+                errors
+                    .iter()
+                    .filter(|error| error.relative_peak.is_none_or(|peak| peak > threshold))
+                    .map(|error| error.node.clone()),
+            );
+            if selected.len() == previous {
+                continue;
+            }
+            single_precision = selected.iter().cloned().collect();
+            let (session, retry) =
+                self.check_candidate(&target, output, worker, &single_precision, validation)?;
+            check = retry;
+            info!(
+                %provider, threshold,
+                single_precision = single_precision.len(),
+                ?check, "checked measured model variant accuracy"
+            );
+            if retry.passed() {
+                return Ok(Ok(Accurate {
+                    session,
+                    check,
+                    single_precision,
+                }));
+            }
+        }
+        Ok(Err(check))
     }
 
     fn check_speed(
@@ -229,67 +335,25 @@ impl VariantMaker for ChildVariantMaker {
         let calibration = worker
             .calibrate(&reference_config, &views, focal_length_px)
             .map_err(inference)?;
-        let mut single_precision = calibration.single_precision;
         let validation = ValidationFrames {
             frames: &views,
             focal_length_px,
             expected: &expected,
         };
-        let (candidate, mut check) =
-            self.check_candidate(config, output, &mut worker, &single_precision, &validation)?;
-        let provider = candidate.execution_provider();
-        let mut variant = check.passed().then_some(candidate);
-        if variant.is_none() {
-            let target = DepthPro2Config {
-                execution_provider: provider.into(),
-                ..config.clone()
+        let accurate =
+            match self.accurate_candidate(config, output, &mut worker, calibration, &validation)? {
+                Ok(accurate) => accurate,
+                Err(check) => return Ok(VariantOutcome::Rejected(check)),
             };
-            let errors = worker
-                .measure(&target, &views, focal_length_px, &single_precision)
-                .map_err(inference)?;
-            let mut selected: BTreeSet<_> = single_precision.iter().cloned().collect();
-            for threshold in [0.004, 0.002, 0.001, 0.0005] {
-                let previous = selected.len();
-                selected.extend(
-                    errors
-                        .iter()
-                        .filter(|error| error.relative_peak.is_none_or(|peak| peak > threshold))
-                        .map(|error| error.node.clone()),
-                );
-                if selected.len() == previous {
-                    continue;
-                }
-                single_precision = selected.iter().cloned().collect();
-                let (candidate, retry) = self.check_candidate(
-                    &target,
-                    output,
-                    &mut worker,
-                    &single_precision,
-                    &validation,
-                )?;
-                check = retry;
-                info!(
-                    %provider, threshold,
-                    single_precision = single_precision.len(),
-                    ?check, "checked measured model variant accuracy"
-                );
-                if retry.passed() {
-                    variant = Some(candidate);
-                    break;
-                }
-            }
-        }
-        let Some(variant) = variant else {
-            return Ok(VariantOutcome::Rejected(check));
-        };
         drop(worker);
 
-        let (check, speed) = self.check_speed(config, variant, check, &validation)?;
+        let (check, speed) =
+            self.check_speed(config, accurate.session, accurate.check, &validation)?;
         if !check.passed() {
             return Ok(VariantOutcome::Rejected(check));
         }
         Ok(VariantOutcome::Passed {
-            single_precision,
+            single_precision: accurate.single_precision,
             speed,
         })
     }

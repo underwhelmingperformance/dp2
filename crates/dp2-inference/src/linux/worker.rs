@@ -31,6 +31,10 @@ pub struct Calibration {
     pub magnitudes: BTreeMap<String, f32>,
     /// The nodes that a half-precision variant must keep in single precision.
     pub single_precision: Vec<String>,
+    /// The nodes to keep in single precision on a backend that computes the
+    /// tensors beyond half precision's range in a wider type itself. The
+    /// list equals `single_precision` when no tensor exceeded the range.
+    pub single_precision_in_range: Vec<String>,
 }
 
 /// A `dp2 infer` child that prepares variants of models, as
@@ -184,6 +188,7 @@ impl VariantWorker {
         Ok(Calibration {
             magnitudes,
             single_precision: reply.single_precision,
+            single_precision_in_range: reply.single_precision_in_range,
         })
     }
 

@@ -150,6 +150,10 @@ pub struct CalibrateReply {
     /// The nodes that a half-precision variant must keep in single
     /// precision, as `dp2-graph` selects them from the magnitudes.
     pub single_precision: Vec<String>,
+    /// The nodes to keep in single precision when the tensors that exceeded
+    /// half precision's range are left to the backend. The list equals
+    /// `single_precision` when no tensor exceeded the range.
+    pub single_precision_in_range: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]

@@ -14,6 +14,6 @@ mod gemm;
 mod model;
 mod proto;
 
-pub use calibration::{CALIBRATION_LIMIT, HALF_MAX};
+pub use calibration::{CALIBRATION_LIMIT, HALF_MAX, Overflow};
 pub use error::GraphError;
 pub use model::{Model, NodeSummary, TensorSummary};

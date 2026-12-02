@@ -14,6 +14,23 @@ pub const HALF_MAX: f32 = 65504.0;
 /// inputs brighter or more varied than the calibration frames.
 pub const CALIBRATION_LIMIT: f32 = HALF_MAX / 16.0;
 
+/// What a half-precision variant does about a tensor that exceeded
+/// [`HALF_MAX`] during calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overflow {
+    /// The nodes that write and read the tensor stay single precision.
+    Protected,
+    /// The nodes become half precision like the others. Such a tensor
+    /// overflows in every half-precision computation of the calibration
+    /// frames. A backend that still returns the reference depth for those
+    /// frames therefore computes the tensor in a wider type itself, as
+    /// `MIGraphX` does for the attention blocks that it compiles as one
+    /// kernel, and single-precision nodes around the tensor would only add
+    /// casts. A variant made this way is usable only on a backend where it
+    /// has passed that comparison.
+    LeftToBackend,
+}
+
 impl Model {
     /// The names of the nodes that must stay single precision, given the
     /// largest magnitude of each tensor during calibration. A tensor is at
@@ -21,6 +38,12 @@ impl Model {
     /// number. Every node that writes an at-risk tensor stays single
     /// precision, and so does every node that reads one, because the reader
     /// would otherwise receive the value already rounded or overflowed.
+    ///
+    /// With [`Overflow::LeftToBackend`], a tensor whose magnitude exceeds
+    /// [`HALF_MAX`] is not at risk. A tensor between the two limits fits in
+    /// half precision for the calibration frames, so those frames cannot
+    /// show what a backend does when another input makes it overflow, and it
+    /// stays at risk.
     ///
     /// When a `Softmax` stays single precision, the `MatMul` nodes that read
     /// its output stay single precision too. Attention computes its scores
@@ -40,11 +63,11 @@ impl Model {
     /// ```no_run
     /// use std::collections::BTreeMap;
     ///
-    /// use dp2_graph::Model;
+    /// use dp2_graph::{Model, Overflow};
     ///
     /// let model = Model::load("depthpro2-s.onnx".as_ref())?;
     /// let magnitudes = BTreeMap::from([("val_252".to_owned(), 2.18e6)]);
-    /// let kept = model.single_precision_nodes(&magnitudes)?;
+    /// let kept = model.single_precision_nodes(&magnitudes, Overflow::Protected)?;
     /// let names: Vec<&str> = kept.iter().map(String::as_str).collect();
     /// model
     ///     .to_float16(&names)?
@@ -54,11 +77,19 @@ impl Model {
     pub fn single_precision_nodes(
         &self,
         magnitudes: &BTreeMap<String, f32>,
+        overflow: Overflow,
     ) -> Result<Vec<String>, GraphError> {
         let at_risk = |tensor: &String| {
-            magnitudes
-                .get(tensor)
-                .is_some_and(|&magnitude| magnitude.is_nan() || magnitude.abs() > CALIBRATION_LIMIT)
+            magnitudes.get(tensor).is_some_and(|&magnitude| {
+                let magnitude = magnitude.abs();
+                magnitude.is_nan()
+                    || match overflow {
+                        Overflow::Protected => magnitude > CALIBRATION_LIMIT,
+                        Overflow::LeftToBackend => {
+                            magnitude > CALIBRATION_LIMIT && magnitude <= HALF_MAX
+                        }
+                    }
+            })
         };
         let graph = self.graph()?;
         let mut kept = BTreeSet::new();
@@ -113,7 +144,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::{
-        GraphError, Model,
+        GraphError, Model, Overflow,
         proto::{GraphProto, ModelProto, NodeProto},
     };
 
@@ -152,7 +183,7 @@ mod tests {
             ("out".to_owned(), f32::NAN),
         ]);
 
-        let kept = attention("matmul").single_precision_nodes(&magnitudes)?;
+        let kept = attention("matmul").single_precision_nodes(&magnitudes, Overflow::Protected)?;
 
         assert_eq!(kept, ["add", "matmul", "softmax"]);
         Ok(())
@@ -178,9 +209,40 @@ mod tests {
             ("attended".to_owned(), 12.0),
         ]);
 
-        let kept = model.single_precision_nodes(&magnitudes)?;
+        let kept = model.single_precision_nodes(&magnitudes, Overflow::Protected)?;
 
         assert_eq!(kept, ["apply", "scores", "softmax"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tensor_beyond_half_precision_can_be_left_to_the_backend() -> Result<(), GraphError> {
+        let model = Model::from_proto(ModelProto {
+            graph: Some(GraphProto {
+                node: vec![
+                    node("scores", "MatMul", &["queries", "keys"], "logits"),
+                    node("softmax", "Softmax", &["logits"], "weights"),
+                    node("apply", "MatMul", &["weights", "values"], "attended"),
+                    node("scale", "Mul", &["attended", "gain"], "scaled"),
+                    node("project", "MatMul", &["scaled", "w"], "out"),
+                ],
+                ..GraphProto::default()
+            }),
+            ..ModelProto::default()
+        });
+        // The logits overflow half precision. `scaled` fits, but with less
+        // room than calibration asks for.
+        let magnitudes = BTreeMap::from([
+            ("logits".to_owned(), 2.18e6),
+            ("weights".to_owned(), 1.0),
+            ("attended".to_owned(), 12.0),
+            ("scaled".to_owned(), 30_000.0),
+            ("out".to_owned(), f32::NAN),
+        ]);
+
+        let kept = model.single_precision_nodes(&magnitudes, Overflow::LeftToBackend)?;
+
+        assert_eq!(kept, ["project", "scale"]);
         Ok(())
     }
 
@@ -189,7 +251,7 @@ mod tests {
         let magnitudes = BTreeMap::from([("logits".to_owned(), 4000.0)]);
 
         assert_eq!(
-            attention("matmul").single_precision_nodes(&magnitudes)?,
+            attention("matmul").single_precision_nodes(&magnitudes, Overflow::Protected)?,
             Vec::<String>::new()
         );
         Ok(())
@@ -200,7 +262,7 @@ mod tests {
         let magnitudes = BTreeMap::from([("logits".to_owned(), 2.18e6)]);
 
         assert_matches!(
-            attention("").single_precision_nodes(&magnitudes),
+            attention("").single_precision_nodes(&magnitudes, Overflow::Protected),
             Err(GraphError::UnnamedNode { tensor }) if tensor == "logits"
         );
     }
