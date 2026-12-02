@@ -163,15 +163,16 @@ fn assert_varlink_introspection(varlink_socket: &Path) -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// Reads frames from `consumer` until one satisfies `condition`.
+/// Reads frames from `consumer` until one satisfies `condition`, and returns
+/// that frame.
 fn wait_for_frame(
     consumer: &mut PipeWireVideoSource,
     condition: impl Fn(&VideoFrame) -> Result<bool, FrameError>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<VideoFrame, Box<dyn std::error::Error>> {
     loop {
         let frame = consumer.next_frame()?.expect("dp2's PipeWire device ended");
         if condition(&frame)? {
-            return Ok(());
+            return Ok(frame);
         }
     }
 }
@@ -182,15 +183,10 @@ async fn verify_depth_and_hot_swap(
     first_source_frame: &VideoFrame,
     dims: Dimensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let depth_turbo_frame = consumer
-        .next_frame()?
-        .expect("dp2's PipeWire device ended before its first frame");
+    // Until the model has finished its first depth map, the effect has no
+    // depth and draws one colour.
+    let depth_turbo_frame = wait_for_frame(consumer, |frame| Ok(luma_std_dev(frame)? > 10.0))?;
     assert_eq!(depth_turbo_frame.dimensions(), dims);
-    let std_dev = luma_std_dev(&depth_turbo_frame)?;
-    assert!(
-        std_dev > 10.0,
-        "expected non-flat depth map output, got std_dev={std_dev}"
-    );
     assert!(
         !is_grayscale_frame(&depth_turbo_frame)?,
         "expected coloured Turbo depth map"
