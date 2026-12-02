@@ -322,7 +322,11 @@ fn calibration_keeps_the_first_attention_block_in_single_precision()
 
     assert_eq!(
         model.single_precision_nodes(&magnitudes)?,
-        ["node_MatMul_250", "node_Softmax_251"]
+        [
+            "node_MatMul_250",
+            "node_Softmax_251",
+            "node_scaled_dot_product_attention"
+        ]
     );
     Ok(())
 }

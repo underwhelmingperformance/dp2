@@ -372,7 +372,11 @@ fn a_worker_calibrates_the_model_in_a_child() -> Result<(), Box<dyn std::error::
 
     let calibration = worker.calibrate(&config, &[pixels.view()], Some(500.0))?;
 
-    let expected = vec!["node_MatMul_250".to_owned(), "node_Softmax_251".to_owned()];
+    let expected = vec![
+        "node_MatMul_250".to_owned(),
+        "node_Softmax_251".to_owned(),
+        "node_scaled_dot_product_attention".to_owned(),
+    ];
     assert_eq!(
         (
             model.single_precision_nodes(&calibration.magnitudes)?,
