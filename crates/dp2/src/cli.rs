@@ -4,10 +4,12 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     num::NonZeroU32,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -288,6 +290,19 @@ pub struct RunArgs {
     /// use before, and with motion compensation on the first time.
     #[arg(long, value_enum)]
     pub motion_compensation: Option<MotionCompensationArg>,
+
+    /// How many seconds the camera stays on while no application and no
+    /// preview reads its video. After that the camera goes on standby: it
+    /// releases the input and stops estimating depth, stays listed for
+    /// applications, and starts again when one reads it. `never` keeps the
+    /// camera on.
+    #[arg(
+        long,
+        env = "DP2_STANDBY_AFTER",
+        value_name = "SECONDS|never",
+        default_value_t
+    )]
+    pub standby_after: StandbyAfter,
 
     /// Base URL of the Hugging Face Hub or a compatible mirror, used for
     /// model downloads.
@@ -1051,6 +1066,82 @@ fn parse_key_val(raw: &str) -> Result<(String, String), ParameterArgError> {
         return Err(ParameterArgError::EmptyKey(raw.into()));
     }
     Ok((key.to_string(), value.to_string()))
+}
+
+/// How long the camera stays on while nothing reads its video, from
+/// `--standby-after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyAfter {
+    /// The camera stays on.
+    Never,
+    /// The camera goes on standby after this long.
+    Delay(Duration),
+}
+
+impl Default for StandbyAfter {
+    fn default() -> Self {
+        Self::Delay(Duration::from_secs(10))
+    }
+}
+
+impl fmt::Display for StandbyAfter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Never => f.write_str("never"),
+            Self::Delay(delay) => write!(f, "{}", delay.as_secs()),
+        }
+    }
+}
+
+/// Why a `--standby-after` value is neither a number of seconds nor `never`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected a number of seconds or 'never', got '{0}'")]
+pub struct StandbyAfterError(String);
+
+/// Parses a number of seconds or `never`.
+///
+/// # Errors
+///
+/// Returns a [`StandbyAfterError`] for any other value.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use dp2::StandbyAfter;
+///
+/// assert_eq!(
+///     [
+///         "30".parse::<StandbyAfter>()?,
+///         "never".parse()?,
+///         StandbyAfter::default().to_string().parse()?
+///     ],
+///     [
+///         StandbyAfter::Delay(Duration::from_secs(30)),
+///         StandbyAfter::Never,
+///         StandbyAfter::Delay(Duration::from_secs(10))
+///     ]
+/// );
+/// assert_eq!(
+///     "soon"
+///         .parse::<StandbyAfter>()
+///         .map_err(|err| err.to_string()),
+///     Err("expected a number of seconds or 'never', got 'soon'".to_owned())
+/// );
+/// # Ok::<(), dp2::StandbyAfterError>(())
+/// ```
+impl FromStr for StandbyAfter {
+    type Err = StandbyAfterError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == "never" {
+            return Ok(Self::Never);
+        }
+        raw.parse()
+            .map(|seconds| Self::Delay(Duration::from_secs(seconds)))
+            .map_err(|_| StandbyAfterError(raw.into()))
+    }
 }
 
 /// A model file given with `--extra-model ID=PATH`.

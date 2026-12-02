@@ -87,6 +87,10 @@ struct SourceState {
     end_of_stream: EndOfStream,
     /// The number of preview leases on the input.
     leases: usize,
+    /// Whether the camera is switched on and on standby: nothing reads it,
+    /// so it has released its input. `start` and `resume_camera` end the
+    /// standby, and `stop` switches the camera off.
+    standby: bool,
 }
 
 impl SourceState {
@@ -96,7 +100,22 @@ impl SourceState {
     }
 }
 
-/// What the pipeline loop does next with its source.
+/// Why the camera starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// The user switched the camera on.
+    Requested,
+    /// Something reads a camera on standby. A camera in any other state
+    /// stays as it is, so a wake never undoes a stop.
+    Wake,
+}
+
+impl Start {
+    fn applies_to(self, state: &SourceState) -> bool {
+        self == Self::Requested || state.standby
+    }
+}
+
 /// Proof that a transition may have changed the camera's phase. The status
 /// derives the camera's state from the phase, so the caller has to publish
 /// the state after the transition, which [`PhaseChanged::publish`] records.
@@ -112,6 +131,7 @@ impl PhaseChanged {
     }
 }
 
+/// What the pipeline loop does next with its source.
 pub(crate) enum SourceStep {
     /// Keep reading the current source.
     Read,
@@ -153,6 +173,9 @@ pub(crate) enum LeaseTaken {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Stopped,
+    /// The camera is switched on and nothing reads it, so it has released
+    /// its input.
+    Standby,
     WaitingForSource,
     Live,
     Exited,
@@ -223,7 +246,18 @@ impl SourceSlot {
     }
 
     pub(crate) fn phase(&self) -> Phase {
-        match self.lock().activity {
+        let state = self.lock();
+        match state.activity {
+            Activity::Running {
+                camera: Camera::Off,
+                ..
+            }
+            | Activity::Stopping
+            | Activity::Stopped
+                if state.standby =>
+            {
+                Phase::Standby
+            }
             Activity::Running {
                 camera: Camera::Off,
                 ..
@@ -321,8 +355,38 @@ impl SourceSlot {
     /// otherwise the current source ends. Returns whether the camera was
     /// running, and a queued source to drop outside the lock.
     pub(crate) fn stop(&self) -> (Option<PhaseChanged>, Option<Box<dyn VideoSource>>) {
-        let mut guard = self.lock();
-        let state = &mut *guard;
+        let mut state = self.lock();
+        if std::mem::take(&mut state.standby) {
+            // A camera on standby has released its input already.
+            return (Some(PhaseChanged(())), None);
+        }
+        self.release_camera(&mut state)
+    }
+
+    /// Puts a camera that nothing reads on standby: it stays switched on and
+    /// releases its input as [`SourceSlot::stop`] does, and `start` or
+    /// `resume_camera` wakes it. Returns whether the camera was running, and
+    /// a queued source to drop outside the lock.
+    pub(crate) fn stand_by(&self) -> (Option<PhaseChanged>, Option<Box<dyn VideoSource>>) {
+        let mut state = self.lock();
+        let released = self.release_camera(&mut state);
+        if released.0.is_some() {
+            state.standby = true;
+        }
+        released
+    }
+
+    /// Whether the camera is switched on and on standby.
+    pub(crate) fn is_on_standby(&self) -> bool {
+        self.lock().standby
+    }
+
+    /// Turns a running camera off. While a preview lease is held the input
+    /// stays open; otherwise the current source ends.
+    fn release_camera(
+        &self,
+        state: &mut SourceState,
+    ) -> (Option<PhaseChanged>, Option<Box<dyn VideoSource>>) {
         let Activity::Running { camera, .. } = &mut state.activity else {
             return (None, None);
         };
@@ -363,8 +427,16 @@ impl SourceSlot {
 
     /// Turns the camera on if its input is open for a preview, and returns
     /// whether it did. The pipeline keeps reading the same source.
-    pub(crate) fn resume_camera(&self, output: Option<&dyn OutputDevice>) -> Option<PhaseChanged> {
-        let mut state = self.lock();
+    pub(crate) fn resume_camera(
+        &self,
+        start: Start,
+        output: Option<&dyn OutputDevice>,
+    ) -> Option<PhaseChanged> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if !start.applies_to(state) {
+            return None;
+        }
         let Activity::Running { camera, .. } = &mut state.activity else {
             return None;
         };
@@ -375,6 +447,7 @@ impl SourceSlot {
             output.enable();
         }
         *camera = Camera::On;
+        state.standby = false;
         self.changed.notify_all();
         Some(PhaseChanged(()))
     }
@@ -449,14 +522,17 @@ impl SourceSlot {
 
     /// Starts a stopped camera. `opened` is a source that the caller opened
     /// for the selected name, and the pipeline switches to it. Returns
-    /// whether the camera was stopped.
+    /// whether the camera started.
     pub(crate) fn start(
         &self,
+        start: Start,
         opened: Option<(Box<dyn VideoSource>, SourceGeneration)>,
         output: Option<&dyn OutputDevice>,
     ) -> Option<PhaseChanged> {
         let mut state = self.lock();
-        if matches!(state.activity, Activity::Running { .. } | Activity::Exited) {
+        if !start.applies_to(&state)
+            || matches!(state.activity, Activity::Running { .. } | Activity::Exited)
+        {
             return None;
         }
         if let Some(output) = output {
@@ -473,6 +549,7 @@ impl SourceSlot {
             queued,
             camera: Camera::On,
         };
+        state.standby = false;
         self.changed.notify_all();
         Some(PhaseChanged(()))
     }
@@ -785,6 +862,93 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_on_standby_releases_its_source_and_starts_again() {
+        let slot = SourceSlot::default();
+        let running = step_with_source(&slot);
+
+        let (on_standby, _) = slot.stand_by();
+        let standby = (slot.phase(), slot.is_input_open(), step_with_source(&slot));
+        let again = slot.stand_by().0;
+        let started = slot.start(Start::Requested, None, None);
+
+        assert_eq!(
+            (
+                running,
+                on_standby.is_some(),
+                standby,
+                again,
+                started.is_some(),
+                slot.phase()
+            ),
+            (
+                "read",
+                true,
+                (Phase::Standby, false, "release"),
+                None,
+                true,
+                Phase::WaitingForSource
+            )
+        );
+    }
+
+    #[test]
+    fn a_wake_starts_only_a_camera_on_standby() {
+        let slot = SourceSlot::default();
+        drop(slot.stop());
+        let stopped = (
+            slot.start(Start::Wake, None, None).is_some(),
+            slot.resume_camera(Start::Wake, None).is_some(),
+            slot.phase(),
+        );
+        let requested = slot.start(Start::Requested, None, None).is_some();
+        drop(slot.stand_by());
+
+        let woken = (slot.start(Start::Wake, None, None).is_some(), slot.phase());
+
+        assert_eq!(
+            (stopped, requested, woken),
+            (
+                (false, false, Phase::Stopped),
+                true,
+                (true, Phase::WaitingForSource)
+            )
+        );
+    }
+
+    #[test]
+    fn stopping_a_camera_on_standby_switches_it_off() {
+        let slot = SourceSlot::default();
+        drop(slot.stand_by());
+
+        let (stopped, _) = slot.stop();
+
+        assert_eq!(
+            (stopped.is_some(), slot.phase(), slot.stop().0),
+            (true, Phase::Stopped, None)
+        );
+    }
+
+    #[test]
+    fn a_lease_keeps_the_input_of_a_camera_on_standby_open() {
+        let slot = SourceSlot::default();
+        let _ = slot.lease();
+
+        let (on_standby, _) = slot.stand_by();
+        let leased = (slot.phase(), slot.is_input_open());
+        let resumed = slot.resume_camera(Start::Requested, None);
+
+        assert_eq!(
+            (
+                on_standby.is_some(),
+                leased,
+                resumed.is_some(),
+                slot.phase()
+            ),
+            (true, (Phase::Standby, true), true, Phase::WaitingForSource)
+        );
+    }
+
+    #[test]
     fn a_lease_keeps_the_input_open_after_stop_until_it_is_released() {
         let slot = SourceSlot::default();
         let taken = slot.lease();
@@ -818,7 +982,7 @@ mod tests {
         let _ = slot.lease();
         let _ = slot.stop();
 
-        let resumed = slot.resume_camera(None);
+        let resumed = slot.resume_camera(Start::Requested, None);
 
         assert_eq!(
             (

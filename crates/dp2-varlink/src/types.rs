@@ -468,9 +468,13 @@ wire_enum! {
         /// The camera was stopped: the input source is released and the virtual
         /// camera is closed.
         Stopped,
+        /// The camera is switched on and on standby, because nothing reads
+        /// it: the input source is released and the virtual camera stays open.
+        Standby,
         /// No source delivers frames.
         WaitingForSource,
-        /// Frames arrive, and the active effect waits for a depth model.
+        /// The active effect waits for a depth model, and runs without a
+        /// known depth meanwhile.
         WaitingForModel,
         /// Processed frames are being published.
         Streaming,

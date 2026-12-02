@@ -6,7 +6,11 @@ import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.j
 
 import type { EffectGroup } from "./generated/wire.js";
 import type { PerformanceAction, PerformanceWarning } from "./performance.js";
-import type { SetupDownload, ToggleSubtitle } from "./views.js";
+import type {
+  PreviewPlaceholder,
+  SetupDownload,
+  ToggleSubtitle,
+} from "./views.js";
 
 /** A request that the user made from the menu. */
 export type UserAction =
@@ -16,6 +20,15 @@ export type UserAction =
   | "download_model"
   | "change_model"
   | "open_settings";
+
+export function placeholderText(placeholder: PreviewPlaceholder): string {
+  switch (placeholder) {
+    case "waiting_for_video":
+      return _("Waiting for video");
+    case "camera_off":
+      return _("Camera is off");
+  }
+}
 
 export function subtitleText(subtitle: ToggleSubtitle): string {
   switch (subtitle.kind) {

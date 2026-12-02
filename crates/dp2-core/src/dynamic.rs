@@ -218,6 +218,14 @@ impl<K> OutputSlot<K> {
     }
 }
 
+impl<K: VideoSink> OutputSlot<K> {
+    fn stand_by(&mut self) {
+        if let Self::Open(sink) = self {
+            sink.forget_frame();
+        }
+    }
+}
+
 impl<K: VideoSink> OutputDevice for Mutex<OutputSlot<K>> {
     fn enable(&self) {
         self.lock()
@@ -229,6 +237,12 @@ impl<K: VideoSink> OutputDevice for Mutex<OutputSlot<K>> {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .disable();
+    }
+
+    fn stand_by(&self) {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stand_by();
     }
 }
 
@@ -714,6 +728,10 @@ mod tests {
         fn disable(&self) {
             self.device.disable();
         }
+
+        fn stand_by(&self) {
+            self.device.stand_by();
+        }
     }
 
     #[test]
@@ -780,6 +798,97 @@ mod tests {
                 (CameraState::Stopped, None),
                 StepOutcome::Processed,
                 2,
+                true,
+                CameraState::Streaming
+            )
+        );
+        Ok(())
+    }
+
+    struct ForgetfulSink(Arc<AtomicUsize>);
+
+    impl VideoSink for ForgetfulSink {
+        fn info(&self) -> SinkInfo {
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            }
+        }
+
+        fn publish_frame(&mut self, _: &VideoFrame) -> Result<(), crate::SinkError> {
+            Ok(())
+        }
+
+        fn forget_frame(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn a_device_on_standby_stays_open_and_its_sink_forgets_its_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let forgotten = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&forgotten);
+        let mut sink =
+            DeferredVideoSink::new(ForgetfulSink(Arc::clone(&counter)).info(), move || {
+                Ok(ForgetfulSink(Arc::clone(&counter)))
+            });
+        let device = sink.device();
+        let frame =
+            VideoFrame::packed(Dimensions::new(2, 1)?, PixelFormat::Rgb8, 0, 0, vec![0; 6])?;
+
+        device.stand_by();
+        let closed = forgotten.load(Ordering::Acquire);
+        sink.publish_frame(&frame)?;
+        device.stand_by();
+
+        assert_eq!(
+            (closed, forgotten.load(Ordering::Acquire), sink.is_open()),
+            (0, 1, true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_camera_on_standby_keeps_its_device_and_wakes_with_its_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller,
+            opens,
+            sink,
+            ..
+        } = stoppable_pipeline(4)?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+
+        controller.stand_by();
+        let standby = (
+            controller.status().state,
+            controller.preview_frame(PreviewStage::Output, PreviewWidth::MIN)?,
+        );
+        controller.wake()?;
+        let woken = pipeline.step()?;
+
+        let (_source, sink, _estimator) = pipeline.into_parts();
+        assert_eq!(
+            (
+                standby,
+                woken,
+                opens.load(Ordering::Acquire),
+                sink.is_open(),
+                controller.status().state,
+            ),
+            (
+                (CameraState::Standby, None),
+                StepOutcome::Processed,
+                1,
                 true,
                 CameraState::Streaming
             )

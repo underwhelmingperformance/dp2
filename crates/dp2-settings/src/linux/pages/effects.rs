@@ -192,10 +192,13 @@ impl EffectsPage {
                 &gettext("Waiting for a Model"),
                 &gettext("The effect starts when its depth model is ready."),
             ),
-            (None, Some(CameraStateInfo::Streaming)) => self.preview.show_placeholder(
-                &gettext("Starting"),
-                &gettext("The first frame is on its way."),
-            ),
+            // A camera on standby starts when this preview opens.
+            (None, Some(CameraStateInfo::Streaming)) | (_, Some(CameraStateInfo::Standby)) => {
+                self.preview.show_placeholder(
+                    &gettext("Starting"),
+                    &gettext("The first frame is on its way."),
+                );
+            }
         }
     }
 

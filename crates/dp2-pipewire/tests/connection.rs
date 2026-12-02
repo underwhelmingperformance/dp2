@@ -29,10 +29,11 @@ use std::{
 
 use assert_matches::assert_matches;
 use dp2_core::{
-    CaptureFormat, CapturedFrame, ChangeSubscription, CpuImporter, Dimensions, DmaBufPlane,
-    ErrorCause, FrameImport, FrameImporter, FrameRate, ImportError, OutputKind, OutputMemory,
-    OutputMemoryAllocator, PendingWrite, PixelFormat, SourceError, SourceKind, SourceName,
-    SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource,
+    CameraDemand, CaptureFormat, CapturedFrame, ChangeSubscription, CpuImporter, Dimensions,
+    DmaBufPlane, ErrorCause, FrameImport, FrameImporter, FrameRate, ImportError, OutputKind,
+    OutputMemory, OutputMemoryAllocator, PendingWrite, PixelFormat, SourceError, SourceKind,
+    SourceName, SourceStop, SourceTarget, VideoDeviceDescriptor, VideoFrame, VideoSink,
+    VideoSource,
 };
 use dp2_gpu::{GpuImporter, GpuPolicy, LazyGpuContext};
 use dp2_pipewire::{
@@ -219,6 +220,46 @@ fn a_capture_receives_frames_and_fails_when_its_camera_goes()
         ended,
         Err(SourceError::Disconnected | SourceError::Backend(_))
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pipewire and wireplumber"]
+fn a_camera_reports_its_reader_and_sends_no_frame_that_it_forgot()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CAMERA: &str = "test-camera-demand";
+    let runtime_dir = tempfile::tempdir()?;
+    let pipewire = start_pipewire(runtime_dir.path(), REMOTE_NAME)?;
+    let dimensions = Dimensions::new(64, 48)?;
+    let bytes = dimensions.pixel_count() * PixelFormat::Rgba8.bytes_per_pixel();
+    let shade =
+        |value| VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, vec![value; bytes]);
+    let consumer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let producer = PipeWireConnection::connect(Some(&pipewire.remote.to_string_lossy()))?;
+    let cameras = consumer.subscribe();
+    let demand = CameraDemand::default();
+    let readers = demand.subscribe();
+    let mut camera = producer.open_output_with_demand(
+        PipeWireSinkConfig::new(CAMERA, "Test Camera", dimensions),
+        demand.clone(),
+    )?;
+    wait_until(&cameras, || camera_names(&consumer) == [CAMERA]);
+    camera.publish_frame(&shade(0x80)?)?;
+    camera.forget_frame();
+    let unread = demand.is_reading();
+
+    let mut capture =
+        consumer.open_capture(PipeWireSourceConfig::new(SourceTarget::named(CAMERA)?))?;
+    wait_until(&readers, || demand.is_reading());
+    camera.publish_frame(&shade(0x40)?)?;
+    let first = capture
+        .next_frame()?
+        .map(|frame| frame.data().map(|data| data.first().copied()))
+        .transpose()?;
+    drop(capture);
+    wait_until(&readers, || !demand.is_reading());
+
+    assert_eq!((unread, first), (false, Some(Some(0x40))));
     Ok(())
 }
 

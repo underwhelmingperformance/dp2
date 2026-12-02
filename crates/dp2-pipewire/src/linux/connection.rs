@@ -16,9 +16,10 @@ use std::{
 
 use crossbeam_channel::{Sender, bounded, unbounded};
 use dp2_core::{
-    ChangeSubscription, CpuImporter, Dimensions, FrameImport, FrameImporter, ImportError,
-    OutputMemoryAllocator, PreviewOutput, PreviewOutputFactory, PreviewStage, SinkError, SinkInfo,
-    SourceInfo, SourceKind, SourceName, SourceTarget, VideoDeviceDescriptor, VideoFrame,
+    CameraDemand, ChangeSubscription, CpuImporter, Dimensions, FrameImport, FrameImporter,
+    ImportError, OutputMemoryAllocator, PreviewOutput, PreviewOutputFactory, PreviewStage,
+    SinkError, SinkInfo, SourceInfo, SourceKind, SourceName, SourceTarget, VideoDeviceDescriptor,
+    VideoFrame,
 };
 use pipewire as pw;
 use pw::{loop_::Timeout, properties::PropertiesBox};
@@ -27,7 +28,7 @@ use tracing::{debug, info, warn};
 use super::{
     PipeWireVideoSink, PipeWireVideoSource,
     capture::{self, Capture, CaptureSender},
-    output::{self, Output, OutputRole},
+    output::{self, Output, OutputRole, OutputSignals},
     sources::SourceList,
 };
 use crate::{
@@ -61,12 +62,15 @@ enum Command {
     OpenOutput {
         config: PipeWireSinkConfig,
         role: OutputRole,
-        alive: Arc<AtomicBool>,
+        signals: OutputSignals,
         reply: OutputReply,
     },
     Publish {
         id: StreamId,
         frame: VideoFrame,
+    },
+    ForgetFrame {
+        id: StreamId,
     },
     PublishVideo {
         id: VideoId,
@@ -329,7 +333,38 @@ impl PipeWireConnection {
         &self,
         config: PipeWireSinkConfig,
     ) -> Result<PipeWireVideoSink, PipeWireError> {
-        self.open_video_output(config, OutputRole::Camera)
+        self.open_video_output(config, OutputRole::Camera, None)
+            .map(|(sink, _)| sink)
+    }
+
+    /// Publishes a virtual camera as [`PipeWireConnection::open_output`]
+    /// does, and records in `demand` whether a consumer reads it. `demand`
+    /// reports no reader once the camera is closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PipeWireError`] if the stream cannot be created or
+    /// connected.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::{CameraDemand, Dimensions};
+    /// use dp2_pipewire::{PipeWireConnection, PipeWireSinkConfig};
+    ///
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// let config = PipeWireSinkConfig::new("dp2-depth", "Depth Camera", Dimensions::new(640, 480)?);
+    /// let demand = CameraDemand::default();
+    /// let _sink = connection.open_output_with_demand(config, demand.clone())?;
+    /// assert!(!demand.is_reading());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_output_with_demand(
+        &self,
+        config: PipeWireSinkConfig,
+        demand: CameraDemand,
+    ) -> Result<PipeWireVideoSink, PipeWireError> {
+        self.open_video_output(config, OutputRole::Camera, Some(demand))
             .map(|(sink, _)| sink)
     }
 
@@ -337,6 +372,7 @@ impl PipeWireConnection {
         &self,
         config: PipeWireSinkConfig,
         role: OutputRole,
+        demand: Option<CameraDemand>,
     ) -> Result<(PipeWireVideoSink, Option<u64>), PipeWireError> {
         let info = SinkInfo {
             name: config.node_name.clone(),
@@ -347,7 +383,10 @@ impl PipeWireConnection {
         let (id, serial) = self.request(|reply| Command::OpenOutput {
             config,
             role,
-            alive: thread_alive,
+            signals: OutputSignals {
+                alive: thread_alive,
+                demand,
+            },
             reply,
         })??;
         Ok((
@@ -496,6 +535,18 @@ impl PipeWireConnection {
             .map_err(|_| PipeWireError::WorkerDisconnected)
     }
 
+    /// Makes the output `id` forget its latest frame.
+    pub(super) fn forget_frame(&self, id: StreamId) {
+        if self
+            .inner
+            .commands
+            .send(Command::ForgetFrame { id })
+            .is_err()
+        {
+            debug!("PipeWire thread stopped before an output forgot its frame");
+        }
+    }
+
     /// Closes the stream `id` and returns once the PipeWire thread has
     /// destroyed it.
     pub(super) fn close(&self, id: StreamId) {
@@ -558,7 +609,7 @@ impl PreviewOutputFactory for PipeWireConnection {
             PreviewStage::Output => ("dp2-preview-stream-output", "dp2 output preview"),
         };
         let config = PipeWireSinkConfig::new(node, description, dimensions);
-        let (sink, serial) = self.open_video_output(config, OutputRole::Preview)?;
+        let (sink, serial) = self.open_video_output(config, OutputRole::Preview, None)?;
         let serial = serial.ok_or(PipeWireError::PreviewNodeUnavailable)?;
         Ok(PreviewOutput {
             serial,
@@ -644,7 +695,10 @@ impl Streams {
             &self.core,
             &config,
             OutputRole::Camera,
-            Arc::new(AtomicBool::new(true)),
+            OutputSignals {
+                alive: Arc::new(AtomicBool::new(true)),
+                demand: None,
+            },
             None,
             Arc::new(|| {}),
         ) {
@@ -736,7 +790,7 @@ impl Streams {
         &mut self,
         config: &PipeWireSinkConfig,
         role: OutputRole,
-        alive: Arc<AtomicBool>,
+        signals: OutputSignals,
         reply: OutputReply,
     ) {
         let id = self.next_id();
@@ -752,7 +806,7 @@ impl Streams {
             &self.core,
             config,
             role,
-            alive,
+            signals,
             self.allocator.clone(),
             ready,
         ) {
@@ -834,10 +888,15 @@ impl Streams {
             Command::OpenOutput {
                 config,
                 role,
-                alive,
+                signals,
                 reply,
             } => {
-                self.open_output(&config, role, alive, reply);
+                self.open_output(&config, role, signals, reply);
+            }
+            Command::ForgetFrame { id } => {
+                if let Some(output) = self.outputs.get(&id) {
+                    output.forget_frame();
+                }
             }
             Command::Publish { id, frame } => {
                 if let Some(output) = self.outputs.get(&id) {

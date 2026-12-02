@@ -25,7 +25,7 @@ use crate::{
     PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
     SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
     VideoSource, downsample_preview,
-    source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep},
+    source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep, Start},
 };
 
 /// How often the status is published while only metrics change, so following
@@ -40,11 +40,15 @@ pub enum CameraState {
     /// The camera was stopped: the input source is released and the virtual
     /// camera is closed.
     Stopped,
+    /// The camera is switched on and on standby, because nothing reads it: the
+    /// input source is released, and the virtual camera stays open. The
+    /// camera starts again when an application or a preview reads it.
+    Standby,
     /// No source delivers frames: none is selected yet, the selected one is
     /// being opened, or it ended.
     WaitingForSource,
     /// Frames arrive, but the active effect needs a depth model and none is
-    /// loaded yet, so nothing is published.
+    /// loaded yet, so the effect runs without a known depth.
     WaitingForModel,
     /// Processed frames are being published.
     Streaming,
@@ -255,6 +259,16 @@ impl PreviewSlot {
             self.changes.notify();
         }
     }
+}
+
+/// How the controller releases the camera's input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// The user switched the camera off, so the virtual camera closes.
+    Stop,
+    /// Nothing reads the camera, so it goes on standby with the virtual
+    /// camera open.
+    Standby,
 }
 
 /// Keeps the input open while the camera is off, until it is dropped.
@@ -1809,15 +1823,92 @@ impl PipelineController {
     /// # Ok::<(), dp2_core::EffectError>(())
     /// ```
     pub fn stop(&self) {
+        self.release(Release::Stop);
+    }
+
+    /// Puts the camera on standby while nothing reads it: the pipeline releases
+    /// the input source as [`PipelineController::stop`] does, and the virtual
+    /// camera stays open, so applications still list it. The camera's state
+    /// becomes [`CameraState::Standby`] until [`PipelineController::wake`] or
+    /// [`PipelineController::start`]. A camera that is stopped or already
+    /// is on standby stays as it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CameraState, EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.stand_by();
+    /// assert_eq!(controller.status().state, CameraState::Standby);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn stand_by(&self) {
+        self.release(Release::Standby);
+    }
+
+    /// Starts a camera on standby again, as [`PipelineController::start`]
+    /// does. A camera in any other state stays as it is, so this never starts a
+    /// camera that was stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SourceError`] if the selected source cannot be opened. The
+    /// camera then stays on standby.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{CameraState, EffectConfig, EffectRegistry, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.stop();
+    /// controller.wake()?;
+    /// assert_eq!(controller.status().state, CameraState::Stopped);
+    ///
+    /// controller.start()?;
+    /// controller.stand_by();
+    /// controller.wake()?;
+    /// assert_eq!(controller.status().state, CameraState::WaitingForSource);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn wake(&self) -> Result<(), SourceError> {
+        if !self.inner.source.is_on_standby() {
+            return Ok(());
+        }
+        self.begin(Start::Wake)
+    }
+
+    fn release(&self, release: Release) {
         let (input_open, stopped) = {
             let device = lock(&self.inner.output_device);
-            let (stopped, queued) = self.inner.source.stop();
+            let (stopped, queued) = match release {
+                Release::Stop => self.inner.source.stop(),
+                Release::Standby => self.inner.source.stand_by(),
+            };
             drop(queued);
             let Some(stopped) = stopped else {
                 return;
             };
             if let Some(device) = device.as_deref() {
-                device.disable();
+                match release {
+                    Release::Stop => device.disable(),
+                    Release::Standby => device.stand_by(),
+                }
             }
             self.inner.output_preview.clear();
             let input_open = self.inner.source.is_input_open();
@@ -1835,7 +1926,13 @@ impl PipelineController {
             true
         });
         stopped.publish(|| self.publish_state());
-        info!(input_open, "stopped the camera");
+        match release {
+            Release::Stop => info!(input_open, "stopped the camera"),
+            Release::Standby => info!(
+                input_open,
+                "the camera is on standby, because nothing reads it"
+            ),
+        }
     }
 
     /// Takes a lease that keeps the input open while the camera is off, so
@@ -2019,9 +2116,13 @@ impl PipelineController {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(&self) -> Result<(), SourceError> {
+        self.begin(Start::Requested)
+    }
+
+    fn begin(&self, start: Start) -> Result<(), SourceError> {
         let resumed = {
             let device = lock(&self.inner.output_device);
-            self.inner.source.resume_camera(device.as_deref())
+            self.inner.source.resume_camera(start, device.as_deref())
         };
         if let Some(resumed) = resumed {
             resumed.publish(|| self.publish_state());
@@ -2044,7 +2145,7 @@ impl PipelineController {
             .transpose()?;
         let started = {
             let device = lock(&self.inner.output_device);
-            self.inner.source.start(opened, device.as_deref())
+            self.inner.source.start(start, opened, device.as_deref())
         };
         let Some(started) = started else {
             return Ok(());
@@ -2057,7 +2158,8 @@ impl PipelineController {
         Ok(())
     }
 
-    /// Returns whether the camera is stopped.
+    /// Returns whether the camera publishes no frames, because it is stopped
+    /// or because it is on standby.
     ///
     /// # Examples
     ///
@@ -2280,6 +2382,7 @@ impl PipelineController {
             let output = lock(&self.inner.output);
             let state = match self.inner.source.phase() {
                 Phase::Stopped => CameraState::Stopped,
+                Phase::Standby => CameraState::Standby,
                 Phase::WaitingForSource => CameraState::WaitingForSource,
                 Phase::Live if output.output().is_some() => CameraState::Streaming,
                 Phase::Live => CameraState::WaitingForModel,

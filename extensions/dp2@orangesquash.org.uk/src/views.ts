@@ -75,6 +75,19 @@ export function publishesVideo(state: DaemonState): boolean {
   return camera === "streaming" || camera === "waiting_for_model";
 }
 
+/** What the menu's preview says while it has no frame. */
+export type PreviewPlaceholder = "waiting_for_video" | "camera_off";
+
+/**
+ * Returns what the menu's preview says while it has no frame. A camera on
+ * standby starts when the preview opens, so its video is on the way.
+ */
+export function previewPlaceholder(state: DaemonState): PreviewPlaceholder {
+  return publishesVideo(state) || state.status?.state === "standby"
+    ? "waiting_for_video"
+    : "camera_off";
+}
+
 export interface IndicatorView {
   visible: boolean;
   /** Whether the camera publishes video. */

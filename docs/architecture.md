@@ -132,12 +132,13 @@ varlinkctl call "${XDG_RUNTIME_DIR}/uk.org.orangesquash.dp2" uk.org.orangesquash
 systemd's `ActiveState`, `state` includes the transitional states, and a change
 that is still pending is a model job:
 
-| `state`              | Meaning                                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------- |
-| `stopped`            | `Stop` released the input source and closed the virtual camera.                                 |
-| `waiting_for_source` | No source delivers frames: none is selected, it is opening, or it ended.                        |
-| `waiting_for_model`  | The active effect needs a model and none is loaded. Frames are published without a known depth. |
-| `streaming`          | Processed frames are being published.                                                           |
+| `state`              | Meaning                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------ |
+| `stopped`            | `Stop` released the input source and closed the virtual camera.                                        |
+| `standby`            | The camera is on and nothing reads it. The input source is released and the virtual camera stays open. |
+| `waiting_for_source` | No source delivers frames: none is selected, it is opening, or it ended.                               |
+| `waiting_for_model`  | The active effect needs a model and none is loaded. Frames are published without a known depth.        |
+| `streaming`          | Processed frames are being published.                                                                  |
 
 `SetEffect` changes `active_effect` between two frames. An effect that needs
 depth fails with `ModelRequired` until a model is installed, so the camera waits
@@ -172,6 +173,20 @@ camera has gone when PipeWire removes the camera's node, because PipeWire and
 WirePlumber leave a stream whose camera has gone unlinked and paused without
 reporting an error. When the lost source appears in the source list again while
 the camera is on, the daemon opens it again.
+
+While the camera is on and nothing reads its video, the daemon puts it on
+standby. A reader is an application whose stream from the `dp2-depth` node is
+running, or a client that watches the output preview. The camera's PipeWire
+stream is `streaming` while a consumer's link to it runs and `paused` otherwise,
+and the sink records that in a `CameraDemand`. When neither kind of reader has
+existed for ten seconds while frames were published, the daemon releases the
+input source, so the webcam's light goes out and no depth is estimated. The
+`dp2-depth` node stays open, so applications still list the camera. When a
+reader appears, the daemon opens the selected source again, and the reader
+receives the first new frame: the sink forgets its last frame when the camera
+goes on standby, so a frame from before the standby is never sent.
+`--standby-after` or `DP2_STANDBY_AFTER` changes the delay in seconds, and
+`never` keeps the camera on. `Stop` switches a camera on standby off.
 
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame. Requesting the effect or the source that is already selected leaves the
