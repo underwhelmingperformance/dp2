@@ -58,6 +58,8 @@ fn cpu_frame(
 #[rstest]
 #[case::same_size(FrameLayout::Nv12, (4, 4), (4, 4))]
 #[case::smaller(FrameLayout::Nv12, (64, 48), (32, 24))]
+#[case::a_third_of_the_width(FrameLayout::Nv12, (96, 54), (32, 24))]
+#[case::narrower_and_taller(FrameLayout::Rgba8, (64, 18), (40, 30))]
 #[case::larger_from_odd_dimensions(FrameLayout::Nv12, (7, 5), (16, 9))]
 #[case::rgba(FrameLayout::Rgba8, (64, 48), (40, 30))]
 #[case::bgra_from_odd_dimensions(FrameLayout::Bgra8, (7, 5), (16, 9))]
