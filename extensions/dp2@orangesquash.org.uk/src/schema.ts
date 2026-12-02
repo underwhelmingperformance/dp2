@@ -73,15 +73,28 @@ export function optional<T>(inner: Schema<T>): Schema<T | null> {
   };
 }
 
+/**
+ * A list. An item with an enum value that this build does not know is left
+ * out of the result. The Shell keeps the extension loaded across a daemon
+ * upgrade, so a newer daemon can send a kind of job or effect that this build
+ * predates, and the rest of the list is still usable.
+ */
 export function array<T>(inner: Schema<T>): Schema<T[]> {
   return {
     decode(value, path) {
       if (!Array.isArray(value)) {
         throw new ReplyShapeError(path, { kind: "array" });
       }
-      return value.map((item, index) =>
-        inner.decode(item, `${path}[${index}]`),
-      );
+      return value.flatMap((item, index) => {
+        try {
+          return [inner.decode(item, `${path}[${index}]`)];
+        } catch (err) {
+          if (err instanceof ReplyShapeError && err.expected.kind === "enum") {
+            return [];
+          }
+          throw err;
+        }
+      });
     },
   };
 }
