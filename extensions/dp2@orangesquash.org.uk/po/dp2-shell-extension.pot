@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-shell-extension\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 14:20+0000\n"
+"POT-Creation-Date: 2026-12-02 15:17+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,19 +18,19 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: src/depthCamera.ts:154 src/preview.ts:98
+#: src/depthCamera.ts:158 src/preview.ts:98
 msgid "Waiting for video"
 msgstr ""
 
-#: src/depthCamera.ts:155
+#: src/depthCamera.ts:158
 msgid "Camera is off"
 msgstr ""
 
-#: src/depthCamera.ts:170
+#: src/depthCamera.ts:173
 msgid "Model Download Failed"
 msgstr ""
 
-#: src/depthCamera.ts:172
+#: src/depthCamera.ts:175
 msgid ""
 "{model} could not be downloaded. Trying again continues where it stopped."
 msgstr ""
@@ -95,109 +95,113 @@ msgid "Waiting for a model"
 msgstr ""
 
 #: src/text.ts:31
+msgid "Loading the model…"
+msgstr ""
+
+#: src/text.ts:33
 msgid "No effect"
 msgstr ""
 
-#: src/text.ts:40
+#: src/text.ts:42
 msgid "Background"
 msgstr ""
 
-#: src/text.ts:42
+#: src/text.ts:44
 msgid "Scene"
 msgstr ""
 
-#: src/text.ts:44
+#: src/text.ts:46
 msgid "Depth View"
 msgstr ""
 
-#: src/text.ts:53
+#: src/text.ts:55
 msgid "Download"
 msgstr ""
 
-#: src/text.ts:55
+#: src/text.ts:57
 msgid "Downloading…"
 msgstr ""
 
-#: src/text.ts:57
+#: src/text.ts:59
 msgid "Resume"
 msgstr ""
 
-#: src/text.ts:59
+#: src/text.ts:61
 msgid "Model downloads are off"
 msgstr ""
 
-#: src/text.ts:65
+#: src/text.ts:67
 msgid "Depth Is Running on the CPU"
 msgstr ""
 
-#: src/text.ts:66
+#: src/text.ts:68
 msgid "Depth Cannot Keep Up"
 msgstr ""
 
-#: src/text.ts:73
+#: src/text.ts:75
 msgid ""
 "Depth estimation processes {processing} of the video’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/text.ts:76
+#: src/text.ts:78
 msgid ""
 "Depth estimation processes {processing} of the camera’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/text.ts:87
+#: src/text.ts:89
 msgid "A supported graphics card would be much faster."
 msgstr ""
 
-#: src/text.ts:89
+#: src/text.ts:91
 msgid "A smaller model or turning off Steady Depth would help."
 msgstr ""
 
-#: src/text.ts:91
+#: src/text.ts:93
 msgid "A smaller model would help."
 msgstr ""
 
-#: src/text.ts:93
+#: src/text.ts:95
 msgid "Turning off Steady Depth would help."
 msgstr ""
 
-#: src/text.ts:95
+#: src/text.ts:97
 msgid "A faster graphics card would help."
 msgstr ""
 
-#: src/text.ts:102
+#: src/text.ts:104
 msgid "Use Small"
 msgstr ""
 
-#: src/text.ts:104
+#: src/text.ts:106
 msgid "Get Small"
 msgstr ""
 
-#: src/text.ts:106
+#: src/text.ts:108
 msgid "Turn Off Steady Depth"
 msgstr ""
 
-#: src/text.ts:114
+#: src/text.ts:116
 msgid "Could Not Turn On Depth Camera"
 msgstr ""
 
-#: src/text.ts:116
+#: src/text.ts:118
 msgid "Could Not Turn Off Depth Camera"
 msgstr ""
 
-#: src/text.ts:118
+#: src/text.ts:120
 msgid "Could Not Change the Effect"
 msgstr ""
 
-#: src/text.ts:120
+#: src/text.ts:122
 msgid "Could Not Download the Model"
 msgstr ""
 
-#: src/text.ts:122
+#: src/text.ts:124
 msgid "Could Not Change the Model"
 msgstr ""
 
-#: src/text.ts:124
+#: src/text.ts:126
 msgid "Could Not Open Depth Camera Settings"
 msgstr ""

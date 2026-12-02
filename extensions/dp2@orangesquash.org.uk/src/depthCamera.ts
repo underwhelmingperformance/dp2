@@ -28,7 +28,12 @@ import {
 } from "./state.js";
 import { SystemdUnit } from "./systemdUnit.js";
 import { failureTitle, type UserAction } from "./text.js";
-import { indicatorView, menuBody, toggleView } from "./views.js";
+import {
+  indicatorView,
+  menuBody,
+  publishesVideo,
+  toggleView,
+} from "./views.js";
 
 /**
  * The extension's Quick Settings toggle and top-bar indicator, driven by the
@@ -150,9 +155,7 @@ export class DepthCamera {
   private renderPreview(): void {
     this.toggle.showFrame(
       this.state.preview,
-      this.state.status?.state === "streaming"
-        ? _("Waiting for video")
-        : _("Camera is off"),
+      publishesVideo(this.state) ? _("Waiting for video") : _("Camera is off"),
     );
   }
 
