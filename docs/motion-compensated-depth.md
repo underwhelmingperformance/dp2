@@ -207,7 +207,8 @@ neighbours. The fill was therefore not built into the passes.
   known rotation of a synthetic depth scene recover the moved depth within a
   tolerance.
 - A pipeline test with a fake estimator checks that the reference follows the
-  map's frame and that the warp switches off without a GPU.
+  map's frame, and a test of the effect wrapper checks that an effect on the CPU
+  moves its map as `MotionField` does.
 
 ## Alternatives
 
