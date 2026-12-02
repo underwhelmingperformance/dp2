@@ -26,6 +26,69 @@ pub struct PatchGrid {
     pub columns: u32,
 }
 
+impl PatchGrid {
+    /// The grid for frames of `width` by `height` pixels, where `self` is
+    /// the grid that a model was exported with. It has as many patches along
+    /// its longer side as the exported grid, and the even number along its
+    /// shorter side that comes nearest to the frames' shape. A grid that
+    /// would then have more patches than the exported grid, as for square
+    /// frames, is smaller along both sides, because a model's depth drifts
+    /// on a grid that is larger than its export. Frames without a size keep
+    /// the exported grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_graph::PatchGrid;
+    ///
+    /// let exported = PatchGrid {
+    ///     rows: 30,
+    ///     columns: 40,
+    /// };
+    /// assert_eq!(
+    ///     exported.fitted(1280, 720),
+    ///     PatchGrid {
+    ///         rows: 22,
+    ///         columns: 40
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub fn fitted(self, width: u32, height: u32) -> Self {
+        let (longer, shorter) = (u64::from(width.max(height)), u64::from(width.min(height)));
+        if shorter == 0 {
+            return self;
+        }
+        let patches = u64::from(self.rows) * u64::from(self.columns);
+        let sides = (1..=self.rows.max(self.columns) / 2)
+            .rev()
+            .map(|half| 2 * half)
+            .find_map(|long| {
+                // Half the patches along the shorter side, rounded to the
+                // nearest whole number, and down from a half.
+                let (halves, rest) = (
+                    u64::from(long) * shorter / (2 * longer),
+                    u64::from(long) * shorter % (2 * longer),
+                );
+                let short = (2 * (halves + u64::from(rest > longer))).max(2);
+                (u64::from(long) * short <= patches)
+                    .then(|| u32::try_from(short).ok().map(|short| (long, short)))
+                    .flatten()
+            });
+        match sides {
+            Some((long, short)) if width >= height => Self {
+                rows: short,
+                columns: long,
+            },
+            Some((long, short)) => Self {
+                rows: long,
+                columns: short,
+            },
+            None => self,
+        }
+    }
+}
+
 /// The base of the periods of the rotary position angles, as in `DINOv3`.
 const PERIOD_BASE: f64 = 100.0;
 
@@ -607,6 +670,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
 
     use super::*;
     use crate::proto::{
@@ -760,6 +824,27 @@ mod tests {
         };
         change(&mut parts);
         graph(parts)
+    }
+
+    #[rstest]
+    #[case::the_exported_shape((640, 480), (30, 40))]
+    #[case::widescreen((1280, 720), (22, 40))]
+    #[case::full_hd((1920, 1080), (22, 40))]
+    #[case::sixteen_to_ten((1280, 800), (24, 40))]
+    #[case::ultrawide((2560, 1080), (16, 40))]
+    #[case::portrait((720, 1280), (40, 22))]
+    #[case::square_with_no_more_patches_than_the_export((720, 720), (34, 34))]
+    #[case::no_frame((0, 480), (30, 40))]
+    fn fits_a_grid_to_the_shape_of_the_frames(
+        #[case] (width, height): (u32, u32),
+        #[case] (rows, columns): (u32, u32),
+    ) {
+        let exported = PatchGrid {
+            rows: 30,
+            columns: 40,
+        };
+
+        assert_eq!(exported.fitted(width, height), PatchGrid { rows, columns });
     }
 
     #[test]

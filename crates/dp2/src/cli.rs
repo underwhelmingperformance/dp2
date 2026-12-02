@@ -18,8 +18,8 @@ use dp2_core::{
 };
 use dp2_depth::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
-    HUGGING_FACE_ENDPOINT, HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError,
-    StateMemory, Url, builtin_model_specs,
+    HUGGING_FACE_ENDPOINT, HfModelSource, ModelCache, ModelCatalog, ModelGrid, OsStagingStorage,
+    RemoteError, StateMemory, Url, builtin_model_specs,
 };
 use dp2_gpu::GpuPolicy;
 #[cfg(target_os = "linux")]
@@ -309,6 +309,14 @@ pub(crate) struct RunArgs {
     #[arg(long, value_enum)]
     pub(crate) motion_compensation: Option<MotionCompensationArg>,
 
+    /// Which grid of patches the depth model gets. `fitted` rewrites the
+    /// model for a grid of the camera's shape when the frames arrive, so a
+    /// 16:9 picture is not squeezed into the 4:3 shape that the models are
+    /// exported with, and depth takes less time. `exported` keeps the
+    /// exported grid.
+    #[arg(long, env = "DP2_MODEL_GRID", value_enum, default_value_t = ModelGridArg::Fitted)]
+    pub(crate) model_grid: ModelGridArg,
+
     /// How many seconds the camera stays on while no application and no
     /// preview reads its video. After that the camera goes on standby: it
     /// releases the input and stops estimating depth, stays listed for
@@ -464,6 +472,8 @@ impl RunArgs {
             gpu_address: None,
             excluded_providers: Vec::new(),
             state_memory: StateMemory::default(),
+            grid: self.model_grid.into(),
+            frames: None,
         }
     }
 
@@ -609,6 +619,24 @@ impl MotionCompensationArg {
     #[must_use]
     pub(crate) const fn is_on(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+/// CLI selector for the depth model's grid of patches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ModelGridArg {
+    /// A grid of the frames' shape.
+    Fitted,
+    /// The grid that the model was exported with.
+    Exported,
+}
+
+impl From<ModelGridArg> for ModelGrid {
+    fn from(grid: ModelGridArg) -> Self {
+        match grid {
+            ModelGridArg::Fitted => Self::Fitted,
+            ModelGridArg::Exported => Self::Exported,
+        }
     }
 }
 

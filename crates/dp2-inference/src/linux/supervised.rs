@@ -9,6 +9,7 @@ use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, GraphSpec, RawDepth, RestartObserver,
     SharedDepth, SharedTensor, TensorSession,
 };
+use dp2_graph::PatchGrid;
 use ndarray::ArrayView4;
 use tracing::{info, warn};
 
@@ -34,6 +35,9 @@ pub struct SupervisedSession {
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
+    /// The grid that the model was exported with, when the child fits the
+    /// grid and the model has one.
+    exported_grid: Option<PatchGrid>,
 }
 
 impl SupervisedSession {
@@ -105,6 +109,7 @@ impl SupervisedSession {
             spec: session.graph_spec().clone(),
             execution_provider: session.execution_provider(),
             focal_model_input: session.focal_model_input(),
+            exported_grid: session.exported_grid(),
             session: Some(session),
             backoff: Backoff::default(),
             last_failure_was_oom: false,
@@ -167,6 +172,11 @@ impl SupervisedSession {
                 Ok(session) => {
                     self.settings.check_shutdown()?;
                     info!("started the inference process again");
+                    // A child that loaded the model for another grid reports
+                    // another input size.
+                    self.spec = session.graph_spec().clone();
+                    self.focal_model_input = session.focal_model_input();
+                    self.exported_grid = session.exported_grid();
                     self.execution_provider = session.execution_provider();
                     self.restarts.restarted(self.execution_provider);
                     self.session = Some(session);
@@ -298,6 +308,28 @@ impl TensorSession for SupervisedSession {
             Err(err) => return Err(depth_error(err)),
         };
         self.settle(result).map_err(depth_error)
+    }
+
+    /// Starts a new child for a grid of `frames`' shape when that is another
+    /// grid than the grid of the frames that the session last fitted.
+    fn fit(&mut self, frames: Dimensions) -> Result<(), DepthError> {
+        let Some(exported) = self.exported_grid else {
+            return Ok(());
+        };
+        let grid = |frames: Dimensions| exported.fitted(frames.width(), frames.height());
+        let previous = self.config.frames.replace(frames);
+        if previous.map_or(exported, grid) == grid(frames) {
+            return Ok(());
+        }
+        info!(
+            width = frames.width(),
+            height = frames.height(),
+            "starting the inference process again for a grid of the frames' shape"
+        );
+        self.session = None;
+        self.released = false;
+        self.restarts.restarting();
+        self.session().map(|_| ()).map_err(depth_error)
     }
 
     fn writes_shared_tensors(&self) -> bool {

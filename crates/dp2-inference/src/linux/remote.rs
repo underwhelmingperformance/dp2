@@ -19,9 +19,10 @@ use dp2_core::{
     DepthError, Dimensions, ErrorCause, ExecutionProvider, SourceStop, StopRegistration,
 };
 use dp2_depth::{
-    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, RawDepth, SharedDepth, SharedTensor,
-    TensorSession,
+    DepthPro2Config, FocalLengthPolicy, GraphFocal, GraphSpec, ModelGrid, RawDepth, SharedDepth,
+    SharedTensor, TensorSession,
 };
+use dp2_graph::PatchGrid;
 use ndarray::ArrayView4;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tracing::warn;
@@ -33,7 +34,7 @@ use crate::{
     deadline::Deadline,
     interface::{
         Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, LoadReply, LoadSettings,
-        MeasureReply, ProviderInfo, TensorBinding,
+        MeasureReply, ProviderInfo, SizeInfo, TensorBinding,
     },
 };
 
@@ -299,6 +300,7 @@ pub struct RemoteSession {
     focal_input: Option<OwnedFd>,
     device_input: DeviceInput,
     device_output: DeviceOutput,
+    exported_grid: Option<PatchGrid>,
 }
 
 impl RemoteSession {
@@ -367,6 +369,10 @@ impl RemoteSession {
         }
         child.reply(runtime.block_on(connection.bind(SESSION, bound)))?;
         let execution_provider: ExecutionProvider = loaded.execution_provider.into();
+        let exported_grid = loaded.exported_grid.map(|grid| PatchGrid {
+            rows: grid.rows,
+            columns: grid.columns,
+        });
 
         Ok(Self {
             connection,
@@ -403,6 +409,7 @@ impl RemoteSession {
             } else {
                 DeviceOutput::Declined
             },
+            exported_grid,
         })
     }
 }
@@ -594,6 +601,12 @@ impl RemoteSession {
 }
 
 impl RemoteSession {
+    /// The grid that the model was exported with, when the child was asked
+    /// to fit the grid and the model has one.
+    pub(super) const fn exported_grid(&self) -> Option<PatchGrid> {
+        self.exported_grid
+    }
+
     /// Whether the child can still write the depth into a depth buffer.
     pub(super) fn writes_shared_tensors(&self) -> bool {
         self.device_output != DeviceOutput::Declined
@@ -751,6 +764,11 @@ pub(super) fn load_settings(config: &DepthPro2Config, focal_model: bool) -> Load
             .copied()
             .map(ProviderInfo::from)
             .collect(),
+        fit_grid: config.grid == ModelGrid::Fitted,
+        frames: config.frames.map(|frames| SizeInfo {
+            width: frames.width(),
+            height: frames.height(),
+        }),
     }
 }
 

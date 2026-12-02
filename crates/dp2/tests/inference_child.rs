@@ -415,6 +415,59 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// A widescreen frame makes the session start a child with the model
+/// rewritten for 22 rows of 40 patches. A frame of the exported shape brings
+/// the exported grid back, with the recorded depth.
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_supervised_session_fits_the_models_grid_to_the_shape_of_the_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let restarts = Arc::new(SpyRestarts::default());
+    let session = SupervisedSession::start(
+        &dp2_executable(),
+        &child_config()?,
+        Arc::new(FakeClock::with_step(Duration::ZERO)),
+        restarts.clone(),
+        OutcomeRecorder::disabled(),
+    )?;
+    let mut estimator =
+        OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::default());
+    let widescreen = VideoFrame::packed(
+        Dimensions::new(1280, 720)?,
+        PixelFormat::Rgb8,
+        0,
+        0,
+        vec![128; 1280 * 720 * 3],
+    )?;
+
+    let exported = estimator.estimate(&synthetic_frame())?;
+    let wide = estimator.estimate(&widescreen)?;
+    let wide_again = estimator.estimate(&widescreen)?;
+    let back = estimator.estimate(&synthetic_frame())?;
+
+    assert_eq!(
+        (
+            [
+                exported.dimensions(),
+                wide.dimensions(),
+                wide_again.dimensions()
+            ],
+            centimetre_grid(back.values_meters()),
+            restarts.events(),
+        ),
+        (
+            [
+                Dimensions::new(640, 480)?,
+                Dimensions::new(640, 352)?,
+                Dimensions::new(640, 352)?
+            ],
+            vec![67, 72, 77, 79, 68, 73, 77, 80, 69, 73, 78, 81],
+            vec!["restarting", "restarted", "restarting", "restarted"],
+        )
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn a_released_session_stops_its_child_and_starts_one_for_the_next_frame()

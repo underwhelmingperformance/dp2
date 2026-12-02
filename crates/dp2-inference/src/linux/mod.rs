@@ -4,6 +4,7 @@
 
 mod child;
 mod error;
+mod fitted_model;
 mod hip;
 mod loader;
 mod maker;

@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
 };
 
-use dp2_core::{ExecutionProvider, PciAddress};
+use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
 
 use crate::provider_library::provider_libraries;
 
@@ -193,6 +193,20 @@ pub enum StateMemory {
     Host,
 }
 
+/// Which grid of patches the inference process gives a model that dp2 can
+/// rewrite for another grid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelGrid {
+    /// A grid of the frames' shape, so a picture is not squeezed into the
+    /// shape that the model was exported with, and the model spends no
+    /// tokens on resolution that the picture lacks.
+    #[default]
+    Fitted,
+    /// The grid that the model was exported with, whatever the frames'
+    /// shape.
+    Exported,
+}
+
 /// Configuration for [`crate::OnnxDepthPro2Estimator`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthPro2Config {
@@ -229,6 +243,13 @@ pub struct DepthPro2Config {
     pub excluded_providers: Vec<ExecutionProvider>,
     /// Where a streaming graph's temporal state stays between frames.
     pub state_memory: StateMemory,
+    /// Which grid of patches the model gets.
+    pub grid: ModelGrid,
+    /// The size of the frames that the session will estimate, when the
+    /// caller knows it before the model loads. With [`ModelGrid::Fitted`]
+    /// the inference process then loads the model for a grid of that shape
+    /// at once. A session in this process keeps the exported grid.
+    pub frames: Option<Dimensions>,
 }
 
 impl DepthPro2Config {
@@ -284,6 +305,8 @@ impl DepthPro2Config {
             gpu_address: None,
             excluded_providers: Vec::new(),
             state_memory: StateMemory::default(),
+            grid: ModelGrid::default(),
+            frames: None,
         }
     }
 
