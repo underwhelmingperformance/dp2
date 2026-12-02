@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-shell-extension\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-11-27 20:30+0000\n"
+"POT-Creation-Date: 2026-12-02 14:20+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,19 +18,19 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: src/depthCamera.ts:135 src/preview.ts:96
+#: src/depthCamera.ts:154 src/preview.ts:98
 msgid "Waiting for video"
 msgstr ""
 
-#: src/depthCamera.ts:136
+#: src/depthCamera.ts:155
 msgid "Camera is off"
 msgstr ""
 
-#: src/depthCamera.ts:152
+#: src/depthCamera.ts:170
 msgid "Model Download Failed"
 msgstr ""
 
-#: src/depthCamera.ts:154
+#: src/depthCamera.ts:172
 msgid ""
 "{model} could not be downloaded. Trying again continues where it stopped."
 msgstr ""
@@ -47,20 +47,20 @@ msgstr ""
 msgid "A model download failed"
 msgstr ""
 
-#: src/notifications.ts:33 src/quickSettings.ts:47 src/quickSettings.ts:60
-#: src/quickSettings.ts:90
+#: src/notifications.ts:33 src/quickSettings.ts:48 src/quickSettings.ts:61
+#: src/quickSettings.ts:91
 msgid "Depth Camera"
 msgstr ""
 
-#: src/preview.ts:57
+#: src/preview.ts:59
 msgid "Camera preview"
 msgstr ""
 
-#: src/quickSettings.ts:50
+#: src/quickSettings.ts:51
 msgid "Open Depth Camera menu"
 msgstr ""
 
-#: src/quickSettings.ts:73
+#: src/quickSettings.ts:74
 msgid "Depth Camera Settings"
 msgstr ""
 

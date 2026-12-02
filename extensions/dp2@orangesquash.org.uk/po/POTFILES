@@ -5,11 +5,13 @@ src/depthCamera.ts
 src/dp2Error.ts
 src/exchangeCancelled.ts
 src/extension.ts
+src/firstFrameDeadline.ts
 src/icon.ts
 src/ids.ts
 src/indicator.ts
 src/jobLedger.ts
 src/jobs.ts
+src/nativePreview.ts
 src/notifications.ts
 src/performance.ts
 src/presence.ts

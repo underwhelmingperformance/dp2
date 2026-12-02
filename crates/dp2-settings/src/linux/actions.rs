@@ -193,6 +193,14 @@ pub(crate) fn connect(app: &adw::Application, controller: &Rc<Controller>) {
             controller.send(Command::SetDownloadsAllowed(allowed));
         },
     );
+    add(
+        app,
+        controller,
+        "set-motion-compensation",
+        |controller, on: bool| {
+            controller.send(Command::SetMotionCompensation(on));
+        },
+    );
     // The Shell extension opens a page through this action. D-Bus activation
     // starts the app without activating it, so the action presents the window.
     add(app, controller, "show-page", |controller, name: String| {
