@@ -9,11 +9,11 @@ use std::{
 };
 
 use dp2_core::{
-    ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy,
-    ErrorCause, EstimatorSink, ExecutionProvider, InputFrames, JobBoard, JobEnd, JobHandle, JobId,
-    JobKind, JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError, ModelDescriptor,
-    ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus,
-    ModelState, ModelsSnapshot, SettingsStore, SourceStop, UserSettings,
+    ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, Dimensions,
+    DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, InputFrames, JobBoard, JobEnd,
+    JobHandle, JobId, JobKind, JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError,
+    ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
+    ModelRefreshStatus, ModelState, ModelsSnapshot, SettingsStore, SourceStop, UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -205,6 +205,9 @@ struct State {
     variant_awaits_frame: bool,
     models: HashMap<ModelId, ModelRecord>,
     downloads: DownloadPolicy,
+    /// The size of the frame that last needed depth while no model was
+    /// loaded. A model loads for frames of this size.
+    frames: Option<Dimensions>,
 }
 
 impl State {
@@ -527,6 +530,7 @@ impl<S: ModelSource> ModelManager<S> {
                 variant_awaits_frame: false,
                 models,
                 downloads,
+                frames: None,
             })),
             changes: ChangeNotifier::new(),
         });
@@ -590,8 +594,9 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         self.select_model(id).map(Some)
     }
 
-    fn load_selected(&self) {
+    fn load_selected(&self, frames: Dimensions) {
         let mut state = lock(&self.inner.state);
+        state.frames = Some(frames);
         let Some(id) = state.selected.clone() else {
             return;
         };
@@ -1051,6 +1056,10 @@ impl<S> Inner<S> {
         sink: &Arc<dyn EstimatorSink>,
     ) -> Result<LoadedEstimator, LoadError> {
         let loader = Arc::clone(&self.loader);
+        let config = DepthPro2Config {
+            frames: lock(&self.state).frames,
+            ..config
+        };
         let restarts = Arc::new(ModelRestarts {
             model: model.clone(),
             state: Arc::clone(&self.state),

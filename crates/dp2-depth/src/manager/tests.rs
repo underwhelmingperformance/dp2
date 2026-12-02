@@ -37,6 +37,8 @@ const VARIANT_SPEED: VariantSpeed = VariantSpeed {
 
 struct FakeLoader {
     loaded: Mutex<Vec<PathBuf>>,
+    /// The size of the frames that each load was configured for.
+    frames: Mutex<Vec<Option<dp2_core::Dimensions>>>,
     restarts: Mutex<Vec<Arc<dyn RestartObserver>>>,
     fail: bool,
     execution_provider: ExecutionProvider,
@@ -46,6 +48,7 @@ impl Default for FakeLoader {
     fn default() -> Self {
         Self {
             loaded: Mutex::default(),
+            frames: Mutex::default(),
             restarts: Mutex::default(),
             fail: false,
             execution_provider: ExecutionProvider::Cpu,
@@ -83,6 +86,10 @@ impl EstimatorLoader for FakeLoader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(config.model_path.clone());
+        self.frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(config.frames);
         Ok(LoadedEstimator {
             estimator: Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
             execution_provider: self.execution_provider,
@@ -536,14 +543,22 @@ async fn a_local_model_selected_on_demand_loads_when_it_is_asked_for()
     let mut h = harness_with_local_model(dir.path(), FakeLoader::default()).await?;
     let id = ModelId::new("s");
 
+    let widescreen = dp2_core::Dimensions::new(1280, 720)?;
+
     let deferred = h.manager.select_model_on_demand(&id)?.is_none();
     h.task.run_pending(h.sink.clone()).await;
     let selected = (h.manager.snapshot().jobs, h.sink.installed());
-    h.manager.load_selected();
-    h.manager.load_selected();
+    h.manager.load_selected(widescreen);
+    h.manager.load_selected(widescreen);
     let loading = h.manager.snapshot().jobs.len();
     h.task.run_pending(h.sink.clone()).await;
-    h.manager.load_selected();
+    h.manager.load_selected(widescreen);
+    let configured_for = h
+        .loader
+        .frames
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
 
     assert_eq!(
         (
@@ -551,9 +566,17 @@ async fn a_local_model_selected_on_demand_loads_when_it_is_asked_for()
             selected,
             loading,
             h.sink.installed(),
-            h.manager.snapshot().jobs
+            h.manager.snapshot().jobs,
+            configured_for,
         ),
-        (true, (Vec::new(), Vec::new()), 1, vec![id], Vec::new())
+        (
+            true,
+            (Vec::new(), Vec::new()),
+            1,
+            vec![id],
+            Vec::new(),
+            vec![Some(widescreen)]
+        )
     );
     Ok(())
 }
@@ -586,9 +609,10 @@ async fn a_failed_load_on_demand_withdraws_the_selection() -> Result<(), Box<dyn
     let mut h = harness_with_local_model(dir.path(), loader).await?;
     h.manager.select_model_on_demand(&ModelId::new("s"))?;
 
-    h.manager.load_selected();
+    let frames = dp2_core::Dimensions::new(640, 480)?;
+    h.manager.load_selected(frames);
     h.task.run_pending(h.sink.clone()).await;
-    h.manager.load_selected();
+    h.manager.load_selected(frames);
 
     assert_eq!(
         (h.sink.selections(), h.manager.snapshot().jobs),
