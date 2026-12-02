@@ -2203,7 +2203,7 @@ impl PipelineController {
     }
 
     fn record_frame(&self, dimensions: Dimensions, now: Duration, metrics: FrameMetrics) {
-        let (snapshot, changed) = {
+        let snapshot = {
             let mut status = self
                 .inner
                 .status
@@ -2232,9 +2232,11 @@ impl PipelineController {
             status.last_effect_ms = Some(metrics.effect_ms);
             status.last_focal_length_px = metrics.depth.map(|depth| depth.focal_length_px);
             status.frame_dimensions = Some(dimensions);
-            (status.clone(), changed)
+            self.metrics_due(now, changed).then(|| status.clone())
         };
-        self.publish_metrics(now, &snapshot, changed);
+        if let Some(snapshot) = snapshot {
+            self.notify(&snapshot);
+        }
     }
 
     /// Counts a frame that was read and not published.
@@ -2246,27 +2248,24 @@ impl PipelineController {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             status.frames_dropped += 1;
-            status.clone()
+            self.metrics_due(now, false).then(|| status.clone())
         };
-        self.publish_metrics(now, &snapshot, false);
+        if let Some(snapshot) = snapshot {
+            self.notify(&snapshot);
+        }
     }
 
-    /// Notifies the observers of `snapshot` at once if `urgent`, and otherwise
-    /// at most once per [`METRICS_INTERVAL`].
-    fn publish_metrics(&self, now: Duration, snapshot: &PipelineStatus, urgent: bool) {
-        let due = {
-            let mut published = lock(&self.inner.metrics_published);
-            let due = urgent
-                || published
-                    .is_none_or(|previous| now.saturating_sub(previous) >= METRICS_INTERVAL);
-            if due {
-                *published = Some(now);
-            }
-            due
-        };
+    /// Returns whether the observers are due the metrics at `now`, and
+    /// records that they receive them: at once if `urgent`, and otherwise at
+    /// most once per [`METRICS_INTERVAL`].
+    fn metrics_due(&self, now: Duration, urgent: bool) -> bool {
+        let mut published = lock(&self.inner.metrics_published);
+        let due = urgent
+            || published.is_none_or(|previous| now.saturating_sub(previous) >= METRICS_INTERVAL);
         if due {
-            self.notify(snapshot);
+            *published = Some(now);
         }
+        due
     }
 
     /// Records why a frame was dropped and returns whether the reason differs
