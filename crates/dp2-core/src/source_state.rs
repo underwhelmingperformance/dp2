@@ -97,6 +97,21 @@ impl SourceState {
 }
 
 /// What the pipeline loop does next with its source.
+/// Proof that a transition may have changed the camera's phase. The status
+/// derives the camera's state from the phase, so the caller has to publish
+/// the state after the transition, which [`PhaseChanged::publish`] records.
+#[must_use = "publish the camera's state after a transition that can change the phase"]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PhaseChanged(());
+
+impl PhaseChanged {
+    /// Publishes the camera's state with `publish`.
+    pub(crate) fn publish(self, publish: impl FnOnce()) {
+        let Self(()) = self;
+        publish();
+    }
+}
+
 pub(crate) enum SourceStep {
     /// Keep reading the current source.
     Read,
@@ -228,9 +243,10 @@ impl SourceSlot {
 
     /// Records that the pipeline loop has ended. The camera cannot start
     /// again, and a waiting loop returns [`SourceStep::Shutdown`].
-    pub(crate) fn exit(&self) {
+    pub(crate) fn exit(&self) -> PhaseChanged {
         self.lock().activity = Activity::Exited;
         self.changed.notify_all();
+        PhaseChanged(())
     }
 
     pub(crate) fn set_end_of_stream(&self, end_of_stream: EndOfStream) {
@@ -304,21 +320,21 @@ impl SourceSlot {
     /// Stops the camera. While a preview lease is held the input stays open;
     /// otherwise the current source ends. Returns whether the camera was
     /// running, and a queued source to drop outside the lock.
-    pub(crate) fn stop(&self) -> (bool, Option<Box<dyn VideoSource>>) {
+    pub(crate) fn stop(&self) -> (Option<PhaseChanged>, Option<Box<dyn VideoSource>>) {
         let mut guard = self.lock();
         let state = &mut *guard;
         let Activity::Running { camera, .. } = &mut state.activity else {
-            return (false, None);
+            return (None, None);
         };
         if *camera == Camera::Off {
-            return (false, None);
+            return (None, None);
         }
         if state.leases > 0 {
             *camera = Camera::Off;
             self.changed.notify_all();
-            return (true, None);
+            return (Some(PhaseChanged(())), None);
         }
-        (true, self.close_input(state))
+        (Some(PhaseChanged(())), self.close_input(state))
     }
 
     /// Closes an open input: the current source and every source still
@@ -347,20 +363,20 @@ impl SourceSlot {
 
     /// Turns the camera on if its input is open for a preview, and returns
     /// whether it did. The pipeline keeps reading the same source.
-    pub(crate) fn resume_camera(&self, output: Option<&dyn OutputDevice>) -> bool {
+    pub(crate) fn resume_camera(&self, output: Option<&dyn OutputDevice>) -> Option<PhaseChanged> {
         let mut state = self.lock();
         let Activity::Running { camera, .. } = &mut state.activity else {
-            return false;
+            return None;
         };
         if *camera == Camera::On {
-            return false;
+            return None;
         }
         if let Some(output) = output {
             output.enable();
         }
         *camera = Camera::On;
         self.changed.notify_all();
-        true
+        Some(PhaseChanged(()))
     }
 
     /// Takes a preview lease on the input, which keeps the input open while
@@ -438,10 +454,10 @@ impl SourceSlot {
         &self,
         opened: Option<(Box<dyn VideoSource>, SourceGeneration)>,
         output: Option<&dyn OutputDevice>,
-    ) -> bool {
+    ) -> Option<PhaseChanged> {
         let mut state = self.lock();
         if matches!(state.activity, Activity::Running { .. } | Activity::Exited) {
-            return false;
+            return None;
         }
         if let Some(output) = output {
             output.enable();
@@ -458,7 +474,7 @@ impl SourceSlot {
             camera: Camera::On,
         };
         self.changed.notify_all();
-        true
+        Some(PhaseChanged(()))
     }
 
     /// Whether the camera is off, including while its input is open for a
@@ -500,23 +516,26 @@ impl SourceSlot {
 
     /// Decides what the pipeline loop does next. Blocks while the camera is
     /// stopped and no source is held, and while there is no source at all.
-    pub(crate) fn next_step(&self, has_current: bool) -> SourceStep {
+    pub(crate) fn next_step(&self, has_current: bool) -> (SourceStep, Option<PhaseChanged>) {
         let mut state = self.lock();
         loop {
             if self.is_shutdown() || matches!(state.activity, Activity::Exited) {
-                return SourceStep::Shutdown;
+                return (SourceStep::Shutdown, None);
             }
             match &mut state.activity {
                 Activity::Stopping | Activity::Stopped if has_current => {
-                    return SourceStep::Release;
+                    return (SourceStep::Release, None);
                 }
                 Activity::Running { queued, feed, .. } => {
                     if let Some(QueuedSource { source, generation }) = queued.take() {
                         *feed = Feed::Waiting;
-                        return SourceStep::Switch(source, generation);
+                        return (
+                            SourceStep::Switch(source, generation),
+                            Some(PhaseChanged(())),
+                        );
                     }
                     if has_current {
-                        return SourceStep::Read;
+                        return (SourceStep::Read, None);
                     }
                 }
                 Activity::Stopping | Activity::Stopped | Activity::Exited => {}
@@ -526,15 +545,15 @@ impl SourceSlot {
     }
 
     /// Records that the pipeline receives frames. Returns whether that is new.
-    pub(crate) fn set_live(&self, generation: SourceGeneration) -> bool {
+    pub(crate) fn set_live(&self, generation: SourceGeneration) -> Option<PhaseChanged> {
         let mut state = self.lock();
         if self.generation() != generation {
-            return false;
+            return None;
         }
         let Activity::Running { feed, .. } = &mut state.activity else {
-            return false;
+            return None;
         };
-        std::mem::replace(feed, Feed::Live) != Feed::Live
+        (std::mem::replace(feed, Feed::Live) != Feed::Live).then_some(PhaseChanged(()))
     }
 
     /// The selected source, when the camera is on, that source ended, and no
@@ -567,8 +586,9 @@ impl SourceSlot {
 
     /// Records that the pipeline dropped its source because the camera is
     /// stopped.
-    pub(crate) fn released(&self) {
+    pub(crate) fn released(&self) -> PhaseChanged {
         Self::drop_feed(&mut self.lock());
+        PhaseChanged(())
     }
 
     /// Records that the source of `generation` ended and returns whether the
@@ -576,7 +596,7 @@ impl SourceSlot {
     /// stopped, when a replacement is queued, when the source ended because a
     /// newer generation replaced it, or when the pipeline stays alive when
     /// idle. Otherwise the pipeline ends.
-    pub(crate) fn ended(&self, generation: SourceGeneration) -> bool {
+    pub(crate) fn ended(&self, generation: SourceGeneration) -> (bool, PhaseChanged) {
         let mut state = self.lock();
         Self::drop_feed(&mut state);
         let queued = match &mut state.activity {
@@ -584,11 +604,14 @@ impl SourceSlot {
                 *feed = Feed::Ended;
                 queued.is_some()
             }
-            Activity::Stopping | Activity::Stopped | Activity::Exited => return true,
+            Activity::Stopping | Activity::Stopped | Activity::Exited => {
+                return (true, PhaseChanged(()));
+            }
         };
-        queued
+        let waits = queued
             || self.generation() != generation
-            || state.end_of_stream == EndOfStream::WaitForSource
+            || state.end_of_stream == EndOfStream::WaitForSource;
+        (waits, PhaseChanged(()))
     }
 }
 
@@ -631,7 +654,7 @@ mod tests {
             ));
         }
         if newer_generation {
-            let SourceStep::Switch(..) = slot.next_step(false) else {
+            let (SourceStep::Switch(..), _) = slot.next_step(false) else {
                 panic!("expected the queued source");
             };
         }
@@ -639,7 +662,7 @@ mod tests {
             drop(slot.stop());
         }
 
-        assert_eq!(slot.ended(initial), waits);
+        assert_eq!(slot.ended(initial), (waits, PhaseChanged(())));
     }
 
     /// The pipeline may start waiting before or after the request; either
@@ -651,7 +674,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let step = waiter.next_step(false);
-            let _ = done_tx.send(matches!(step, SourceStep::Shutdown));
+            let _ = done_tx.send(matches!(step, (SourceStep::Shutdown, None)));
         });
 
         slot.request_shutdown();
@@ -743,9 +766,9 @@ mod tests {
     #[test]
     fn a_pipeline_holding_a_source_releases_it_after_stop() {
         let slot = SourceSlot::default();
-        let before = matches!(slot.next_step(true), SourceStep::Read);
+        let before = matches!(slot.next_step(true), (SourceStep::Read, None));
         drop(slot.stop());
-        let after = matches!(slot.next_step(true), SourceStep::Release);
+        let after = matches!(slot.next_step(true), (SourceStep::Release, None));
 
         assert_eq!((before, after), (true, true));
     }
@@ -753,7 +776,7 @@ mod tests {
     /// Returns what a pipeline that holds a source does next, without
     /// blocking.
     fn step_with_source(slot: &SourceSlot) -> &'static str {
-        match slot.next_step(true) {
+        match slot.next_step(true).0 {
             SourceStep::Read => "read",
             SourceStep::Switch(..) => "switch",
             SourceStep::Release => "release",
@@ -774,7 +797,7 @@ mod tests {
         assert_eq!(
             (
                 matches!(taken, LeaseTaken::InputOpen),
-                stopped,
+                stopped.is_some(),
                 while_leased,
                 closed,
                 after
@@ -798,7 +821,11 @@ mod tests {
         let resumed = slot.resume_camera(None);
 
         assert_eq!(
-            (resumed, slot.is_stopped(), step_with_source(&slot)),
+            (
+                resumed.is_some(),
+                slot.is_stopped(),
+                step_with_source(&slot)
+            ),
             (true, false, "read")
         );
     }
@@ -857,7 +884,7 @@ mod tests {
                 unused.is_none(),
                 slot.phase(),
                 slot.is_input_open(),
-                matches!(slot.next_step(false), SourceStep::Switch(..))
+                matches!(slot.next_step(false), (SourceStep::Switch(..), Some(_)))
             ),
             (
                 Some(SourceName::new("cam0").expect("a test source has a name")),
