@@ -194,6 +194,10 @@ struct State {
     installed: Option<ModelId>,
     /// The execution provider that runs the installed model.
     installed_provider: Option<ExecutionProvider>,
+    /// Whether the installed model's variant could not be made because the
+    /// input had no frame to calibrate it on. The manager queues the variant
+    /// job again when the input delivers a frame.
+    variant_awaits_frame: bool,
     models: HashMap<ModelId, ModelRecord>,
     downloads: DownloadPolicy,
 }
@@ -512,6 +516,7 @@ impl<S: ModelSource> ModelManager<S> {
                 board: JobBoard::new(),
                 installed: None,
                 installed_provider: None,
+                variant_awaits_frame: false,
                 models,
                 downloads,
             })),
@@ -827,6 +832,10 @@ impl<S: ModelSource> ModelManagerTask<S> {
                 biased;
                 () = shutdown.requested() => break,
                 job = self.commands.recv() => job,
+                () = self.inner.frame_for_variant() => {
+                    self.inner.queue_waiting_variant();
+                    continue;
+                }
             };
             let Some(job) = job else {
                 return;
@@ -1131,10 +1140,41 @@ impl<S: ModelSource> Inner<S> {
         Ok(())
     }
 
+    /// Waits until the input has a frame, when a variant is waiting for one.
+    /// While no variant is waiting, this never returns.
+    async fn frame_for_variant(&self) {
+        let waiting = lock(&self.state).variant_awaits_frame;
+        let Some(support) = self.variants.as_ref().filter(|_| waiting) else {
+            return std::future::pending().await;
+        };
+        loop {
+            // Subscribing before the check means that a frame which arrives
+            // between the check and the wait still wakes the task.
+            let mut changes = support.frames.input_changes();
+            if support.frames.latest_input().is_some() {
+                return;
+            }
+            changes.changed().await;
+        }
+    }
+
+    /// Queues the variant job for the installed model again, if its variant
+    /// was waiting for an input frame.
+    fn queue_waiting_variant(&self) {
+        let mut state = self.change();
+        if !state.variant_awaits_frame {
+            return;
+        }
+        if let (Some(model), Some(provider)) = (state.installed.clone(), state.installed_provider) {
+            self.queue_variant(&mut state, &model, provider);
+        }
+    }
+
     /// Queues a [`JobTarget::MakeVariant`] job for `model` when its provider
     /// uses a kind of variant, the manager can make variants and store them,
     /// and no such job is queued already.
     fn queue_variant(&self, state: &mut State, model: &ModelId, provider: ExecutionProvider) {
+        state.variant_awaits_frame = false;
         if self.variants.is_none()
             || self.cache.is_none()
             || VariantKind::for_provider(provider).is_none()
@@ -1252,9 +1292,11 @@ impl<S: ModelSource> Inner<S> {
             return Err(JobEnd::Done);
         };
         let failed = |message: String| JobEnd::Failed { message };
-        let frame = support.frames.latest_input().ok_or_else(|| {
-            failed("no input frame is available to calibrate the variant on".into())
-        })?;
+        let Some(frame) = support.frames.latest_input() else {
+            debug!(%model, "making the variant when the input delivers a frame to calibrate it on");
+            lock(&self.state).variant_awaits_frame = true;
+            return Err(JobEnd::Done);
+        };
         let source = cache
             .cached_path(model)
             .ok_or_else(|| failed(format!("model '{model}' has no file in the cache")))?;
@@ -1364,15 +1406,18 @@ impl<S: ModelSource> Inner<S> {
         }
         match self.load(id, self.catalog.config_for(path), sink).await {
             Ok(loaded) => {
-                let state = lock(&self.state);
+                let mut state = self.change();
                 if state.installed.as_ref() == Some(id) {
+                    let provider = loaded.execution_provider;
                     sink.install_estimator(
                         ActiveModel {
                             id: id.clone(),
-                            execution_provider: loaded.execution_provider,
+                            execution_provider: provider,
                         },
                         loaded.estimator,
                     );
+                    state.installed_provider = Some(provider);
+                    self.queue_variant(&mut state, id, provider);
                 }
                 None
             }

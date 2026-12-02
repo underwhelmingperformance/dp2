@@ -17,10 +17,11 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    AsyncDepthEstimator, Clock, DeferredVideoSink, DownloadPolicy, DynamicDepthEstimator,
-    DynamicVideoSource, EffectRegistry, InputFrames, InputPreviewDemand, JobId, ModelId, Pipeline,
-    PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
-    SourceTarget, SystemClock, ThreadedDepth, UserSettings, VideoFrame, VideoSink, VideoSource,
+    AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink,
+    DownloadPolicy, DynamicDepthEstimator, DynamicVideoSource, EffectRegistry, InputFrames,
+    InputPreviewDemand, JobId, ModelId, Pipeline, PipelineController, PipelineStatus,
+    SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock, ThreadedDepth,
+    UserSettings, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
     EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
@@ -397,24 +398,38 @@ fn estimator_loader(args: &RunArgs, _shutdown: &SourceStop) -> Arc<dyn Estimator
 /// on. The manager is built before the controller that contains it, so the
 /// controller arrives afterwards, and until then there are no frames.
 #[derive(Default)]
-struct PipelineInput(Mutex<Option<PipelineController>>);
+struct PipelineInput {
+    controller: Mutex<Option<PipelineController>>,
+    /// Wakes subscribers from before the controller arrived, so they
+    /// subscribe to the controller's frames.
+    attached: ChangeNotifier,
+}
 
 impl PipelineInput {
     fn set(&self, controller: Option<PipelineController>) {
         *self
-            .0
+            .controller
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+        self.attached.notify();
     }
 }
 
 impl InputFrames for PipelineInput {
     fn latest_input(&self) -> Option<Arc<VideoFrame>> {
-        self.0
+        self.controller
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()?
             .latest_input()
+    }
+
+    fn input_changes(&self) -> ChangeSubscription {
+        self.controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(|| self.attached.subscribe(), InputFrames::input_changes)
     }
 }
 

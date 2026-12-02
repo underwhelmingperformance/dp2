@@ -238,7 +238,10 @@ the job loads it. Otherwise the job calibrates the model on the latest input
 frame in `dp2 infer` children, converts it, checks the variant against the model
 on the CPU, and loads the variant if it passes. Depth runs on the original model
 until then. A variant that fails its check fails the job, and the original model
-stays in use.
+stays in use. While the input has no frame to calibrate on, for example because
+the camera is off, the job ends without making a variant, and the daemon queues
+it again when the input delivers its first frame. Refreshing the active model to
+a new version queues the job for the new file.
 
 `ListModels` lists every known model, including the ones that are not
 downloaded, and reports whether the daemon may download models in `downloads`:
