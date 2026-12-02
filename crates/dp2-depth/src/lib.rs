@@ -40,9 +40,7 @@ pub use onnx::{
     state_output_name,
 };
 pub use onnx_error::{OnnxError, OnnxModel};
-pub use preprocess::{
-    focal_length_from_fov, frame_to_nchw_f32, resize_depth_bilinear, scale_focal_length,
-};
+pub use preprocess::{focal_length_from_fov, frame_to_nchw_f32, scale_focal_length};
 pub use remote::{
     ByteStream, Download, HUGGING_FACE_ENDPOINT, HfModelSource, ModelSource, RemoteError,
     RemoteFile, RemoteRevision,

@@ -217,6 +217,7 @@ impl FrameEffect for ColourPopEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let (cutoff, feather) = resolve_cutoff_and_feather(depth, self.threshold_meters);
 
         let mut out = vec![0_u8; sharp.len()];
@@ -486,6 +487,7 @@ impl FrameEffect for DepthFogEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let (subject_m, bg_m) = auto_subject_depth_meters(depth);
         let span = (bg_m - subject_m).max(subject_m * 0.35).max(0.1);
         let fog_rgb = self.tint.rgb();
@@ -743,6 +745,7 @@ impl FrameEffect for DepthContoursEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let normalised = depth.normalised_inverse_depth(None);
         let bands = self.spacing.bands();
 
@@ -1004,6 +1007,7 @@ impl FrameEffect for DepthRelightEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let w = dims.width() as usize;
         let h = dims.height() as usize;
@@ -1234,6 +1238,7 @@ impl FrameEffect for Anaglyph3dEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let w = dims.width() as usize;
         let h = dims.height() as usize;
@@ -1377,6 +1382,7 @@ impl FrameEffect for SplitViewEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let w = dims.width() as usize;
         let h = dims.height() as usize;

@@ -10,6 +10,7 @@ mod async_depth;
 mod capture;
 mod changes;
 mod depth;
+mod depth_resize;
 mod dynamic;
 mod effect;
 mod effects;
@@ -36,6 +37,7 @@ pub use capture::{
 };
 pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};
+pub use depth_resize::{resize_depth_bilinear, sample_axis};
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
     BuiltInEffect, Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDecorator,

@@ -632,15 +632,9 @@ impl FrameEffect for DepthMapEffect {
         input: &VideoFrame,
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
-        let depth = depth.ok_or(EffectError::MissingDepthMap)?;
-        if depth.dimensions() != input.dimensions() {
-            return Err(EffectError::DimensionMismatch {
-                frame_width: input.dimensions().width(),
-                frame_height: input.dimensions().height(),
-                depth_width: depth.dimensions().width(),
-                depth_height: depth.dimensions().height(),
-            });
-        }
+        let depth = depth
+            .ok_or(EffectError::MissingDepthMap)?
+            .at(input.dimensions());
 
         let norm = depth.normalised_inverse_depth(self.range);
         let mut rgb = Vec::with_capacity(norm.len() * 3);
@@ -872,8 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_map_effect_requires_depth_and_matching_dimensions()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn depth_map_effect_requires_depth() -> Result<(), Box<dyn std::error::Error>> {
         let dims = Dimensions::new(2, 2)?;
         let input = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 0, vec![0; 12])?;
         let effect = DepthMapEffect::new(&DepthMapConfig::default());
@@ -882,17 +875,20 @@ mod tests {
             effect.apply(&input, None),
             Err(EffectError::MissingDepthMap)
         );
+        Ok(())
+    }
 
-        let wrong_depth = DepthMap::new(Dimensions::new(1, 1)?, vec![1.0], 500.0)?;
-        assert_matches!(
-            effect.apply(&input, Some(&wrong_depth)),
-            Err(EffectError::DimensionMismatch {
-                frame_width: 2,
-                frame_height: 2,
-                depth_width: 1,
-                depth_height: 1
-            })
-        );
+    #[test]
+    fn depth_map_effect_resizes_a_depth_map_of_another_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(4, 2)?;
+        let input = VideoFrame::packed(dims, PixelFormat::Rgb8, 0, 0, vec![0; 24])?;
+        let effect = DepthMapEffect::new(&DepthMapConfig::default());
+        let model_sized = DepthMap::new(Dimensions::new(2, 1)?, vec![1.0, 3.0], 500.0)?;
+
+        let output = effect.apply(&input, Some(&model_sized))?;
+
+        assert_eq!(output, effect.apply(&input, Some(&model_sized.at(dims)))?);
         Ok(())
     }
 

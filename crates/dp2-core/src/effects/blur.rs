@@ -154,6 +154,7 @@ impl FrameEffect for DepthOfFieldEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let soft_radius = (self.blur_radius / 2).max(1);
         let soft = box_blur_rgb8(&sharp, dims, soft_radius);
@@ -334,6 +335,7 @@ impl FrameEffect for BackgroundBlurEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let blurred = box_blur_rgb8(&sharp, dims, self.blur_radius);
         let (cutoff, feather) = resolve_cutoff_and_feather(depth, self.threshold_meters);
@@ -574,6 +576,7 @@ impl FrameEffect for BackgroundReplaceEffect {
         depth: Option<&DepthMap>,
     ) -> Result<VideoFrame, EffectError> {
         let (sharp, depth) = require_depth(input, depth)?;
+        let depth = &depth;
         let dims = input.dimensions();
         let w = dims.width() as usize;
         let h = dims.height() as usize;

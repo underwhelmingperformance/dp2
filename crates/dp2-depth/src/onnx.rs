@@ -12,7 +12,7 @@ use std::{
 
 use dp2_core::{
     DepthError, DepthEstimator, DepthMap, Dimensions, ErrorCause, ExecutionProvider, PciAddress,
-    VideoFrame,
+    VideoFrame, resize_depth_bilinear,
 };
 use dp2_gpu::LazyGpuContext;
 use half::f16;
@@ -36,7 +36,7 @@ use crate::{
     provider_library::{
         choose_device, compiled_model_cache, plugin_options, plugin_provider, provider_libraries,
     },
-    resize_depth_bilinear, scale_focal_length,
+    scale_focal_length,
     stream_state::StreamState,
 };
 
