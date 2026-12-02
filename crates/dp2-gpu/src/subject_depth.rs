@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use dp2_core::Dimensions;
+use zerocopy::IntoBytes;
 
 use crate::{
     GpuContext, GpuError, MemoryPurpose,
@@ -278,8 +279,7 @@ impl SubjectDepthPass {
                 actual: depth.len(),
             });
         }
-        let bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
-        self.depth.write(0, &bytes);
+        self.depth.write(0, depth.as_bytes());
         self.submission.run()?;
         Ok(self.depths.values())
     }
