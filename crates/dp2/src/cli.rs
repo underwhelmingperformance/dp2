@@ -8,13 +8,13 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dp2_core::{
     Colormap, DepthError, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId,
-    EndOfStream, FrameRate, JobId, ModelId, PixelFormat, PreviewStage, PreviewWidth, SourceName,
+    EndOfStream, FrameRate, IdleDelay, JobId, ModelId, PixelFormat, PreviewStage, PreviewWidth,
+    SourceName,
 };
 use dp2_depth::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
@@ -125,6 +125,25 @@ pub enum Command {
         socket: SocketArgs,
         /// Whether downloads are allowed.
         downloads: DownloadsArg,
+    },
+    /// Change, in a running daemon, how long the camera stays on while
+    /// nothing reads its video before it goes on standby. The daemon saves
+    /// the choice.
+    SetStandbyAfter {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// A number of seconds, or `never`.
+        delay: IdleDelay,
+    },
+    /// Change, in a running daemon, how long the depth model stays loaded
+    /// while the camera publishes no frames. The daemon saves the choice.
+    SetReleaseModelAfter {
+        /// Shared Varlink socket option.
+        #[command(flatten)]
+        socket: SocketArgs,
+        /// A number of seconds, or `never`.
+        delay: IdleDelay,
     },
     /// Turn motion compensation on or off in a running daemon: whether
     /// effects move each depth map to the frame that they apply it to. The
@@ -294,27 +313,19 @@ pub struct RunArgs {
     /// preview reads its video. After that the camera goes on standby: it
     /// releases the input and stops estimating depth, stays listed for
     /// applications, and starts again when one reads it. `never` keeps the
-    /// camera on.
-    #[arg(
-        long,
-        env = "DP2_STANDBY_AFTER",
-        value_name = "SECONDS|never",
-        default_value = "10"
-    )]
-    pub standby_after: IdleDelay,
+    /// camera on. Without this option, the daemon starts with the delay
+    /// that was in use before, and with ten seconds the first time.
+    #[arg(long, env = "DP2_STANDBY_AFTER", value_name = "SECONDS|never")]
+    pub standby_after: Option<IdleDelay>,
 
     /// How many seconds the depth model stays loaded while the camera
     /// publishes no frames, because it is on standby, switched off, or has
     /// no input. After that the daemon stops the process that runs the
     /// model, and the next frame starts it again. `never` keeps the model
-    /// loaded.
-    #[arg(
-        long,
-        env = "DP2_RELEASE_MODEL_AFTER",
-        value_name = "SECONDS|never",
-        default_value = "300"
-    )]
-    pub release_model_after: IdleDelay,
+    /// loaded. Without this option, the daemon starts with the delay that
+    /// was in use before, and with five minutes the first time.
+    #[arg(long, env = "DP2_RELEASE_MODEL_AFTER", value_name = "SECONDS|never")]
+    pub release_model_after: Option<IdleDelay>,
 
     /// Base URL of the Hugging Face Hub or a compatible mirror, used for
     /// model downloads.
@@ -1078,84 +1089,6 @@ fn parse_key_val(raw: &str) -> Result<(String, String), ParameterArgError> {
         return Err(ParameterArgError::EmptyKey(raw.into()));
     }
     Ok((key.to_string(), value.to_string()))
-}
-
-/// How long the daemon keeps something that is not in use before it releases
-/// it, from `--standby-after` and `--release-model-after`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleDelay {
-    /// The daemon never releases it.
-    Never,
-    /// The daemon releases it after this long.
-    After(Duration),
-}
-
-impl IdleDelay {
-    /// The delay, or `None` for [`IdleDelay::Never`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    ///
-    /// use dp2::IdleDelay;
-    ///
-    /// assert_eq!(
-    ///     [
-    ///         IdleDelay::After(Duration::from_secs(10)).delay(),
-    ///         IdleDelay::Never.delay()
-    ///     ],
-    ///     [Some(Duration::from_secs(10)), None]
-    /// );
-    /// ```
-    #[must_use]
-    pub const fn delay(self) -> Option<Duration> {
-        match self {
-            Self::Never => None,
-            Self::After(delay) => Some(delay),
-        }
-    }
-}
-
-/// Why an idle delay is neither a number of seconds nor `never`.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("expected a number of seconds or 'never', got '{0}'")]
-pub struct IdleDelayError(String);
-
-/// Parses a number of seconds or `never`.
-///
-/// # Errors
-///
-/// Returns an [`IdleDelayError`] for any other value.
-///
-/// # Examples
-///
-/// ```
-/// use std::time::Duration;
-///
-/// use dp2::IdleDelay;
-///
-/// assert_eq!(
-///     ["30".parse::<IdleDelay>()?, "never".parse()?],
-///     [IdleDelay::After(Duration::from_secs(30)), IdleDelay::Never]
-/// );
-/// assert_eq!(
-///     "soon".parse::<IdleDelay>().map_err(|err| err.to_string()),
-///     Err("expected a number of seconds or 'never', got 'soon'".to_owned())
-/// );
-/// # Ok::<(), dp2::IdleDelayError>(())
-/// ```
-impl FromStr for IdleDelay {
-    type Err = IdleDelayError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw == "never" {
-            return Ok(Self::Never);
-        }
-        raw.parse()
-            .map(|seconds| Self::After(Duration::from_secs(seconds)))
-            .map_err(|_| IdleDelayError(raw.into()))
-    }
 }
 
 /// A model file given with `--extra-model ID=PATH`.

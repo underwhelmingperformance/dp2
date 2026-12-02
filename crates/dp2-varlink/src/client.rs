@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use dp2_core::{EffectConfig, PreviewStage, PreviewWidth};
+use dp2_core::{EffectConfig, IdleDelay, PreviewStage, PreviewWidth};
 use futures_util::StreamExt;
 use zlink::{
     proxy,
@@ -140,6 +140,14 @@ trait Dp2Proxy {
     async fn set_motion_compensation(
         &mut self,
         enabled: bool,
+    ) -> zlink::Result<Result<AckReply, ()>>;
+    async fn set_standby_after(
+        &mut self,
+        seconds: Option<u64>,
+    ) -> zlink::Result<Result<AckReply, ()>>;
+    async fn set_release_model_after(
+        &mut self,
+        seconds: Option<u64>,
     ) -> zlink::Result<Result<AckReply, ()>>;
     async fn stop(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
     async fn start(&mut self) -> zlink::Result<Result<AckReply, Dp2ServiceError>>;
@@ -1017,6 +1025,64 @@ impl Dp2VarlinkClient {
         Ok(())
     }
 
+    /// Changes how long the camera stays on while nothing reads its video
+    /// before the daemon puts it on standby. The daemon saves the choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::IdleDelay;
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client
+    ///     .set_standby_after(IdleDelay::from_seconds(Some(60)))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_standby_after(&mut self, delay: IdleDelay) -> Result<(), VarlinkError> {
+        let _ = self
+            .connection
+            .set_standby_after(delay.seconds())
+            .await?
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        Ok(())
+    }
+
+    /// Changes how long the depth model stays loaded while the camera
+    /// publishes no frames. The daemon saves the choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VarlinkError`] if IPC fails.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::IdleDelay;
+    /// use dp2_varlink::Dp2VarlinkClient;
+    ///
+    /// # async fn example() -> Result<(), dp2_varlink::VarlinkError> {
+    /// let mut client = Dp2VarlinkClient::connect("/tmp/dp2.sock").await?;
+    /// client.set_release_model_after(IdleDelay::Never).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_release_model_after(&mut self, delay: IdleDelay) -> Result<(), VarlinkError> {
+        let _ = self
+            .connection
+            .set_release_model_after(delay.seconds())
+            .await?
+            .map_err(|()| VarlinkError::EmptyErrorReply)?;
+        Ok(())
+    }
+
     /// Starts a stopped camera: the daemon opens the selected source again.
     ///
     /// # Errors
@@ -1090,8 +1156,8 @@ mod tests {
     use assert_matches::assert_matches;
     use dp2_core::{
         Colormap, DepthMapConfig, DepthRange, Dimensions, EffectConfig, EffectId, EffectRegistry,
-        JobId, ModelId, MotionCompensation, Pipeline, PipelineController, PixelFormat, SinkInfo,
-        VideoFrame, VideoSink,
+        IdleDelay, JobId, ModelId, MotionCompensation, Pipeline, PipelineController, PixelFormat,
+        SinkInfo, VideoFrame, VideoSink,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyVideoSink,
@@ -1629,6 +1695,51 @@ mod tests {
         server_res?;
 
         assert_eq!((client_res?, setting.is_on()), ((false, true), true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_changes_the_idle_delays_and_the_status_reports_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("dp2.sock");
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2-depth".into(),
+                description: "Depth".into(),
+            },
+        )
+        .standby_after(IdleDelay::from_seconds(Some(10)))
+        .release_model_after(IdleDelay::from_seconds(Some(300)))
+        .build()?;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_fut = serve_on_socket(&socket_path, controller, async move {
+            let _ = shutdown_rx.await;
+        });
+        let delays = |status: StatusSnapshot| {
+            (
+                status.standby_after_seconds,
+                status.release_model_after_seconds,
+            )
+        };
+        let client_fut = async {
+            let mut client = Dp2VarlinkClient::connect(&socket_path).await?;
+            let before = delays(client.get_status().await?);
+            client.set_standby_after(IdleDelay::Never).await?;
+            client
+                .set_release_model_after(IdleDelay::from_seconds(Some(60)))
+                .await?;
+            let after = delays(client.get_status().await?);
+            let _ = shutdown_tx.send(());
+            Ok::<_, VarlinkError>((before, after))
+        };
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        server_res?;
+
+        assert_eq!(client_res?, ((Some(10), Some(300)), (None, Some(60))));
         Ok(())
     }
 

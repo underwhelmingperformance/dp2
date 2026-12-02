@@ -14,12 +14,13 @@ use std::{
     process::ExitCode,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, CameraState, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink,
-    DepthError, DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry,
+    DepthError, DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry, IdleDelay,
     InputFrames, InputPreviewDemand, JobId, ModelId, MotionCompensation, OutputPreviewDemand,
     Pipeline, PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
     SourceTarget, SystemClock, ThreadedDepth, VideoFrame, VideoSink, VideoSource,
@@ -40,8 +41,8 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use tracing::{error, info, warn};
 
 use crate::{
-    AppError, Cli, Command, IdleDelay, MotionCompensationArg, RefreshFailure, RunArgs,
-    StartupSource, default_varlink_socket, init_tracing,
+    AppError, Cli, Command, MotionCompensationArg, RefreshFailure, RunArgs, StartupSource,
+    default_varlink_socket, init_tracing,
     lifecycle::Lifecycle,
     settings::{
         FileSettingsStore, NoSettingsDirectory, RememberedChoices, SavedSettings,
@@ -309,6 +310,8 @@ fn choices_to_remember(
             .or_else(|| remembered.model.clone()),
         effect: Some(status.active_effect.clone()),
         motion_compensation: Some(status.motion_compensation),
+        standby_after: Some(status.standby_after),
+        release_model_after: Some(status.release_model_after),
         camera_on: match status.state {
             CameraState::Stopped => Some(false),
             CameraState::Exited => remembered.camera_on,
@@ -330,6 +333,23 @@ fn startup_motion_compensation(
         .map(MotionCompensationArg::is_on)
         .or(remembered)
         .unwrap_or(true)
+}
+
+/// How long the camera stays on while nothing reads it, until a setting
+/// says otherwise.
+const DEFAULT_STANDBY_AFTER: IdleDelay = IdleDelay::After(Duration::from_secs(10));
+/// How long the depth model stays loaded while the camera publishes no
+/// frames, until a setting says otherwise.
+const DEFAULT_RELEASE_MODEL_AFTER: IdleDelay = IdleDelay::After(Duration::from_secs(300));
+
+/// The delay that the daemon starts with: as the command line says, or else
+/// as it was when the daemon last ran, or else `default`.
+fn startup_delay(
+    requested: Option<IdleDelay>,
+    remembered: Option<IdleDelay>,
+    default: IdleDelay,
+) -> IdleDelay {
+    requested.or(remembered).unwrap_or(default)
 }
 
 /// Saves the user's choices whenever they change, so the daemon starts with
@@ -483,6 +503,8 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::RemoveModel { socket, .. }
         | Command::SetDownloads { socket, .. }
         | Command::SetMotionCompensation { socket, .. }
+        | Command::SetStandbyAfter { socket, .. }
+        | Command::SetReleaseModelAfter { socket, .. }
         | Command::Preview { socket, .. } => socket.socket.as_deref(),
     }
 }
@@ -551,6 +573,8 @@ async fn run_control_command<W: Write>(
         | Command::RemoveModel { .. }
         | Command::SetDownloads { .. }
         | Command::SetMotionCompensation { .. }
+        | Command::SetStandbyAfter { .. }
+        | Command::SetReleaseModelAfter { .. }
         | Command::CancelJob { .. }
         | Command::ResetDepth(_)
         | Command::Stop(_)
@@ -581,6 +605,10 @@ async fn run_acknowledged_command(
             client
                 .set_motion_compensation(motion_compensation.is_on())
                 .await?;
+        }
+        Command::SetStandbyAfter { delay, .. } => client.set_standby_after(delay).await?,
+        Command::SetReleaseModelAfter { delay, .. } => {
+            client.set_release_model_after(delay).await?;
         }
         Command::CancelJob { id, .. } => client.cancel_job(id.into()).await?,
         Command::ResetDepth(_) => client.reset_depth_state().await?,
@@ -745,9 +773,8 @@ struct Followers {
     remembering: Option<JoinHandle<()>>,
     #[cfg(target_os = "linux")]
     camera_seat: JoinHandle<()>,
-    /// Puts the camera on standby and releases the model, unless the command
-    /// line keeps both.
-    readers: Option<JoinHandle<()>>,
+    /// Puts the camera on standby and releases the model.
+    readers: JoinHandle<()>,
 }
 
 impl Followers {
@@ -758,9 +785,7 @@ impl Followers {
         }
         #[cfg(target_os = "linux")]
         self.camera_seat.await?;
-        if let Some(readers) = self.readers {
-            readers.await?;
-        }
+        self.readers.await?;
         Ok(())
     }
 }
@@ -821,7 +846,7 @@ async fn run_daemon_until_shutdown(
         &controller,
         args.startup_source(),
         &settings.saved.choices,
-        args.standby_after,
+        controller.status().standby_after,
     )?;
     list_camera_on_standby(&controller, &mut sink);
 
@@ -847,7 +872,7 @@ async fn run_daemon_until_shutdown(
         }),
         #[cfg(target_os = "linux")]
         camera_seat: tokio::spawn(camera_seat::monitor(controller.clone())),
-        readers: standby::spawn(&controller, readers, args.into(), estimator.releaser()),
+        readers: standby::spawn(&controller, readers, estimator.releaser()),
     };
 
     let status = run_pipeline_and_serve(
@@ -1119,7 +1144,17 @@ fn controller_builder(
     let effect = initial_effect(args, &registry, remembered.effect.as_ref())?;
     Ok(PipelineController::builder(registry, effect, sink)
         .output_preview_demand(output_previews)
-        .motion_compensation(motion_compensation))
+        .motion_compensation(motion_compensation)
+        .standby_after(startup_delay(
+            args.standby_after,
+            remembered.standby_after,
+            DEFAULT_STANDBY_AFTER,
+        ))
+        .release_model_after(startup_delay(
+            args.release_model_after,
+            remembered.release_model_after,
+            DEFAULT_RELEASE_MODEL_AFTER,
+        )))
 }
 
 /// The built-in effects, which run on the GPU where they can, with
@@ -1226,6 +1261,8 @@ mod tests {
                 source: None,
                 motion_compensation: Some(false),
                 camera_on: Some(true),
+                standby_after: Some(IdleDelay::Never),
+                release_model_after: Some(IdleDelay::Never),
             }
         );
         Ok(())
@@ -1292,6 +1329,25 @@ mod tests {
             expected
         );
         Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::the_first_start(None, None, Some(10))]
+    #[case::as_it_was(None, Some(IdleDelay::Never), None)]
+    #[case::the_command_line_decides(
+        Some(IdleDelay::from_seconds(Some(30))),
+        Some(IdleDelay::Never),
+        Some(30)
+    )]
+    fn the_command_line_decides_a_delay_before_the_saved_setting(
+        #[case] requested: Option<IdleDelay>,
+        #[case] remembered: Option<IdleDelay>,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(
+            startup_delay(requested, remembered, DEFAULT_STANDBY_AFTER).seconds(),
+            expected
+        );
     }
 
     #[rstest::rstest]

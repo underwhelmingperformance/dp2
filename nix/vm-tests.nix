@@ -426,6 +426,11 @@
             as_alice("dp2 set-motion-compensation on")
             dp2_await("status", 'status["motion_compensation"] is True')
 
+            as_alice("dp2 set-release-model-after 600")
+            dp2_await("status", 'status["release_model_after_seconds"] == 600')
+            as_alice("dp2 set-release-model-after never")
+            dp2_await("status", 'status["release_model_after_seconds"] is None')
+
             as_alice("dp2 set-effect passthrough")
             status = json.loads(as_alice("dp2 status"))
             assert status["active_effect"]["id"] == "passthrough"

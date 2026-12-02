@@ -17,6 +17,7 @@ mod effects;
 mod error;
 mod frame;
 mod hardware_jpeg;
+mod idle;
 mod jobs;
 mod motion;
 mod output_memory;
@@ -63,6 +64,7 @@ pub use error::{
 };
 pub use frame::{DeviceFrame, Dimensions, FrameRate, PixelFormat, VideoFrame};
 pub use hardware_jpeg::{DecodedJpeg, HardwareDecodeError, HardwareJpegDecoder, PendingJpeg};
+pub use idle::{IdleDelay, IdleDelayError};
 pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
     JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,

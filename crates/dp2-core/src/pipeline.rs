@@ -19,12 +19,12 @@ use crate::{
     ActiveModel, AsyncDepthEstimator, CaptureFormat, ChangeNotifier, ChangeSubscription, Clock,
     CompletedDepth, DepthError, DepthEstimator, DepthMap, Dimensions, EffectConfig,
     EffectDescriptor, EffectError, EffectRegistry, EstimatorSink, ExecutionProvider, FrameEffect,
-    FrameError, FrameRate, InputFrames, InputPreviewDemand, JobHandle, JobId, ModelControl,
-    ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, MotionCompensation, OutputDevice,
-    OutputPreviewDemand, OutputPreviewWatch, PipelineError, PreviewFrame, PreviewOutputFactory,
-    PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError, SourceFactory, SourceInfo,
-    SourceName, SourceStop, SourceTarget, Submission, VideoDeviceDescriptor, VideoFrame, VideoSink,
-    VideoSource, downsample_preview,
+    FrameError, FrameRate, IdleDelay, InputFrames, InputPreviewDemand, JobHandle, JobId,
+    ModelControl, ModelControlError, ModelDescriptor, ModelId, ModelsSnapshot, MotionCompensation,
+    OutputDevice, OutputPreviewDemand, OutputPreviewWatch, PipelineError, PreviewFrame,
+    PreviewOutputFactory, PreviewStage, PreviewWidth, SinkError, SinkInfo, SourceError,
+    SourceFactory, SourceInfo, SourceName, SourceStop, SourceTarget, Submission,
+    VideoDeviceDescriptor, VideoFrame, VideoSink, VideoSource, downsample_preview,
     source_state::{LeaseTaken, Phase, Queued, SourceGeneration, SourceSlot, SourceStep, Start},
 };
 
@@ -136,6 +136,12 @@ pub struct PipelineStatus {
     /// Whether effects move each depth map to the frame that they apply it
     /// to, where they can.
     pub motion_compensation: bool,
+    /// How long the camera publishes frames that nothing reads before the
+    /// daemon puts it on standby.
+    pub standby_after: IdleDelay,
+    /// How long the depth model stays loaded while the camera publishes no
+    /// frames.
+    pub release_model_after: IdleDelay,
 }
 
 impl PipelineStatus {
@@ -344,9 +350,69 @@ pub struct PipelineBuilder {
     input_preview: InputPreviewDemand,
     output_preview: OutputPreviewDemand,
     motion_compensation: MotionCompensation,
+    standby_after: IdleDelay,
+    release_model_after: IdleDelay,
 }
 
 impl PipelineBuilder {
+    /// Sets how long the camera publishes frames that nothing reads before
+    /// the daemon puts it on standby. The controller only reports the
+    /// delay: the daemon's task that follows the camera's readers acts on
+    /// it. Without this call the delay is [`IdleDelay::Never`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, IdleDelay, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .standby_after(IdleDelay::from_seconds(Some(10)))
+    /// .build()?;
+    ///
+    /// assert_eq!(controller.status().standby_after.seconds(), Some(10));
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub const fn standby_after(mut self, delay: IdleDelay) -> Self {
+        self.standby_after = delay;
+        self
+    }
+
+    /// Sets how long the depth model stays loaded while the camera
+    /// publishes no frames. The controller only reports the delay, as with
+    /// [`PipelineBuilder::standby_after`]. Without this call the delay is
+    /// [`IdleDelay::Never`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, IdleDelay, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .release_model_after(IdleDelay::from_seconds(Some(300)))
+    /// .build()?;
+    ///
+    /// assert_eq!(controller.status().release_model_after.seconds(), Some(300));
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub const fn release_model_after(mut self, delay: IdleDelay) -> Self {
+        self.release_model_after = delay;
+        self
+    }
+
     /// Uses `setting` as the controller's motion compensation setting, which
     /// the caller also gives to the effects that move depth maps. Without
     /// one, the setting starts off.
@@ -691,6 +757,8 @@ impl PipelineBuilder {
             frame_error: None,
             source_error: None,
             motion_compensation: self.motion_compensation.is_on(),
+            standby_after: self.standby_after,
+            release_model_after: self.release_model_after,
         };
         let depth = if self.model_control.is_some() {
             DepthSupply::Models(None)
@@ -769,6 +837,8 @@ impl PipelineController {
             input_preview: InputPreviewDemand::default(),
             output_preview: OutputPreviewDemand::default(),
             motion_compensation: MotionCompensation::new(false),
+            standby_after: IdleDelay::Never,
+            release_model_after: IdleDelay::Never,
         }
     }
 
@@ -1758,6 +1828,60 @@ impl PipelineController {
     pub fn set_motion_compensation(&self, on: bool) {
         self.inner.motion_compensation.set(on);
         self.update_status(|status| std::mem::replace(&mut status.motion_compensation, on) != on);
+    }
+
+    /// Changes how long the camera publishes frames that nothing reads
+    /// before the daemon puts it on standby. The status reports the delay,
+    /// and the daemon applies it at once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, IdleDelay, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// let mut changes = controller.subscribe_status();
+    /// controller.set_standby_after(IdleDelay::from_seconds(Some(60)));
+    /// futures_executor::block_on(changes.changed());
+    /// assert_eq!(controller.status().standby_after.seconds(), Some(60));
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_standby_after(&self, delay: IdleDelay) {
+        self.update_status(|status| std::mem::replace(&mut status.standby_after, delay) != delay);
+    }
+
+    /// Changes how long the depth model stays loaded while the camera
+    /// publishes no frames. The status reports the delay, and the daemon
+    /// applies it at once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{EffectConfig, EffectRegistry, IdleDelay, PipelineController, SinkInfo};
+    ///
+    /// let controller = PipelineController::new(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )?;
+    /// controller.set_release_model_after(IdleDelay::Never);
+    /// assert_eq!(controller.status().release_model_after, IdleDelay::Never);
+    /// # Ok::<(), dp2_core::EffectError>(())
+    /// ```
+    pub fn set_release_model_after(&self, delay: IdleDelay) {
+        self.update_status(|status| {
+            std::mem::replace(&mut status.release_model_after, delay) != delay
+        });
     }
 
     /// Lists all effects registered in the pipeline's [`EffectRegistry`].
@@ -3428,6 +3552,8 @@ mod tests {
                 frame_error: None,
                 source_error: None,
                 motion_compensation: false,
+                standby_after: IdleDelay::Never,
+                release_model_after: IdleDelay::Never,
             }
         );
         let published: Vec<(CameraState, String, u64)> = observer

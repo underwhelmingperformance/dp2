@@ -648,6 +648,14 @@ pub struct StatusSnapshot {
     /// Whether effects move each depth map to the frame that they apply it
     /// to, where they can. `SetMotionCompensation` changes it.
     pub motion_compensation: bool,
+    /// How many seconds the camera publishes frames that nothing reads
+    /// before the daemon puts it on standby, or null if it never does.
+    /// `SetStandbyAfter` changes it.
+    pub standby_after_seconds: Option<u64>,
+    /// How many seconds the depth model stays loaded while the camera
+    /// publishes no frames, or null if the daemon never unloads it.
+    /// `SetReleaseModelAfter` changes it.
+    pub release_model_after_seconds: Option<u64>,
 }
 
 impl From<&PipelineStatus> for StatusSnapshot {
@@ -686,6 +694,8 @@ impl From<&PipelineStatus> for StatusSnapshot {
             frame_error: value.frame_error.clone(),
             source_error: value.source_error.clone(),
             motion_compensation: value.motion_compensation,
+            standby_after_seconds: value.standby_after.seconds(),
+            release_model_after_seconds: value.release_model_after.seconds(),
         }
     }
 }

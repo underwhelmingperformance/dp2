@@ -368,7 +368,7 @@ msgstr ""
 msgid "In Use"
 msgstr ""
 
-#: src/linux/preview.rs:46
+#: src/linux/preview.rs:49
 msgid "Loading the model…"
 msgstr ""
 

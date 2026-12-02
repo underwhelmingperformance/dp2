@@ -40,6 +40,8 @@ pub(crate) fn status() -> StatusSnapshot {
         frame_error: None,
         source_error: None,
         motion_compensation: false,
+        standby_after_seconds: Some(10),
+        release_model_after_seconds: Some(300),
     }
 }
 
