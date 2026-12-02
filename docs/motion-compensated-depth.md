@@ -6,11 +6,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Motion-compensated depth
 
-Status: implemented for the effects on the GPU, as
-[What was built](#what-was-built) describes. The fill of uncertain areas and the
-CPU path are still to do. This note extends
-[gpu-frame-path.md](gpu-frame-path.md) and
-[inference-process.md](inference-process.md).
+Status: implemented for the effects on the GPU and on the CPU, as
+[What was built](#what-was-built) describes. The fill of uncertain areas was
+measured and left out. This note extends [gpu-frame-path.md](gpu-frame-path.md)
+and [inference-process.md](inference-process.md).
 
 ## Context
 
@@ -131,6 +130,7 @@ Differences from the proposal:
 
 - The vectors have no confidence, and uncertain areas are not filled. Every
   value of the moved map comes from the map.
+  [The fill was measured](#the-fill-of-uncertain-areas) and did not help.
 - The depth map visualiser uses each map as it is, because its pass has no frame
   to follow.
 - The status reports whether motion compensation is on (`motion_compensation`),
@@ -181,12 +181,31 @@ The numbers come from one clip, and they include the model's own variation from
 frame to frame, which no warp removes. Nobody has yet judged the result by eye
 on a camera during fast movement, which the list above asks for.
 
+### The fill of uncertain areas
+
+The proposal fills the areas where the estimate is uncertain from neighbouring
+depth. A prototype on the CPU marked a sample as uncertain when its window
+differs from the window that its vector points to by more than a threshold, and
+replaced the depth there in one of two ways: with the mean of the certain depths
+around it, weighted by how close their brightness is to the sample's, or with
+the farthest certain depth around it, because an area that movement reveals is
+usually background.
+
+On the same clip, with six frames between maps, the moved map differs from each
+frame's own map by 8.1% near edges. The weighted mean gives 8.1% to 10.0%,
+depending on the threshold and on the radius of three or six samples, and the
+farthest depth gives 8.3% to 19.3%. With three frames between maps the weighted
+mean gives 5.9% to 7.1% against 5.9%. Neither fill is better than the plain warp
+at any setting, and a stricter threshold makes both worse, because the depth
+that the warp brings to such a sample is more often right than the depth of its
+neighbours. The fill was therefore not built into the passes.
+
 ## Testing
 
 - The flow and warp passes get parity tests against CPU implementations on
   lavapipe in `gpu-passes`, as the other passes do: a known translation and a
   known rotation of a synthetic depth scene recover the moved depth within a
-  tolerance, and a disocclusion is filled from the matching side.
+  tolerance.
 - A pipeline test with a fake estimator checks that the reference follows the
   map's frame and that the warp switches off without a GPU.
 
