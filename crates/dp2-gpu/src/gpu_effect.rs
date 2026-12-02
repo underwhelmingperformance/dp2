@@ -18,8 +18,9 @@ use crate::{
 
 /// A built-in effect that runs on the GPU and falls back to its CPU
 /// implementation. The GPU handles RGBA and BGRA frames that come with a
-/// depth map. Other frames, effects that are not built in, and every frame
-/// after a GPU failure use the CPU implementation.
+/// depth map, which it resizes to the frame when the map has another size.
+/// Other frames, effects that are not built in, and every frame after a GPU
+/// failure use the CPU implementation.
 pub struct GpuEffect {
     cpu: Box<dyn FrameEffect>,
     built_in: Option<BuiltInEffect>,
@@ -246,9 +247,7 @@ impl FrameEffect for GpuEffect {
             PixelFormat::Bgra8 => Some(FrameLayout::Bgra8),
             PixelFormat::Rgb8 | PixelFormat::Bgr8 => None,
         };
-        if let (Some(built_in), Some(layout), Some(depth)) = (&self.built_in, layout, depth)
-            && depth.dimensions() == input.dimensions()
-        {
+        if let (Some(built_in), Some(layout), Some(depth)) = (&self.built_in, layout, depth) {
             match self.run_on_gpu(built_in, layout, input, depth) {
                 Ok(Some(output)) => {
                     return Ok(VideoFrame::on_device(

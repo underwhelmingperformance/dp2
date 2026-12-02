@@ -251,6 +251,76 @@ fn outputs_keep_their_imported_inputs_until_the_gpu_has_read_them()
     Ok(())
 }
 
+#[rstest]
+#[case::fog(BuiltInEffect::DepthFog(DepthFogConfig::default()))]
+#[case::background_blur(BuiltInEffect::BackgroundBlur(BackgroundBlurConfig {
+    blur_radius: 6,
+    threshold_meters: None,
+}))]
+#[case::relight(BuiltInEffect::DepthRelight(DepthRelightConfig {
+    preset: RelightPreset::Studio,
+}))]
+#[case::depth_map(BuiltInEffect::DepthMap(DepthMapConfig::default()))]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn wrapped_effects_resize_a_depth_map_of_the_models_size(
+    #[case] built_in: BuiltInEffect,
+    #[values((20, 15), (64, 48))] depth_size: (u32, u32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dimensions = Dimensions::new(45, 30)?;
+    let (pixels, _) = scene(45, 30);
+    let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, pixels)?;
+    let (_, mut depths) = scene(depth_size.0 as usize, depth_size.1 as usize);
+    depths[5] = f32::INFINITY;
+    // A corner where every sample is unusable and one is infinite.
+    depths[0] = f32::INFINITY;
+    depths[1] = 0.0;
+    let model_sized = DepthMap::new(
+        Dimensions::new(depth_size.0, depth_size.1)?,
+        depths.clone(),
+        500.0,
+    )?;
+    let reversed = DepthMap::new(
+        model_sized.dimensions(),
+        depths.into_iter().rev().collect(),
+        500.0,
+    )?;
+    let cpu = effect_for(&built_in)?;
+    // The second frame uses the same depth map as the first, and the fourth
+    // a map of the frame's own size.
+    let maps = [
+        model_sized.clone(),
+        model_sized,
+        reversed.clone(),
+        reversed.at(dimensions),
+    ];
+    let expected = maps
+        .iter()
+        .map(|map| cpu.apply(&frame, Some(map)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let wrapped = GpuEffect::wrap(&context, effect_for(&built_in)?);
+    let actual = maps
+        .iter()
+        .map(|map| wrapped.apply(&frame, Some(map)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let on_the_gpu: Vec<bool> = actual
+        .iter()
+        .map(|frame| frame.device().is_some())
+        .collect();
+    let differences = expected
+        .iter()
+        .zip(&actual)
+        .map(|(cpu, gpu)| Ok(mismatches(cpu.data()?, gpu.data()?)))
+        .collect::<Result<Vec<_>, dp2_core::FrameError>>()?;
+    assert_eq!(
+        (on_the_gpu, differences),
+        (vec![true; 4], vec![Vec::new(); 4])
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
 fn each_new_depth_map_reaches_the_gpu() -> Result<(), Box<dyn std::error::Error>> {

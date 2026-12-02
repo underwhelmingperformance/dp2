@@ -20,7 +20,7 @@ use crate::{
     DepthInput, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose, PassInput,
     box_blur::BoxBlur,
     depth_bounds::DepthBounds,
-    depth_input::UploadedDepth,
+    depth_input::{DepthChange, FrameDepth},
     depth_map::stop_bytes,
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
@@ -104,8 +104,7 @@ struct PixelEffectPass {
     blurs: Vec<BoxBlur>,
     thumbnailer: Option<Thumbnailer>,
     pixels: HostBuffer,
-    depth: HostBuffer,
-    uploaded: UploadedDepth,
+    depth: FrameDepth,
     settings: HostBuffer,
     frames: FramePool,
     context: Arc<GpuContext>,
@@ -134,11 +133,7 @@ impl PixelEffectPass {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryPurpose::Upload,
         )?;
-        let depth = buffer(
-            len * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryPurpose::Upload,
-        )?;
+        let depth = FrameDepth::new(context, dimensions)?;
         let settings = buffer(
             settings_len,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -146,13 +141,13 @@ impl PixelEffectPass {
         )?;
         let frames = FramePool::new(context, dimensions);
         let output = frames.take()?;
-        let statistics = Statistics::new(context, statistic, dimensions, depth.buffer)?;
+        let statistics = Statistics::new(context, statistic, dimensions, depth.buffer())?;
         let blurs = (0..blur_count)
             .map(|_| BoxBlur::new(context, dimensions, pixels.buffer))
             .collect::<Result<Vec<_>, _>>()?;
         let mut bindings = vec![
             Binding::Storage(pixels.buffer),
-            Binding::Storage(depth.buffer),
+            Binding::Storage(depth.buffer()),
             Binding::Uniform(settings.buffer),
             Binding::Storage(output.buffer()),
             Binding::Storage(statistics.result()),
@@ -175,7 +170,6 @@ impl PixelEffectPass {
             thumbnailer,
             pixels,
             depth,
-            uploaded: UploadedDepth::default(),
             settings,
             frames,
             context: Arc::clone(context),
@@ -193,7 +187,6 @@ impl PixelEffectPass {
         depth: DepthInput<'_>,
         settings: &[u8],
     ) -> Result<GpuFrame, GpuError> {
-        let depth_len = depth.values().len();
         if input.layout() != self.layout {
             return Err(GpuError::WrongLayout {
                 expected: self.layout,
@@ -206,12 +199,6 @@ impl PixelEffectPass {
                 actual: input.dimensions(),
             });
         }
-        if depth_len != self.dimensions.pixel_count() {
-            return Err(GpuError::WrongDepthLength {
-                expected: self.dimensions.pixel_count(),
-                actual: depth_len,
-            });
-        }
         self.submission.wait_for_previous()?;
         let source = match input {
             PassInput::Host(frame) => {
@@ -221,7 +208,7 @@ impl PixelEffectPass {
             PassInput::Gpu(frame) if frame.is_on(&self.context) => frame.buffer(),
             PassInput::Gpu(_) => return Err(GpuError::OtherDevice),
         };
-        self.uploaded.write(&mut self.depth, depth);
+        let depth_change = self.depth.prepare(depth)?;
         self.settings.write(0, settings);
         let output = self.frames.take()?;
         let device = self.context.device();
@@ -242,6 +229,8 @@ impl PixelEffectPass {
         };
         let recording = EffectRecording {
             blurs: &self.blurs,
+            depth: &self.depth,
+            depth_change,
             statistics: &self.statistics,
             pipeline: &self.pipeline,
             descriptors: &self.descriptors,
@@ -285,6 +274,8 @@ impl PixelEffectPass {
 /// The objects that a per-pixel effect's command buffer refers to.
 struct EffectRecording<'pass> {
     blurs: &'pass [BoxBlur],
+    depth: &'pass FrameDepth,
+    depth_change: DepthChange,
     statistics: &'pass Statistics,
     pipeline: &'pass Pipeline,
     descriptors: &'pass DescriptorSet,
@@ -293,8 +284,11 @@ struct EffectRecording<'pass> {
 }
 
 impl EffectRecording<'_> {
-    /// Records the blurs, the statistic and the effect, and makes the
-    /// output readable by the frame's readers.
+    /// Records the blurs, the resize of a new depth map of another size, the
+    /// statistic and the effect, and makes the output readable by the
+    /// frame's readers. The statistic depends only on the depth, so a frame
+    /// that uses the same depth map as the previous one reads the result
+    /// that is already in the statistic's buffer.
     fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
         for blur in self.blurs {
             blur.record(device, command_buffer);
@@ -316,7 +310,30 @@ impl EffectRecording<'_> {
                 );
             }
         }
-        self.statistics.record(device, command_buffer);
+        if self.depth_change == DepthChange::Resized {
+            self.depth.record_resize(device, command_buffer);
+            let resized = [buffer_barrier(
+                self.depth.buffer(),
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )];
+            // SAFETY: the command buffer is recording, and the buffer lives
+            // as long as the pass.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &resized,
+                    &[],
+                );
+            }
+        }
+        if self.depth_change != DepthChange::Unchanged {
+            self.statistics.record(device, command_buffer);
+        }
         let to_effect = [buffer_barrier(
             self.statistics.result(),
             vk::AccessFlags::SHADER_WRITE,
