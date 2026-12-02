@@ -115,14 +115,23 @@ async fn monitor(
         }
     };
 
-    tokio::select! {
+    let status = tokio::select! {
         biased;
-        _ = interrupt.recv() => warn!("received another shutdown signal"),
-        _ = terminate.recv() => warn!("received another shutdown signal"),
-        () = deadline => error!(?SHUTDOWN_LIMIT, "the daemon exceeded its shutdown deadline"),
+        _ = interrupt.recv() => {
+            warn!("received another shutdown signal");
+            0
+        }
+        _ = terminate.recv() => {
+            warn!("received another shutdown signal");
+            0
+        }
+        () = deadline => {
+            error!(?SHUTDOWN_LIMIT, "the daemon exceeded its shutdown deadline");
+            1
+        }
         () = cleanup => return,
-    }
-    process::exit(0);
+    };
+    process::exit(status);
 }
 
 fn notify(message: &[u8]) {
