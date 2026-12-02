@@ -1089,6 +1089,18 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), std::io::Error> {
 
     match std::fs::symlink_metadata(socket_path) {
         Ok(meta) if meta.file_type().is_socket() => {
+            // A socket that accepts a connection belongs to a running daemon
+            // or to systemd's socket unit, and removing it would cut clients
+            // off from that listener.
+            if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "something already listens on '{}': stop that daemon or its socket unit, or choose another socket",
+                        socket_path.display()
+                    ),
+                ));
+            }
             std::fs::remove_file(socket_path)?;
         }
         Ok(_) => {
@@ -1128,6 +1140,25 @@ mod tests {
 
     use super::*;
     use crate::Dp2VarlinkClient;
+
+    #[test]
+    fn a_socket_that_something_listens_on_is_left_in_place()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp2");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+
+        let with_a_listener = prepare_socket_path(&path).map_err(|err| err.kind());
+        let kept = path.exists();
+        drop(listener);
+        let abandoned = prepare_socket_path(&path).map_err(|err| err.kind());
+
+        assert_eq!(
+            (with_a_listener, kept, abandoned, path.exists()),
+            (Err(std::io::ErrorKind::AddrInUse), true, Ok(()), false)
+        );
+        Ok(())
+    }
 
     fn test_controller() -> Result<PipelineController, dp2_core::EffectError> {
         PipelineController::new(
