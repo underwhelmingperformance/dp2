@@ -19,6 +19,7 @@ export type ToggleSubtitle =
   | { kind: "choose_input" }
   | { kind: "no_active_seat" }
   | { kind: "waiting_for_model" }
+  | { kind: "loading_model" }
   | { kind: "no_effect" }
   | { kind: "effect"; name: string };
 
@@ -47,7 +48,15 @@ export function toggleView(state: DaemonState): ToggleView {
     return { checked: true, subtitle: { kind: "choose_input" } };
   }
   if (camera === "waiting_for_model") {
-    return { checked: true, subtitle: { kind: "waiting_for_model" } };
+    const loading = (state.models?.jobs ?? []).some(
+      (job) =>
+        job.state !== "finished" &&
+        (job.kind === "select_model" || job.kind === "restart_model"),
+    );
+    return {
+      checked: true,
+      subtitle: { kind: loading ? "loading_model" : "waiting_for_model" },
+    };
   }
   const id = state.status?.active_effect.id;
   if (id === undefined || id === PASSTHROUGH) {
@@ -55,6 +64,15 @@ export function toggleView(state: DaemonState): ToggleView {
   }
   const name = state.effects.find((effect) => effect.id === id)?.name ?? id;
   return { checked: true, subtitle: { kind: "effect", name } };
+}
+
+/**
+ * Whether the camera publishes video to applications. While the effect waits
+ * for a model, it publishes frames in which the effect has no depth.
+ */
+export function publishesVideo(state: DaemonState): boolean {
+  const camera = state.status?.state;
+  return camera === "streaming" || camera === "waiting_for_model";
 }
 
 export interface IndicatorView {
@@ -72,7 +90,7 @@ export function indicatorView(
   state: DaemonState,
   ledger: JobLedger,
 ): IndicatorView {
-  const streaming = state.status?.state === "streaming";
+  const streaming = publishesVideo(state);
   const download =
     ledger.download === null ? null : { fraction: ledger.download.fraction };
   const failed = ledger.failed && download === null;

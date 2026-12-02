@@ -5,7 +5,7 @@
 import { expect, it } from "vitest";
 
 import { JobLedger } from "../src/jobLedger.js";
-import { menuBody, toggleView } from "../src/views.js";
+import { indicatorView, menuBody, toggleView } from "../src/views.js";
 import { catalogue, daemon, EFFECTS, job, models, status } from "./daemon.js";
 
 it.each([
@@ -35,6 +35,34 @@ it.each([
     { checked: true, subtitle: { kind: "no_active_seat" } },
   ],
   [
+    "the effect waits for a model and none is loading",
+    {
+      status: status({ state: "waiting_for_model" }),
+      models: models(catalogue()),
+    },
+    { checked: true, subtitle: { kind: "waiting_for_model" } },
+  ],
+  [
+    "the effect waits for a model that is loading",
+    {
+      status: status({ state: "waiting_for_model" }),
+      models: models(catalogue(), [
+        job({ id: 1, kind: "select_model", model: "s" }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "loading_model" } },
+  ],
+  [
+    "the effect waits for the model's process to start again",
+    {
+      status: status({ state: "waiting_for_model" }),
+      models: models(catalogue(), [
+        job({ id: 2, kind: "restart_model", model: "s" }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "loading_model" } },
+  ],
+  [
     "an effect runs",
     {
       status: status({ active_effect: { id: "background-blur" } }),
@@ -49,6 +77,22 @@ it.each([
   ],
 ])("shows the camera's state when %s", (_, parts, expected) => {
   expect(toggleView(daemon(parts))).toStrictEqual(expected);
+});
+
+it.each([
+  ["streaming", true],
+  ["waiting_for_model", true],
+  ["waiting_for_source", false],
+  ["stopped", false],
+])("shows the indicator while the camera publishes video: %s", (state, on) => {
+  expect(
+    indicatorView(daemon({ status: status({ state }) }), new JobLedger()),
+  ).toStrictEqual({
+    visible: on,
+    streaming: on,
+    download: null,
+    failed: false,
+  });
 });
 
 it("offers the guided setup while no model is downloaded", () => {

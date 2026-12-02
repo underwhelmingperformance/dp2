@@ -27,6 +27,8 @@ export function subtitleText(subtitle: ToggleSubtitle): string {
       return _("No active local session");
     case "waiting_for_model":
       return _("Waiting for a model");
+    case "loading_model":
+      return _("Loading the model…");
     case "no_effect":
       return _("No effect");
     case "effect":

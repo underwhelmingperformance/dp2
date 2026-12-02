@@ -173,7 +173,11 @@ impl EffectsPage {
     fn render_preview(&self, state: &SettingsState) {
         let camera = state.status().map(|status| status.state);
         match (state.preview(PreviewStage::Output), camera) {
-            (Some(frame), Some(CameraStateInfo::Streaming)) => self.preview.show_frame(frame),
+            // While the effect waits for a model, the camera publishes
+            // frames in which the effect has no depth.
+            (Some(frame), Some(CameraStateInfo::Streaming | CameraStateInfo::WaitingForModel)) => {
+                self.preview.show_frame(frame);
+            }
             (_, Some(CameraStateInfo::Stopped | CameraStateInfo::Exited) | None) => {
                 self.preview.show_placeholder(
                     &gettext("Camera Is Off"),
@@ -184,7 +188,7 @@ impl EffectsPage {
                 &gettext("No Input Selected"),
                 &gettext("Choose a camera or a video file."),
             ),
-            (_, Some(CameraStateInfo::WaitingForModel)) => self.preview.show_placeholder(
+            (None, Some(CameraStateInfo::WaitingForModel)) => self.preview.show_placeholder(
                 &gettext("Waiting for a Model"),
                 &gettext("The effect starts when its depth model is ready."),
             ),
