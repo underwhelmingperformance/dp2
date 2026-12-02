@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use crate::{DeviceFrame, Dimensions, FrameError, SinkError, VideoFrame, VideoSink};
+use crate::{DeviceFrame, Dimensions, FrameError, PixelFormat, SinkError, VideoFrame, VideoSink};
 
 /// The point in the pipeline that a preview shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -264,7 +264,13 @@ pub fn downsample_preview(
         .filter(|thumbnail| thumbnail.dimensions().width() >= dst_w)
         .map(|thumbnail| VideoFrame::on_device(thumbnail, frame.timestamp_ns(), frame.sequence()));
     let source = thumbnail.as_ref().unwrap_or(frame);
-    let rgb = source.to_rgb8()?;
+    let data = source.data()?;
+    let stride = source.stride();
+    let bytes_per_pixel = source.format().bytes_per_pixel();
+    let [red, green, blue] = match source.format() {
+        PixelFormat::Rgba8 | PixelFormat::Rgb8 => [0, 1, 2],
+        PixelFormat::Bgra8 | PixelFormat::Bgr8 => [2, 1, 0],
+    };
 
     let src_width = source.dimensions().width() as usize;
     let src_height = source.dimensions().height() as usize;
@@ -273,11 +279,10 @@ pub fn downsample_preview(
 
     let mut rgba = Vec::with_capacity(dst_width * dst_height * 4);
     for y in 0..dst_height {
-        let src_y = (y * src_height) / dst_height;
+        let row = &data[((y * src_height) / dst_height) * stride..];
         for x in 0..dst_width {
-            let src_x = (x * src_width) / dst_width;
-            let idx = (src_y * src_width + src_x) * 3;
-            rgba.extend_from_slice(&[rgb[idx], rgb[idx + 1], rgb[idx + 2], 255]);
+            let pixel = &row[((x * src_width) / dst_width) * bytes_per_pixel..];
+            rgba.extend_from_slice(&[pixel[red], pixel[green], pixel[blue], 255]);
         }
     }
 
@@ -296,7 +301,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{PixelFormat, testing::FakeDeviceFrame};
+    use crate::testing::FakeDeviceFrame;
+
+    #[rstest]
+    #[case::rgb(PixelFormat::Rgb8, vec![1, 2, 3, 4, 5, 6])]
+    #[case::bgr(PixelFormat::Bgr8, vec![3, 2, 1, 6, 5, 4])]
+    #[case::rgba(PixelFormat::Rgba8, vec![1, 2, 3, 9, 4, 5, 6, 9])]
+    #[case::bgra(PixelFormat::Bgra8, vec![3, 2, 1, 9, 6, 5, 4, 9])]
+    fn a_preview_has_opaque_rgba_pixels_whatever_the_frames_format(
+        #[case] format: PixelFormat,
+        #[case] pixels: Vec<u8>,
+    ) -> Result<(), FrameError> {
+        let frame = VideoFrame::packed(Dimensions::new(2, 1)?, format, 0, 5, pixels)?;
+
+        let preview = downsample_preview(&frame, PreviewWidth::MIN)?;
+
+        assert_eq!(
+            preview,
+            PreviewFrame {
+                dimensions: Dimensions::new(2, 1)?,
+                rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+                sequence: 5,
+            }
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::as_wide_as_the_thumbnail(32, (32, 2), 9, 0)]
