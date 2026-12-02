@@ -223,6 +223,41 @@ fn a_streaming_session_gives_the_same_depth_with_its_state_in_device_memory()
     Ok(())
 }
 
+/// A plugin frees a tensor in its device's memory through an allocator that
+/// belongs to its session. The WebGPU plugin crashes when the tensor is
+/// released after the session.
+#[test]
+#[ignore = "needs a streaming Depth Pro 2 model, a GPU and the WebGPU plugin in DP2_TEST_WEBGPU_PLUGIN"]
+fn a_session_releases_its_state_in_device_memory_before_the_plugins_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(
+        env::var_os("DP2_TEST_STREAMING_MODEL").ok_or("DP2_TEST_STREAMING_MODEL is not set")?,
+    );
+    let plugin =
+        env::var_os("DP2_TEST_WEBGPU_PLUGIN").ok_or("DP2_TEST_WEBGPU_PLUGIN is not set")?;
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::WebGpu,
+        provider_libraries: vec![PathBuf::from(plugin)],
+        state_memory: StateMemory::Device,
+        ..DepthPro2Config::new(model)
+    };
+    load_onnx_runtime(&config)?;
+    let mut session = DepthSession::load(&config)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), session.graph_spec().input_dimensions)?;
+    // The second frame makes the session allocate both sets of state tensors.
+    for _ in 0..2 {
+        session.infer(&pixels.view(), Some(500.0))?;
+    }
+    let state_memory = session.state_memory();
+
+    drop(session);
+
+    assert_eq!(state_memory, StateMemory::Device);
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs a streaming Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
 fn a_half_precision_variant_passes_its_state_in_half_precision()

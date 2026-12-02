@@ -313,13 +313,16 @@ struct FocalSession {
 /// temporal state between calls. Everything that depends on the frame, such
 /// as preprocessing and resizing the depth map, happens outside it.
 pub struct DepthSession {
-    _env: Environment,
+    // Fields drop in this order. A plugin frees a state tensor in its
+    // device's memory through an allocator that belongs to the session, so
+    // the state goes before the session, and both go before the environment.
+    state: StreamState,
     session: Session,
+    focal_model: Option<FocalSession>,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     device_memory: DeviceMemory,
-    focal_model: Option<FocalSession>,
-    state: StreamState,
+    _env: Environment,
 }
 
 /// A loaded Depth Pro 2 model that turns input tensors into raw depth at
