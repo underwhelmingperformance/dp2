@@ -2186,6 +2186,14 @@ impl PipelineController {
     }
 
     /// Records that the source was dropped because the camera stopped.
+    /// Records that the frame thread took a replacement source, which has
+    /// not delivered a frame yet.
+    pub(crate) fn source_switched(&self) {
+        self.mark_depth_stale();
+        self.interrupt_frame_stream();
+        self.publish_state();
+    }
+
     pub(crate) fn source_released(&self) {
         self.inner.source.released();
         self.interrupt_frame_stream();

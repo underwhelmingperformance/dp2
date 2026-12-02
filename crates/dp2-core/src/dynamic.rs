@@ -80,8 +80,7 @@ impl VideoSource for DynamicVideoSource {
                     }
                     self.current = Some(replacement);
                     self.generation = generation;
-                    self.controller.request_depth_reset();
-                    self.controller.interrupt_frame_stream();
+                    self.controller.source_switched();
                 }
                 SourceStep::Read => {}
             }
@@ -1169,6 +1168,36 @@ mod tests {
                 0,
                 Some(SourceName::new("cam1")?)
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_waits_for_a_source_between_a_switch_and_its_first_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Stoppable {
+            controller, sink, ..
+        } = stoppable_pipeline(2)?;
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            sink,
+            FakeDepthEstimator::constant(2.0, 500.0),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+        pipeline.step()?;
+        let streaming = controller.status().state;
+
+        controller.switch_source(&SourceTarget::named("cam1")?)?;
+        // The frame thread takes the replacement before it reads a frame
+        // from it, as `DynamicVideoSource::next_frame` does.
+        let activated = matches!(controller.next_source_step(true), SourceStep::Switch(..));
+        controller.source_switched();
+
+        assert_eq!(
+            (streaming, activated, controller.status().state),
+            (CameraState::Streaming, true, CameraState::WaitingForSource)
         );
         Ok(())
     }
