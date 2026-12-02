@@ -28,6 +28,9 @@ pub struct SupervisedSession {
     backoff: Backoff,
     last_failure_was_oom: bool,
     provider_failures: u32,
+    /// Whether the session stopped its child on request, so the absence of
+    /// a child is not a restart in progress.
+    released: bool,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
@@ -106,6 +109,7 @@ impl SupervisedSession {
             backoff: Backoff::default(),
             last_failure_was_oom: false,
             provider_failures: 0,
+            released: false,
         })
     }
 
@@ -155,6 +159,9 @@ impl SupervisedSession {
                 } else {
                     InferenceError::Restarting
                 });
+            }
+            if std::mem::take(&mut self.released) {
+                self.restarts.restarting();
             }
             match RemoteSession::start_with(&self.settings, &self.config) {
                 Ok(session) => {
@@ -312,11 +319,18 @@ impl TensorSession for SupervisedSession {
             session.reset();
         }
     }
+
+    fn release(&mut self) {
+        if self.session.take().is_some() {
+            info!("stopped the inference process until a frame needs it");
+            self.released = true;
+        }
+    }
 }
 
 impl Drop for SupervisedSession {
     fn drop(&mut self) {
-        if self.session.is_none() {
+        if self.session.is_none() && !self.released {
             self.restarts.closed();
         }
     }

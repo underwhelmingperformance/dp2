@@ -780,7 +780,7 @@ async fn run_daemon_until_shutdown(
 
     #[cfg(target_os = "linux")]
     let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
-    let following_readers = standby::spawn(&controller, readers, args.standby_after);
+    let following_readers = standby::spawn(&controller, readers, args.into(), estimator.releaser());
 
     let status = run_pipeline_and_serve(
         source,

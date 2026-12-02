@@ -188,6 +188,16 @@ goes on standby, so a frame from before the standby is never sent.
 `--standby-after` or `DP2_STANDBY_AFTER` changes the delay in seconds, and
 `never` keeps the camera on. `Stop` switches a camera on standby off.
 
+Once the camera has published no frames for five minutes, because it is on
+standby, switched off or without a source, the daemon also stops the inference
+process, which frees the model's memory ([the inference process][release]). The
+model stays the active model. The next frame that needs depth starts a new
+process, and the frames until its first depth map are published without a known
+depth, as at start-up. `--release-model-after` or `DP2_RELEASE_MODEL_AFTER`
+changes the delay in seconds, and `never` keeps the process.
+
+[release]: inference-process.md#restarts
+
 The daemon creates the `dp2-depth` virtual camera when it publishes its first
 frame. Requesting the effect or the source that is already selected leaves the
 pipeline unchanged.

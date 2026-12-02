@@ -317,6 +317,44 @@ fn a_killed_child_is_started_again_after_the_backoff() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
+fn a_released_session_stops_its_child_and_starts_one_for_the_next_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let restarts = Arc::new(SpyRestarts::default());
+    let mut session = SupervisedSession::start(
+        &dp2_executable(),
+        &child_config()?,
+        Arc::new(FakeClock::with_step(Duration::ZERO)),
+        restarts.clone(),
+        OutcomeRecorder::disabled(),
+    )?;
+    let pixels = Array4::<f32>::zeros((1, 3, 480, 640));
+    let first = session.pid().ok_or("the first child has no process ID")?;
+
+    session.release();
+    let first_runs = Command::new("kill")
+        .args(["-0", &first.to_string()])
+        .status()?
+        .success();
+    let released = (session.pid(), first_runs, restarts.events());
+    let reloaded = Outcome::from(session.infer(&pixels.view(), Some(500.0)));
+    let second = session.pid().ok_or("the second child has no process ID")?;
+    session.release();
+    drop(session);
+
+    assert_eq!(
+        (released, reloaded, first == second, restarts.events()),
+        (
+            (None, false, vec![]),
+            Outcome::Depth,
+            false,
+            vec!["restarting", "restarted"]
+        )
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the inference-child check provides"]
 fn a_hung_child_is_killed_at_the_deadline() -> Result<(), Box<dyn std::error::Error>> {
     let clock = Arc::new(FakeClock::with_step(Duration::ZERO));
     let mut session = SupervisedSession::start(

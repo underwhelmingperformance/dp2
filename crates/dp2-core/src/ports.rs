@@ -426,6 +426,12 @@ pub trait DepthEstimator: Send {
 
     /// Resets any temporal state kept between consecutive video frames.
     fn reset(&mut self);
+
+    /// Frees what the estimator can load again, such as the process that
+    /// runs its model. The next [`DepthEstimator::estimate`] loads it again.
+    /// The daemon asks for this once the camera has published no frames for
+    /// some time. An estimator with nothing to free does nothing.
+    fn release(&mut self) {}
 }
 
 /// Discovers, opens, and imports video sources at runtime.

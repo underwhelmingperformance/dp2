@@ -4,7 +4,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
     num::NonZeroU32,
     path::{Path, PathBuf},
     str::FromStr,
@@ -300,9 +299,22 @@ pub struct RunArgs {
         long,
         env = "DP2_STANDBY_AFTER",
         value_name = "SECONDS|never",
-        default_value_t
+        default_value = "10"
     )]
-    pub standby_after: StandbyAfter,
+    pub standby_after: IdleDelay,
+
+    /// How many seconds the depth model stays loaded while the camera
+    /// publishes no frames, because it is on standby, switched off, or has
+    /// no input. After that the daemon stops the process that runs the
+    /// model, and the next frame starts it again. `never` keeps the model
+    /// loaded.
+    #[arg(
+        long,
+        env = "DP2_RELEASE_MODEL_AFTER",
+        value_name = "SECONDS|never",
+        default_value = "300"
+    )]
+    pub release_model_after: IdleDelay,
 
     /// Base URL of the Hugging Face Hub or a compatible mirror, used for
     /// model downloads.
@@ -1068,79 +1080,81 @@ fn parse_key_val(raw: &str) -> Result<(String, String), ParameterArgError> {
     Ok((key.to_string(), value.to_string()))
 }
 
-/// How long the camera stays on while nothing reads its video, from
-/// `--standby-after`.
+/// How long the daemon keeps something that is not in use before it releases
+/// it, from `--standby-after` and `--release-model-after`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StandbyAfter {
-    /// The camera stays on.
+pub enum IdleDelay {
+    /// The daemon never releases it.
     Never,
-    /// The camera goes on standby after this long.
-    Delay(Duration),
+    /// The daemon releases it after this long.
+    After(Duration),
 }
 
-impl Default for StandbyAfter {
-    fn default() -> Self {
-        Self::Delay(Duration::from_secs(10))
-    }
-}
-
-impl fmt::Display for StandbyAfter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl IdleDelay {
+    /// The delay, or `None` for [`IdleDelay::Never`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use dp2::IdleDelay;
+    ///
+    /// assert_eq!(
+    ///     [
+    ///         IdleDelay::After(Duration::from_secs(10)).delay(),
+    ///         IdleDelay::Never.delay()
+    ///     ],
+    ///     [Some(Duration::from_secs(10)), None]
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn delay(self) -> Option<Duration> {
         match self {
-            Self::Never => f.write_str("never"),
-            Self::Delay(delay) => write!(f, "{}", delay.as_secs()),
+            Self::Never => None,
+            Self::After(delay) => Some(delay),
         }
     }
 }
 
-/// Why a `--standby-after` value is neither a number of seconds nor `never`.
+/// Why an idle delay is neither a number of seconds nor `never`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("expected a number of seconds or 'never', got '{0}'")]
-pub struct StandbyAfterError(String);
+pub struct IdleDelayError(String);
 
 /// Parses a number of seconds or `never`.
 ///
 /// # Errors
 ///
-/// Returns a [`StandbyAfterError`] for any other value.
+/// Returns an [`IdleDelayError`] for any other value.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::time::Duration;
 ///
-/// use dp2::StandbyAfter;
+/// use dp2::IdleDelay;
 ///
 /// assert_eq!(
-///     [
-///         "30".parse::<StandbyAfter>()?,
-///         "never".parse()?,
-///         StandbyAfter::default().to_string().parse()?
-///     ],
-///     [
-///         StandbyAfter::Delay(Duration::from_secs(30)),
-///         StandbyAfter::Never,
-///         StandbyAfter::Delay(Duration::from_secs(10))
-///     ]
+///     ["30".parse::<IdleDelay>()?, "never".parse()?],
+///     [IdleDelay::After(Duration::from_secs(30)), IdleDelay::Never]
 /// );
 /// assert_eq!(
-///     "soon"
-///         .parse::<StandbyAfter>()
-///         .map_err(|err| err.to_string()),
+///     "soon".parse::<IdleDelay>().map_err(|err| err.to_string()),
 ///     Err("expected a number of seconds or 'never', got 'soon'".to_owned())
 /// );
-/// # Ok::<(), dp2::StandbyAfterError>(())
+/// # Ok::<(), dp2::IdleDelayError>(())
 /// ```
-impl FromStr for StandbyAfter {
-    type Err = StandbyAfterError;
+impl FromStr for IdleDelay {
+    type Err = IdleDelayError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         if raw == "never" {
             return Ok(Self::Never);
         }
         raw.parse()
-            .map(|seconds| Self::Delay(Duration::from_secs(seconds)))
-            .map_err(|_| StandbyAfterError(raw.into()))
+            .map(|seconds| Self::After(Duration::from_secs(seconds)))
+            .map_err(|_| IdleDelayError(raw.into()))
     }
 }
 

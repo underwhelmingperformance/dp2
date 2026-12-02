@@ -31,7 +31,9 @@ mod source_stop;
 pub mod testing;
 
 pub use accelerator::{ActiveModel, ComputeDevice, ExecutionProvider};
-pub use async_depth::{AsyncDepthEstimator, CompletedDepth, Submission, ThreadedDepth};
+pub use async_depth::{
+    AsyncDepthEstimator, CompletedDepth, EstimatorRelease, Submission, ThreadedDepth,
+};
 pub use capture::{
     CaptureFormat, CapturedFrame, CapturedPixels, CpuImporter, DmaBufPlane, FrameImport,
     FrameImporter, ImportError, YuvMatrix, YuvRange,

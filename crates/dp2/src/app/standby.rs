@@ -4,11 +4,13 @@
 
 use std::time::Duration;
 
-use dp2_core::{CameraDemand, CameraState, OutputPreviewDemand, PipelineController};
+use dp2_core::{
+    CameraDemand, CameraState, EstimatorRelease, OutputPreviewDemand, PipelineController,
+};
 use tokio::{task::JoinHandle, time::Instant};
 use tracing::warn;
 
-use crate::StandbyAfter;
+use crate::RunArgs;
 
 /// What reads the frames that the virtual camera publishes.
 #[derive(Clone, Default)]
@@ -25,32 +27,64 @@ impl Readers {
     }
 }
 
-/// Starts the task that puts the camera on standby while nothing reads it.
-/// With [`StandbyAfter::Never`] the camera stays on and no task starts.
-pub(super) fn spawn(
-    controller: &PipelineController,
-    readers: Readers,
-    after: StandbyAfter,
-) -> Option<JoinHandle<()>> {
-    match after {
-        StandbyAfter::Delay(delay) => Some(tokio::spawn(follow_readers(
-            controller.clone(),
-            readers,
-            delay,
-        ))),
-        StandbyAfter::Never => None,
+/// How long the daemon keeps what is not in use. `None` keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Delays {
+    /// How long the camera publishes frames that nothing reads before it
+    /// goes on standby.
+    pub(super) standby: Option<Duration>,
+    /// How long the depth model stays loaded while the camera publishes no
+    /// frames.
+    pub(super) release_model: Option<Duration>,
+}
+
+impl From<&RunArgs> for Delays {
+    fn from(args: &RunArgs) -> Self {
+        Self {
+            standby: args.standby_after.delay(),
+            release_model: args.release_model_after.delay(),
+        }
     }
 }
 
-/// Puts the camera on standby once nothing has read its frames for `delay`,
-/// and wakes it when a reader appears. Returns when shutdown is requested.
-async fn follow_readers(controller: PipelineController, readers: Readers, delay: Duration) {
+/// Starts the task that puts the camera on standby while nothing reads it,
+/// and asks for `release` while the camera publishes no frames. No task
+/// starts when `delays` keeps both.
+pub(super) fn spawn(
+    controller: &PipelineController,
+    readers: Readers,
+    delays: Delays,
+    release: EstimatorRelease,
+) -> Option<JoinHandle<()>> {
+    (delays.standby.is_some() || delays.release_model.is_some()).then(|| {
+        tokio::spawn(follow_readers(
+            controller.clone(),
+            readers,
+            delays,
+            move || release.request(),
+        ))
+    })
+}
+
+/// Puts the camera on standby once nothing has read its frames for
+/// `delays.standby`, and wakes it when a reader appears. Calls
+/// `release_model` once the camera has published no frames for
+/// `delays.release_model`, and again after each further delay, so a model
+/// that was installed in between is released too. Returns when shutdown is
+/// requested.
+async fn follow_readers(
+    controller: PipelineController,
+    readers: Readers,
+    delays: Delays,
+    release_model: impl Fn(),
+) {
     let mut camera = readers.camera.subscribe();
     let mut previews = readers.previews.subscribe();
     let mut status = controller.subscribe_status();
     let mut sources = controller.subscribe_sources();
     let shutdown = controller.shutdown_signal();
     let mut unread_since = None;
+    let mut quiet_since = None;
     loop {
         let state = controller.status().state;
         let read = readers.any();
@@ -58,7 +92,9 @@ async fn follow_readers(controller: PipelineController, readers: Readers, delay:
             wake(&controller).await;
         }
         let publishing = matches!(state, CameraState::Streaming | CameraState::WaitingForModel);
-        unread_since = (!read && publishing).then(|| unread_since.unwrap_or_else(Instant::now));
+        let now = Instant::now();
+        unread_since = (!read && publishing).then(|| unread_since.unwrap_or(now));
+        quiet_since = (!publishing).then(|| quiet_since.unwrap_or(now));
 
         tokio::select! {
             biased;
@@ -69,17 +105,22 @@ async fn follow_readers(controller: PipelineController, readers: Readers, delay:
             // A wake fails while the selected camera is unplugged. The list
             // of sources changes when the camera returns.
             () = sources.changed() => {}
-            () = reached(unread_since.map(|since| since + delay)) => {
+            () = reached(unread_since, delays.standby) => {
                 stand_by(&controller).await;
                 unread_since = None;
+            }
+            () = reached(quiet_since, delays.release_model) => {
+                release_model();
+                quiet_since = Some(Instant::now());
             }
         }
     }
 }
 
-async fn reached(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+/// Waits until `delay` after `since`. Never returns when either is `None`.
+async fn reached(since: Option<Instant>, delay: Option<Duration>) {
+    match since.zip(delay) {
+        Some((since, delay)) => tokio::time::sleep_until(since + delay).await,
         None => std::future::pending().await,
     }
 }
@@ -111,15 +152,20 @@ mod tests {
     };
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+    use tokio::sync::mpsc;
 
     use super::*;
 
-    const DELAY: Duration = Duration::from_secs(10);
-    const SHORTLY_BEFORE_DELAY: Duration = Duration::from_secs(9);
+    const STANDBY: Duration = Duration::from_secs(10);
+    const SHORTLY_BEFORE_STANDBY: Duration = Duration::from_secs(9);
+    const RELEASE: Duration = Duration::from_secs(300);
+
+    type TestPipeline = Pipeline<DynamicVideoSource, SpyVideoSink, FakeDepthEstimator, FakeClock>;
 
     /// A controller whose camera `cam0` has delivered a frame, so the camera
-    /// publishes video.
-    fn streaming_camera() -> Result<PipelineController, Box<dyn std::error::Error>> {
+    /// publishes video, and the pipeline that reads the camera.
+    fn streaming_camera() -> Result<(PipelineController, TestPipeline), Box<dyn std::error::Error>>
+    {
         let dimensions = Dimensions::new(2, 1)?;
         let frames = (0..4)
             .map(|sequence| {
@@ -139,15 +185,37 @@ mod tests {
         .sources(Arc::new(factory))
         .build()?;
         controller.switch_source(&SourceTarget::named("cam0")?)?;
-        Pipeline::new(
+        let mut pipeline = Pipeline::new(
             DynamicVideoSource::new(None, controller.clone()),
             SpyVideoSink::new("out", "Out"),
             FakeDepthEstimator::constant(2.0, 500.0),
             FakeClock::with_step(Duration::from_millis(5)),
             controller.clone(),
-        )
-        .step()?;
-        Ok(controller)
+        );
+        pipeline.step()?;
+        Ok((controller, pipeline))
+    }
+
+    /// The task with the test's delays, and the times, since the task
+    /// started, at which it asked for the model's release.
+    fn follow(
+        controller: &PipelineController,
+        readers: &Readers,
+    ) -> (JoinHandle<()>, mpsc::UnboundedReceiver<Duration>) {
+        let (report, releases) = mpsc::unbounded_channel();
+        let started = Instant::now();
+        let following = tokio::spawn(follow_readers(
+            controller.clone(),
+            readers.clone(),
+            Delays {
+                standby: Some(STANDBY),
+                release_model: Some(RELEASE),
+            },
+            move || {
+                let _ = report.send(started.elapsed());
+            },
+        ));
+        (following, releases)
     }
 
     async fn wait_for(
@@ -163,11 +231,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unread_camera_goes_on_standby_after_the_delay_and_wakes_for_a_reader()
     -> Result<(), Box<dyn std::error::Error>> {
-        let controller = streaming_camera()?;
+        let (controller, _pipeline) = streaming_camera()?;
         let readers = Readers::default();
         let mut status = controller.subscribe_status();
         let started = Instant::now();
-        let following = tokio::spawn(follow_readers(controller.clone(), readers.clone(), DELAY));
+        let (following, _releases) = follow(&controller, &readers);
 
         wait_for(&mut status, &controller, CameraState::Standby).await;
         let waited = started.elapsed();
@@ -176,21 +244,21 @@ mod tests {
 
         controller.request_shutdown();
         following.await?;
-        assert_eq!(waited, DELAY);
+        assert_eq!(waited, STANDBY);
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_reader_within_the_delay_postpones_standby() -> Result<(), Box<dyn std::error::Error>>
     {
-        let controller = streaming_camera()?;
+        let (controller, _pipeline) = streaming_camera()?;
         let readers = Readers::default();
         let mut status = controller.subscribe_status();
-        let following = tokio::spawn(follow_readers(controller.clone(), readers.clone(), DELAY));
+        let (following, _releases) = follow(&controller, &readers);
 
-        tokio::time::sleep(SHORTLY_BEFORE_DELAY).await;
+        tokio::time::sleep(SHORTLY_BEFORE_STANDBY).await;
         let watch = readers.previews.watch();
-        tokio::time::sleep(DELAY).await;
+        tokio::time::sleep(STANDBY).await;
         let watched = controller.status().state;
         drop(watch);
         let unwatched = Instant::now();
@@ -199,30 +267,76 @@ mod tests {
 
         controller.request_shutdown();
         following.await?;
-        assert_eq!((watched, waited), (CameraState::Streaming, DELAY));
+        assert_eq!((watched, waited), (CameraState::Streaming, STANDBY));
         Ok(())
     }
 
     #[rstest]
-    #[case::a_stopped_camera_with_a_reader(true, CameraState::Stopped)]
-    #[case::a_stopped_camera_that_nothing_reads(false, CameraState::Stopped)]
+    #[case::a_stopped_camera_with_a_reader(true)]
+    #[case::a_stopped_camera_that_nothing_reads(false)]
     #[tokio::test(start_paused = true)]
     async fn a_stopped_camera_stays_stopped(
         #[case] reading: bool,
-        #[case] expected: CameraState,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let controller = streaming_camera()?;
+        let (controller, _pipeline) = streaming_camera()?;
         controller.stop();
         let readers = Readers::default();
-        let following = tokio::spawn(follow_readers(controller.clone(), readers.clone(), DELAY));
+        let (following, _releases) = follow(&controller, &readers);
 
         readers.camera.set_reading(reading);
-        tokio::time::sleep(DELAY * 2).await;
+        tokio::time::sleep(STANDBY * 2).await;
         let state = controller.status().state;
 
         controller.request_shutdown();
         following.await?;
-        assert_eq!(state, expected);
+        assert_eq!(state, CameraState::Stopped);
+        Ok(())
+    }
+
+    /// The model is released once the camera has published no frames for the
+    /// delay, and again after each further delay, which releases a model
+    /// that was installed in between.
+    #[rstest]
+    #[case::on_standby(false, [310, 610])]
+    #[case::switched_off(true, [300, 600])]
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_that_publishes_no_frames_releases_its_model(
+        #[case] stopped: bool,
+        #[case] expected: [u64; 2],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (controller, _pipeline) = streaming_camera()?;
+        if stopped {
+            controller.stop();
+        }
+        let (following, mut releases) = follow(&controller, &Readers::default());
+
+        let times = [releases.recv().await, releases.recv().await];
+
+        controller.request_shutdown();
+        following.await?;
+        assert_eq!(times, expected.map(|at| Some(Duration::from_secs(at))));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_camera_that_publishes_again_keeps_its_model_for_another_delay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (controller, mut pipeline) = streaming_camera()?;
+        let readers = Readers::default();
+        let mut status = controller.subscribe_status();
+        let (following, mut releases) = follow(&controller, &readers);
+
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        readers.camera.set_reading(true);
+        wait_for(&mut status, &controller, CameraState::WaitingForSource).await;
+        pipeline.step()?;
+        readers.camera.set_reading(false);
+        let time = releases.recv().await;
+
+        controller.request_shutdown();
+        following.await?;
+        // Standby begins ten seconds after the reader leaves at 200 seconds.
+        assert_eq!(time, Some(Duration::from_secs(510)));
         Ok(())
     }
 }

@@ -149,6 +149,8 @@ struct Inbox {
     next: Option<Arc<VideoFrame>>,
     /// Whether the estimator must reset before its next frame.
     reset: bool,
+    /// Whether the estimator is asked to free what it can load again.
+    release: bool,
     /// Whether the worker must exit, or has exited.
     stopped: bool,
 }
@@ -157,6 +159,7 @@ struct Inbox {
 enum Work {
     Estimate(Arc<VideoFrame>),
     Reset,
+    Release,
     Stop,
 }
 
@@ -183,6 +186,11 @@ impl Shared {
             }
             if std::mem::take(&mut inbox.reset) {
                 return Work::Reset;
+            }
+            // A waiting frame shows that the camera is read again, so the
+            // estimator would load at once what a release frees.
+            if std::mem::take(&mut inbox.release) && inbox.next.is_none() {
+                return Work::Release;
             }
             if let Some(frame) = inbox.next.take() {
                 return Work::Estimate(frame);
@@ -262,6 +270,7 @@ impl ThreadedDepth {
                             }
                         }
                         Work::Reset => estimator.reset(),
+                        Work::Release => estimator.release(),
                         Work::Stop => return,
                     }
                 }
@@ -273,6 +282,25 @@ impl ThreadedDepth {
             outstanding: VecDeque::new(),
             epoch: 0,
         })
+    }
+
+    /// Returns a handle that asks this thread's estimator to free what it
+    /// can load again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{ThreadedDepth, testing::FakeDepthEstimator};
+    ///
+    /// let depth = ThreadedDepth::spawn(FakeDepthEstimator::constant(2.0, 500.0))?;
+    /// depth.releaser().request();
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn releaser(&self) -> EstimatorRelease {
+        EstimatorRelease {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Returns the result of the oldest outstanding frame, unless the
@@ -328,6 +356,34 @@ impl ThreadedDepth {
             Ok(done) => self.accept(done),
             Err(mpsc::RecvError) => self.stop(),
         }
+    }
+}
+
+/// Asks the estimator of a [`ThreadedDepth`] to free what it can load again,
+/// from any thread. Create one with [`ThreadedDepth::releaser`].
+#[derive(Clone)]
+pub struct EstimatorRelease {
+    shared: Arc<Shared>,
+}
+
+impl EstimatorRelease {
+    /// Asks the estimator for [`DepthEstimator::release`]. The thread calls
+    /// it between two frames, and drops the request when a frame is already
+    /// waiting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{ThreadedDepth, testing::FakeDepthEstimator};
+    ///
+    /// let depth = ThreadedDepth::spawn(FakeDepthEstimator::constant(2.0, 500.0))?;
+    /// let release = depth.releaser();
+    /// release.request();
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn request(&self) {
+        self.shared.inbox().release = true;
+        self.shared.changed.notify_one();
     }
 }
 
@@ -506,6 +562,60 @@ mod tests {
             inference: None,
             ..done
         })
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Started(u64),
+        Released,
+    }
+
+    /// An estimator that reports each frame that it starts and each release,
+    /// and finishes a frame only when the test opens its gate.
+    struct Releasable {
+        events: mpsc::Sender<Event>,
+        gate: mpsc::Receiver<()>,
+    }
+
+    impl DepthEstimator for Releasable {
+        fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+            let _ = self.events.send(Event::Started(frame.sequence()));
+            self.gate.recv().map_err(|_| DepthError::NoModelLoaded)?;
+            Ok(depth_of(frame.sequence()))
+        }
+
+        fn reset(&mut self) {}
+
+        fn release(&mut self) {
+            let _ = self.events.send(Event::Released);
+        }
+    }
+
+    #[test]
+    fn a_release_request_reaches_the_estimator_unless_a_frame_waits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (events, seen) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let mut depth = ThreadedDepth::spawn(Releasable { events, gate })?;
+        let release = depth.releaser();
+
+        depth.submit(&frame(1));
+        let first = seen.recv()?;
+        depth.submit(&frame(2));
+        release.request();
+        open.send(())?;
+        let second = seen.recv()?;
+        open.send(())?;
+        depth.wait();
+        depth.wait();
+        release.request();
+        let third = seen.recv()?;
+
+        assert_eq!(
+            [first, second, third],
+            [Event::Started(1), Event::Started(2), Event::Released]
+        );
+        Ok(())
     }
 
     #[test]

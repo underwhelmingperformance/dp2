@@ -84,7 +84,7 @@
         services.dp2 = {
           enable = true;
           installSettings = false;
-          extraArgs = ["--no-auto-download" "--standby-after" "never"];
+          extraArgs = ["--no-auto-download" "--standby-after" "never" "--release-model-after" "never"];
         };
         systemd.user.services.dp2.wantedBy = ["default.target"];
         environment.systemPackages = [dp2Await];
@@ -187,7 +187,7 @@
           inferenceMemoryMax = "2G";
           variantWorkerMemoryMax = "16G";
           executionProvider = "cpu";
-          extraArgs = ["--no-auto-download" "--standby-after" "never"];
+          extraArgs = ["--no-auto-download" "--standby-after" "never" "--release-model-after" "never"];
         };
 
         systemd.user.services.dp2.serviceConfig.ExecStartPre = [(toString startupGate)];
@@ -552,7 +552,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--no-auto-download" "--gpu" "any" "--effect" "passthrough" "--standby-after" "never"];
+          extraArgs = ["--no-auto-download" "--gpu" "any" "--effect" "passthrough" "--standby-after" "never" "--release-model-after" "never"];
         };
 
         # Lavapipe can export DMA-BUFs through udmabuf. Deny access in
@@ -878,7 +878,7 @@
           package = config.packages.dp2;
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
-          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never"];
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never" "--release-model-after" "never"];
         };
 
         systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
@@ -1284,7 +1284,7 @@
           extensionPackage = config.packages.gnome-shell-extension;
           installGnomeExtension = true;
           inherit modelDir;
-          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never"];
+          extraArgs = ["--hub-endpoint" "http://127.0.0.1:8088" "--standby-after" "never" "--release-model-after" "never"];
         };
 
         # Downloads are enabled, as in a normal installation, so the model menu
@@ -1545,9 +1545,12 @@
           inherit modelDir;
           extraArgs = ["--no-auto-download" "--gpu" "any"];
         };
-        # The last subtest shortens the delay with a drop-in, which a
+        # The last subtests shorten the delays with a drop-in, which a
         # command-line option would override.
-        systemd.user.services.dp2.environment.DP2_STANDBY_AFTER = "never";
+        systemd.user.services.dp2.environment = {
+          DP2_STANDBY_AFTER = "never";
+          DP2_RELEASE_MODEL_AFTER = "never";
+        };
 
         environment.systemPackages = [
           dp2Await
@@ -1562,14 +1565,22 @@
         import json
         import shlex
 
+        def alice_command(cmd):
+            env = "export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+            return "su - alice -c " + shlex.quote(f"{env}; {cmd}")
+
         def as_alice(cmd):
-            return machine.succeed(
-                f"su - alice -c 'export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; {cmd}'"
-            )
+            return machine.succeed(alice_command(cmd))
 
         def dp2_await(*args):
             command = "export XDG_RUNTIME_DIR=/run/user/1000; dp2-await " + shlex.join(args)
             return json.loads(machine.succeed("su - alice -c " + shlex.quote(command)))
+
+        def wait_for_daemon_log(text):
+            pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
+            machine.wait_until_succeeds(
+                alice_command(f"journalctl --user _PID={pid} -o cat | grep -qF {shlex.quote(text)}")
+            )
 
         machine.wait_for_unit("multi-user.target")
         machine.wait_for_unit("user@1000.service")
@@ -1677,7 +1688,7 @@
         with subtest("the camera goes on standby while nothing reads it and wakes for a reader"):
             machine.succeed("mkdir -p /run/systemd/user/dp2.service.d")
             machine.succeed(
-                "printf '[Service]\\nEnvironment=DP2_STANDBY_AFTER=1\\n'"
+                "printf '[Service]\\nEnvironment=DP2_STANDBY_AFTER=1 DP2_RELEASE_MODEL_AFTER=2\\n'"
                 " > /run/systemd/user/dp2.service.d/standby.conf"
             )
             as_alice("systemctl --user daemon-reload")
@@ -1696,6 +1707,18 @@
                 "status",
                 f'status["state"] == "standby" and status["frames_processed"] > {unread["frames_processed"]}',
             )
+
+        with subtest("the model's process stops while no frames are published and starts for a frame"):
+            dp2_await("status", 'status["active_model"] is not None')
+            as_alice("dp2 set-effect depth-map")
+            wait_for_daemon_log("stopped the inference process until a frame needs it")
+            scopes = json.loads(
+                as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
+            )
+            assert scopes == [], scopes
+
+            as_alice("dp2-consume /dev/null target-object=dp2-depth")
+            wait_for_daemon_log("started the inference process again")
       '';
     };
   in {

@@ -388,6 +388,11 @@ pub trait TensorSession: Send {
 
     /// Forgets the temporal state of a streaming graph.
     fn reset(&mut self);
+
+    /// Frees what the session can load again, such as the process that runs
+    /// the model. The next inference loads it again. A session in this
+    /// process keeps its model.
+    fn release(&mut self) {}
 }
 
 impl TensorSession for DepthSession {
@@ -1124,6 +1129,10 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
             *cached = None;
         }
         self.session.reset();
+    }
+
+    fn release(&mut self) {
+        self.session.release();
     }
 }
 
@@ -1864,6 +1873,39 @@ mod tests {
         }
 
         fn reset(&mut self) {}
+
+        fn release(&mut self) {
+            self.calls.push(("release", false));
+        }
+    }
+
+    fn recording_session(reads_shared: bool) -> Result<RecordingSession, DepthError> {
+        let inputs = vec![
+            (
+                "pixel_values".to_string(),
+                vec![1, 3, 2, 4],
+                Some(StateDtype::F32),
+            ),
+            ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
+        ];
+        Ok(RecordingSession {
+            spec: GraphSpec::from_signatures(&inputs, &["depth_meters".to_string()])?,
+            reads_shared,
+            calls: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_estimator_releases_its_session() -> Result<(), Box<dyn std::error::Error>> {
+        let mut estimator = OnnxDepthPro2Estimator::with_session(
+            recording_session(false)?,
+            &FocalLengthPolicy::FixedPx(500.0),
+        );
+
+        estimator.release();
+
+        assert_eq!(estimator.session.calls, [("release", false)]);
+        Ok(())
     }
 
     /// Preprocessing on the CPU makes no DMA-BUF, so the session gets the
@@ -1875,22 +1917,10 @@ mod tests {
         #[case] reads_shared: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
-        let inputs = vec![
-            (
-                "pixel_values".to_string(),
-                vec![1, 3, 2, 4],
-                Some(StateDtype::F32),
-            ),
-            ("f_px".to_string(), vec![1], Some(StateDtype::F32)),
-        ];
-        let spec = GraphSpec::from_signatures(&inputs, &["depth_meters".to_string()])?;
-        let session = RecordingSession {
-            spec,
-            reads_shared,
-            calls: Vec::new(),
-        };
-        let mut estimator =
-            OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
+        let mut estimator = OnnxDepthPro2Estimator::with_session(
+            recording_session(reads_shared)?,
+            &FocalLengthPolicy::FixedPx(500.0),
+        );
         let frame =
             VideoFrame::packed(Dimensions::new(4, 2)?, PixelFormat::Rgb8, 0, 0, vec![0; 24])?;
 
