@@ -19,13 +19,13 @@ use clap::Parser;
 use dp2_core::{
     AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink, DepthError,
     DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry, InputFrames,
-    InputPreviewDemand, JobId, ModelId, Pipeline, PipelineController, PipelineStatus,
-    SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock, ThreadedDepth,
-    VideoFrame, VideoSink, VideoSource,
+    InputPreviewDemand, JobId, ModelId, OutputPreviewDemand, Pipeline, PipelineController,
+    PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop, SourceTarget, SystemClock,
+    ThreadedDepth, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
-    EstimatorLoader, ModelManager, VariantSupport, default_compiled_model_dir,
-    default_model_cache_dir,
+    EstimatorLoader, HfModelSource, ModelManager, ModelManagerTask, VariantSupport,
+    default_compiled_model_dir, default_model_cache_dir,
 };
 #[cfg(not(target_os = "linux"))]
 use dp2_depth::{OnnxEstimatorLoader, load_onnx_runtime};
@@ -703,9 +703,11 @@ async fn run_daemon_until_shutdown(
         description: sink_cfg.node_description.clone(),
     };
     let settings = Settings::open();
-    let registry = effect_registry();
-    let effect = initial_effect(args, &registry, settings.saved.choices.effect.as_ref())?;
-    let builder = PipelineController::builder(registry, effect, sink_info.clone());
+    let builder = controller_builder(
+        args,
+        settings.saved.choices.effect.as_ref(),
+        sink_info.clone(),
+    )?;
     let connection = PipeWireConnection::connect_with_outputs(
         args.pipewire_remote.as_deref(),
         Arc::new(frame_importer(builder.input_preview_demand())),
@@ -720,29 +722,13 @@ async fn run_daemon_until_shutdown(
     let source_manager =
         Arc::new(PipeWireSourceManager::new(connection, sink_dims).with_shutdown(shutdown.clone()));
 
-    let default_cache = user_cache_dir();
-    let cache = args.model_cache(default_cache.as_deref())?;
-    let (catalog, primary_model_id) =
-        args.model_catalog_remembering(cache.as_ref(), settings.saved.choices.model.as_ref());
-
-    let downloads = startup_download_policy(
-        args.no_auto_download || cache.is_none(),
-        settings.saved.user,
-    );
     let input = Arc::new(PipelineInput::default());
-    let (manager, manager_task) = ModelManager::new(
-        catalog,
-        cache,
-        downloads,
-        settings.store(),
-        loader,
-        variant_support(args, Arc::clone(&input), shutdown),
-    );
+    let models = model_manager(args, &settings, loader, &input, shutdown)?;
     let controller = builder
         .sources(source_manager)
         .preview_output(preview_output)
         .output_device(sink.device())
-        .models(Arc::new(manager))
+        .models(Arc::new(models.manager))
         .end_of_stream(args.end_of_stream())
         .with_shutdown(shutdown.clone())
         .build()?;
@@ -757,9 +743,11 @@ async fn run_daemon_until_shutdown(
 
     input.set(Some(controller.clone()));
     let manager_runner = tokio::spawn(
-        manager_task.run_until_shutdown(Arc::new(controller.clone()), shutdown.clone()),
+        models
+            .task
+            .run_until_shutdown(Arc::new(controller.clone()), shutdown.clone()),
     );
-    select_startup_model(&controller, primary_model_id.as_ref());
+    select_startup_model(&controller, models.primary.as_ref());
 
     let remembering = settings.file.map(|file| {
         tokio::spawn(remember_choices(
@@ -985,10 +973,67 @@ fn write_json_line<W: Write, T: serde::Serialize>(
 
 /// The built-in effects, wrapped to run on the GPU when Vulkan offers a
 /// hardware device. Machines without a GPU use the CPU effects.
-fn effect_registry() -> EffectRegistry {
+/// The model manager, the task that runs its jobs, and the model that the
+/// daemon starts with.
+struct Models {
+    manager: ModelManager<HfModelSource>,
+    task: ModelManagerTask<HfModelSource>,
+    primary: Option<ModelId>,
+}
+
+/// Builds the model manager from the catalogue, the model cache and the
+/// saved settings.
+fn model_manager(
+    args: &RunArgs,
+    settings: &Settings,
+    loader: Arc<dyn EstimatorLoader>,
+    input: &Arc<PipelineInput>,
+    shutdown: &SourceStop,
+) -> Result<Models, AppError> {
+    let default_cache = user_cache_dir();
+    let cache = args.model_cache(default_cache.as_deref())?;
+    let (catalog, primary) =
+        args.model_catalog_remembering(cache.as_ref(), settings.saved.choices.model.as_ref());
+    let downloads = startup_download_policy(
+        args.no_auto_download || cache.is_none(),
+        settings.saved.user,
+    );
+    let (manager, task) = ModelManager::new(
+        catalog,
+        cache,
+        downloads,
+        settings.store(),
+        loader,
+        variant_support(args, Arc::clone(input), shutdown),
+    );
+    Ok(Models {
+        manager,
+        task,
+        primary,
+    })
+}
+
+/// Starts building the controller for the virtual camera `sink`, with the
+/// built-in effects and the effect that the daemon starts with. The effects
+/// and the controller share one count of the output preview's watchers.
+fn controller_builder(
+    args: &RunArgs,
+    remembered_effect: Option<&EffectConfig>,
+    sink: SinkInfo,
+) -> Result<dp2_core::PipelineBuilder, DepthError> {
+    let output_previews = OutputPreviewDemand::default();
+    let registry = effect_registry(&output_previews);
+    let effect = initial_effect(args, &registry, remembered_effect)?;
+    Ok(PipelineController::builder(registry, effect, sink).output_preview_demand(output_previews))
+}
+
+/// The built-in effects, which run on the GPU where they can. They make a
+/// preview thumbnail of an output frame only while `previews` has a watcher.
+fn effect_registry(previews: &OutputPreviewDemand) -> EffectRegistry {
     let context = LazyGpuContext::shared();
+    let previews = previews.clone();
     EffectRegistry::with_builtin_effects()
-        .with_decorator(move |effect| GpuEffect::wrap(&context, effect))
+        .with_decorator(move |effect| GpuEffect::wrap_on_demand(&context, &previews, effect))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -53,6 +53,63 @@ pub trait PreviewOutputFactory: Send + Sync {
     /// ```
     fn open(&self, stage: PreviewStage, dimensions: Dimensions)
     -> Result<PreviewOutput, SinkError>;
+}
+
+/// Counts the watchers of the output preview. An effect makes a preview
+/// thumbnail of each output frame only while the count is above zero.
+#[derive(Debug, Clone, Default)]
+pub struct OutputPreviewDemand {
+    watchers: Arc<AtomicUsize>,
+}
+
+impl OutputPreviewDemand {
+    /// Returns whether anything watches the output preview.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::OutputPreviewDemand;
+    ///
+    /// assert!(!OutputPreviewDemand::default().is_watched());
+    /// ```
+    #[must_use]
+    pub fn is_watched(&self) -> bool {
+        self.watchers.load(Ordering::Relaxed) > 0
+    }
+
+    /// Starts watching the output preview. The watch lasts until the
+    /// returned value is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::OutputPreviewDemand;
+    ///
+    /// let demand = OutputPreviewDemand::default();
+    /// let watch = demand.watch();
+    /// assert!(demand.is_watched());
+    /// drop(watch);
+    /// assert!(!demand.is_watched());
+    /// ```
+    #[must_use = "the watch ends when the value is dropped"]
+    pub fn watch(&self) -> OutputPreviewWatch {
+        self.watchers.fetch_add(1, Ordering::Relaxed);
+        OutputPreviewWatch {
+            watchers: Arc::clone(&self.watchers),
+        }
+    }
+}
+
+/// One watcher of the output preview, from [`OutputPreviewDemand::watch`].
+#[derive(Debug)]
+pub struct OutputPreviewWatch {
+    watchers: Arc<AtomicUsize>,
+}
+
+impl Drop for OutputPreviewWatch {
+    fn drop(&mut self) {
+        self.watchers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether the pipeline has any leases for the input preview.

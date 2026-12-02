@@ -15,6 +15,7 @@ use dp2_core::{Colormap, DepthMapConfig, Dimensions};
 use crate::{
     DepthInput, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
     depth_input::{DepthChange, FrameDepth},
+    effect_pass::PreviewThumbnails,
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
@@ -44,6 +45,8 @@ pub struct DepthMapPass {
     colour_pipeline: Pipeline,
     descriptors: DescriptorSet,
     thumbnailer: Option<Thumbnailer>,
+    /// Whether the pass makes a preview thumbnail of each output frame.
+    thumbnails: bool,
     depth: FrameDepth,
     bounds: HostBuffer,
     settings: HostBuffer,
@@ -120,6 +123,7 @@ impl DepthMapPass {
             colour_pipeline,
             descriptors,
             thumbnailer,
+            thumbnails: true,
             depth,
             bounds,
             settings,
@@ -165,12 +169,13 @@ impl DepthMapPass {
         self.settings.write(0, &settings(config, bgra));
         let output = self.frames.take()?;
         let device = self.context.device();
+        let thumbnails = self.thumbnails;
         // SAFETY: the previous submission has finished, and the output
         // buffer, which the thumbnailer reads, lives until the returned frame
         // drops.
         let thumbnail = unsafe {
             self.descriptors.set_storage(device, 3, output.buffer());
-            match &mut self.thumbnailer {
+            match self.thumbnailer.as_mut().filter(|_| thumbnails) {
                 Some(thumbnailer) => Some(thumbnailer.prepare(device, output.buffer())?),
                 None => None,
             }
@@ -204,6 +209,12 @@ impl DepthMapPass {
             )),
             _ => frame,
         })
+    }
+}
+
+impl PreviewThumbnails for DepthMapPass {
+    fn set_thumbnails(&mut self, wanted: bool) {
+        self.thumbnails = wanted;
     }
 }
 

@@ -7,7 +7,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use dp2_core::{PipelineController, PreviewOutput, PreviewStage, PreviewWidth, VideoFrame};
+use dp2_core::{
+    OutputPreviewWatch, PipelineController, PreviewOutput, PreviewStage, PreviewWidth, VideoFrame,
+};
 use tokio_util::task::TaskTracker;
 
 use crate::{Dp2ServiceError, PreviewReply, PreviewStreamInfo, work::DeferredDrop};
@@ -36,6 +38,7 @@ impl PreviewOutputs {
         let publisher = Arc::new(PreviewPublisher {
             stage,
             live: Mutex::new(None),
+            output_watch: Mutex::new(None),
             background,
         });
         *slot = Arc::downgrade(&publisher);
@@ -52,6 +55,10 @@ struct LivePreview {
 pub(crate) struct PreviewPublisher {
     stage: PreviewStage,
     live: Mutex<Option<LivePreview>>,
+    /// The publisher's watch of the output preview, which makes the effects
+    /// render the thumbnails that an output stream publishes. It starts with
+    /// the first frame and lasts as long as the publisher.
+    output_watch: Mutex<Option<OutputPreviewWatch>>,
     background: TaskTracker,
 }
 
@@ -60,6 +67,12 @@ impl PreviewPublisher {
         &self,
         controller: &PipelineController,
     ) -> Result<PreviewReply, Dp2ServiceError> {
+        if self.stage == PreviewStage::Output {
+            self.output_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| controller.watch_output_preview());
+        }
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(frame) = controller.preview_source_frame(self.stage) else {
             *live = None;

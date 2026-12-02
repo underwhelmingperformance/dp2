@@ -15,8 +15,8 @@ use dp2_core::{
     DepthFogConfig, DepthFogEffect, DepthMap, DepthMapConfig, DepthMapEffect, DepthOfFieldConfig,
     DepthOfFieldEffect, DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig,
     EffectError, EffectRegistry, FogDensity, FogTint, FrameEffect, FrameImporter,
-    PipelineController, PixelFormat, PreviewWidth, RelightPreset, SinkInfo, SplitViewConfig,
-    SplitViewEffect, VideoFrame, downsample_preview,
+    OutputPreviewDemand, PipelineController, PixelFormat, PreviewWidth, RelightPreset, SinkInfo,
+    SplitViewConfig, SplitViewEffect, VideoFrame, downsample_preview,
 };
 use dp2_gpu::{GpuEffect, GpuImporter, GpuPolicy, LazyGpuContext};
 use pretty_assertions::assert_eq;
@@ -317,6 +317,39 @@ fn wrapped_effects_resize_a_depth_map_of_the_models_size(
     assert_eq!(
         (on_the_gpu, differences),
         (vec![true; 4], vec![Vec::new(); 4])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; `nix flake check` runs it on lavapipe"]
+fn an_effect_makes_thumbnails_only_while_the_output_preview_is_watched()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A frame wider than a thumbnail, so the pass has a thumbnail to make.
+    let dimensions = Dimensions::new(704, 8)?;
+    let (pixels, depths) = scene(704, 8);
+    let frame = VideoFrame::packed(dimensions, PixelFormat::Rgba8, 0, 1, pixels)?;
+    let depth = DepthMap::new(dimensions, depths, 500.0)?;
+    let built_in = BuiltInEffect::DepthFog(DepthFogConfig::default());
+    let context = Arc::new(LazyGpuContext::new(GpuPolicy::Any));
+    let demand = OutputPreviewDemand::default();
+    let wrapped = GpuEffect::wrap_on_demand(&context, &demand, effect_for(&built_in)?);
+    let has_thumbnail = |frame: &VideoFrame| {
+        frame
+            .device()
+            .and_then(dp2_core::DeviceFrame::thumbnail)
+            .is_some()
+    };
+
+    let unwatched = wrapped.apply(&frame, Some(&depth))?;
+    let watch = demand.watch();
+    let watched = wrapped.apply(&frame, Some(&depth))?;
+    drop(watch);
+    let after_the_watch = wrapped.apply(&frame, Some(&depth))?;
+
+    assert_eq!(
+        [&unwatched, &watched, &after_the_watch].map(has_thumbnail),
+        [false, true, false]
     );
     Ok(())
 }

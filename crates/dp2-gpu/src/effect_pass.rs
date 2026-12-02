@@ -103,6 +103,8 @@ struct PixelEffectPass {
     statistics: Statistics,
     blurs: Vec<BoxBlur>,
     thumbnailer: Option<Thumbnailer>,
+    /// Whether the pass makes a preview thumbnail of each output frame.
+    thumbnails: bool,
     pixels: HostBuffer,
     depth: FrameDepth,
     settings: HostBuffer,
@@ -168,6 +170,7 @@ impl PixelEffectPass {
             statistics,
             blurs,
             thumbnailer,
+            thumbnails: true,
             pixels,
             depth,
             settings,
@@ -212,6 +215,7 @@ impl PixelEffectPass {
         self.settings.write(0, settings);
         let output = self.frames.take()?;
         let device = self.context.device();
+        let thumbnails = self.thumbnails;
         // SAFETY: the previous submission has finished. The source is the
         // pass's own buffer or a frame that the caller keeps until the
         // returned frame's submission finishes, and the output buffer, which
@@ -222,7 +226,7 @@ impl PixelEffectPass {
             for blur in &self.blurs {
                 blur.set_source(device, source);
             }
-            match &mut self.thumbnailer {
+            match self.thumbnailer.as_mut().filter(|_| thumbnails) {
                 Some(thumbnailer) => Some(thumbnailer.prepare(device, output.buffer())?),
                 None => None,
             }
@@ -270,6 +274,37 @@ impl PixelEffectPass {
         u32::from(self.layout == FrameLayout::Bgra8)
     }
 }
+
+/// A pass that can leave out the preview thumbnail of its output frames,
+/// which nothing reads while no preview of the output is shown.
+pub(crate) trait PreviewThumbnails {
+    /// Chooses whether later frames get a thumbnail.
+    fn set_thumbnails(&mut self, wanted: bool);
+}
+
+macro_rules! pixel_passes_with_thumbnails {
+    ($($pass:ty),* $(,)?) => {
+        $(
+            impl PreviewThumbnails for $pass {
+                fn set_thumbnails(&mut self, wanted: bool) {
+                    self.inner.thumbnails = wanted;
+                }
+            }
+        )*
+    };
+}
+
+pixel_passes_with_thumbnails!(
+    FogPass,
+    ColourPopPass,
+    BackgroundReplacePass,
+    SplitViewPass,
+    RelightPass,
+    ContoursPass,
+    AnaglyphPass,
+    BackgroundBlurPass,
+    DepthOfFieldPass,
+);
 
 /// The objects that a per-pixel effect's command buffer refers to.
 struct EffectRecording<'pass> {

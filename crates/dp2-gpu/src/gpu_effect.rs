@@ -5,15 +5,15 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dp2_core::{
-    BuiltInEffect, DepthMap, Dimensions, EffectDescriptor, EffectError, FrameEffect, PixelFormat,
-    VideoFrame,
+    BuiltInEffect, DepthMap, Dimensions, EffectDescriptor, EffectError, FrameEffect,
+    OutputPreviewDemand, PixelFormat, VideoFrame,
 };
 use tracing::warn;
 
 use crate::{
     AnaglyphPass, BackgroundBlurPass, BackgroundReplacePass, ColourPopPass, ContoursPass,
     DepthMapPass, DepthOfFieldPass, FogPass, Frame, FrameLayout, GpuContext, GpuError, GpuFrame,
-    LazyGpuContext, PassInput, RelightPass, SplitViewPass,
+    LazyGpuContext, PassInput, RelightPass, SplitViewPass, effect_pass::PreviewThumbnails,
 };
 
 /// A built-in effect that runs on the GPU and falls back to its CPU
@@ -25,6 +25,9 @@ pub struct GpuEffect {
     cpu: Box<dyn FrameEffect>,
     built_in: Option<BuiltInEffect>,
     context: Arc<LazyGpuContext>,
+    /// The watchers of the output preview. Without it, every output frame
+    /// gets a preview thumbnail.
+    preview_demand: Option<OutputPreviewDemand>,
     pass: Mutex<PassState>,
 }
 
@@ -95,6 +98,22 @@ impl EffectPass {
         })
     }
 
+    /// The pass, as something that can leave out preview thumbnails.
+    fn thumbnails(&mut self) -> &mut dyn PreviewThumbnails {
+        match self {
+            Self::DepthMap(pass) => pass,
+            Self::DepthOfField(pass) => pass,
+            Self::BackgroundBlur(pass) => pass,
+            Self::BackgroundReplace(pass) => pass,
+            Self::ColourPop(pass) => pass,
+            Self::DepthFog(pass) => pass,
+            Self::DepthContours(pass) => pass,
+            Self::DepthRelight(pass) => pass,
+            Self::Anaglyph3d(pass) => pass,
+            Self::SplitView(pass) => pass,
+        }
+    }
+
     /// Runs the pass on `input` and returns the output frame, in the
     /// input's layout.
     fn run(
@@ -160,6 +179,43 @@ impl GpuEffect {
         context: &Arc<LazyGpuContext>,
         effect: Box<dyn FrameEffect>,
     ) -> Box<dyn FrameEffect> {
+        Self::wrapped(context, None, effect)
+    }
+
+    /// Wraps `effect` as [`GpuEffect::wrap`] does. The effect then makes a
+    /// preview thumbnail of an output frame only while `demand` has a
+    /// watcher, so no thumbnail is rendered while no preview of the output
+    /// is shown.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{EffectConfig, EffectRegistry, OutputPreviewDemand};
+    /// use dp2_gpu::{GpuEffect, GpuPolicy, LazyGpuContext};
+    ///
+    /// let context = Arc::new(LazyGpuContext::new(GpuPolicy::Hardware));
+    /// let demand = OutputPreviewDemand::default();
+    /// let registry = EffectRegistry::with_builtin_effects()
+    ///     .with_decorator(move |effect| GpuEffect::wrap_on_demand(&context, &demand, effect));
+    /// let _effect = registry.build(&EffectConfig::Passthrough)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn wrap_on_demand(
+        context: &Arc<LazyGpuContext>,
+        demand: &OutputPreviewDemand,
+        effect: Box<dyn FrameEffect>,
+    ) -> Box<dyn FrameEffect> {
+        Self::wrapped(context, Some(demand.clone()), effect)
+    }
+
+    fn wrapped(
+        context: &Arc<LazyGpuContext>,
+        preview_demand: Option<OutputPreviewDemand>,
+        effect: Box<dyn FrameEffect>,
+    ) -> Box<dyn FrameEffect> {
         let built_in = effect.built_in();
         if built_in.is_none() {
             return effect;
@@ -168,6 +224,7 @@ impl GpuEffect {
             cpu: effect,
             built_in,
             context: Arc::clone(context),
+            preview_demand,
             pass: Mutex::new(PassState::Unbuilt),
         })
     }
@@ -205,6 +262,11 @@ impl GpuEffect {
         let PassState::Built { pass, .. } = &mut *state else {
             return Ok(None);
         };
+        pass.thumbnails().set_thumbnails(
+            self.preview_demand
+                .as_ref()
+                .is_none_or(OutputPreviewDemand::is_watched),
+        );
         let on_device = input
             .device()
             .and_then(|pixels| pixels.as_any().downcast_ref::<GpuFrame>())
