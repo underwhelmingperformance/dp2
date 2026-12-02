@@ -268,6 +268,13 @@ fn command_socket(command: &Command) -> Option<&Path> {
     }
 }
 
+/// The path of a video to import, as the daemon needs it. The daemon runs in
+/// its own working directory, so a path relative to the client's directory
+/// is made absolute here.
+fn video_path_for_daemon(path: &Path) -> std::io::Result<String> {
+    Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
+}
+
 async fn run_control_command<W: Write>(
     command: Command,
     xdg_runtime_dir: Option<&Path>,
@@ -294,7 +301,7 @@ async fn run_control_command<W: Write>(
             path, no_select, ..
         } => {
             let imported = client
-                .import_video(&path.to_string_lossy(), !no_select)
+                .import_video(&video_path_for_daemon(&path)?, !no_select)
                 .await?;
             write_json_line(writer, &imported)
         }
@@ -827,6 +834,28 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn the_daemon_receives_an_absolute_video_path() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::current_dir()?;
+
+        let sent = [
+            video_path_for_daemon(Path::new("clips/clip.webm"))?,
+            video_path_for_daemon(Path::new("/videos/clip.webm"))?,
+        ];
+
+        assert_eq!(
+            sent,
+            [
+                directory
+                    .join("clips/clip.webm")
+                    .to_string_lossy()
+                    .into_owned(),
+                "/videos/clip.webm".to_owned(),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_refresh_that_kept_a_cached_copy_is_incomplete() {
