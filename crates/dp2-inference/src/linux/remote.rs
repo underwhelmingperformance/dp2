@@ -28,9 +28,12 @@ use zlink::{Connection, proxy, tokio::unix::Stream};
 
 use super::{InferenceError, scope, slot};
 use crate::{
-    Acknowledged, CalibrateReply, ChildMemoryMax, Deadline, FocalInfo, FocalReply, InferReply,
-    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, TensorBinding,
-    interface::MeasureReply,
+    ChildMemoryMax, InferenceServiceError,
+    deadline::Deadline,
+    interface::{
+        Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, LoadReply, LoadSettings,
+        MeasureReply, ProviderInfo, TensorBinding,
+    },
 };
 
 #[proxy("uk.org.orangesquash.dp2.Inference")]
@@ -398,7 +401,7 @@ impl RemoteSession {
     ///
     /// Returns [`InferenceError::Service`] when the child returns an error,
     /// and [`InferenceError::DeadlineExceeded`] when the child does not answer
-    /// within the session's [`Deadline`], after killing the child. Returns
+    /// within the session's deadline, after killing the child. Returns
     /// another variant when the child or the connection fails.
     ///
     /// # Examples

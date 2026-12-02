@@ -11,7 +11,7 @@ use crate::DepthPro2Config;
 
 /// The version of dp2's conversion and validation of model variants.
 /// A different version requires a new conversion and check.
-pub const CONVERSION_VERSION: u32 = 4;
+pub(crate) const CONVERSION_VERSION: u32 = 4;
 
 /// A kind of file that dp2 derives from a model for a kind of backend, as
 /// `docs/model-variants.md` describes.

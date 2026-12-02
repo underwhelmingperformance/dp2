@@ -12,7 +12,11 @@ use dp2_varlink::DownloadPolicyInfo;
 use gtk::glib;
 
 use super::{model_size_detail, model_size_label, size_row::size_target, size_row_suffix};
-use crate::{Change, ModelSize, SettingsState, SizeState, linux::i18n::gettext};
+use crate::{
+    linux::i18n::gettext,
+    models::{ModelSize, SizeState},
+    state::{Change, SettingsState},
+};
 
 /// The Models page: the model sizes, Steady Depth and the download settings.
 pub(crate) struct ModelsPage {
@@ -264,8 +268,8 @@ mod tests {
 
     use super::ModelsPage;
     use crate::{
-        Change, Event, SettingsState,
         linux::actions::Actions,
+        state::{Change, Event, SettingsState},
         testing::{catalogue, job, status},
     };
 

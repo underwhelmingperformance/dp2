@@ -24,7 +24,7 @@ pub enum InferenceError {
     #[error(transparent)]
     Service(#[from] InferenceServiceError),
     /// The inference process did not answer a call within the session's
-    /// [`Deadline`](crate::Deadline), so the session killed it.
+    /// deadline, so the session killed it.
     #[error("the inference process did not answer within {limit:?}")]
     DeadlineExceeded {
         /// The limit for the call.

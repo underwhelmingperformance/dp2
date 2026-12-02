@@ -15,7 +15,7 @@ use futures_util::{Stream, StreamExt, stream};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{debug, info, warn};
 
-use crate::{Command, Event};
+use crate::{command::Command, state::Event};
 
 /// The width of the previews in the settings window.
 const PREVIEW_WIDTH: u32 = 640;

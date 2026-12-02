@@ -41,22 +41,19 @@ pub use capture::{
 };
 pub use changes::{ChangeNotifier, ChangeSubscription};
 pub use depth::{DepthMap, DepthRange};
-pub use depth_resize::{resize_depth_bilinear, sample_axis};
+pub use depth_resize::sample_axis;
 pub use dynamic::{DeferredVideoSink, DynamicDepthEstimator, DynamicVideoSource};
 pub use effect::{
-    BuiltInEffect, Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDecorator,
-    EffectDescriptor, EffectFactory, EffectId, EffectRegistry, FrameEffect, PassthroughEffect,
+    BuiltInEffect, Colormap, DepthMapConfig, DepthMapEffect, EffectConfig, EffectDescriptor,
+    EffectId, EffectRegistry, FrameEffect, PassthroughEffect,
 };
 pub use effects::{
-    Anaglyph3dConfig, Anaglyph3dEffect, Anaglyph3dEffectFactory, AnaglyphStrength, BackdropStyle,
-    BackgroundBlurConfig, BackgroundBlurEffect, BackgroundBlurEffectFactory,
-    BackgroundReplaceConfig, BackgroundReplaceEffect, BackgroundReplaceEffectFactory,
-    ColourPopConfig, ColourPopEffect, ColourPopEffectFactory, ColourPopStyle, ContourSpacing,
-    ContourStyle, DepthContoursConfig, DepthContoursEffect, DepthContoursEffectFactory,
-    DepthFogConfig, DepthFogEffect, DepthFogEffectFactory, DepthOfFieldConfig, DepthOfFieldEffect,
-    DepthOfFieldEffectFactory, DepthRelightConfig, DepthRelightEffect, DepthRelightEffectFactory,
-    FogDensity, FogTint, RelightPreset, SplitViewConfig, SplitViewEffect, SplitViewEffectFactory,
-    auto_subject_depth_meters, box_blur_rgb8, parse_hex_rgb,
+    Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
+    BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, ColourPopConfig,
+    ColourPopEffect, ColourPopStyle, ContourSpacing, ContourStyle, DepthContoursConfig,
+    DepthContoursEffect, DepthFogConfig, DepthFogEffect, DepthOfFieldConfig, DepthOfFieldEffect,
+    DepthRelightConfig, DepthRelightEffect, FogDensity, FogTint, RelightPreset, SplitViewConfig,
+    SplitViewEffect, auto_subject_depth_meters,
 };
 pub use error::{
     DepthError, EffectError, ErrorCause, FrameError, InvalidValue, ModelControlError,

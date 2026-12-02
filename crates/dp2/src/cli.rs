@@ -24,7 +24,7 @@ use dp2_depth::{
 use dp2_gpu::GpuPolicy;
 #[cfg(target_os = "linux")]
 use dp2_inference::ChildMemoryMax;
-use dp2_pipewire::{PipeWireSinkConfig, PipeWireSourceConfig};
+use dp2_pipewire::PipeWireSinkConfig;
 use dp2_varlink::INTERFACE_NAME;
 
 use crate::AppError;
@@ -32,15 +32,15 @@ use crate::AppError;
 /// PipeWire virtual camera daemon powered by Depth Pro 2 and Varlink.
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(name = "dp2", version, about)]
-pub struct Cli {
+pub(crate) struct Cli {
     /// Operation to perform.
     #[command(subcommand)]
-    pub command: Command,
+    pub(crate) command: Command,
 }
 
 /// Top-level `dp2` subcommands.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Start the PipeWire capture, Depth Pro 2 inference, and virtual camera
     /// daemon.
     Run(Box<RunArgs>),
@@ -205,10 +205,10 @@ pub enum Command {
 
 /// Shared Varlink socket path option for control subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
-pub struct SocketArgs {
+pub(crate) struct SocketArgs {
     /// Path to the daemon's Varlink Unix socket.
     #[arg(long, env = "DP2_VARLINK_SOCKET")]
-    pub socket: Option<PathBuf>,
+    pub(crate) socket: Option<PathBuf>,
 }
 
 /// Configuration flags for `dp2 run`.
@@ -218,65 +218,65 @@ pub struct SocketArgs {
         .args(["focal_model", "focal_length_px", "fov_degrees"])
         .multiple(false)
 ))]
-pub struct RunArgs {
+pub(crate) struct RunArgs {
     /// Target PipeWire video node name, serial, or object ID.
     #[arg(long)]
-    pub source: Option<SourceName>,
+    pub(crate) source: Option<SourceName>,
 
     /// Open no source at start-up, and wait for one to be selected over
     /// Varlink.
     #[arg(long, default_value_t = false, conflicts_with = "source")]
-    pub idle: bool,
+    pub(crate) idle: bool,
 
     /// PipeWire `node.name` for the virtual camera output device.
     #[arg(long, default_value = "dp2-depth")]
-    pub sink_name: String,
+    pub(crate) sink_name: String,
 
     /// Human-readable PipeWire `node.description` for the virtual camera output
     /// device.
     #[arg(long, default_value = "Depth Pro 2 Camera")]
-    pub sink_description: String,
+    pub(crate) sink_description: String,
 
     /// Output virtual camera frame width in pixels.
     #[arg(long, default_value_t = 640)]
-    pub width: u32,
+    pub(crate) width: u32,
 
     /// Output virtual camera frame height in pixels.
     #[arg(long, default_value_t = 480)]
-    pub height: u32,
+    pub(crate) height: u32,
 
     /// Output virtual camera nominal framerate in frames per second.
     #[arg(long, default_value_t = NonZeroU32::new(30).expect("30 is not zero"))]
-    pub framerate: NonZeroU32,
+    pub(crate) framerate: NonZeroU32,
 
     /// Output virtual camera pixel format.
     #[arg(long, value_enum, default_value_t = PixelFormatArg::Rgba)]
-    pub format: PixelFormatArg,
+    pub(crate) format: PixelFormatArg,
 
     /// Optional PipeWire remote socket name (for example an isolated test
     /// daemon).
     #[arg(long, env = "PIPEWIRE_REMOTE")]
-    pub pipewire_remote: Option<String>,
+    pub(crate) pipewire_remote: Option<String>,
 
     /// Path to the primary Depth Pro 2 ONNX model file.
     #[arg(long, env = "DP2_MODEL_PATH")]
-    pub model: Option<PathBuf>,
+    pub(crate) model: Option<PathBuf>,
 
     /// Optional directory scanned for Depth Pro 2 `*.onnx` models for runtime
     /// model-size switching.
     #[arg(long, env = "DP2_MODEL_DIR")]
-    pub model_dir: Option<PathBuf>,
+    pub(crate) model_dir: Option<PathBuf>,
 
     /// Writable directory used to cache automatically downloaded Depth Pro 2
     /// models. Defaults to `$XDG_CACHE_HOME/dp2/models`.
     #[arg(long, env = "DP2_CACHE_DIR")]
-    pub cache_dir: Option<PathBuf>,
+    pub(crate) cache_dir: Option<PathBuf>,
 
     /// Writable directory where execution providers keep the models that they
     /// compile, so a model compiles once rather than at every load. Defaults
     /// to `$XDG_CACHE_HOME/dp2/compiled`.
     #[arg(long, env = "DP2_COMPILED_MODEL_DIR")]
-    pub compiled_model_dir: Option<PathBuf>,
+    pub(crate) compiled_model_dir: Option<PathBuf>,
 
     /// Override both child memory limits unless a specific limit is set.
     #[cfg(target_os = "linux")]
@@ -299,7 +299,7 @@ pub struct RunArgs {
     /// from turning downloads on. Models already in the cache directory remain
     /// selectable and can be removed.
     #[arg(long, default_value_t = false)]
-    pub no_auto_download: bool,
+    pub(crate) no_auto_download: bool,
 
     /// Whether an effect on the GPU moves each depth map by the motion
     /// between the frame that the map describes and the frame that it is
@@ -307,7 +307,7 @@ pub struct RunArgs {
     /// Without this option, the daemon starts with the setting that was in
     /// use before, and with motion compensation on the first time.
     #[arg(long, value_enum)]
-    pub motion_compensation: Option<MotionCompensationArg>,
+    pub(crate) motion_compensation: Option<MotionCompensationArg>,
 
     /// How many seconds the camera stays on while no application and no
     /// preview reads its video. After that the camera goes on standby: it
@@ -316,7 +316,7 @@ pub struct RunArgs {
     /// camera on. Without this option, the daemon starts with the delay
     /// that was in use before, and with ten seconds the first time.
     #[arg(long, env = "DP2_STANDBY_AFTER", value_name = "SECONDS|never")]
-    pub standby_after: Option<IdleDelay>,
+    pub(crate) standby_after: Option<IdleDelay>,
 
     /// How many seconds the depth model stays loaded while the camera
     /// publishes no frames, because it is on standby, switched off, or has
@@ -325,42 +325,42 @@ pub struct RunArgs {
     /// loaded. Without this option, the daemon starts with the delay that
     /// was in use before, and with five minutes the first time.
     #[arg(long, env = "DP2_RELEASE_MODEL_AFTER", value_name = "SECONDS|never")]
-    pub release_model_after: Option<IdleDelay>,
+    pub(crate) release_model_after: Option<IdleDelay>,
 
     /// Base URL of the Hugging Face Hub or a compatible mirror, used for
     /// model downloads.
     #[arg(long, env = "DP2_HUB_ENDPOINT", default_value = HUGGING_FACE_ENDPOINT)]
-    pub hub_endpoint: Url,
+    pub(crate) hub_endpoint: Url,
 
     /// Additional selectable model entries in `ID=PATH` format.
     #[arg(long = "extra-model")]
-    pub extra_models: Vec<ExtraModel>,
+    pub(crate) extra_models: Vec<ExtraModel>,
 
     /// Optional path to the Depth Pro 2 focal-length estimator ONNX model.
     #[arg(long, env = "DP2_FOCAL_MODEL_PATH")]
-    pub focal_model: Option<PathBuf>,
+    pub(crate) focal_model: Option<PathBuf>,
 
     /// Known horizontal focal length in pixels for the input camera.
     #[arg(long)]
-    pub focal_length_px: Option<f32>,
+    pub(crate) focal_length_px: Option<f32>,
 
     /// Assumed horizontal field of view in degrees when neither focal length
     /// nor focal model is set.
     #[arg(long, default_value_t = DEFAULT_FOV_DEGREES)]
-    pub fov_degrees: f32,
+    pub(crate) fov_degrees: f32,
 
     /// Path to the ONNX Runtime shared library (`libonnxruntime.so`).
     #[arg(long, env = "ORT_DYLIB_PATH")]
-    pub ort_dylib: Option<PathBuf>,
+    pub(crate) ort_dylib: Option<PathBuf>,
 
     /// Optional ONNX Runtime intra-op thread count.
     #[arg(long)]
-    pub ort_threads: Option<usize>,
+    pub(crate) ort_threads: Option<usize>,
 
     /// Hardware execution provider preference (`auto`, `cuda`, `migraphx`,
     /// `openvino`, `webgpu`, `coreml`, or `cpu`).
     #[arg(long, env = "DP2_EXECUTION_PROVIDER", default_value_t = ExecutionProviderPreference::Auto)]
-    pub execution_provider: ExecutionProviderPreference,
+    pub(crate) execution_provider: ExecutionProviderPreference,
 
     /// An ONNX Runtime execution provider plugin library to register, such
     /// as `libonnxruntime_providers_webgpu.so`. Use `migraphx-ep=PATH` to
@@ -373,35 +373,35 @@ pub struct RunArgs {
         env = "DP2_PROVIDER_LIBRARIES",
         value_delimiter = ':'
     )]
-    pub provider_libraries: Vec<PathBuf>,
+    pub(crate) provider_libraries: Vec<PathBuf>,
 
     /// Which Vulkan devices process frames.
     #[arg(long, value_enum, default_value_t = GpuArg::Hardware)]
-    pub gpu: GpuArg,
+    pub(crate) gpu: GpuArg,
 
     /// Path where the Varlink control Unix socket will be bound when not
     /// inherited from systemd socket activation (`LISTEN_FDS`).
     #[arg(long, env = "DP2_VARLINK_SOCKET")]
-    pub varlink_socket: Option<PathBuf>,
+    pub(crate) varlink_socket: Option<PathBuf>,
 
     /// Initial frame effect active at start-up. Without any effect option,
     /// the daemon starts with the effect that was active when it last ran,
     /// and otherwise with the depth map.
     #[arg(long, value_enum)]
-    pub effect: Option<EffectPresetArg>,
+    pub(crate) effect: Option<EffectPresetArg>,
 
     /// Initial colour palette when `--effect depth-map` is selected
     /// [default: turbo].
     #[arg(long, value_enum)]
-    pub colormap: Option<Colormap>,
+    pub(crate) colormap: Option<Colormap>,
 
     /// Fixed depth bounds for the depth map.
     #[command(flatten)]
-    pub depth_range: DepthRangeArgs,
+    pub(crate) depth_range: DepthRangeArgs,
 
     /// Reverse near and far depth colours.
     #[arg(long, default_value_t = false)]
-    pub invert_depth: bool,
+    pub(crate) invert_depth: bool,
 }
 
 impl RunArgs {
@@ -419,54 +419,13 @@ impl RunArgs {
             .unwrap_or(ChildMemoryMax::VARIANT_WORKER)
     }
 
-    /// Builds the [`PipeWireSourceConfig`] corresponding to these CLI flags.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::SourceTarget;
-    ///
-    /// let cli = Cli::try_parse_from(["dp2", "run", "--model", "m.onnx", "--source", "cam0"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert_eq!(
-    ///     args.source_config().target,
-    ///     SourceTarget::named("cam0").expect("a test source has a name")
-    /// );
-    /// # Ok::<(), clap::Error>(())
-    /// ```
-    #[must_use]
-    pub fn source_config(&self) -> PipeWireSourceConfig {
-        PipeWireSourceConfig::new(self.source.clone().into())
-    }
-
     /// Builds the validated [`PipeWireSinkConfig`] corresponding to these CLI
     /// flags.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::Frame`] if `width` or `height` is zero.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    ///
-    /// let cli = Cli::try_parse_from([
-    ///     "dp2", "run", "--model", "m.onnx", "--width", "320", "--height", "240",
-    /// ])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// let cfg = args.sink_config()?;
-    /// assert_eq!(cfg.dimensions.width(), 320);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn sink_config(&self) -> Result<PipeWireSinkConfig, AppError> {
+    pub(crate) fn sink_config(&self) -> Result<PipeWireSinkConfig, AppError> {
         let dimensions = Dimensions::new(self.width, self.height)?;
         let mut cfg = PipeWireSinkConfig::new(
             self.sink_name.clone(),
@@ -479,23 +438,8 @@ impl RunArgs {
     }
 
     /// Builds the focal-length policy configured by these CLI flags.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_depth::FocalLengthPolicy;
-    ///
-    /// let cli = Cli::try_parse_from(["dp2", "run", "--focal-length-px", "525.0"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert_eq!(args.focal_policy(), FocalLengthPolicy::FixedPx(525.0));
-    /// # Ok::<(), clap::Error>(())
-    /// ```
     #[must_use]
-    pub fn focal_policy(&self) -> FocalLengthPolicy {
+    pub(crate) fn focal_policy(&self) -> FocalLengthPolicy {
         if let Some(f_px) = self.focal_length_px {
             FocalLengthPolicy::FixedPx(f_px)
         } else if let Some(ref focal_model) = self.focal_model {
@@ -507,26 +451,8 @@ impl RunArgs {
 
     /// Builds the ONNX Runtime settings that every model loads with. The
     /// catalogue replaces `model_path` with each model's file.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_depth::FocalLengthPolicy;
-    ///
-    /// let cli = Cli::try_parse_from(["dp2", "run", "--focal-length-px", "525.0"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert_eq!(
-    ///     args.depth_template().focal_length,
-    ///     FocalLengthPolicy::FixedPx(525.0)
-    /// );
-    /// # Ok::<(), clap::Error>(())
-    /// ```
     #[must_use]
-    pub fn depth_template(&self) -> DepthPro2Config {
+    pub(crate) fn depth_template(&self) -> DepthPro2Config {
         DepthPro2Config {
             model_path: PathBuf::new(),
             ort_dylib_path: self.ort_dylib.clone(),
@@ -542,30 +468,8 @@ impl RunArgs {
     }
 
     /// Returns the source to open at start-up, from `--source` and `--idle`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command, StartupSource};
-    /// use dp2_core::SourceName;
-    ///
-    /// let source = |args: &[&str]| -> Result<StartupSource, clap::Error> {
-    ///     let Command::Run(run) = Cli::try_parse_from(args)?.command else {
-    ///         panic!("expected run")
-    ///     };
-    ///     Ok(run.startup_source())
-    /// };
-    /// assert_eq!(source(&["dp2", "run"])?, StartupSource::Default);
-    /// assert_eq!(source(&["dp2", "run", "--idle"])?, StartupSource::Idle);
-    /// assert_eq!(
-    ///     source(&["dp2", "run", "--source", "cam0"])?,
-    ///     StartupSource::Named(SourceName::new("cam0").expect("a test source has a name"))
-    /// );
-    /// # Ok::<(), clap::Error>(())
-    /// ```
     #[must_use]
-    pub fn startup_source(&self) -> StartupSource {
+    pub(crate) fn startup_source(&self) -> StartupSource {
         match (&self.source, self.idle) {
             (Some(name), _) => StartupSource::Named(name.clone()),
             (None, true) => StartupSource::Idle,
@@ -576,22 +480,8 @@ impl RunArgs {
     /// Returns what the pipeline does when its source ends. A daemon that
     /// started with a named source exits with it. Otherwise it waits for
     /// another source.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::EndOfStream;
-    ///
-    /// let Command::Run(run) = Cli::try_parse_from(["dp2", "run", "--source", "cam0"])?.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert_eq!(run.end_of_stream(), EndOfStream::Exit);
-    /// # Ok::<(), clap::Error>(())
-    /// ```
     #[must_use]
-    pub fn end_of_stream(&self) -> EndOfStream {
+    pub(crate) fn end_of_stream(&self) -> EndOfStream {
         match self.startup_source() {
             StartupSource::Named(_) => EndOfStream::Exit,
             StartupSource::Idle | StartupSource::Default => EndOfStream::WaitForSource,
@@ -601,32 +491,8 @@ impl RunArgs {
     /// Builds the [`ModelCatalog`] of the `--model-dir`, `--model` and
     /// `--extra-model` files, and returns it with the id of the `--model`
     /// entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::ModelId;
-    ///
-    /// let cli = Cli::try_parse_from([
-    ///     "dp2",
-    ///     "run",
-    ///     "--model",
-    ///     "models/depthpro2-s-stream4.onnx",
-    ///     "--extra-model",
-    ///     "b=models/depthpro2-b-stream4.onnx",
-    /// ])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// let (catalog, primary) = args.model_catalog();
-    /// assert_eq!(primary, Some(ModelId::new("s-stream4")));
-    /// assert_eq!(catalog.entries().len(), 2);
-    /// # Ok::<(), clap::Error>(())
-    /// ```
     #[must_use]
-    pub fn model_catalog(&self) -> (ModelCatalog, Option<ModelId>) {
+    pub(crate) fn model_catalog(&self) -> (ModelCatalog, Option<ModelId>) {
         let mut catalog = ModelCatalog::new(self.depth_template());
         if let Some(dir) = self.model_dir.as_deref() {
             catalog = catalog.with_directory(dir);
@@ -648,25 +514,7 @@ impl RunArgs {
     ///
     /// Returns [`RemoteError`] if the HTTP client for Hugging Face cannot be
     /// built.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    ///
-    /// let dir = tempfile::tempdir()?;
-    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// let cache = args
-    ///     .model_cache(Some(dir.path()))?
-    ///     .expect("cache directory given");
-    /// assert_eq!(cache.cache_dir(), dir.path());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn model_cache(
+    pub(crate) fn model_cache(
         &self,
         default_cache_dir: Option<&Path>,
     ) -> Result<Option<ModelCache<HfModelSource>>, RemoteError> {
@@ -682,58 +530,12 @@ impl RunArgs {
     }
 
     /// Builds the catalogue from [`RunArgs::model_catalog`] and the built-in
-    /// models of `cache`, and returns it with the initial model's id: the
-    /// `--model` entry, or else the first model whose file is on disk.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    ///
-    /// let dir = tempfile::tempdir()?;
-    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// let cache = args.model_cache(Some(dir.path()))?;
-    /// let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
-    /// assert_eq!((catalog.entries().len(), primary), (4, None));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    #[must_use]
-    pub fn model_catalog_with_cache<S>(
-        &self,
-        cache: Option<&ModelCache<S>>,
-    ) -> (ModelCatalog, Option<ModelId>) {
-        self.model_catalog_remembering(cache, None)
-    }
-
-    /// Builds the catalogue as [`RunArgs::model_catalog_with_cache`] does.
-    /// When `--model` gives no primary model, the primary model is
+    /// models of `cache`, and returns it with the initial model's id. That is
+    /// the `--model` entry when the flag is given. Otherwise it is
     /// `remembered`, the model that was active when the daemon last ran, if
     /// the catalogue still has it, and otherwise the first local model.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::ModelId;
-    ///
-    /// let dir = tempfile::tempdir()?;
-    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// let cache = args.model_cache(Some(dir.path()))?;
-    /// let remembered = ModelId::new("b");
-    /// let (_, primary) = args.model_catalog_remembering(cache.as_ref(), Some(&remembered));
-    /// assert_eq!(primary, Some(remembered));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
-    pub fn model_catalog_remembering<S>(
+    pub(crate) fn model_catalog_remembering<S>(
         &self,
         cache: Option<&ModelCache<S>>,
         remembered: Option<&ModelId>,
@@ -754,22 +556,7 @@ impl RunArgs {
     ///
     /// Returns [`DepthError::InvalidRange`] if the depth bounds do not form a
     /// valid range.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::EffectConfig;
-    ///
-    /// let cli = Cli::try_parse_from(["dp2", "run", "--model", "m.onnx", "--effect", "passthrough"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert_eq!(args.initial_effect()?, EffectConfig::Passthrough);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn initial_effect(&self) -> Result<EffectConfig, DepthError> {
+    pub(crate) fn initial_effect(&self) -> Result<EffectConfig, DepthError> {
         Ok(match self.effect.unwrap_or(EffectPresetArg::DepthMap) {
             EffectPresetArg::DepthMap => EffectConfig::DepthMap(DepthMapConfig {
                 colormap: self.colormap.unwrap_or(Colormap::Turbo),
@@ -782,22 +569,8 @@ impl RunArgs {
 
     /// Whether these flags choose the initial effect. When they do not, the
     /// daemon starts with the effect that was active when it last ran.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    ///
-    /// let cli = Cli::try_parse_from(["dp2", "run", "--colormap", "viridis"])?;
-    /// let Command::Run(args) = cli.command else {
-    ///     panic!("expected run")
-    /// };
-    /// assert!(args.chooses_effect());
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     #[must_use]
-    pub const fn chooses_effect(&self) -> bool {
+    pub(crate) const fn chooses_effect(&self) -> bool {
         self.effect.is_some()
             || self.colormap.is_some()
             || self.invert_depth
@@ -807,7 +580,7 @@ impl RunArgs {
 
 /// Whether `dp2 set-downloads` allows model downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum DownloadsArg {
+pub(crate) enum DownloadsArg {
     /// Allow downloads.
     On,
     /// Forbid downloads.
@@ -816,24 +589,15 @@ pub enum DownloadsArg {
 
 impl DownloadsArg {
     /// Whether this value allows downloads.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2::DownloadsArg;
-    ///
-    /// assert!(DownloadsArg::On.allows());
-    /// assert!(!DownloadsArg::Off.allows());
-    /// ```
     #[must_use]
-    pub const fn allows(self) -> bool {
+    pub(crate) const fn allows(self) -> bool {
         matches!(self, Self::On)
     }
 }
 
 /// CLI selector for motion-compensated depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MotionCompensationArg {
+pub(crate) enum MotionCompensationArg {
     /// Move each depth map to the frame that it is applied to.
     On,
     /// Apply each depth map as the model returned it.
@@ -842,17 +606,8 @@ pub enum MotionCompensationArg {
 
 impl MotionCompensationArg {
     /// Whether this value turns motion compensation on.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2::MotionCompensationArg;
-    ///
-    /// assert!(MotionCompensationArg::On.is_on());
-    /// assert!(!MotionCompensationArg::Off.is_on());
-    /// ```
     #[must_use]
-    pub const fn is_on(self) -> bool {
+    pub(crate) const fn is_on(self) -> bool {
         matches!(self, Self::On)
     }
 }
@@ -880,7 +635,7 @@ impl From<GpuArg> for GpuPolicy {
 
 /// CLI selector for the initial built-in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum EffectPresetArg {
+pub(crate) enum EffectPresetArg {
     /// Depth-map visualiser.
     DepthMap,
     /// Unmodified passthrough.
@@ -889,7 +644,7 @@ pub enum EffectPresetArg {
 
 /// CLI pixel format selector for the virtual camera sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum PixelFormatArg {
+pub(crate) enum PixelFormatArg {
     /// 32-bit RGBA.
     Rgba,
     /// 32-bit BGRA.
@@ -913,7 +668,7 @@ impl From<PixelFormatArg> for PixelFormat {
 
 /// Subcommands under `dp2 set-effect`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
-pub enum SetEffectCommand {
+pub(crate) enum SetEffectCommand {
     /// Switch to the depth-map visualiser effect.
     DepthMap(DepthMapEffectArgs),
     /// Switch to unmodified passthrough (skips depth inference).
@@ -930,39 +685,7 @@ impl SetEffectCommand {
     ///
     /// Returns [`DepthError::InvalidRange`] if the depth bounds do not form a
     /// valid range.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command};
-    /// use dp2_core::{Colormap, DepthMapConfig, DepthRange, EffectConfig};
-    ///
-    /// let cli = Cli::try_parse_from([
-    ///     "dp2",
-    ///     "set-effect",
-    ///     "depth-map",
-    ///     "--colormap",
-    ///     "magma",
-    ///     "--min-depth",
-    ///     "0.5",
-    ///     "--max-depth",
-    ///     "5",
-    /// ])?;
-    /// let Command::SetEffect { effect, .. } = cli.command else {
-    ///     panic!("expected set-effect")
-    /// };
-    /// assert_eq!(
-    ///     effect.into_effect_config()?,
-    ///     EffectConfig::DepthMap(DepthMapConfig {
-    ///         colormap: Colormap::Magma,
-    ///         range: Some(DepthRange::new(0.5, 5.0)?),
-    ///         invert: false,
-    ///     })
-    /// );
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn into_effect_config(self) -> Result<EffectConfig, DepthError> {
+    pub(crate) fn into_effect_config(self) -> Result<EffectConfig, DepthError> {
         Ok(match self {
             Self::DepthMap(args) => EffectConfig::DepthMap(DepthMapConfig {
                 colormap: args.colormap,
@@ -980,22 +703,22 @@ impl SetEffectCommand {
 
 /// Arguments for `dp2 set-effect depth-map`.
 #[derive(Debug, Clone, PartialEq, Args)]
-pub struct DepthMapEffectArgs {
+pub(crate) struct DepthMapEffectArgs {
     /// Colour palette to apply.
     #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
-    pub colormap: Colormap,
+    pub(crate) colormap: Colormap,
     /// Fixed depth bounds.
     #[command(flatten)]
-    pub depth_range: DepthRangeArgs,
+    pub(crate) depth_range: DepthRangeArgs,
     /// Reverse near and far colours.
     #[arg(long, default_value_t = false)]
-    pub invert: bool,
+    pub(crate) invert: bool,
 }
 
 /// Fixed near and far bounds for the depth map. Without them, the depth map
 /// scales each frame to its own nearest and farthest depths.
 #[derive(Debug, Clone, Copy, PartialEq, Args)]
-pub struct DepthRangeArgs {
+pub(crate) struct DepthRangeArgs {
     #[arg(
         long,
         requires = "max_depth",
@@ -1023,34 +746,7 @@ impl DepthRangeArgs {
     ///
     /// Returns [`DepthError::InvalidRange`] if the near bound is not positive
     /// or is not nearer than the far bound.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use clap::Parser;
-    /// use dp2::{Cli, Command, SetEffectCommand};
-    /// use dp2_core::DepthRange;
-    ///
-    /// let cli = Cli::try_parse_from([
-    ///     "dp2",
-    ///     "set-effect",
-    ///     "depth-map",
-    ///     "--min-depth",
-    ///     "1",
-    ///     "--max-depth",
-    ///     "4",
-    /// ])?;
-    /// let Command::SetEffect {
-    ///     effect: SetEffectCommand::DepthMap(args),
-    ///     ..
-    /// } = cli.command
-    /// else {
-    ///     panic!("expected set-effect depth-map")
-    /// };
-    /// assert_eq!(args.depth_range.range()?, Some(DepthRange::new(1.0, 4.0)?));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn range(&self) -> Result<Option<DepthRange>, DepthError> {
+    pub(crate) fn range(&self) -> Result<Option<DepthRange>, DepthError> {
         // clap rejects one bound without the other, and only clap constructs
         // this type, so a missing bound means that both are missing.
         let (Some(min), Some(max)) = (self.min_depth, self.max_depth) else {
@@ -1062,17 +758,17 @@ impl DepthRangeArgs {
 
 /// Arguments for `dp2 set-effect custom`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
-pub struct CustomEffectArgs {
+pub(crate) struct CustomEffectArgs {
     /// Registered custom effect identifier.
-    pub id: String,
+    pub(crate) id: String,
     /// Key-value parameter pair (`KEY=VALUE`).
     #[arg(long = "param", value_parser = parse_key_val)]
-    pub param: Vec<(String, String)>,
+    pub(crate) param: Vec<(String, String)>,
 }
 
 /// Why a `--param` value is not `KEY=VALUE`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ParameterArgError {
+pub(crate) enum ParameterArgError {
     /// The value has no `=`.
     #[error("expected KEY=VALUE, got '{0}'")]
     MissingSeparator(String),
@@ -1093,16 +789,16 @@ fn parse_key_val(raw: &str) -> Result<(String, String), ParameterArgError> {
 
 /// A model file given with `--extra-model ID=PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtraModel {
+pub(crate) struct ExtraModel {
     /// The id under which the daemon lists the model.
-    pub id: ModelId,
+    pub(crate) id: ModelId,
     /// The model file.
-    pub path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 /// Why a `--extra-model` value is not `ID=PATH`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ExtraModelError {
+pub(crate) enum ExtraModelError {
     /// The value has no `=`.
     #[error("expected ID=PATH, got '{0}'")]
     MissingSeparator(String),
@@ -1120,22 +816,6 @@ pub enum ExtraModelError {
 ///
 /// Returns an [`ExtraModelError`] if `raw` has no `=`, or if the id or the
 /// path is empty.
-///
-/// # Examples
-///
-/// ```
-/// use dp2::ExtraModel;
-/// use dp2_core::ModelId;
-///
-/// assert_eq!(
-///     "b=models/b.onnx".parse::<ExtraModel>()?,
-///     ExtraModel {
-///         id: ModelId::new("b"),
-///         path: "models/b.onnx".into(),
-///     }
-/// );
-/// # Ok::<(), dp2::ExtraModelError>(())
-/// ```
 impl FromStr for ExtraModel {
     type Err = ExtraModelError;
 
@@ -1158,7 +838,7 @@ impl FromStr for ExtraModel {
 
 /// Which source the daemon opens when it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartupSource {
+pub(crate) enum StartupSource {
     /// None. The daemon waits for a source to be selected.
     Idle,
     /// The media session's default camera, if there is one.
@@ -1175,22 +855,7 @@ pub enum StartupSource {
 ///
 /// Returns [`AppError::MissingSocketPath`] if neither `explicit` nor
 /// `xdg_runtime_dir` is supplied.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::{Path, PathBuf};
-///
-/// use dp2::default_varlink_socket;
-///
-/// let sock = default_varlink_socket(None, Some(Path::new("/run/user/1000")))?;
-/// assert_eq!(
-///     sock,
-///     PathBuf::from("/run/user/1000/uk.org.orangesquash.dp2")
-/// );
-/// # Ok::<(), dp2::AppError>(())
-/// ```
-pub fn default_varlink_socket(
+pub(crate) fn default_varlink_socket(
     explicit: Option<&Path>,
     xdg_runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
@@ -1261,6 +926,117 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn builds_the_sink_configuration_from_the_output_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let args = run_args(&[
+            "--sink-name",
+            "cam",
+            "--sink-description",
+            "Camera",
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--framerate",
+            "15",
+            "--format",
+            "bgra",
+        ])?;
+
+        assert_eq!(
+            args.sink_config()?,
+            PipeWireSinkConfig {
+                format: PixelFormat::Bgra8,
+                framerate: FrameRate::whole(NonZeroU32::new(15).expect("15 is not zero")),
+                ..PipeWireSinkConfig::new("cam", "Camera", Dimensions::new(320, 240)?)
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::fixed(&["--focal-length-px", "525.0"], FocalLengthPolicy::FixedPx(525.0))]
+    #[case::model(
+        &["--focal-model", "f.onnx"],
+        FocalLengthPolicy::EstimateWithModel(PathBuf::from("f.onnx"))
+    )]
+    #[case::field_of_view(
+        &["--fov-degrees", "70"],
+        FocalLengthPolicy::HorizontalFovDegrees(70.0)
+    )]
+    #[case::default(&[], FocalLengthPolicy::HorizontalFovDegrees(DEFAULT_FOV_DEGREES))]
+    fn chooses_the_focal_length_policy(
+        #[case] flags: &[&str],
+        #[case] expected: FocalLengthPolicy,
+    ) -> Result<(), clap::Error> {
+        assert_eq!(run_args(flags)?.depth_template().focal_length, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::default(&[], StartupSource::Default, EndOfStream::WaitForSource)]
+    #[case::idle(&["--idle"], StartupSource::Idle, EndOfStream::WaitForSource)]
+    #[case::named(
+        &["--source", "cam0"],
+        StartupSource::Named(SourceName::new("cam0").expect("a test source has a name")),
+        EndOfStream::Exit
+    )]
+    fn a_named_source_is_opened_at_start_up_and_ends_the_daemon_with_it(
+        #[case] flags: &[&str],
+        #[case] source: StartupSource,
+        #[case] end_of_stream: EndOfStream,
+    ) -> Result<(), clap::Error> {
+        let args = run_args(flags)?;
+
+        assert_eq!(
+            (args.startup_source(), args.end_of_stream()),
+            (source, end_of_stream)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_catalogue_lists_the_model_and_the_extra_models() -> Result<(), clap::Error> {
+        let args = run_args(&[
+            "--model",
+            "models/depthpro2-s-stream4.onnx",
+            "--extra-model",
+            "b=models/depthpro2-b-stream4.onnx",
+        ])?;
+
+        let (catalog, primary) = args.model_catalog();
+
+        let ids: Vec<ModelId> = catalog
+            .entries()
+            .into_iter()
+            .map(|entry| entry.metadata.id.clone())
+            .collect();
+        assert_eq!(
+            (ids, primary),
+            (
+                vec![ModelId::new("s-stream4"), ModelId::new("b")],
+                Some(ModelId::new("s-stream4"))
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_default_cache_directory_gives_no_primary_model()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let args = run_args(&[])?;
+
+        let cache = args
+            .model_cache(Some(dir.path()))?
+            .expect("a default cache directory opens a cache");
+        let (_, primary) = args.model_catalog_remembering(Some(&cache), None);
+
+        assert_eq!((cache.cache_dir(), primary), (dir.path(), None));
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[rstest]
     #[case::defaults(&[], ("11811160064", "16106127360"))]
@@ -1312,6 +1088,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case::on(DownloadsArg::On, true)]
+    #[case::off(DownloadsArg::Off, false)]
+    fn only_on_allows_downloads(#[case] downloads: DownloadsArg, #[case] allows: bool) {
+        assert_eq!(downloads.allows(), allows);
+    }
+
+    #[rstest]
+    #[case::on(MotionCompensationArg::On, true)]
+    #[case::off(MotionCompensationArg::Off, false)]
+    fn only_on_turns_motion_compensation_on(
+        #[case] motion_compensation: MotionCompensationArg,
+        #[case] is_on: bool,
+    ) {
+        assert_eq!(motion_compensation.is_on(), is_on);
+    }
+
+    #[rstest]
     #[case::name("viridis", Colormap::Viridis)]
     #[case::british_alias("greyscale", Colormap::Grayscale)]
     fn parses_set_effect_colormaps(
@@ -1342,6 +1135,35 @@ mod tests {
     }
 
     #[test]
+    fn set_effect_depth_map_gives_the_colormap_and_the_depth_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from([
+            "dp2",
+            "set-effect",
+            "depth-map",
+            "--colormap",
+            "magma",
+            "--min-depth",
+            "0.5",
+            "--max-depth",
+            "5",
+        ])?;
+        let Command::SetEffect { effect, .. } = cli.command else {
+            panic!("expected set-effect");
+        };
+
+        assert_eq!(
+            effect.into_effect_config()?,
+            EffectConfig::DepthMap(DepthMapConfig {
+                colormap: Colormap::Magma,
+                range: Some(DepthRange::new(0.5, 5.0)?),
+                invert: false,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_an_inverted_depth_range() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from([
             "dp2",
@@ -1362,6 +1184,17 @@ mod tests {
                 if (min_meters, max_meters) == (5.0, 1.0)
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_an_extra_model() {
+        assert_eq!(
+            "b=models/b.onnx".parse::<ExtraModel>(),
+            Ok(ExtraModel {
+                id: ModelId::new("b"),
+                path: PathBuf::from("models/b.onnx"),
+            })
+        );
     }
 
     #[rstest]
@@ -1446,7 +1279,7 @@ mod tests {
         };
 
         let cache = args.model_cache(None)?;
-        let (catalog, primary) = args.model_catalog_with_cache(cache.as_ref());
+        let (catalog, primary) = args.model_catalog_remembering(cache.as_ref(), None);
 
         let ids: Vec<String> = catalog
             .entries()
@@ -1518,6 +1351,20 @@ mod tests {
             args.depth_template().provider_libraries,
             expected.iter().map(PathBuf::from).collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::runtime_directory(None, "/run/user/1000/uk.org.orangesquash.dp2")]
+    #[case::explicit(Some("/tmp/dp2.sock"), "/tmp/dp2.sock")]
+    fn default_varlink_socket_prefers_the_explicit_path(
+        #[case] explicit: Option<&str>,
+        #[case] expected: &str,
+    ) -> Result<(), AppError> {
+        let socket =
+            default_varlink_socket(explicit.map(Path::new), Some(Path::new("/run/user/1000")))?;
+
+        assert_eq!(socket, PathBuf::from(expected));
         Ok(())
     }
 

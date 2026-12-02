@@ -8,6 +8,7 @@ use assert_matches::assert_matches;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
+use super::helpers::{box_blur_rgb8, parse_hex_rgb};
 use crate::{
     Anaglyph3dConfig, Anaglyph3dEffect, AnaglyphStrength, BackdropStyle, BackgroundBlurConfig,
     BackgroundBlurEffect, BackgroundReplaceConfig, BackgroundReplaceEffect, BuiltInEffect,
@@ -16,8 +17,8 @@ use crate::{
     DepthMapConfig, DepthMapEffect, DepthOfFieldConfig, DepthOfFieldEffect, DepthRange,
     DepthRelightConfig, DepthRelightEffect, Dimensions, EffectConfig, EffectDescriptor,
     EffectError, EffectGroup, EffectId, EffectRegistry, FogDensity, FogTint, FrameEffect,
-    PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
-    auto_subject_depth_meters, box_blur_rgb8,
+    InvalidValue, PixelFormat, RelightPreset, SplitViewConfig, SplitViewEffect, VideoFrame,
+    auto_subject_depth_meters,
 };
 
 fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
@@ -44,6 +45,18 @@ fn test_scene() -> Result<(VideoFrame, DepthMap), Box<dyn std::error::Error>> {
     let frame = VideoFrame::from_rgb8(dims, PixelFormat::Rgba8, 100, 7, &rgb)?;
     let depth = DepthMap::new(dims, depth_vals, 500.0)?;
     Ok((frame, depth))
+}
+
+#[rstest]
+#[case::with_a_hash("#1b3a57", Ok([0x1b, 0x3a, 0x57]))]
+#[case::without_a_hash("00b140", Ok([0x00, 0xb1, 0x40]))]
+#[case::too_short("#1b3a5", Err(()))]
+#[case::not_hexadecimal("#1b3a5g", Err(()))]
+fn parses_a_six_digit_hexadecimal_colour(#[case] hex: &str, #[case] expected: Result<[u8; 3], ()>) {
+    assert_eq!(
+        parse_hex_rgb(hex),
+        expected.map_err(|()| InvalidValue::new(hex, "a #RRGGBB colour"))
+    );
 }
 
 #[rstest]

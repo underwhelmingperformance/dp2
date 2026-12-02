@@ -316,17 +316,8 @@ impl DepthPro2Config {
 
 /// Returns the default ONNX Runtime shared library filename for the target
 /// operating system.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_depth::default_ort_dylib_name;
-///
-/// let name = default_ort_dylib_name();
-/// assert!(name.contains("onnxruntime"));
-/// ```
 #[must_use]
-pub const fn default_ort_dylib_name() -> &'static str {
+pub(crate) const fn default_ort_dylib_name() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "libonnxruntime.dylib"

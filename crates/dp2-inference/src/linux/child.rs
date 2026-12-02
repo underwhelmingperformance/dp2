@@ -27,9 +27,11 @@ use zlink::{Connection, Server, Service, interface};
 
 use super::{InferenceError, hip::ImportedTensor, measure, slot};
 use crate::{
-    Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, InferenceServiceError,
-    LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorBinding, TensorMagnitude,
-    interface::{MeasureReply, NodeError},
+    InferenceServiceError,
+    interface::{
+        Acknowledged, CalibrateReply, FocalInfo, FocalReply, InferReply, LoadReply, LoadSettings,
+        MeasureReply, NodeError, ProviderInfo, SizeInfo, TensorBinding, TensorMagnitude,
+    },
 };
 
 /// The slots of a session, and buffers for reading them.

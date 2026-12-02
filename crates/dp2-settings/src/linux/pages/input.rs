@@ -9,8 +9,8 @@ use dp2_core::PreviewStage;
 use dp2_varlink::{CameraDiscoveryIssueInfo, SourceDeviceInfo};
 
 use crate::{
-    Change, SettingsState,
     linux::{i18n::gettext, preview::PreviewView},
+    state::{Change, SettingsState},
 };
 
 /// The Input page: the input preview, the cameras and the video files.
@@ -156,7 +156,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::{Event, testing::status};
+    use crate::{state::Event, testing::status};
 
     #[gtk::test]
     #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]

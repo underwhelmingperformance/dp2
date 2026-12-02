@@ -12,7 +12,10 @@ use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
 use super::{actions, bridge::Bridge, i18n, window::SettingsWindow};
-use crate::{Command, Event, SettingsState};
+use crate::{
+    command::Command,
+    state::{Event, SettingsState},
+};
 
 /// The application's id, which is also its D-Bus name.
 const APP_ID: &str = "uk.org.orangesquash.dp2.Settings";

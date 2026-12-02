@@ -8,7 +8,9 @@
 //! Linux, `RemoteSession` runs a model in the child through that interface.
 
 mod backoff;
+#[cfg(any(target_os = "linux", test))]
 mod deadline;
+#[cfg(target_os = "linux")]
 mod interface;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -16,12 +18,8 @@ mod memory_max;
 mod outcomes;
 
 pub use backoff::Backoff;
-pub use deadline::Deadline;
-pub use interface::{
-    Acknowledged, CalibrateReply, FocalInfo, FocalReply, INTERFACE_NAME, InferReply,
-    InferenceServiceError, LoadReply, LoadSettings, ProviderInfo, SizeInfo, TensorBinding,
-    TensorMagnitude,
-};
+#[cfg(target_os = "linux")]
+pub use interface::InferenceServiceError;
 #[cfg(target_os = "linux")]
 pub use linux::{
     Calibration, ChildEstimatorLoader, ChildVariantMaker, InferenceError, RemoteSession,

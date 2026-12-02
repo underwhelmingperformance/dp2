@@ -10,8 +10,8 @@ use super::helpers::{
     require_depth, resolve_cutoff_and_feather, smoothstep,
 };
 use crate::{
-    BuiltInEffect, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectFactory,
-    EffectGroup, EffectId, FrameEffect, InvalidValue, ParameterSpec, VideoFrame,
+    BuiltInEffect, DepthMap, EffectConfig, EffectDescriptor, EffectError, EffectGroup, EffectId,
+    FrameEffect, InvalidValue, ParameterSpec, VideoFrame, effect::EffectFactory,
 };
 
 fn parse_blur_radius(raw: &str) -> Result<usize, InvalidValue> {
@@ -194,7 +194,7 @@ impl FrameEffect for DepthOfFieldEffect {
 
 /// Built-in factory for [`DepthOfFieldEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct DepthOfFieldEffectFactory;
+pub(crate) struct DepthOfFieldEffectFactory;
 
 impl EffectFactory for DepthOfFieldEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -356,7 +356,7 @@ impl FrameEffect for BackgroundBlurEffect {
 
 /// Built-in factory for [`BackgroundBlurEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct BackgroundBlurEffectFactory;
+pub(crate) struct BackgroundBlurEffectFactory;
 
 impl EffectFactory for BackgroundBlurEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {
@@ -602,7 +602,7 @@ impl FrameEffect for BackgroundReplaceEffect {
 
 /// Built-in factory for [`BackgroundReplaceEffect`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct BackgroundReplaceEffectFactory;
+pub(crate) struct BackgroundReplaceEffectFactory;
 
 impl EffectFactory for BackgroundReplaceEffectFactory {
     fn descriptor(&self) -> EffectDescriptor {

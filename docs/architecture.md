@@ -16,11 +16,10 @@ learning, and IPC adapters through dependency-injection traits:
 
 - `crates/dp2-core`: video frame and depth map domain types, traits
   (`VideoSource`, `VideoSink`, `FrameImporter`, `DepthEstimator`,
-  `AsyncDepthEstimator`, `FrameEffect`, `EffectFactory`, `SourceFactory`,
-  `ModelControl`, `EstimatorSink`, `Clock`, `StateObserver`), the CPU importer
-  of captured buffers, built-in effects, model job types, preview downsampling,
-  and the runtime pipeline engine. It has no OS, PipeWire, ONNX, or IPC
-  dependencies.
+  `AsyncDepthEstimator`, `FrameEffect`, `SourceFactory`, `ModelControl`,
+  `EstimatorSink`, `Clock`, `StateObserver`), the CPU importer of captured
+  buffers, built-in effects, model job types, preview downsampling, and the
+  runtime pipeline engine. It has no OS, PipeWire, ONNX, or IPC dependencies.
 - `crates/dp2-depth`: [Depth Pro 2][depth-pro-2] ONNX Runtime estimator via
   `ort` dynamic loading, supporting single-frame and temporally consistent
   streaming graphs (`past_*` / `present_*`) and optional focal-length

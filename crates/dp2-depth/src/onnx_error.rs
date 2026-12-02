@@ -8,7 +8,7 @@ use dp2_core::{DepthError, ErrorCause, ExecutionProvider};
 
 /// The ONNX model that a failure concerns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnnxModel {
+pub(crate) enum OnnxModel {
     /// The Depth Pro 2 model that estimates depth.
     Depth,
     /// The model that estimates the camera's focal length.
@@ -26,7 +26,7 @@ impl fmt::Display for OnnxModel {
 
 /// Why ONNX Runtime could not set up or run a model.
 #[derive(Debug, thiserror::Error)]
-pub enum OnnxError {
+pub(crate) enum OnnxError {
     /// The ONNX Runtime shared library could not be loaded.
     #[error("could not load the ONNX Runtime library '{}'", path.display())]
     RuntimeLibrary {
@@ -119,11 +119,6 @@ pub enum OnnxError {
         /// The model.
         model: OnnxModel,
     },
-
-    /// The focal length policy needs a focal length model, and none is
-    /// loaded.
-    #[error("no focal length model is loaded")]
-    FocalModelNotLoaded,
 }
 
 impl From<OnnxError> for DepthError {

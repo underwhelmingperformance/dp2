@@ -11,7 +11,7 @@ use dp2_core::{
 
 use crate::{
     GstVideoPlayer, PipeWireConnection, PipeWireSinkConfig, PipeWireSourceConfig, VideoPlayer,
-    slugify_video_node_name,
+    video_import::slugify_video_node_name,
 };
 
 /// Manages PipeWire camera discovery, runtime [`crate::PipeWireVideoSource`]

@@ -23,7 +23,7 @@ use crate::GpuError;
 /// A memfd mapped for the CPU, for output buffers that a consumer accepts
 /// only as memory, as `docs/gpu-output-buffers.md` describes. It is sealed
 /// against growing and shrinking.
-pub struct MappedMemfd {
+pub(crate) struct MappedMemfd {
     fd: OwnedFd,
     mapping: Mutex<MmapMut>,
     size: usize,
@@ -36,17 +36,7 @@ impl MappedMemfd {
     ///
     /// Returns [`GpuError::System`] when the memfd cannot be created, and
     /// [`GpuError::Map`] when it cannot be mapped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_gpu::MappedMemfd;
-    ///
-    /// let memfd = MappedMemfd::new("dp2-output", 4096)?;
-    /// assert_eq!(memfd.len(), 4096);
-    /// # Ok::<(), dp2_gpu::GpuError>(())
-    /// ```
-    pub fn new(name: &str, len: usize) -> Result<Self, GpuError> {
+    pub(crate) fn new(name: &str, len: usize) -> Result<Self, GpuError> {
         let size = len.max(1);
         let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
         ftruncate(&fd, size as u64)?;
@@ -62,36 +52,6 @@ impl MappedMemfd {
             mapping: Mutex::new(mapping),
             size,
         })
-    }
-
-    /// The size of the memfd in bytes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_gpu::MappedMemfd;
-    ///
-    /// assert_eq!(MappedMemfd::new("dp2-output", 10)?.len(), 10);
-    /// # Ok::<(), dp2_gpu::GpuError>(())
-    /// ```
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.size
-    }
-
-    /// Whether the memfd is empty, which it never is.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use dp2_gpu::MappedMemfd;
-    ///
-    /// assert!(!MappedMemfd::new("dp2-output", 1)?.is_empty());
-    /// # Ok::<(), dp2_gpu::GpuError>(())
-    /// ```
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.size == 0
     }
 }
 

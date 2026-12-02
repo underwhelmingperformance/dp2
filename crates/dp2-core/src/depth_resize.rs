@@ -11,21 +11,8 @@ use crate::Dimensions;
 ///
 /// Non-finite samples (such as infinite sky depth) are excluded from weighted
 /// averages so they never turn neighbouring finite pixels into `NaN`.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_core::{Dimensions, resize_depth_bilinear};
-///
-/// let src = Dimensions::new(2, 1)?;
-/// let dst = Dimensions::new(3, 1)?;
-/// let resized = resize_depth_bilinear(&[1.0, 3.0], src, dst);
-/// assert_eq!(resized.len(), 3);
-/// assert!((resized[1] - 2.0).abs() < 1e-5);
-/// # Ok::<(), dp2_core::FrameError>(())
-/// ```
 #[must_use]
-pub fn resize_depth_bilinear(depth: &[f32], src: Dimensions, dst: Dimensions) -> Vec<f32> {
+pub(crate) fn resize_depth_bilinear(depth: &[f32], src: Dimensions, dst: Dimensions) -> Vec<f32> {
     if src == dst {
         return depth.to_vec();
     }

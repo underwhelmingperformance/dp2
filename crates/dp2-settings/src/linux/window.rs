@@ -10,7 +10,7 @@ use super::{
     i18n::gettext,
     pages::{EffectsPage, InputPage, ModelsPage},
 };
-use crate::{Change, Connection, SettingsState};
+use crate::state::{Change, Connection, SettingsState};
 
 /// The name of a page in the window's view stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

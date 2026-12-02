@@ -27,7 +27,7 @@ mod variant;
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
-    StateMemory, UnknownExecutionProvider, default_ort_dylib_name,
+    StateMemory, UnknownExecutionProvider,
 };
 pub use device_tensor::DeviceTensor;
 pub use manager::{
@@ -35,12 +35,10 @@ pub use manager::{
     RestartObserver, VariantSupport,
 };
 pub use onnx::{
-    ActivationProbe, DepthSession, GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator,
-    RawDepth, StageTimings, StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime,
-    state_output_name,
+    ActivationProbe, DepthSession, GraphFocal, GraphSpec, OnnxDepthPro2Estimator, RawDepth,
+    StageTimings, StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime, state_output_name,
 };
-pub use onnx_error::{OnnxError, OnnxModel};
-pub use preprocess::{focal_length_from_fov, frame_to_nchw_f32, scale_focal_length};
+pub use preprocess::{focal_length_from_fov, frame_to_nchw_f32};
 pub use remote::{
     ByteStream, Download, HUGGING_FACE_ENDPOINT, HfModelSource, ModelSource, RemoteError,
     RemoteFile, RemoteRevision,
@@ -51,9 +49,8 @@ pub use shared_tensor::SharedTensor;
 pub use store::{
     KnownModelSpec, ModelCache, ModelStoreError, OsStagingStorage, ProgressFn, RefreshOutcome,
     StagingFile, StagingMode, StagingStorage, builtin_model_specs, default_compiled_model_dir,
-    default_model_cache_dir, is_disk_full_error,
+    default_model_cache_dir,
 };
 pub use variant::{
-    CONVERSION_VERSION, CheckEnvironment, VariantCheck, VariantKind, VariantMaker, VariantOutcome,
-    VariantSpeed,
+    CheckEnvironment, VariantCheck, VariantKind, VariantMaker, VariantOutcome, VariantSpeed,
 };

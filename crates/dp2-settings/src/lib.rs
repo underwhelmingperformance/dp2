@@ -6,22 +6,22 @@
 //! rules that decide what the pages show are plain Rust, and the GTK
 //! interface, which needs Linux, renders them.
 
+#[cfg(target_os = "linux")]
 mod command;
+#[cfg(any(target_os = "linux", test))]
 mod effects;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
 mod models;
+#[cfg(any(target_os = "linux", test))]
 mod performance;
+#[cfg(any(target_os = "linux", test))]
 mod state;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod translations;
 
-pub use command::Command;
-pub use effects::{EffectGroupView, effect_groups, parameter_value, with_parameter};
 #[cfg(target_os = "linux")]
 pub use linux::run;
-pub use models::{ModelFile, ModelSize, ModelsView, SizeRow, SizeState, SteadySwitch};
-pub use performance::{PerformanceAction, PerformanceHint, PerformanceProblem, PerformanceWarning};
-pub use state::{Change, Connection, Event, SettingsState};

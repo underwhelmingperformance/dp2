@@ -192,17 +192,7 @@ pub(crate) fn custom_params<'a>(
 ///
 /// Returns [`InvalidValue`] if `hex` is not a six-digit hexadecimal RGB
 /// colour.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_core::parse_hex_rgb;
-///
-/// assert_eq!(parse_hex_rgb("#1b3a57")?, [0x1b, 0x3a, 0x57]);
-/// assert_eq!(parse_hex_rgb("00b140")?, [0x00, 0xb1, 0x40]);
-/// # Ok::<(), dp2_core::InvalidValue>(())
-/// ```
-pub fn parse_hex_rgb(hex: &str) -> Result<[u8; 3], InvalidValue> {
+pub(crate) fn parse_hex_rgb(hex: &str) -> Result<[u8; 3], InvalidValue> {
     let invalid = || InvalidValue::new(hex, "a #RRGGBB colour");
     let stripped = hex.strip_prefix('#').unwrap_or(hex);
     if stripped.len() != 6 || !stripped.is_ascii() {
@@ -350,20 +340,8 @@ pub(crate) fn lerp_rgb(a: [u8; 3], b: [u8; 3], alpha: f32) -> [u8; 3] {
 ///
 /// Running two separable passes approximates a smooth Gaussian kernel in
 /// `O(width * height)` time independent of `radius`.
-///
-/// # Examples
-///
-/// ```
-/// use dp2_core::{Dimensions, box_blur_rgb8};
-///
-/// let dims = Dimensions::new(4, 4)?;
-/// let solid = vec![120_u8; 4 * 4 * 3];
-/// let blurred = box_blur_rgb8(&solid, dims, 2);
-/// assert_eq!(blurred, solid);
-/// # Ok::<(), dp2_core::FrameError>(())
-/// ```
 #[must_use]
-pub fn box_blur_rgb8(rgb: &[u8], dimensions: Dimensions, radius: usize) -> Vec<u8> {
+pub(crate) fn box_blur_rgb8(rgb: &[u8], dimensions: Dimensions, radius: usize) -> Vec<u8> {
     let w = dimensions.width() as usize;
     let h = dimensions.height() as usize;
     if radius == 0 || w == 0 || h == 0 || rgb.len() < w * h * 3 {
