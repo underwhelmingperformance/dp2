@@ -1038,16 +1038,19 @@ async fn serve_client(
         shutdown_ack.clone(),
     ));
     let client = Server::new(NoMoreConnections::default(), service).with_connections([connection]);
+    // The server is polled first, so it reads and starts the calls that a
+    // client sent just before it closed the connection. Acting on the close
+    // first would drop them.
     tokio::select! {
         biased;
-        result = peer_disconnected(&peer) => {
-            if let Err(err) = result {
-                debug!(error = %err, "could not monitor Varlink connection");
-            }
-        }
         result = client.run_until(shutdown_ack.close_when(close)) => {
             if let Err(err) = result {
                 debug!(error = %err, "Varlink connection ended");
+            }
+        }
+        result = peer_disconnected(&peer) => {
+            if let Err(err) = result {
+                debug!(error = %err, "could not monitor Varlink connection");
             }
         }
     }
@@ -1194,6 +1197,47 @@ mod tests {
             excess.read_to_end(&mut received).await?;
             assert_eq!(received, Vec::<u8>::new());
             connected[0].get_status().await?;
+            let _ = shutdown.send(());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+
+        let (server, clients) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, clients)
+        })
+        .await?;
+        server?;
+        clients
+    }
+
+    #[tokio::test]
+    async fn a_one_way_call_is_served_when_the_client_closes_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("dp2-varlink-oneway.sock");
+        let controller = test_controller()?;
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = serve_on_socket(&socket, controller.clone(), async {
+            let _ = stopped.await;
+        });
+        let clients = async {
+            // The request and the close reach the server together, so the
+            // server must read what the client sent before it acts on the
+            // close. Stopping and starting several times gives the two
+            // events several chances to arrive in one wake-up.
+            for _ in 0..20 {
+                let mut changes = controller.subscribe_status();
+                let mut client = TokioUnixStream::connect(&socket).await?;
+                client
+                    .write_all(b"{\"method\":\"uk.org.orangesquash.dp2.Stop\",\"oneway\":true}\0")
+                    .await?;
+                drop(client);
+                while !controller.is_stopped() {
+                    changes.changed().await;
+                }
+                controller.start()?;
+            }
             let _ = shutdown.send(());
             Ok::<_, Box<dyn std::error::Error>>(())
         };
