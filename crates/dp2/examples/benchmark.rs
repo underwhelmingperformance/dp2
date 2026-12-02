@@ -15,6 +15,10 @@
 //!     --provider-library libonnxruntime_providers_webgpu.so
 //! ```
 //!
+//! With `--child`, the model runs in a `dp2 infer` child process, as it does
+//! in the daemon, and with `--host-depth` the depth comes back through host
+//! memory where it would otherwise stay on the GPU.
+//!
 //! With `--baseline`, the program compares its report with a report that an
 //! earlier run on the same machine printed, and fails if inference became
 //! slower or less accurate than `--allowed-slowdown` and
@@ -33,7 +37,7 @@ use dp2::GpuArg;
 use dp2_core::{DepthEstimator, Dimensions, VideoFrame};
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, StageTimings,
-    StateMemory, load_onnx_runtime,
+    StateMemory, TensorSession, load_onnx_runtime,
 };
 use dp2_gpu::LazyGpuContext;
 use dp2_pipewire::{GstVideoPlayer, PlaybackEvent, VideoPlayer};
@@ -76,6 +80,16 @@ struct Args {
     /// what keeping it in the device's memory saves.
     #[arg(long)]
     host_state: bool,
+    /// The dp2 executable, to run the measured model in a `dp2 infer` child
+    /// process as the daemon does. Without it the model runs in this
+    /// process.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    child: Option<PathBuf>,
+    /// Read the depth through host memory, to measure what leaving it on the
+    /// GPU saves.
+    #[arg(long)]
+    host_depth: bool,
     /// A report that an earlier run printed for the same provider and model
     /// on this machine. The program fails if this run is slower or less
     /// accurate than the limits allow.
@@ -95,6 +109,19 @@ struct Report {
     provider: String,
     model: PathBuf,
     host_state: bool,
+    /// Whether the model ran in a child process.
+    #[serde(default)]
+    child: bool,
+    /// Whether the depth came back through host memory by request.
+    #[serde(default)]
+    host_depth: bool,
+    /// The share of the timed depth maps whose values stayed on the GPU.
+    #[serde(default)]
+    depth_on_device: f64,
+    /// The median time to read a depth map's values in host memory after
+    /// its estimate, which is a copy for a map on the GPU.
+    #[serde(default)]
+    depth_read_ms: f64,
     load_ms: f64,
     first_frame_ms: f64,
     median_ms: f64,
@@ -145,13 +172,35 @@ enum Regression {
     NotFinite { baseline: f64, measured: f64 },
 }
 
-/// The baseline was recorded with another provider, model or state memory,
-/// so its numbers say nothing about this run.
+/// What a report measured.
+#[derive(Debug, Clone, PartialEq)]
+struct Configuration {
+    provider: String,
+    model: PathBuf,
+    host_state: bool,
+    child: bool,
+    host_depth: bool,
+}
+
+impl From<&Report> for Configuration {
+    fn from(report: &Report) -> Self {
+        Self {
+            provider: report.provider.clone(),
+            model: report.model.clone(),
+            host_state: report.host_state,
+            child: report.child,
+            host_depth: report.host_depth,
+        }
+    }
+}
+
+/// The baseline was recorded with another configuration, so its numbers
+/// cannot be compared with this run's.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("the baseline is for {baseline:?}, and this run measured {measured:?}")]
 struct OtherConfiguration {
-    baseline: (String, PathBuf, bool),
-    measured: (String, PathBuf, bool),
+    baseline: Configuration,
+    measured: Configuration,
 }
 
 /// Returns the ways in which `measured` is worse than `baseline` beyond
@@ -163,17 +212,10 @@ fn regressions(
     measured: &Report,
     limits: Limits,
 ) -> Result<Vec<Regression>, OtherConfiguration> {
-    let configuration = |report: &Report| {
-        (
-            report.provider.clone(),
-            report.model.clone(),
-            report.host_state,
-        )
-    };
-    if configuration(baseline) != configuration(measured) {
+    if Configuration::from(baseline) != Configuration::from(measured) {
         return Err(OtherConfiguration {
-            baseline: configuration(baseline),
-            measured: configuration(measured),
+            baseline: baseline.into(),
+            measured: measured.into(),
         });
     }
     let slower = (measured.median_ms > baseline.median_ms * (1.0 + limits.slowdown)).then_some(
@@ -209,6 +251,9 @@ enum BenchmarkError {
     VideoEnded(usize),
     #[error(transparent)]
     Depth(#[from] dp2_core::DepthError),
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Child(#[from] dp2_inference::InferenceError),
     #[error(transparent)]
     PipeWire(#[from] dp2_pipewire::PipeWireError),
     #[error(transparent)]
@@ -217,6 +262,110 @@ enum BenchmarkError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Dimensions(#[from] dp2_core::FrameError),
+}
+
+/// What the measured estimator did with the frames.
+struct Timed {
+    load_ms: f64,
+    /// The time of each estimate, warm-up frames included.
+    times: Vec<f64>,
+    /// The stages of each timed estimate.
+    stages: Vec<StageTimings>,
+    /// The depth of each timed frame in metres.
+    depths: Vec<Vec<f32>>,
+    /// The number of timed depth maps whose values stayed on the GPU.
+    on_device: usize,
+    /// The time to read each timed depth map's values in host memory.
+    reads: Vec<f64>,
+}
+
+/// Loads the measured model in a child process when `args` asks for one,
+/// and in this process otherwise, and runs it on `frames`. Returns whether
+/// a child ran the model.
+#[cfg(target_os = "linux")]
+fn measure(
+    args: &Args,
+    config: &DepthPro2Config,
+    frames: &[VideoFrame],
+    warmup: usize,
+) -> Result<(bool, Timed), BenchmarkError> {
+    let Some(executable) = &args.child else {
+        return Ok((false, in_process(args, config, frames, warmup)?));
+    };
+    let config = DepthPro2Config {
+        gpu_address: LazyGpuContext::shared()
+            .get()
+            .and_then(|context| context.pci_address()),
+        ..config.clone()
+    };
+    let loading = Instant::now();
+    let session = dp2_inference::RemoteSession::start(executable, &config)?;
+    let estimator = OnnxDepthPro2Estimator::with_session(session, &config.focal_length);
+    Ok((true, timed(args, estimator, loading, frames, warmup)?))
+}
+
+/// Only Linux has the inference child.
+#[cfg(not(target_os = "linux"))]
+fn measure(
+    args: &Args,
+    config: &DepthPro2Config,
+    frames: &[VideoFrame],
+    warmup: usize,
+) -> Result<(bool, Timed), BenchmarkError> {
+    Ok((false, in_process(args, config, frames, warmup)?))
+}
+
+/// Loads the measured model in this process and runs it on `frames`.
+fn in_process(
+    args: &Args,
+    config: &DepthPro2Config,
+    frames: &[VideoFrame],
+    warmup: usize,
+) -> Result<Timed, BenchmarkError> {
+    let loading = Instant::now();
+    let estimator = OnnxDepthPro2Estimator::from_config(config)?;
+    timed(args, estimator, loading, frames, warmup)
+}
+
+/// Runs `estimator`, which began to load at `loading`, on `frames`, and
+/// times every estimate. The first `warmup` frames only warm the model up.
+fn timed<S: TensorSession>(
+    args: &Args,
+    estimator: OnnxDepthPro2Estimator<S>,
+    loading: Instant,
+    frames: &[VideoFrame],
+    warmup: usize,
+) -> Result<Timed, BenchmarkError> {
+    let mut estimator = if args.host_depth {
+        estimator.with_depth_in_host_memory()
+    } else {
+        estimator
+    };
+    let mut timed = Timed {
+        load_ms: milliseconds(loading),
+        times: Vec::with_capacity(frames.len()),
+        stages: Vec::new(),
+        depths: Vec::new(),
+        on_device: 0,
+        reads: Vec::new(),
+    };
+    for (index, frame) in frames.iter().enumerate() {
+        let started = Instant::now();
+        let depth = estimator.estimate(frame)?;
+        timed.times.push(milliseconds(started));
+        if index < warmup {
+            continue;
+        }
+        timed.stages.extend(estimator.last_timings());
+        timed.on_device += usize::from(depth.device().is_some());
+        // The map is dropped after each frame, as the pipeline drops a map
+        // when the next one arrives, so its buffer on the GPU is free again.
+        let reading = Instant::now();
+        let values = depth.values_meters().to_vec();
+        timed.reads.push(milliseconds(reading));
+        timed.depths.push(values);
+    }
+    Ok(timed)
 }
 
 fn main() -> Result<(), BenchmarkError> {
@@ -264,22 +413,15 @@ fn main() -> Result<(), BenchmarkError> {
         .split_off(warmup);
     drop(reference);
 
-    let loading = Instant::now();
-    let mut estimator = OnnxDepthPro2Estimator::from_config(&measured)?;
-    let load_ms = milliseconds(loading);
-
-    let mut times = Vec::with_capacity(frames.len());
-    let mut stages = Vec::with_capacity(expected.len());
-    let mut depths = Vec::with_capacity(expected.len());
-    for (index, frame) in frames.iter().enumerate() {
-        let started = Instant::now();
-        let depth = estimator.estimate(frame)?;
-        times.push(milliseconds(started));
-        if index >= warmup {
-            depths.push(depth);
-            stages.extend(estimator.last_timings());
-        }
-    }
+    let (child, timed) = measure(&args, &measured, &frames, warmup)?;
+    let Timed {
+        load_ms,
+        times,
+        stages,
+        depths,
+        on_device,
+        mut reads,
+    } = timed;
     let stage_median = |stage: fn(&StageTimings) -> Duration| {
         let mut sorted: Vec<f64> = stages
             .iter()
@@ -288,6 +430,12 @@ fn main() -> Result<(), BenchmarkError> {
         sorted.sort_by(f64::total_cmp);
         percentile(&sorted, 0.5)
     };
+    reads.sort_by(f64::total_cmp);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a benchmark has far fewer frames than f64 has integers"
+    )]
+    let depth_on_device = on_device as f64 / depths.len().max(1) as f64;
 
     let first_frame_ms = times[0];
     let mut sorted = times[warmup..].to_vec();
@@ -296,6 +444,10 @@ fn main() -> Result<(), BenchmarkError> {
         provider: args.provider.as_str().to_owned(),
         model: args.model.clone(),
         host_state: args.host_state,
+        child,
+        host_depth: args.host_depth,
+        depth_on_device,
+        depth_read_ms: percentile(&reads, 0.5),
         load_ms,
         first_frame_ms,
         median_ms: percentile(&sorted, 0.5),
@@ -304,9 +456,7 @@ fn main() -> Result<(), BenchmarkError> {
         preprocess_ms: stage_median(|timings| timings.preprocess),
         inference_ms: stage_median(|timings| timings.inference),
         difference: difference(
-            depths
-                .iter()
-                .flat_map(|depth| depth.values_meters().iter().copied()),
+            depths.iter().flat_map(|depth| depth.iter().copied()),
             expected
                 .iter()
                 .flat_map(|depth| depth.values_meters().iter().copied()),
@@ -427,6 +577,10 @@ mod tests {
             provider: "migraphx".into(),
             model: "s.onnx".into(),
             host_state: false,
+            child: false,
+            host_depth: false,
+            depth_on_device: 0.0,
+            depth_read_ms: 0.0,
             load_ms: 1_000.0,
             first_frame_ms: 60.0,
             median_ms,
@@ -489,11 +643,22 @@ mod tests {
             ..report(40.0, 0.003, 0.0)
         };
 
+        let measured = Configuration {
+            provider: "migraphx".into(),
+            model: "s.onnx".into(),
+            host_state: false,
+            child: false,
+            host_depth: false,
+        };
+
         assert_eq!(
             regressions(&baseline, &report(40.0, 0.003, 0.0), LIMITS),
             Err(OtherConfiguration {
-                baseline: ("cpu".into(), "s.onnx".into(), false),
-                measured: ("migraphx".into(), "s.onnx".into(), false),
+                baseline: Configuration {
+                    provider: "cpu".into(),
+                    ..measured.clone()
+                },
+                measured,
             })
         );
     }
