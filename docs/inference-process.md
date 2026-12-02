@@ -11,7 +11,8 @@ below:
 
 - The tensors. Both processes read and write each slot with `pread` and
   `pwrite`, and neither maps a slot or imports it into Vulkan. On MIGraphX the
-  child reads the input tensor from a DMA-BUF. `Infer` therefore has no timeline
+  child reads the input tensor from a DMA-BUF and writes the depth into another,
+  both of which the daemon's GPU exports. `Infer` therefore has no timeline
   values. [The inference tensors note][tensors] records the decision.
 - Depth at its own rate. The pipeline offers every frame, and the estimator's
   thread keeps the newest one and starts it when the estimator finishes.

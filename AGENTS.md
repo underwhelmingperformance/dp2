@@ -45,9 +45,10 @@ Use British English for project-owned prose.
   the `uk.org.orangesquash.dp2.Inference` Varlink interface on a socket that the
   daemon passes as `LISTEN_FDS`. `RemoteSession` implements `dp2-depth`'s
   `TensorSession` over that interface, and the tensors travel through sealed
-  memfds. A child on `MIGraphX` instead reads the input tensor from the daemon's
-  DMA-BUF, which it imports through the HIP runtime that the plugin has loaded.
-  `RemoteSession` kills a child that misses its `Deadline`, and
+  memfds. A child on `MIGraphX` instead reads the input tensor from a DMA-BUF of
+  the daemon's GPU and writes the depth into another (a `DepthBuffer` of
+  `dp2-gpu`), which it imports through the HIP runtime that the plugin has
+  loaded. `RemoteSession` kills a child that misses its `Deadline`, and
   `SupervisedSession` starts a new child when the child or its connection fails,
   after a delay that `Backoff` doubles with each failure in a row. When the
   daemon runs as a systemd user service, each child runs in a transient scope

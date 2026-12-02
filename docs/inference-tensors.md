@@ -142,7 +142,8 @@ Two scratch programs ran on bonington (gfx1152, RADV, ROCm 10.1, MIGraphX plugin
      and uses the slot from then on.
 
    Inference returns before the daemon preprocesses the next frame, so one
-   buffer is enough. The depth map returns through its slot.
+   buffer is enough. The depth map returned through its slot at first, and
+   [Depth output](#depth-output) describes how it stays on the GPU too.
 
    This needs `unsafe` code in the child for the HIP calls and in dp2-depth for
    `from_raw`. It uses no fork: `ort`'s public API, HIP's public API and the
@@ -179,11 +180,102 @@ built-in GPU provider keeps the state in host memory, as before.
 `DepthPro2Config::state_memory` selects host memory explicitly, and the
 `benchmark` example's `--host-state` option measures the difference.
 
+## Depth output
+
+The depth is the model's `depth_meters` output: 480x640 `f32` values, 1.2 MB.
+The half-precision variants also declare it in single precision. It came back
+through host memory with every provider. After ONNX Runtime's own copy from the
+device, the values were copied five more times before an effect read them: into
+a `Vec` in the child, into the slot, out of the slot into a `Vec` in the daemon,
+into the depth map's shared storage, and into the effect pass's buffer on the
+GPU.
+
+### Through host memory
+
+`DepthSession::infer_from` lends the caller the output where ONNX Runtime left
+it, so the child writes the slot from it. The daemon reads the slot into shared
+storage, which `DepthMap::from_shared` uses as it is. Three copies remain: into
+the slot, out of the slot, and into the GPU. Every provider other than MIGraphX
+uses this path, and MIGraphX uses it after a failure.
+
+### On the GPU
+
+With MIGraphX the depth stays on the GPU, in the same way as the input tensor.
+HIP imports external memory and exports none, so Vulkan allocates the memory and
+HIP imports it.
+
+- `DepthBufferPool` in dp2-gpu allocates depth buffers in exported memory. A
+  buffer is free when no `DepthMap` refers to it, and the pool has at most six.
+  The memory is host-cached where the device has such a type, because an effect
+  on the CPU reads it through the mapping.
+- For each frame the estimator borrows a free buffer from the pool, which
+  transfers the buffer to `VK_QUEUE_FAMILY_EXTERNAL`. The first time the child
+  sees a buffer, the daemon passes the DMA-BUF with `BindOutput` under a number,
+  and the child imports it with `hipImportExternalMemory`. A child imports at
+  most eight.
+- `Infer` gives the number. The child creates a tensor over the HIP pointer and
+  passes it to ONNX Runtime as the preallocated `depth_meters` output, as
+  `StreamState` passes the state tensors. It then calls `hipDeviceSynchronize`
+  and replies. Vulkan and HIP share no fences, so the reply is what tells the
+  daemon that the depth is complete.
+- The pool takes the buffer back, and the estimator returns a `DepthMap` that
+  refers to it through `dp2-core`'s `DeviceDepth` trait. A GPU pass copies the
+  values on the device, with `vkCmdCopyBuffer`, into the buffer that its
+  shaders, its resampler or its motion pass read. The copy leaves the passes'
+  descriptor sets as they are. An effect on the CPU calls
+  `DepthMap::values_meters`, which copies the values out of the buffer's mapping
+  once for the map and its clones.
+- Every failure leads back to the slot: a provider other than MIGraphX, a failed
+  import, a failed run into the buffer, a pool with no free buffer, and a GPU
+  that cannot transfer a buffer. After a failed import or run the session uses
+  the slot from then on.
+
+`ort` builds a tensor over foreign memory only as a borrowed `TensorRefMut`, and
+`OutputSelector::preallocate` takes an owned tensor. `IoBinding::bind_output`
+accepts the borrowed tensor, but `IoBinding::bind_input` would clone the
+imported input tensor. `DeviceTensor::as_output` therefore calls
+`CreateTensorWithDataAsOrtValue` through `ort::api` and wraps the result with
+`Value::from_ptr`.
+
+The new `unsafe` code is in four places: `DeviceTensor::as_output` in dp2-depth
+and its call in `DepthSession::infer_into`; `ImportedTensor::output_tensor` and
+`ImportedTensor::synchronize` beside the existing HIP calls in the child; the
+Vulkan calls of `DepthBufferPool`; and `DepthBuffer::download`, which copies out
+of the mapping through a raw pointer, because the child's process can write that
+memory at any time.
+
+The kernel maps an imported DMA-BUF writable for the compute process:
+`import_obj_create` in `amdgpu_amdkfd_gpuvm.c` gives every import
+`KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE`.
+
+### Measurements on bonington
+
+Measured on the Radeon 860M with kernel 7.3.5, RADV from Mesa 26.3.1, MIGraphX
+2.19 and ONNX Runtime 1.31:
+
+- `a_migraphx_child_writes_the_depth_into_the_daemons_gpu` in
+  `crates/dp2/tests/inference_child.rs` passes. The depth in two buffers is
+  within 10 µm of the depth from the slot, and `DepthMapPass` gives the same
+  image from a buffer that it copies on the GPU as from the same values uploaded
+  from host memory.
+- The `benchmark` example with `--child` runs the model in a `dp2 infer` child,
+  as the daemon does. Over 30 frames of the half-precision streaming model, the
+  mean relative difference from the CPU reference is 0.003183 with the depth on
+  the GPU and through host memory, equal in every reported digit.
+- The median frame took 36.5 to 37.1 ms with `--host-depth` and 36.0 to 36.6 ms
+  with the depth on the GPU, over three runs of each. The saving of about 0.4 ms
+  is smaller than the variation between runs. The benchmark does not time the
+  upload into an effect pass, which the GPU path also removes.
+- Reading a buffer's values in host memory takes 0.35 to 0.39 ms from cached
+  memory, against 0.25 to 0.28 ms for a copy of a map in host memory. From
+  uncached memory, which RADV lists first, the read took 6.3 ms.
+
 ## Unverified
 
-- Whether AMD's MIGraphX plugin writes the preallocated state outputs in place.
-  If it allocates its own outputs, ONNX Runtime copies them into the
-  preallocated tensors on the device, which still avoids host memory.
+- Whether AMD's MIGraphX plugin writes the preallocated state outputs and the
+  preallocated depth output in place. If it allocates its own outputs, ONNX
+  Runtime copies them into the preallocated tensors on the device, which still
+  avoids host memory.
 - How much time device state saves per frame on bonington.
 - How much time the GPU path saves per frame. On bonington, a run with the
   full-precision model took 112 to 124 ms with either tensor, so the saving of
