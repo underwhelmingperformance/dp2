@@ -11,6 +11,7 @@ mod context;
 mod depth_bounds;
 mod depth_input;
 mod depth_map;
+mod depth_resample;
 mod dma_buf;
 mod effect_pass;
 mod error;

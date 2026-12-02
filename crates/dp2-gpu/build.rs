@@ -29,6 +29,7 @@ const SHADERS: &[(&str, &[&str])] = &[
     ("depth_fog", &["effect", "depth_fog"]),
     ("depth_of_field", &["effect", "depth_of_field"]),
     ("depth_relight", &["effect", "palette", "depth_relight"]),
+    ("depth_resample", &["depth_resample"]),
     ("pack_output", &["pack_output"]),
     ("preprocess", &["resample", "preprocess"]),
     ("split_view", &["effect", "palette", "split_view"]),

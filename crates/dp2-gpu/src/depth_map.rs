@@ -14,7 +14,7 @@ use dp2_core::{Colormap, DepthMapConfig, Dimensions};
 
 use crate::{
     DepthInput, FrameLayout, GpuContext, GpuError, GpuFrame, MemoryPurpose,
-    depth_input::UploadedDepth,
+    depth_input::{DepthChange, FrameDepth},
     gpu_frame::{FRAME_READERS, FramePool, frame_barrier},
     pass::{Binding, DescriptorSet, Pipeline, Submission, buffer_barrier},
     resources::HostBuffer,
@@ -44,8 +44,7 @@ pub struct DepthMapPass {
     colour_pipeline: Pipeline,
     descriptors: DescriptorSet,
     thumbnailer: Option<Thumbnailer>,
-    depth: HostBuffer,
-    uploaded: UploadedDepth,
+    depth: FrameDepth,
     bounds: HostBuffer,
     settings: HostBuffer,
     frames: FramePool,
@@ -83,12 +82,7 @@ impl DepthMapPass {
             return Err(GpuError::UnsupportedLayout(layout));
         }
         let len = dimensions.pixel_count();
-        let depth = HostBuffer::new(
-            context,
-            len * size_of::<f32>(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryPurpose::Upload,
-        )?;
+        let depth = FrameDepth::new(context, dimensions)?;
         let bounds = HostBuffer::new(
             context,
             2 * size_of::<u32>(),
@@ -106,7 +100,7 @@ impl DepthMapPass {
         let descriptors = DescriptorSet::new(
             context,
             &[
-                Binding::Storage(depth.buffer),
+                Binding::Storage(depth.buffer()),
                 Binding::Storage(bounds.buffer),
                 Binding::Uniform(settings.buffer),
                 Binding::Storage(first.buffer()),
@@ -127,7 +121,6 @@ impl DepthMapPass {
             descriptors,
             thumbnailer,
             depth,
-            uploaded: UploadedDepth::default(),
             bounds,
             settings,
             frames,
@@ -166,17 +159,9 @@ impl DepthMapPass {
         depth: impl Into<DepthInput<'d>>,
         config: &DepthMapConfig,
     ) -> Result<GpuFrame, GpuError> {
-        let depth = depth.into();
-        let len = self.dimensions.pixel_count();
-        if depth.values().len() != len {
-            return Err(GpuError::WrongDepthLength {
-                expected: len,
-                actual: depth.values().len(),
-            });
-        }
         self.submission.wait_for_previous()?;
         let bgra = self.layout == FrameLayout::Bgra8;
-        self.uploaded.write(&mut self.depth, depth);
+        let depth_change = self.depth.prepare(depth.into())?;
         self.settings.write(0, &settings(config, bgra));
         let output = self.frames.take()?;
         let device = self.context.device();
@@ -191,6 +176,8 @@ impl DepthMapPass {
             }
         };
         let recording = Recording {
+            depth: &self.depth,
+            depth_change,
             bounds: self.bounds.buffer,
             colours: output.buffer(),
             bounds_pipeline: &self.bounds_pipeline,
@@ -222,6 +209,8 @@ impl DepthMapPass {
 
 /// The objects that the pass's command buffer refers to.
 struct Recording<'pass> {
+    depth: &'pass FrameDepth,
+    depth_change: DepthChange,
     bounds: vk::Buffer,
     colours: vk::Buffer,
     bounds_pipeline: &'pass Pipeline,
@@ -231,8 +220,10 @@ struct Recording<'pass> {
 }
 
 impl Recording<'_> {
-    /// Resets the bounds, runs the bounds pass and then the colour pass, and
-    /// makes the colours readable by the frame's readers.
+    /// Resizes a new depth map of another size, finds the depth bounds, runs
+    /// the colour pass, and makes the colours readable by the frame's
+    /// readers. A frame that uses the same depth map as the previous one
+    /// reads the bounds that are already in their buffer.
     fn record(&self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
         let barrier = |buffer, src, dst, src_stage, dst_stage| {
             let barriers = [buffer_barrier(buffer, src, dst)];
@@ -250,28 +241,44 @@ impl Recording<'_> {
                 );
             }
         };
-        // SAFETY: the command buffer is recording, and the bounds buffer was
-        // created with TRANSFER_DST.
-        unsafe {
-            device.cmd_fill_buffer(command_buffer, self.bounds, 0, 4, INFINITY_BITS);
-            device.cmd_fill_buffer(command_buffer, self.bounds, 4, 4, 0);
+        if self.depth_change == DepthChange::Resized {
+            self.depth.record_resize(device, command_buffer);
+            barrier(
+                self.depth.buffer(),
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
         }
-        barrier(
-            self.bounds,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-        );
-        self.bounds_pipeline
-            .record_dispatch(device, command_buffer, self.descriptors, self.groups);
-        barrier(
-            self.bounds,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::AccessFlags::SHADER_READ,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-        );
+        if self.depth_change != DepthChange::Unchanged {
+            // SAFETY: the command buffer is recording, and the bounds buffer
+            // was created with TRANSFER_DST.
+            unsafe {
+                device.cmd_fill_buffer(command_buffer, self.bounds, 0, 4, INFINITY_BITS);
+                device.cmd_fill_buffer(command_buffer, self.bounds, 4, 4, 0);
+            }
+            barrier(
+                self.bounds,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
+            self.bounds_pipeline.record_dispatch(
+                device,
+                command_buffer,
+                self.descriptors,
+                self.groups,
+            );
+            barrier(
+                self.bounds,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
+        }
         self.colour_pipeline
             .record_dispatch(device, command_buffer, self.descriptors, self.groups);
         let to_readers = [frame_barrier(self.colours)];
