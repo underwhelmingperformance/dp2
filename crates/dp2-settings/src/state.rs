@@ -8,7 +8,10 @@ use dp2_varlink::{
     StatusSnapshot,
 };
 
-use crate::{ModelsView, PerformanceWarning, performance::performance_warning};
+use crate::{
+    ModelsView, PerformanceWarning,
+    performance::{loading_model, performance_warning},
+};
 
 /// Whether the app is connected to the daemon.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -275,8 +278,27 @@ impl SettingsState {
             .map(|status| status.motion_compensation)
     }
 
+    /// Whether the active effect has no depth because its model is loading:
+    /// for the first time, or again after the daemon unloaded it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_settings::SettingsState;
+    ///
+    /// assert!(!SettingsState::default().loading_model());
+    /// ```
+    #[must_use]
+    pub fn loading_model(&self) -> bool {
+        let jobs = self.models.as_ref().map_or(&[][..], |models| &models.jobs);
+        self.status
+            .as_ref()
+            .is_some_and(|status| loading_model(status, &self.effects, jobs))
+    }
+
     /// Returns the warning to show under the previews when depth estimation
-    /// runs on the CPU or cannot keep up with the input.
+    /// runs on the CPU or cannot keep up with the input. While the model
+    /// loads, depth has no speed to judge.
     ///
     /// # Examples
     ///
@@ -287,6 +309,9 @@ impl SettingsState {
     /// ```
     #[must_use]
     pub fn performance_warning(&self) -> Option<PerformanceWarning> {
+        if self.loading_model() {
+            return None;
+        }
         let status = self.status.as_ref()?;
         let models = self.models()?;
         let source_is_video = status.source_name.as_ref().is_some_and(|name| {

@@ -9,6 +9,7 @@ import type {
   StatusSnapshot,
 } from "./generated/wire.js";
 import type { DaemonState } from "./state.js";
+import { loadingModel } from "./views.js";
 
 /**
  * Depth estimation keeps up when it finishes depth maps for at least this
@@ -83,11 +84,16 @@ interface Slowness {
 
 /**
  * Returns how depth estimation is slow while an effect that needs depth
- * streams, or null when it keeps up on a GPU or nothing needs depth.
+ * streams, or null when it keeps up on a GPU or nothing needs depth. While
+ * the model loads, depth has no speed to judge.
  */
 function slowness(state: DaemonState): Slowness | null {
   const status = state.status;
-  if (status?.state !== "streaming" || status.accelerator === null) {
+  if (
+    status?.state !== "streaming" ||
+    status.accelerator === null ||
+    loadingModel(state)
+  ) {
     return null;
   }
   const effect = state.effects.find(

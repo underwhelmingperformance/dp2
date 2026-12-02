@@ -7,8 +7,13 @@ use std::cell::RefCell;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use dp2_varlink::{PreviewFrameInfo, PreviewStreamInfo};
 use gstreamer::{self as gst, prelude::*};
-use gtk::{gdk, glib};
+use gtk::{
+    gdk, glib,
+    prelude::{BoxExt as _, WidgetExt as _},
+};
 use tracing::warn;
+
+use super::i18n::gettext;
 
 /// A live preview: the newest frame, or a title and an explanation while
 /// there is no frame.
@@ -16,6 +21,8 @@ pub(crate) struct PreviewView {
     pub(crate) root: gtk::Stack,
     picture: gtk::Picture,
     placeholder: adw::StatusPage,
+    /// A spinner and a label over the picture.
+    loading: gtk::Box,
     stream: RefCell<Option<PreviewPipeline>>,
 }
 
@@ -29,20 +36,39 @@ impl PreviewView {
             .icon_name("camera-web-symbolic")
             .css_classes(["compact"])
             .build();
+        let loading = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(12)
+            .css_classes(["osd", "toolbar"])
+            .visible(false)
+            .build();
+        loading.append(&adw::Spinner::new());
+        loading.append(&gtk::Label::new(Some(&gettext("Loading the model…"))));
+        let frame = gtk::Overlay::builder().child(&picture).build();
+        frame.add_overlay(&loading);
         let root = gtk::Stack::builder()
             .height_request(240)
             .css_classes(["card"])
             .overflow(gtk::Overflow::Hidden)
             .build();
-        root.add_named(&picture, Some("frame"));
+        root.add_named(&frame, Some("frame"));
         root.add_named(&placeholder, Some("placeholder"));
         root.set_visible_child(&placeholder);
         Self {
             root,
             picture,
             placeholder,
+            loading,
             stream: RefCell::default(),
         }
+    }
+
+    /// Shows a spinner over the picture while the effect's model loads.
+    pub(crate) fn set_loading(&self, loading: bool) {
+        self.loading.set_visible(loading);
     }
 
     pub(crate) fn show_stream(
@@ -52,7 +78,7 @@ impl PreviewView {
     ) -> Result<(), PreviewPipelineError> {
         let (pipeline, paintable) = PreviewPipeline::open(info, on_failure)?;
         self.picture.set_paintable(Some(&paintable));
-        self.root.set_visible_child(&self.picture);
+        self.root.set_visible_child_name("frame");
         self.stream.replace(Some(pipeline));
         Ok(())
     }
@@ -76,7 +102,7 @@ impl PreviewView {
             return;
         };
         self.picture.set_paintable(Some(&texture));
-        self.root.set_visible_child(&self.picture);
+        self.root.set_visible_child_name("frame");
     }
 
     /// Shows `title` and `description` in place of a frame.

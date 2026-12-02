@@ -9,6 +9,7 @@ import GLib from "gi://GLib";
 import GObject from "gi://GObject";
 import St from "gi://St";
 
+import { Spinner } from "resource:///org/gnome/shell/ui/animation.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
 import { gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
@@ -30,7 +31,8 @@ export const PreviewMenuItem = GObject.registerClass(
     private placeholder!: St.BoxLayout;
     private placeholderLabel!: St.Label;
     private frameBin!: St.Bin;
-    private caption!: St.Label;
+    private loading!: St.BoxLayout;
+    private spinner!: Spinner;
 
     override _init(): void {
       super._init({
@@ -69,15 +71,27 @@ export const PreviewMenuItem = GObject.registerClass(
         style_class: "dp2-preview-frame",
         child: this.placeholder,
       });
-      this.caption = new St.Label({
-        text: "",
-        x_align: Clutter.ActorAlign.CENTER,
-        style_class: "dp2-preview-caption",
-      });
+      this.buildLoading();
 
       this.container.add_child(this.frameBin);
-      this.container.add_child(this.caption);
+      this.container.add_child(this.loading);
       this.add_child(this.container);
+    }
+
+    private buildLoading(): void {
+      this.loading = new St.BoxLayout({
+        x_align: Clutter.ActorAlign.CENTER,
+        style_class: "dp2-preview-loading",
+      });
+      this.loading.visible = false;
+      this.spinner = new Spinner(16, { animate: true });
+      this.loading.add_child(this.spinner);
+      this.loading.add_child(
+        new St.Label({
+          text: _("Loading the model…"),
+          y_align: Clutter.ActorAlign.CENTER,
+        }),
+      );
     }
 
     private buildPlaceholder(): void {
@@ -102,8 +116,17 @@ export const PreviewMenuItem = GObject.registerClass(
       this.placeholder.add_child(this.placeholderLabel);
     }
 
-    setCaption(text: string): void {
-      this.caption.text = text;
+    /** Shows a spinner under the picture while the effect's model loads. */
+    setLoading(loading: boolean): void {
+      if (this.loading.visible === loading) {
+        return;
+      }
+      this.loading.visible = loading;
+      if (loading) {
+        this.spinner.play();
+      } else {
+        this.spinner.stop();
+      }
     }
 
     showPlaceholder(message: string): void {

@@ -9,6 +9,7 @@ import {
   catalogue,
   daemon,
   EFFECTS,
+  job,
   models,
   source,
   status,
@@ -46,6 +47,22 @@ it.each([
   });
 
   expect(performanceWarning(state)?.problem ?? null).toBe(problem);
+});
+
+it("stays hidden while the model loads again", () => {
+  const state = daemon({
+    effects: EFFECTS,
+    models: models(catalogue(["s-stream4"]), [
+      job({ id: 1, kind: "restart_model", model: "s-stream4" }),
+    ]),
+    status: streaming({
+      depth_fps: 2,
+      active_model: "s-stream4",
+      accelerator: { provider: "migraphx", device: "gpu" },
+    }),
+  });
+
+  expect(performanceWarning(state)).toBeNull();
 });
 
 it("stays hidden while a slowed camera's frames keep depth busy", () => {

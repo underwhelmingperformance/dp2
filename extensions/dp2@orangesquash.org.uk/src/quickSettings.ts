@@ -101,6 +101,11 @@ export const DepthCameraToggle = GObject.registerClass(
       this.previewItem.updateTexture(texture);
     }
 
+    /** Shows that the active effect's model is loading, beside the preview. */
+    showLoading(loading: boolean): void {
+      this.previewItem.setLoading(loading);
+    }
+
     showFrame(frame: PreviewFrameInfo | null, placeholder: string): void {
       if (frame === null) {
         this.previewItem.showPlaceholder(placeholder);

@@ -24,6 +24,31 @@ export type ToggleSubtitle =
   | { kind: "no_effect" }
   | { kind: "effect"; name: string };
 
+/**
+ * Whether the active effect has no depth because its model is loading. While
+ * the camera waits for a model, a job that selects the model or starts its
+ * process loads it. While the camera streams, only a job that starts the
+ * process again leaves the effect without depth: a job that selects another
+ * model runs beside the model in use.
+ */
+export function loadingModel(state: DaemonState): boolean {
+  const status = state.status;
+  const running = new Set(
+    (state.models?.jobs ?? [])
+      .filter((job) => job.state !== "finished")
+      .map((job) => job.kind),
+  );
+  if (status?.state === "waiting_for_model") {
+    return running.has("select_model") || running.has("restart_model");
+  }
+  const needsDepth = state.effects.some(
+    (effect) => effect.id === status?.active_effect.id && effect.requires_depth,
+  );
+  return (
+    status?.state === "streaming" && needsDepth && running.has("restart_model")
+  );
+}
+
 export interface ToggleView {
   /** Whether the camera is on. */
   checked: boolean;
@@ -51,16 +76,11 @@ export function toggleView(state: DaemonState): ToggleView {
   if (camera === "waiting_for_source") {
     return { checked: true, subtitle: { kind: "choose_input" } };
   }
+  if (loadingModel(state)) {
+    return { checked: true, subtitle: { kind: "loading_model" } };
+  }
   if (camera === "waiting_for_model") {
-    const loading = (state.models?.jobs ?? []).some(
-      (job) =>
-        job.state !== "finished" &&
-        (job.kind === "select_model" || job.kind === "restart_model"),
-    );
-    return {
-      checked: true,
-      subtitle: { kind: loading ? "loading_model" : "waiting_for_model" },
-    };
+    return { checked: true, subtitle: { kind: "waiting_for_model" } };
   }
   const id = state.status?.active_effect.id;
   if (id === undefined || id === PASSTHROUGH) {

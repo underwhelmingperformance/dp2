@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 15:48+0000\n"
+"POT-Creation-Date: 2026-12-02 16:58+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -114,105 +114,105 @@ msgstr ""
 msgid "Options"
 msgstr ""
 
-#: src/linux/pages/effects.rs:183
+#: src/linux/pages/effects.rs:191
 msgid "Camera Is Off"
 msgstr ""
 
-#: src/linux/pages/effects.rs:184
+#: src/linux/pages/effects.rs:192
 msgid "Turn on Depth Camera to send video to apps."
 msgstr ""
 
-#: src/linux/pages/effects.rs:188 src/linux/pages/input.rs:147
+#: src/linux/pages/effects.rs:196 src/linux/pages/input.rs:147
 msgid "No Input Selected"
 msgstr ""
 
-#: src/linux/pages/effects.rs:189
+#: src/linux/pages/effects.rs:197
 msgid "Choose a camera or a video file."
 msgstr ""
 
-#: src/linux/pages/effects.rs:192
+#: src/linux/pages/effects.rs:200
 msgid "Waiting for a Model"
 msgstr ""
 
-#: src/linux/pages/effects.rs:193
+#: src/linux/pages/effects.rs:201
 msgid "The effect starts when its depth model is ready."
 msgstr ""
 
-#: src/linux/pages/effects.rs:198
+#: src/linux/pages/effects.rs:206
 msgid "Starting"
 msgstr ""
 
-#: src/linux/pages/effects.rs:199 src/linux/pages/input.rs:144
+#: src/linux/pages/effects.rs:207 src/linux/pages/input.rs:144
 msgid "The first frame is on its way."
 msgstr ""
 
-#: src/linux/pages/effects.rs:335
+#: src/linux/pages/effects.rs:343
 msgid "This effect has no options."
 msgstr ""
 
-#: src/linux/pages/effects.rs:355
+#: src/linux/pages/effects.rs:363
 msgid "Background"
 msgstr ""
 
-#: src/linux/pages/effects.rs:356
+#: src/linux/pages/effects.rs:364
 msgid "Scene"
 msgstr ""
 
-#: src/linux/pages/effects.rs:357
+#: src/linux/pages/effects.rs:365
 msgid "Depth View"
 msgstr ""
 
-#: src/linux/pages/effects.rs:426
+#: src/linux/pages/effects.rs:434
 msgid "Depth Is Running on the CPU"
 msgstr ""
 
-#: src/linux/pages/effects.rs:427
+#: src/linux/pages/effects.rs:435
 msgid "Depth Cannot Keep Up"
 msgstr ""
 
-#: src/linux/pages/effects.rs:436
+#: src/linux/pages/effects.rs:444
 msgid "Use Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:437
+#: src/linux/pages/effects.rs:445
 msgid "Get Small"
 msgstr ""
 
-#: src/linux/pages/effects.rs:438
+#: src/linux/pages/effects.rs:446
 msgid "Turn Off Steady Depth"
 msgstr ""
 
-#: src/linux/pages/effects.rs:461
+#: src/linux/pages/effects.rs:469
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the video’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:464
+#: src/linux/pages/effects.rs:472
 #, rust-format
 msgid ""
 "Depth estimation processes {processing} of the camera’s {input} frames per "
 "second."
 msgstr ""
 
-#: src/linux/pages/effects.rs:470
+#: src/linux/pages/effects.rs:478
 msgid "A supported graphics card would be much faster."
 msgstr ""
 
-#: src/linux/pages/effects.rs:472
+#: src/linux/pages/effects.rs:480
 msgid "A smaller model or turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:474
+#: src/linux/pages/effects.rs:482
 msgid "A smaller model would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:475
+#: src/linux/pages/effects.rs:483
 msgid "Turning off Steady Depth would help."
 msgstr ""
 
-#: src/linux/pages/effects.rs:476
+#: src/linux/pages/effects.rs:484
 msgid "A faster graphics card would help."
 msgstr ""
 
@@ -366,6 +366,10 @@ msgstr ""
 
 #: src/linux/pages/size_row.rs:130
 msgid "In Use"
+msgstr ""
+
+#: src/linux/preview.rs:46
+msgid "Loading the model…"
 msgstr ""
 
 #: src/linux/window.rs:69
