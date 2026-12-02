@@ -57,7 +57,8 @@ impl DepthBuffer {
     fn new(context: &Arc<GpuContext>, dimensions: Dimensions) -> Result<Self, GpuError> {
         let values = dimensions.pixel_count();
         Ok(Self {
-            memory: ExportedMemory::new(context, values * size_of::<f32>())?,
+            // An effect on the CPU reads the values through the mapping.
+            memory: ExportedMemory::for_host_reads(context, values * size_of::<f32>())?,
             values,
         })
     }

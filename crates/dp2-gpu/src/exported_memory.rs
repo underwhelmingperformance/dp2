@@ -60,6 +60,17 @@ impl ExportedMemory {
     /// # Ok::<(), dp2_gpu::GpuError>(())
     /// ```
     pub fn new(context: &Arc<GpuContext>, len: usize) -> Result<Self, GpuError> {
+        Self::allocate(context, len, false)
+    }
+
+    /// Allocates and exports memory as [`ExportedMemory::new`] does, in
+    /// host-cached memory when the device has it. The CPU reads uncached
+    /// memory, which drivers often list first, many times more slowly.
+    pub(crate) fn for_host_reads(context: &Arc<GpuContext>, len: usize) -> Result<Self, GpuError> {
+        Self::allocate(context, len, true)
+    }
+
+    fn allocate(context: &Arc<GpuContext>, len: usize, host_reads: bool) -> Result<Self, GpuError> {
         let export = context.dma_buf_export().ok_or(GpuError::NoDmaBufExport)?;
         let device = context.device();
         let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
@@ -81,11 +92,23 @@ impl ExportedMemory {
         };
         // SAFETY: `buffer` was created from this device.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let memory_type = context
-            .memory_type(
-                requirements,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                MemoryPurpose::DmaBufExport,
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = host_reads
+            .then(|| {
+                context
+                    .memory_type(
+                        requirements,
+                        coherent | vk::MemoryPropertyFlags::HOST_CACHED,
+                        MemoryPurpose::DmaBufExport,
+                    )
+                    .ok()
+            })
+            .flatten();
+        let memory_type = cached
+            .map_or_else(
+                || context.memory_type(requirements, coherent, MemoryPurpose::DmaBufExport),
+                Ok,
             )
             .map_err(release_buffer)?;
         let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
