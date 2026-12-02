@@ -15,14 +15,20 @@
 //!     --provider-library libonnxruntime_providers_webgpu.so
 //! ```
 
-use std::{io::Write, num::NonZeroU32, path::PathBuf, sync::mpsc, time::Instant};
+use std::{
+    io::Write,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use clap::Parser;
 use dp2::GpuArg;
 use dp2_core::{DepthEstimator, Dimensions, VideoFrame};
 use dp2_depth::{
-    DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, StateMemory,
-    load_onnx_runtime,
+    DepthPro2Config, ExecutionProviderPreference, OnnxDepthPro2Estimator, StageTimings,
+    StateMemory, load_onnx_runtime,
 };
 use dp2_gpu::LazyGpuContext;
 use dp2_pipewire::{GstVideoPlayer, PlaybackEvent, VideoPlayer};
@@ -77,6 +83,10 @@ struct Report {
     median_ms: f64,
     p95_ms: f64,
     worst_ms: f64,
+    /// The median time of each stage of an estimate.
+    preprocess_ms: f64,
+    inference_ms: f64,
+    resize_ms: f64,
     difference: Difference,
 }
 
@@ -158,6 +168,7 @@ fn main() -> Result<(), BenchmarkError> {
     let load_ms = milliseconds(loading);
 
     let mut times = Vec::with_capacity(frames.len());
+    let mut stages = Vec::with_capacity(expected.len());
     let mut depths = Vec::with_capacity(expected.len());
     for (index, frame) in frames.iter().enumerate() {
         let started = Instant::now();
@@ -165,8 +176,17 @@ fn main() -> Result<(), BenchmarkError> {
         times.push(milliseconds(started));
         if index >= warmup {
             depths.push(depth);
+            stages.extend(estimator.last_timings());
         }
     }
+    let stage_median = |stage: fn(&StageTimings) -> Duration| {
+        let mut sorted: Vec<f64> = stages
+            .iter()
+            .map(|timings| stage(timings).as_secs_f64() * 1_000.0)
+            .collect();
+        sorted.sort_by(f64::total_cmp);
+        percentile(&sorted, 0.5)
+    };
 
     let first_frame_ms = times[0];
     let mut sorted = times[warmup..].to_vec();
@@ -180,6 +200,9 @@ fn main() -> Result<(), BenchmarkError> {
         median_ms: percentile(&sorted, 0.5),
         p95_ms: percentile(&sorted, 0.95),
         worst_ms: sorted.last().copied().unwrap_or_default(),
+        preprocess_ms: stage_median(|timings| timings.preprocess),
+        inference_ms: stage_median(|timings| timings.inference),
+        resize_ms: stage_median(|timings| timings.resize),
         difference: difference(
             depths
                 .iter()

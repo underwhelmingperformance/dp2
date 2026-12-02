@@ -7,6 +7,7 @@ use std::{
     ffi::CStr,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use dp2_core::{
@@ -901,6 +902,18 @@ enum FocalSource {
     Model { cached: Option<f32> },
 }
 
+/// How long each stage of one depth estimate took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageTimings {
+    /// Turning the frame into the model's input tensor.
+    pub preprocess: Duration,
+    /// Running the model in the session, which for a session in another
+    /// process includes passing the tensors to it and back.
+    pub inference: Duration,
+    /// Resizing the depth to the frame.
+    pub resize: Duration,
+}
+
 /// Depth Pro 2 estimator backed by ONNX Runtime (`ort`) dynamic loading. It
 /// turns each frame into the model's input tensor, runs the model in a
 /// [`TensorSession`], and resizes the depth to the frame.
@@ -908,6 +921,7 @@ pub struct OnnxDepthPro2Estimator<S = DepthSession> {
     session: S,
     focal: FocalSource,
     preprocessing: Preprocessing,
+    last_timings: Option<StageTimings>,
 }
 
 impl OnnxDepthPro2Estimator {
@@ -962,7 +976,25 @@ impl<S: TensorSession> OnnxDepthPro2Estimator<S> {
             session,
             focal,
             preprocessing: Preprocessing::detect(),
+            last_timings: None,
         }
+    }
+
+    /// How long each stage of the latest successful estimate took, or `None`
+    /// before the first one.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_depth::{DepthPro2Config, OnnxDepthPro2Estimator};
+    ///
+    /// let estimator = OnnxDepthPro2Estimator::from_config(&DepthPro2Config::new("model.onnx"))?;
+    /// assert_eq!(estimator.last_timings(), None);
+    /// # Ok::<(), dp2_core::DepthError>(())
+    /// ```
+    #[must_use]
+    pub const fn last_timings(&self) -> Option<StageTimings> {
+        self.last_timings
     }
 
     /// Returns the ONNX Runtime execution provider that runs this model.
@@ -1056,10 +1088,13 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
             input_f_px.map(|f_px| scale_focal_length(f_px, input_dims.width(), model_dims.width()));
 
         let shared = self.session.reads_shared_tensors();
+        let started = Instant::now();
         let pixel_values = self.preprocessing.pixel_values(frame, model_dims, shared)?;
+        let preprocessed = Instant::now();
         let raw =
             self.session
                 .infer_shared(&pixel_values.view(), pixel_values.shared(), model_f_px)?;
+        let inferred = Instant::now();
 
         let resolved_focal_px = match (input_f_px, raw.focal_length_px) {
             (Some(f_px), _) => f_px,
@@ -1070,6 +1105,18 @@ impl<S: TensorSession> DepthEstimator for OnnxDepthPro2Estimator<S> {
         };
 
         let resized = resize_depth_bilinear(&raw.values_meters, model_dims, input_dims);
+        let timings = StageTimings {
+            preprocess: preprocessed.duration_since(started),
+            inference: inferred.duration_since(preprocessed),
+            resize: inferred.elapsed(),
+        };
+        debug!(
+            preprocess_ms = timings.preprocess.as_secs_f64() * 1_000.0,
+            inference_ms = timings.inference.as_secs_f64() * 1_000.0,
+            resize_ms = timings.resize.as_secs_f64() * 1_000.0,
+            "estimated depth"
+        );
+        self.last_timings = Some(timings);
         DepthMap::new(input_dims, resized, resolved_focal_px)
     }
 
@@ -1851,6 +1898,34 @@ mod tests {
         estimator.estimate(&frame)?;
 
         assert_eq!(estimator.session.calls, [("infer_shared", false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_estimator_reports_the_stages_of_its_latest_estimate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        LazyGpuContext::set_shared_policy(dp2_gpu::GpuPolicy::Off);
+        let inputs = vec![(
+            "pixel_values".to_string(),
+            vec![1, 3, 2, 4],
+            Some(StateDtype::F32),
+        )];
+        let spec = GraphSpec::from_signatures(&inputs, &["depth_meters".to_string()])?;
+        let session = RecordingSession {
+            spec,
+            reads_shared: false,
+            calls: Vec::new(),
+        };
+        let mut estimator =
+            OnnxDepthPro2Estimator::with_session(session, &FocalLengthPolicy::FixedPx(500.0));
+        let frame =
+            VideoFrame::packed(Dimensions::new(4, 2)?, PixelFormat::Rgb8, 0, 0, vec![0; 24])?;
+
+        let before = estimator.last_timings();
+        estimator.estimate(&frame)?;
+        let after = estimator.last_timings();
+
+        assert_eq!((before, after.is_some()), (None, true));
         Ok(())
     }
 
