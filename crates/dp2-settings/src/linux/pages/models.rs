@@ -38,7 +38,7 @@ fn steady_row(switch: &gtk::Switch) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(gettext("Steady Depth"))
         .subtitle(gettext(
-            "Smoother on video. About a third slower and uses twice the graphics memory.",
+            "Smoother on video. About a quarter slower and uses twice the graphics memory.",
         ))
         .activatable_widget(switch)
         .build();
