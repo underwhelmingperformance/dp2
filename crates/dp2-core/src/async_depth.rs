@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
-    sync::{Arc, mpsc},
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -59,6 +60,13 @@ pub enum Submission {
     Busy,
     /// The estimator took the frame and finishes it later.
     Taken,
+    /// The estimator took the frame and finishes it later. It no longer
+    /// estimates the frame with this sequence number, which it took earlier
+    /// and had not started.
+    Replaced {
+        /// The sequence number of the frame that the estimator gave up.
+        sequence: u64,
+    },
     /// The estimator finished the frame at once.
     Completed(CompletedDepth),
 }
@@ -134,29 +142,90 @@ impl<E: DepthEstimator> AsyncDepthEstimator for E {
     }
 }
 
-/// A request to the worker thread of a [`ThreadedDepth`].
-enum Request {
+/// What the pipeline has asked of the worker thread of a [`ThreadedDepth`].
+#[derive(Default)]
+struct Inbox {
+    /// The newest frame that the worker has not started.
+    next: Option<Arc<VideoFrame>>,
+    /// Whether the estimator must reset before its next frame.
+    reset: bool,
+    /// Whether the worker must exit, or has exited.
+    stopped: bool,
+}
+
+/// What the worker thread does next.
+enum Work {
     Estimate(Arc<VideoFrame>),
     Reset,
     Stop,
 }
 
-enum InFlight {
-    Current {
-        sequence: u64,
-        source_generation: Option<SourceGeneration>,
-    },
-    // The worker remains busy until this result is received.
-    Discard,
+/// The inbox of a worker thread, and the condition that wakes the worker
+/// when the inbox changes.
+#[derive(Default)]
+struct Shared {
+    inbox: Mutex<Inbox>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the inbox has work and returns it. A reset comes before
+    /// the next frame.
+    fn next_work(&self) -> Work {
+        let mut inbox = self.inbox();
+        loop {
+            if inbox.stopped {
+                return Work::Stop;
+            }
+            if std::mem::take(&mut inbox.reset) {
+                return Work::Reset;
+            }
+            if let Some(frame) = inbox.next.take() {
+                return Work::Estimate(frame);
+            }
+            inbox = self
+                .changed
+                .wait(inbox)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Marks the inbox as stopped when the worker exits, including when the
+/// estimator panics.
+struct StopOnExit(Arc<Shared>);
+
+impl Drop for StopOnExit {
+    fn drop(&mut self) {
+        self.0.inbox().stopped = true;
+    }
+}
+
+/// A frame that the worker took and has not finished.
+struct Outstanding {
+    sequence: u64,
+    source_generation: Option<SourceGeneration>,
+    /// The number of resets before the pipeline offered the frame.
+    epoch: u64,
 }
 
 /// Runs a [`DepthEstimator`] on a thread of its own, one frame at a time.
+/// While the estimator works on a frame, the worker keeps the newest frame
+/// that the pipeline offers, and starts that frame as soon as the estimator
+/// finishes.
 pub struct ThreadedDepth {
-    requests: mpsc::Sender<Request>,
+    shared: Arc<Shared>,
     results: mpsc::Receiver<CompletedDepth>,
     worker: Option<thread::JoinHandle<()>>,
-    in_flight: Option<InFlight>,
-    stopped: bool,
+    /// The frames that the worker took and has not finished, oldest first.
+    /// The worker finishes them in this order.
+    outstanding: VecDeque<Outstanding>,
+    /// The number of resets so far.
+    epoch: u64,
 }
 
 impl ThreadedDepth {
@@ -175,14 +244,16 @@ impl ThreadedDepth {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn spawn<E: DepthEstimator + 'static>(mut estimator: E) -> std::io::Result<Self> {
-        let (requests, received) = mpsc::channel::<Request>();
+        let shared = Arc::new(Shared::default());
         let (finished, results) = mpsc::channel();
+        let inbox = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("dp2-depth".into())
             .spawn(move || {
-                for request in received {
-                    match request {
-                        Request::Estimate(frame) => {
+                let inbox = StopOnExit(inbox);
+                loop {
+                    match inbox.0.next_work() {
+                        Work::Estimate(frame) => {
                             let started = Instant::now();
                             let result = estimator.estimate(&frame);
                             let done = CompletedDepth::new(&frame, result, Some(started.elapsed()));
@@ -190,36 +261,38 @@ impl ThreadedDepth {
                                 return;
                             }
                         }
-                        Request::Reset => estimator.reset(),
-                        Request::Stop => return,
+                        Work::Reset => estimator.reset(),
+                        Work::Stop => return,
                     }
                 }
             })?;
         Ok(Self {
-            requests,
+            shared,
             results,
             worker: Some(worker),
-            in_flight: None,
-            stopped: false,
+            outstanding: VecDeque::new(),
+            epoch: 0,
         })
     }
 
+    /// Returns the result of the oldest outstanding frame, unless the
+    /// pipeline offered that frame before a reset.
     fn accept(&mut self, done: CompletedDepth) -> Option<CompletedDepth> {
-        matches!(self.in_flight.take(), Some(InFlight::Current { .. })).then_some(done)
+        let finished = self.outstanding.pop_front()?;
+        (finished.epoch == self.epoch).then_some(done)
     }
 
-    /// Records that the worker has stopped, and returns the error for the
-    /// frame that it was estimating.
+    /// Forgets the outstanding frames of a worker that has stopped, and
+    /// returns the error for the frame that it was estimating.
     fn stop(&mut self) -> Option<CompletedDepth> {
-        self.stopped = true;
-        let InFlight::Current {
+        let interrupted = self.outstanding.pop_front();
+        self.outstanding.clear();
+        let Outstanding {
             sequence,
             source_generation,
-        } = self.in_flight.take()?
-        else {
-            return None;
-        };
-        Some(CompletedDepth {
+            epoch,
+        } = interrupted?;
+        (epoch == self.epoch).then_some(CompletedDepth {
             sequence,
             source_generation,
             result: Err(DepthError::EstimatorStopped),
@@ -248,7 +321,9 @@ impl ThreadedDepth {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn wait(&mut self) -> Option<CompletedDepth> {
-        self.in_flight.as_ref()?;
+        if self.outstanding.is_empty() {
+            return None;
+        }
         match self.results.recv() {
             Ok(done) => self.accept(done),
             Err(mpsc::RecvError) => self.stop(),
@@ -258,7 +333,8 @@ impl ThreadedDepth {
 
 impl Drop for ThreadedDepth {
     fn drop(&mut self) {
-        let _ = self.requests.send(Request::Stop);
+        self.shared.inbox().stopped = true;
+        self.shared.changed.notify_one();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -267,47 +343,59 @@ impl Drop for ThreadedDepth {
 
 impl AsyncDepthEstimator for ThreadedDepth {
     fn submit(&mut self, frame: &Arc<VideoFrame>) -> Submission {
-        let stopped = || {
-            Submission::Completed(CompletedDepth::new(
-                frame,
-                Err(DepthError::EstimatorStopped),
-                None,
-            ))
+        let replaced = {
+            let mut inbox = self.shared.inbox();
+            if inbox.stopped {
+                return Submission::Completed(CompletedDepth::new(
+                    frame,
+                    Err(DepthError::EstimatorStopped),
+                    None,
+                ));
+            }
+            inbox.next.replace(Arc::clone(frame))
         };
-        if self.stopped {
-            return stopped();
+        self.shared.changed.notify_one();
+
+        // The frame that the worker had not started is the newest
+        // outstanding one.
+        if replaced.is_some() {
+            self.outstanding.pop_back();
         }
-        if self.in_flight.is_some() {
-            return Submission::Busy;
-        }
-        let request = Request::Estimate(Arc::clone(frame));
-        if self.requests.send(request).is_err() {
-            self.stopped = true;
-            return stopped();
-        }
-        self.in_flight = Some(InFlight::Current {
+        self.outstanding.push_back(Outstanding {
             sequence: frame.sequence(),
             source_generation: frame.source_generation(),
+            epoch: self.epoch,
         });
-        Submission::Taken
+        replaced.map_or(Submission::Taken, |replaced| Submission::Replaced {
+            sequence: replaced.sequence(),
+        })
     }
 
     fn poll(&mut self) -> Option<CompletedDepth> {
-        self.in_flight.as_ref()?;
-        match self.results.try_recv() {
-            Ok(done) => self.accept(done),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => self.stop(),
+        while !self.outstanding.is_empty() {
+            match self.results.try_recv() {
+                Ok(done) => {
+                    if let Some(done) = self.accept(done) {
+                        return Some(done);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => return self.stop(),
+            }
         }
+        None
     }
 
     fn reset(&mut self) {
-        if let Some(in_flight) = &mut self.in_flight {
-            *in_flight = InFlight::Discard;
+        self.epoch += 1;
+        {
+            let mut inbox = self.shared.inbox();
+            if inbox.next.take().is_some() {
+                self.outstanding.pop_back();
+            }
+            inbox.reset = true;
         }
-        if !self.stopped {
-            let _ = self.requests.send(Request::Reset);
-        }
+        self.shared.changed.notify_one();
     }
 }
 
@@ -353,15 +441,17 @@ mod tests {
         .expect("a 1x1 depth map")
     }
 
-    /// An estimator that finishes each frame only when the test sends on
-    /// its gate, and counts its resets.
+    /// An estimator that reports each frame that it starts, finishes the
+    /// frame only when the test opens its gate, and counts its resets.
     struct Gated {
+        started: mpsc::Sender<u64>,
         gate: mpsc::Receiver<()>,
         resets: Arc<AtomicUsize>,
     }
 
     impl DepthEstimator for Gated {
         fn estimate(&mut self, frame: &VideoFrame) -> Result<DepthMap, DepthError> {
+            let _ = self.started.send(frame.sequence());
             self.gate.recv().map_err(|_| DepthError::NoModelLoaded)?;
             Ok(depth_of(frame.sequence()))
         }
@@ -371,15 +461,43 @@ mod tests {
         }
     }
 
-    fn gated() -> (ThreadedDepth, mpsc::Sender<()>, Arc<AtomicUsize>) {
-        let (gate, receiver) = mpsc::channel();
+    /// The test's end of a [`Gated`] estimator.
+    struct Gate {
+        open: mpsc::Sender<()>,
+        started: mpsc::Receiver<u64>,
+    }
+
+    impl Gate {
+        /// Lets the estimator finish one frame.
+        fn open(&self) {
+            self.open.send(()).expect("the worker is running");
+        }
+
+        /// Waits until the estimator starts a frame, and returns the frame's
+        /// sequence number.
+        fn started(&self) -> u64 {
+            self.started.recv().expect("the worker is running")
+        }
+    }
+
+    fn gated() -> (ThreadedDepth, Gate, Arc<AtomicUsize>) {
+        let (open, gate) = mpsc::channel();
+        let (started, starts) = mpsc::channel();
         let resets = Arc::new(AtomicUsize::new(0));
         let depth = ThreadedDepth::spawn(Gated {
-            gate: receiver,
+            started,
+            gate,
             resets: Arc::clone(&resets),
         })
         .expect("a worker thread");
-        (depth, gate, resets)
+        (
+            depth,
+            Gate {
+                open,
+                started: starts,
+            },
+            resets,
+        )
     }
 
     /// Removes the measured time, which varies from run to run.
@@ -408,29 +526,76 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_takes_one_frame_at_a_time() {
+    fn a_busy_worker_estimates_the_newest_frame_next() {
         let (mut depth, gate, _) = gated();
 
         let (generation, _) = crate::source_state::SourceSlot::default().reserve();
         let first_frame = frame(1).as_ref().clone().with_source_generation(generation);
-        let first = depth.submit(&Arc::new(first_frame));
-        let second = depth.submit(&frame(2));
-        gate.send(()).expect("the worker is running");
-        let done = untimed(depth.wait());
-        let third = depth.submit(&frame(3));
+        let first_submission = depth.submit(&Arc::new(first_frame));
+        let started = gate.started();
+        let submissions = [
+            first_submission,
+            depth.submit(&frame(2)),
+            depth.submit(&frame(3)),
+        ];
+        gate.open();
+        let first = untimed(depth.wait());
+        gate.open();
+        let next = untimed(depth.wait());
+        let idle = depth.wait();
 
         assert_eq!(
-            (first, second, done, third),
+            (started, submissions, first, next, idle),
             (
-                Submission::Taken,
-                Submission::Busy,
+                1,
+                [
+                    Submission::Taken,
+                    Submission::Taken,
+                    Submission::Replaced { sequence: 2 },
+                ],
                 Some(CompletedDepth {
                     sequence: 1,
                     result: Ok(depth_of(1)),
                     inference: None,
                     source_generation: Some(generation),
                 }),
+                Some(CompletedDepth {
+                    sequence: 3,
+                    result: Ok(depth_of(3)),
+                    inference: None,
+                    source_generation: None,
+                }),
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn a_reset_discards_a_frame_that_the_worker_has_not_started() {
+        let (mut depth, gate, resets) = gated();
+
+        depth.submit(&frame(1));
+        gate.started();
+        depth.submit(&frame(2));
+        AsyncDepthEstimator::reset(&mut depth);
+        let after_reset = depth.submit(&frame(3));
+        gate.open();
+        let discarded = depth.wait();
+        gate.open();
+        let done = untimed(depth.wait());
+
+        assert_eq!(
+            (after_reset, discarded, done, resets.load(Ordering::SeqCst)),
+            (
                 Submission::Taken,
+                None,
+                Some(CompletedDepth {
+                    sequence: 3,
+                    result: Ok(depth_of(3)),
+                    inference: None,
+                    source_generation: None,
+                }),
+                1,
             )
         );
     }
@@ -441,10 +606,10 @@ mod tests {
 
         depth.submit(&frame(1));
         AsyncDepthEstimator::reset(&mut depth);
-        gate.send(()).expect("the worker is running");
+        gate.open();
         let discarded = depth.wait();
         depth.submit(&frame(2));
-        gate.send(()).expect("the worker is running");
+        gate.open();
         let done = untimed(depth.wait());
 
         assert_eq!(
@@ -485,11 +650,13 @@ mod tests {
         );
     }
 
-    /// An estimator that panics.
-    struct Panicking;
+    /// An estimator that reports that it has started a frame, and then
+    /// panics.
+    struct Panicking(mpsc::Sender<()>);
 
     impl DepthEstimator for Panicking {
         fn estimate(&mut self, _: &VideoFrame) -> Result<DepthMap, DepthError> {
+            let _ = self.0.send(());
             panic!("the estimator failed")
         }
 
@@ -508,9 +675,11 @@ mod tests {
         #[case] reset: bool,
         #[case] expected: Option<CompletedDepth>,
     ) {
-        let mut depth = ThreadedDepth::spawn(Panicking).expect("a worker thread");
+        let (started, starts) = mpsc::channel();
+        let mut depth = ThreadedDepth::spawn(Panicking(started)).expect("a worker thread");
 
         depth.submit(&frame(1));
+        starts.recv().expect("the worker starts the frame");
         if reset {
             depth.reset();
         }

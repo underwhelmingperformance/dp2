@@ -135,10 +135,13 @@ for a model only at start-up, while the daemon installs its first model in the
 background.
 
 The daemon runs the depth estimator on a thread of its own (`ThreadedDepth`).
-The pipeline offers a frame whenever the estimator is idle and applies the
-newest finished depth map to every frame, so the camera keeps its own frame rate
-and a depth map can be a few frames older than the frame that it is applied to.
-Until the first depth map finishes, frames that need depth are dropped. If a
+The pipeline offers every frame to that thread. While the estimator works on a
+frame, the thread keeps only the newest frame offered, and the estimator starts
+that frame as soon as it finishes, so the rate of depth maps depends on the
+inference time and not on when the camera's frames arrive. The pipeline applies
+the newest finished depth map to every frame, so the camera keeps its own frame
+rate and a depth map can be a few frames older than the frame that it is applied
+to. Until the first depth map finishes, frames that need depth are dropped. If a
 depth result or the effect fails, the pipeline drops that frame, reports the
 reason as `frame_error` until a frame is published again, and continues with the
 next frame. `frames_dropped` counts the frames that were read and not published.
