@@ -336,9 +336,14 @@ hardware and the model:
 | Hardware and mode                                         | Depth updates per second | Notes                                      |
 | --------------------------------------------------------- | ------------------------ | ------------------------------------------ |
 | CPU only (Depth Pro 2 Small)                              | 2 to 4                   | Around 2 in a software VM                  |
-| AMD Radeon 860M, integrated (MIGraphX, Depth Pro 2 Small) | About 25                 | Measured with Steady Depth                 |
+| AMD Radeon 860M, integrated (MIGraphX, Depth Pro 2 Small) | About 40                 | With Steady Depth and a 16:9 camera        |
 | NVIDIA GPU (ONNX Runtime CUDA FP16)                       | 85 to 114                | Around 87 with Steady Depth on an RTX 3090 |
 | Passthrough                                               | None                     | Skips depth estimation completely          |
+
+`dp2` fits the depth model to the shape of your camera's picture. A widescreen
+camera therefore gets depth sooner than a 4:3 camera: on the Radeon 860M above,
+a 4:3 camera gets about 27 updates per second. `dp2 run --model-grid exported`
+turns this off.
 
 ## Contributing and internals
 

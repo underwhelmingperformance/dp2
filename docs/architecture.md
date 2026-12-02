@@ -42,12 +42,15 @@ learning, and IPC adapters through dependency-injection traits:
   the depth that the same model gives in-process. A child on MIGraphX reads the
   input tensor and writes the depth on the GPU, in DMA-BUFs that the daemon
   exports and the child imports after `BindTensor` and `BindOutput`
-  ([inference-tensors.md](inference-tensors.md)). The daemon loads models
-  through `SupervisedSession`. When the child exits, its connection fails, or it
-  misses its deadline, the frame gets an error and the session starts a new
-  child on a later frame. MIGraphX gets 20 minutes for the first inference,
-  which can include compilation. Other providers get 300 s. The deadline for the
-  second inference is 300 s. After that, the deadline is eight times the typical
+  ([inference-tensors.md](inference-tensors.md)). The child rewrites a model for
+  a grid of patches of the frames' shape when it loads it, and the session
+  starts a new child when frames of another shape arrive
+  ([model-grid.md](model-grid.md)). The daemon loads models through
+  `SupervisedSession`. When the child exits, its connection fails, or it misses
+  its deadline, the frame gets an error and the session starts a new child on a
+  later frame. MIGraphX gets 20 minutes for the first inference, which can
+  include compilation. Other providers get 300 s. The deadline for the second
+  inference is 300 s. After that, the deadline is eight times the typical
   inference time and at least 2 s. The wait before a new child starts is 0.5 s
   at first, doubles with each failure in a row up to 30 s, and resets after a
   frame succeeds. Under the `auto` provider preference, a child that crashes or
@@ -444,6 +447,10 @@ frame takes more than 15% longer than the baseline's, if the mean relative
 difference from the reference depth grew by more than 0.002, or if more depths
 are not finite. `--allowed-slowdown` and `--allowed-difference` change the two
 limits. A baseline that was recorded with another provider or model is refused.
+
+The frames are scaled to `--width` by `--height`, which default to 1280x720, and
+the models get a grid of patches of that shape unless `--exported-grid` keeps
+the exported one. The report includes the size of the model's input.
 
 `--child path/to/dp2` runs the measured model in a `dp2 infer` child, as the
 daemon does. Only then does MIGraphX read the input tensor and write the depth
