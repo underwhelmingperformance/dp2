@@ -21,12 +21,13 @@ mod remote;
 mod revision;
 mod shared_tensor;
 mod store;
+mod stream_state;
 mod variant;
 
 pub use catalog::{ModelCatalog, ModelEntry, ModelMetadata, ModelOrigin};
 pub use config::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
-    UnknownExecutionProvider, default_ort_dylib_name,
+    StateMemory, UnknownExecutionProvider, default_ort_dylib_name,
 };
 pub use device_tensor::DeviceTensor;
 pub use manager::{

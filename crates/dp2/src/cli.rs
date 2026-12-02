@@ -18,7 +18,7 @@ use dp2_core::{
 use dp2_depth::{
     DEFAULT_FOV_DEGREES, DepthPro2Config, ExecutionProviderPreference, FocalLengthPolicy,
     HUGGING_FACE_ENDPOINT, HfModelSource, ModelCache, ModelCatalog, OsStagingStorage, RemoteError,
-    Url, builtin_model_specs,
+    StateMemory, Url, builtin_model_specs,
 };
 use dp2_gpu::GpuPolicy;
 #[cfg(target_os = "linux")]
@@ -478,6 +478,7 @@ impl RunArgs {
             compiled_model_dir: self.compiled_model_dir.clone(),
             gpu_address: None,
             excluded_providers: Vec::new(),
+            state_memory: StateMemory::default(),
         }
     }
 

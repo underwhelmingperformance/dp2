@@ -4,15 +4,15 @@
 
 //! Runs Depth Pro 2 Small on ONNX Runtime's CPU provider and compares the
 //! depth with values recorded from an earlier run. The test needs the model
-//! in `DP2_TEST_MODEL` and ONNX Runtime in `ORT_DYLIB_PATH`; the
-//! `depth-model` check provides both.
+//! in `DP2_TEST_MODEL`, its streaming graph in `DP2_TEST_STREAMING_MODEL`, and
+//! ONNX Runtime in `ORT_DYLIB_PATH`; the `depth-model` check provides them.
 
 use std::{collections::BTreeMap, env, path::PathBuf, ptr::NonNull};
 
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
     ActivationProbe, DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
-    OnnxDepthPro2Estimator, frame_to_nchw_f32, load_onnx_runtime,
+    OnnxDepthPro2Estimator, RawDepth, StateMemory, frame_to_nchw_f32, load_onnx_runtime,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
 use dp2_graph::Model;
@@ -21,10 +21,17 @@ use pretty_assertions::assert_eq;
 /// A 640x480 frame whose red, green and blue channels vary across, down and
 /// diagonally, so the model sees structure at every scale.
 fn synthetic_frame() -> VideoFrame {
+    shifted_frame(0)
+}
+
+/// The synthetic frame with its pattern moved `shift` pixels to the left, so
+/// consecutive frames of a streaming test differ.
+fn shifted_frame(shift: usize) -> VideoFrame {
     let (width, height) = (640_usize, 480_usize);
     let mut pixels = Vec::with_capacity(width * height * 3);
     for y in 0..height {
-        for x in 0..width {
+        for column in 0..width {
+            let x = (column + shift) % width;
             pixels.extend_from_slice(&[
                 u8::try_from(x * 255 / (width - 1)).expect("within a byte"),
                 u8::try_from(y * 255 / (height - 1)).expect("within a byte"),
@@ -157,6 +164,61 @@ fn a_tensor_in_device_memory_gives_the_same_depth() -> Result<(), Box<dyn std::e
     let from_device = session.infer_in_device_memory(&tensor, Some(500.0))?;
 
     assert_eq!(from_device, from_host);
+    Ok(())
+}
+
+/// Runs six frames through a streaming session that was asked to keep its
+/// state in `state_memory`, with a reset before the last frame, and returns
+/// the depths with where the session kept the state. Five frames are more
+/// than the graph's window of four, and the reset checks that the session
+/// starts again from an empty window.
+fn streamed_depths(
+    model: &std::path::Path,
+    state_memory: StateMemory,
+) -> Result<(Vec<RawDepth>, StateMemory), Box<dyn std::error::Error>> {
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        state_memory,
+        ..DepthPro2Config::new(model)
+    };
+    load_onnx_runtime(&config)?;
+    let mut session = DepthSession::load(&config)?;
+    let dimensions = session.graph_spec().input_dimensions;
+    let mut depths = Vec::new();
+    for shift in [0, 40, 80, 120, 160, 0] {
+        if depths.len() == 5 {
+            session.reset();
+        }
+        let pixels = frame_to_nchw_f32(&shifted_frame(shift), dimensions)?;
+        depths.push(session.infer(&pixels.view(), Some(500.0))?);
+    }
+    Ok((depths, session.state_memory()))
+}
+
+#[test]
+#[ignore = "needs a streaming Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+fn a_streaming_session_gives_the_same_depth_with_its_state_in_device_memory()
+-> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(
+        env::var_os("DP2_TEST_STREAMING_MODEL").ok_or("DP2_TEST_STREAMING_MODEL is not set")?,
+    );
+
+    let (in_host_memory, host) = streamed_depths(&model, StateMemory::Host)?;
+    let (in_device_memory, device) = streamed_depths(&model, StateMemory::Device)?;
+
+    assert_eq!(
+        (
+            host,
+            device,
+            in_device_memory.len(),
+            in_device_memory == in_host_memory
+        ),
+        (StateMemory::Host, StateMemory::Device, 6, true)
+    );
+    assert_eq!(in_host_memory[5], in_host_memory[0]);
+    assert_ne!(in_host_memory[4], in_host_memory[0]);
     Ok(())
 }
 

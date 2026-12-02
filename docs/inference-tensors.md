@@ -151,8 +151,40 @@ Two scratch programs ran on bonington (gfx1152, RADV, ROCm 10.1, MIGraphX plugin
 3. When AMD's plugin imports Linux handles through `OrtInteropApi`, the child
    moves to that API, which removes the HIP calls.
 
+## Temporal state
+
+A streaming graph such as `depthpro2-s-stream4.onnx` has eight state tensors of
+1x6x4800x64 `f32`, 59 MB in total: the attention keys and values of the previous
+four frames for each of its four cross-frame layers. The graph reads them as
+`past_*` inputs and writes them, shifted by one frame, as `present_*` outputs.
+The state is 16 times the size of the input tensor.
+
+`DepthSession` first passed the state to `Session::run` as host tensors and took
+the outputs back as host tensors. ONNX Runtime then copied 59 MB to the device
+before every inference and 59 MB back after it.
+
+`StreamState` now allocates two sets of state tensors with the session's
+allocator for the device's memory. Each run reads one set as its `past_*` inputs
+and receives the other as preallocated `present_*` outputs, and the two sets
+swap after every frame. The first frame, and the first frame after a reset,
+reads zeros from host memory. This uses `Session::run_with_options` and
+`OutputSelector::preallocate` from `ort`, with no `unsafe` code. IO binding
+would also keep the state on the device, but `ort`'s `IoBinding::bind_input`
+clones a tensor that was built over borrowed memory, which the imported input
+tensor is.
+
+A session keeps the state on the device when it can describe the device's
+memory: the CPU provider, and a provider plugin that reports a device. A
+built-in GPU provider keeps the state in host memory, as before.
+`DepthPro2Config::state_memory` selects host memory explicitly, and the
+`benchmark` example's `--host-state` option measures the difference.
+
 ## Unverified
 
+- Whether AMD's MIGraphX plugin writes the preallocated state outputs in place.
+  If it allocates its own outputs, ONNX Runtime copies them into the
+  preallocated tensors on the device, which still avoids host memory.
+- How much time device state saves per frame on bonington.
 - How much time the GPU path saves per frame. On bonington, a run with the
   full-precision model took 112 to 124 ms with either tensor, so the saving of
   about 1 ms was below the variation between runs.
