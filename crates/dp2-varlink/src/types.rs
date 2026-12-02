@@ -670,7 +670,8 @@ impl From<&PipelineStatus> for StatusSnapshot {
             accelerator: value
                 .active_model
                 .as_ref()
-                .map(|model| model.execution_provider.into()),
+                .and_then(|model| model.execution_provider)
+                .map(Into::into),
             frames_processed: value.frames_processed,
             frames_dropped: value.frames_dropped,
             current_fps: value.current_fps,
@@ -1284,7 +1285,7 @@ mod tests {
         let status = PipelineStatus {
             active_model: Some(ActiveModel {
                 id: dp2_core::ModelId::new("b"),
-                execution_provider: ExecutionProvider::Migraphx,
+                execution_provider: Some(ExecutionProvider::Migraphx),
             }),
             input_frame_rate: FrameRate::new(25, 1),
             input_format: Some(CaptureFormat::Mjpeg),

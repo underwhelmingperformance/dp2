@@ -475,6 +475,10 @@
             as_alice('mkfifo "$XDG_RUNTIME_DIR/dp2-lifecycle-load"')
             as_alice("systemctl --user set-environment ORT_DYLIB_PATH=${blockingOrt}/libonnxruntime.so")
             as_alice("timeout 10 systemctl --user start dp2.service")
+            # The daemon loads its model when a frame first needs depth.
+            # Selecting the model again loads it at once.
+            model = json.loads(as_alice("dp2 status"))["active_model"]
+            as_alice(f"systemd-run --user --collect dp2 set-model {model}")
             child = int(as_alice('timeout 30 cat "$XDG_RUNTIME_DIR/dp2-lifecycle-load"'))
             check_shutdown_during_load(child)
 
@@ -484,13 +488,12 @@
             as_alice(f"systemctl --user set-environment ORT_DYLIB_PATH={ort}")
             as_alice("timeout 10 systemctl --user start dp2.service")
             # The daemon starts with the effect that was active before, which
-            # an earlier subtest left as passthrough. A replacement child
-            # starts only while an effect needs depth, and the depth map can
-            # be selected once a model has loaded.
-            dp2_await("status", 'status["active_model"] is not None')
+            # an earlier subtest left as passthrough. A child starts only
+            # while an effect needs depth: the model loads for the video's
+            # first frame, and the status then reports its accelerator.
             as_alice("dp2 set-effect depth-map")
             as_alice("dp2 import-video ${testVideo}")
-            dp2_await("status", 'status["frames_processed"] > 0')
+            dp2_await("status", 'status["accelerator"] is not None')
             scope = inference_scope()
             group = as_alice(f"systemctl --user show -p ControlGroup --value {scope}").strip()
             memory_max = shlex.quote(f"/sys/fs/cgroup{group}/memory.max")
@@ -1557,22 +1560,17 @@
         import json
         import shlex
 
-        def alice_command(cmd):
-            env = "export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
-            return "su - alice -c " + shlex.quote(f"{env}; {cmd}")
-
         def as_alice(cmd):
-            return machine.succeed(alice_command(cmd))
+            env = "export XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+            return machine.succeed("su - alice -c " + shlex.quote(f"{env}; {cmd}"))
 
         def dp2_await(*args):
             command = "export XDG_RUNTIME_DIR=/run/user/1000; dp2-await " + shlex.join(args)
             return json.loads(machine.succeed("su - alice -c " + shlex.quote(command)))
 
-        def wait_for_daemon_log(text):
-            pid = as_alice("systemctl --user show -p MainPID --value dp2.service").strip()
-            machine.wait_until_succeeds(
-                alice_command(f"journalctl --user _PID={pid} -o cat | grep -qF {shlex.quote(text)}")
-            )
+        def inference_scopes():
+            listed = as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
+            return [unit["unit"] for unit in json.loads(listed)]
 
         machine.wait_for_unit("multi-user.target")
         machine.wait_for_unit("user@1000.service")
@@ -1677,55 +1675,48 @@
             )
             assert back["source_name"] == "dp2-test-camera", back
 
-        with subtest("the camera goes on standby while nothing reads it and wakes for a reader"):
+        with subtest("a camera that was left on starts on standby, loads no model and wakes for a reader"):
             machine.succeed("mkdir -p /run/systemd/user/dp2.service.d")
             machine.succeed(
-                "printf '[Service]\\nEnvironment=DP2_STANDBY_AFTER=1 DP2_RELEASE_MODEL_AFTER=2\\n'"
+                "printf '[Service]\\nEnvironment=DP2_STANDBY_AFTER=1 DP2_RELEASE_MODEL_AFTER=5\\n'"
                 " > /run/systemd/user/dp2.service.d/standby.conf"
             )
             as_alice("systemctl --user daemon-reload")
             as_alice("systemctl --user restart dp2.service")
 
-            # The camera was on, so the daemon starts it on standby, where it
-            # reads no frames. `Start` opens the webcam without a reader.
-            as_alice("dp2 start")
-            unread = dp2_await(
-                "status",
-                'status["state"] == "standby" and status["frames_processed"] > 0',
-            )
-            as_alice("dp2-await node dp2-depth")
-
-            as_alice("dp2-consume /dev/null target-object=dp2-depth")
-            dp2_await(
-                "status",
-                f'status["state"] == "standby" and status["frames_processed"] > {unread["frames_processed"]}',
-            )
-
-        with subtest("the model's process stops while no frames are published and starts for a frame"):
-            dp2_await("status", 'status["active_model"] is not None')
-            as_alice("dp2 set-effect depth-map")
-            wait_for_daemon_log("stopped the inference process until a frame needs it")
-            scopes = json.loads(
-                as_alice("systemctl --user list-units --type=scope --state=active -o json 'dp2-infer-*'")
-            )
-            assert scopes == [], scopes
-
-            as_alice("dp2-consume /dev/null target-object=dp2-depth")
-            wait_for_daemon_log("started the inference process again")
-
-        with subtest("a camera that was left on is listed again when the daemon starts"):
-            as_alice("systemctl --user stop dp2.service")
-            # The request starts the daemon through its socket.
             started = dp2_await("status")
             as_alice("dp2-await node dp2-depth")
-            assert (started["state"], started["frames_processed"], started["source_name"]) == (
-                "standby",
-                0,
-                "dp2-test-camera",
-            ), started
+            assert (
+                started["state"],
+                started["frames_processed"],
+                started["source_name"],
+                started["active_model"] is not None,
+                started["accelerator"],
+                inference_scopes(),
+            ) == ("standby", 0, "dp2-test-camera", True, None, []), started
 
+            as_alice("dp2-consume /dev/null target-object=dp2-depth")
+            dp2_await("status", 'status["state"] == "standby" and status["frames_processed"] > 0')
+
+        with subtest("the model loads when a frame needs depth, and its process stops while no frames are published"):
+            as_alice("dp2 set-effect depth-map")
+            assert inference_scopes() == []
+
+            # The preview's watcher wakes the camera. The depth map is one
+            # colour until the model has loaded.
+            has_depth = "len(set(pixels(frame))) > 16"
+            dp2_await("preview", "--stage", "output", "--max-width", "160", has_depth)
+            scope, = inference_scopes()
+            child = int(scope.removeprefix("dp2-infer-").removesuffix(".scope"))
+
+            machine.succeed(f"dp2-await exit {child}")
+            assert inference_scopes() == []
+            dp2_await("preview", "--stage", "output", "--max-width", "160", has_depth)
+
+        with subtest("a camera that was switched off stays off when the daemon starts"):
             as_alice("dp2 stop")
             as_alice("systemctl --user stop dp2.service")
+            # The request starts the daemon through its socket.
             assert dp2_await("status")["state"] == "stopped"
       '';
     };

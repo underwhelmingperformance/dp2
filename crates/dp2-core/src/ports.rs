@@ -531,6 +531,22 @@ pub trait ModelControl: Send + Sync {
     /// downloaded.
     fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError>;
 
+    /// Selects `id` without loading it, when its files are already local,
+    /// and returns `None`. [`ModelControl::load_selected`] loads it later.
+    /// A model that has to be downloaded first is selected as
+    /// [`ModelControl::select_model`] does, and the method returns that job.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`ModelControl::select_model`].
+    fn select_model_on_demand(&self, id: &ModelId) -> Result<Option<JobHandle>, ModelControlError>;
+
+    /// Loads the model that [`ModelControl::select_model_on_demand`]
+    /// selected, unless a model has loaded or a job is loading one. The
+    /// pipeline calls this for each frame that needs depth while no model is
+    /// loaded, so the call has to be cheap.
+    fn load_selected(&self);
+
     /// Downloads `id` without changing the active model, and returns the job
     /// with a subscription to its later states. The model becomes active only
     /// if no model is active and none is being selected when the download
@@ -644,6 +660,12 @@ pub trait EstimatorSink: Send + Sync {
     /// its inference process falls back to another execution provider. A
     /// model that is no longer active stays unchanged.
     fn set_execution_provider(&self, model: &ModelId, provider: ExecutionProvider);
+
+    /// Records the model that loads when a frame first needs depth, which
+    /// becomes the active model without an execution provider. `None`
+    /// withdraws such a selection, as when the load failed. A model that has
+    /// loaded stays the active model in both cases.
+    fn set_selected_model(&self, model: Option<ModelId>);
 }
 
 /// Monotonic clock abstraction for deterministic latency measurement in unit

@@ -1045,6 +1045,8 @@ pub struct FakeModelControl {
     board: Mutex<JobBoard>,
     sink: RwLock<Option<Arc<dyn EstimatorSink>>>,
     installed: Mutex<Option<ModelId>>,
+    /// The model that loads when [`ModelControl::load_selected`] asks.
+    selected: Mutex<Option<ModelId>>,
     manual: AtomicBool,
     downloads: Mutex<DownloadPolicy>,
     changes: ChangeNotifier,
@@ -1279,7 +1281,7 @@ impl FakeModelControl {
             sink.install_estimator(
                 ActiveModel {
                     id: model.clone(),
-                    execution_provider: ExecutionProvider::Cpu,
+                    execution_provider: Some(ExecutionProvider::Cpu),
                 },
                 Box::new(FakeDepthEstimator::constant(depth_meters, 500.0)),
             );
@@ -1341,6 +1343,31 @@ impl ModelControl for FakeModelControl {
         }
         drop(board);
         Ok(self.queue(JobTarget::SelectModel(id.clone())))
+    }
+
+    fn select_model_on_demand(&self, id: &ModelId) -> Result<Option<JobHandle>, ModelControlError> {
+        let local = match lock(&self.models).get(id) {
+            Some(entry) => entry.descriptor.state == ModelState::Local,
+            None => return Err(ModelControlError::UnknownModel(id.clone())),
+        };
+        if !local {
+            return self.select_model(id).map(Some);
+        }
+        *lock(&self.selected) = Some(id.clone());
+        Ok(None)
+    }
+
+    fn load_selected(&self) {
+        let Some(selected) = lock(&self.selected).clone() else {
+            return;
+        };
+        let loading = !lock(&self.board)
+            .active_of_kind(JobKind::SelectModel)
+            .is_empty();
+        if lock(&self.installed).is_some() || loading {
+            return;
+        }
+        self.queue(JobTarget::SelectModel(selected));
     }
 
     fn download_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {

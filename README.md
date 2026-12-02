@@ -49,11 +49,12 @@ effect and model, and starts with them the next time.
 
 You can leave the camera switched on. While no app uses it, `dp2` releases your
 webcam after ten seconds, and opens it again when an app starts using the
-camera. After five minutes without use it also unloads the depth model. The
-model then takes a few seconds to load when an app next uses the camera, and
-until it has loaded the effect treats the whole picture as background. If the
-camera was on when you logged out, apps list it again after you log in, and your
-webcam stays off until one of them uses the camera.
+camera. `dp2` loads the depth model when an app first uses the camera, and
+unloads it after five minutes without use. The model takes a few seconds to
+load, and until it has loaded the effect treats the whole picture as background
+and the menu says that the model is loading. If the camera was on when you
+logged out, apps list it again after you log in, and your webcam stays off until
+one of them uses the camera.
 
 |                     Quick Settings menu                     |                        Settings: Effects                        |                       Settings: Models                        |
 | :---------------------------------------------------------: | :-------------------------------------------------------------: | :-----------------------------------------------------------: |

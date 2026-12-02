@@ -247,14 +247,16 @@ where
     }
 }
 
-/// Queues the model that the daemon starts with, if there is one.
+/// Selects the model that the daemon starts with, if there is one. A model
+/// whose files are local loads when a frame first needs depth, so a daemon
+/// that starts with its camera off or on standby loads no model.
 fn select_startup_model(controller: &PipelineController, model: Option<&ModelId>) {
     let Some(id) = model else {
         warn!("starting without a Depth Pro 2 model; select one via Varlink");
         return;
     };
-    if let Err(err) = controller.select_model(id) {
-        warn!(model = %id, error = %err, "could not queue the initial model");
+    if let Err(err) = controller.select_model_on_demand(id) {
+        warn!(model = %id, error = %err, "could not select the initial model");
     }
 }
 
@@ -1207,7 +1209,7 @@ mod tests {
         let status = PipelineStatus {
             active_model: active_model.map(|id| dp2_core::ActiveModel {
                 id: ModelId::new(id),
-                execution_provider: dp2_core::ExecutionProvider::Cpu,
+                execution_provider: Some(dp2_core::ExecutionProvider::Cpu),
             }),
             ..controller.status()
         };
