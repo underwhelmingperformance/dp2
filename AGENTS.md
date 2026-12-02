@@ -70,7 +70,10 @@ Use British English for project-owned prose.
 - `dp2-varlink` exposes the `uk.org.orangesquash.dp2` Varlink interface via
   `zlink` over a Unix domain socket, plus a typed client proxy.
 - `dp2` is the CLI binary that parses arguments with `clap`, configures
-  `tracing` observability, and wires the adapters together.
+  `tracing` observability, and wires the adapters together. Its daemon puts the
+  camera on standby while nothing reads it, stops the inference process while no
+  frames are published, and starts a camera that was left on in standby
+  (`docs/architecture.md`).
 - `dp2-settings` is the Depth Camera settings application, built with gtk4-rs
   and libadwaita. Its state, commands and page rules are plain Rust with unit
   tests on every platform; the GTK interface in `src/linux` builds on Linux
