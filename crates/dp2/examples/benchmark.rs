@@ -157,10 +157,13 @@ fn main() -> Result<(), BenchmarkError> {
         ExecutionProviderPreference::Cpu,
     ))?;
     let warmup = usize::try_from(args.warmup).unwrap_or(usize::MAX);
-    let expected = frames[warmup..]
+    // The reference runs the warm-up frames too, so a streaming model's
+    // reference has seen the same earlier frames as the measured session.
+    let expected = frames
         .iter()
         .map(|frame| reference.estimate(frame))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .split_off(warmup);
     drop(reference);
 
     let loading = Instant::now();
