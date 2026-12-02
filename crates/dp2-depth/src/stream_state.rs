@@ -9,7 +9,7 @@ use half::f16;
 use ndarray::{ArrayD, IxDyn};
 use ort::{
     memory::{Allocator, MemoryInfo},
-    session::{HasSelectedOutputs, OutputSelector, RunOptions, Session, SessionOutputs},
+    session::{OutputSelector, Session, SessionOutputs},
     value::{DynTensor, DynValue, Tensor, TensorElementType},
 };
 use tracing::{debug, warn};
@@ -71,38 +71,37 @@ impl StreamState {
         self.past.iter().map(|(name, value)| (name.as_str(), value))
     }
 
-    /// The options for the next run of `session`, which make the graph write
-    /// its `present_*` outputs into tensors in the device's memory. Returns
-    /// `None` when the state is kept in host memory.
+    /// Adds to `selector` what makes the next run of `session` write the
+    /// graph's `present_*` outputs into tensors in the device's memory.
+    /// Returns `selector` unchanged when the state is kept in host memory.
     ///
     /// If the device's memory cannot be allocated, the state stays in host
     /// memory from then on.
-    pub(crate) fn run_options(
+    pub(crate) fn preallocate(
         &mut self,
         session: &Session,
-    ) -> Option<RunOptions<HasSelectedOutputs>> {
+        selector: OutputSelector,
+    ) -> OutputSelector {
         self.writing_allocated = false;
         if self.specs.is_empty() {
-            return None;
+            return selector;
         }
-        let memory = self.device.as_ref()?;
-        let prepared = self
+        let Some(memory) = self.device.as_ref() else {
+            return selector;
+        };
+        let set = self
             .spare
             .pop()
-            .map_or_else(|| self.allocate(session, memory), Ok)
-            .and_then(|set| {
-                let selector = self.specs.iter().zip(set).fold(
-                    OutputSelector::default(),
-                    |selector, (spec, tensor)| {
-                        selector.preallocate(spec.present_name.clone(), tensor)
-                    },
-                );
-                Ok(RunOptions::new()?.with_outputs(selector))
-            });
-        match prepared {
-            Ok(options) => {
+            .map_or_else(|| self.allocate(session, memory), Ok);
+        match set {
+            Ok(set) => {
                 self.writing_allocated = true;
-                Some(options)
+                self.specs
+                    .iter()
+                    .zip(set)
+                    .fold(selector, |selector, (spec, tensor)| {
+                        selector.preallocate(spec.present_name.clone(), tensor)
+                    })
             }
             Err(err) => {
                 warn!(
@@ -110,9 +109,15 @@ impl StreamState {
                     "keeping the streaming state in host memory, because the device's memory could not be allocated"
                 );
                 self.device = None;
-                None
+                selector
             }
         }
+    }
+
+    /// Whether the run in progress writes the state into tensors that
+    /// [`StreamState::preallocate`] added.
+    pub(crate) const fn writes_device_memory(&self) -> bool {
+        self.writing_allocated
     }
 
     /// One tensor for each state output, in `memory`.

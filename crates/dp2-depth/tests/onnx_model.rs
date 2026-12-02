@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, env, path::PathBuf, ptr::NonNull};
 use dp2_core::{DepthEstimator, Dimensions, PixelFormat, VideoFrame};
 use dp2_depth::{
     ActivationProbe, DepthPro2Config, DepthSession, DeviceTensor, ExecutionProviderPreference,
-    OnnxDepthPro2Estimator, RawDepth, StateDtype, StateMemory, frame_to_nchw_f32,
+    ModelInput, OnnxDepthPro2Estimator, RawDepth, StateDtype, StateMemory, frame_to_nchw_f32,
     load_onnx_runtime, state_output_name,
 };
 use dp2_gpu::{GpuPolicy, LazyGpuContext};
@@ -165,6 +165,41 @@ fn a_tensor_in_device_memory_gives_the_same_depth() -> Result<(), Box<dyn std::e
     let from_device = session.infer_in_device_memory(&tensor, Some(500.0))?;
 
     assert_eq!(from_device, from_host);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a Depth Pro 2 model and ONNX Runtime, which the depth-model check provides"]
+#[expect(
+    unsafe_code,
+    reason = "a device tensor describes memory that only its creator can vouch for"
+)]
+fn a_session_writes_the_same_depth_into_device_memory() -> Result<(), Box<dyn std::error::Error>> {
+    LazyGpuContext::set_shared_policy(GpuPolicy::Off);
+    let model = PathBuf::from(env::var_os("DP2_TEST_MODEL").ok_or("DP2_TEST_MODEL is not set")?);
+    let config = DepthPro2Config {
+        ort_dylib_path: env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        execution_provider: ExecutionProviderPreference::Cpu,
+        ..DepthPro2Config::new(model)
+    };
+    load_onnx_runtime(&config)?;
+    let mut session = DepthSession::load(&config)?;
+    let pixels = frame_to_nchw_f32(&synthetic_frame(), session.graph_spec().input_dimensions)?;
+    let from_host = session.infer(&pixels.view(), Some(500.0))?;
+
+    let mut values = vec![0.0_f32; from_host.values_meters.len()];
+    let pointer = NonNull::new(values.as_mut_ptr().cast()).ok_or("null pointer")?;
+    // SAFETY: the session runs on the CPU provider, whose device memory is
+    // host memory, and nothing else uses `values` while the session runs.
+    let mut output = unsafe { DeviceTensor::new(pointer, values.len()) };
+    let focal_length_px =
+        session.infer_into(ModelInput::Host(&pixels.view()), &mut output, Some(500.0))?;
+
+    let into_device = RawDepth {
+        values_meters: values.into(),
+        focal_length_px,
+    };
+    assert_eq!(into_device, from_host);
     Ok(())
 }
 

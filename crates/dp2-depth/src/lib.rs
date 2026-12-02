@@ -8,6 +8,7 @@
 
 mod catalog;
 mod config;
+mod depth_output;
 mod device_tensor;
 #[cfg(test)]
 mod fakes;
@@ -35,8 +36,9 @@ pub use manager::{
     RestartObserver, VariantSupport,
 };
 pub use onnx::{
-    ActivationProbe, DepthSession, GraphFocal, GraphSpec, OnnxDepthPro2Estimator, RawDepth,
-    StageTimings, StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime, state_output_name,
+    ActivationProbe, DepthSession, GraphFocal, GraphSpec, ModelInput, OnnxDepthPro2Estimator,
+    RawDepth, SharedDepth, StageTimings, StateDtype, StateTensorSpec, TensorSession,
+    load_onnx_runtime, state_output_name,
 };
 pub use preprocess::{focal_length_from_fov, frame_to_nchw_f32};
 pub use remote::{

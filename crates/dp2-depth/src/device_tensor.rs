@@ -4,14 +4,15 @@
 
 #![expect(
     unsafe_code,
-    reason = "ort builds a tensor over device memory only from a raw pointer, which it cannot check"
+    reason = "ort builds a tensor over device memory only from a raw pointer, which it cannot check, and it lends such a tensor but cannot own one"
 )]
 
 use std::{ffi::c_void, ptr::NonNull};
 
 use ort::{
-    memory::MemoryInfo,
-    value::{Shape, TensorRefMut},
+    AsPointer,
+    memory::{Allocator, MemoryInfo},
+    value::{Shape, Tensor, TensorRefMut},
 };
 
 /// A tensor of `f32` values in the memory of the device that runs a
@@ -31,8 +32,9 @@ impl DeviceTensor {
     ///
     /// `pointer` must point to at least `len` `f32` values in the memory of
     /// the device that runs every session that this tensor is passed to. The
-    /// memory must stay valid, and nothing may write it, while a session runs
-    /// on it.
+    /// memory must stay valid while a session runs on it. Nothing may write
+    /// it while a session reads it as an input, and nothing else may read or
+    /// write it while a session writes it as an output.
     ///
     /// # Examples
     ///
@@ -108,6 +110,50 @@ impl DeviceTensor {
         // describes, and the caller checked that `shape` has `len` elements.
         // The tensor borrows `self`, so it cannot outlive that guarantee.
         unsafe { TensorRefMut::from_raw(memory.clone(), self.pointer.as_ptr(), Shape::new(shape)) }
+    }
+}
+
+impl DeviceTensor {
+    /// The tensor as an ONNX Runtime output of `shape` for a session with
+    /// `allocator`, in the memory that `memory` describes. `shape` must have
+    /// [`DeviceTensor::len`] elements.
+    ///
+    /// # Safety
+    ///
+    /// The returned tensor does not borrow `self`. The caller must drop it,
+    /// and everything that it was passed to, before the borrow of `self`
+    /// ends.
+    pub(crate) unsafe fn as_output(
+        &mut self,
+        allocator: &Allocator,
+        memory: &MemoryInfo<'_>,
+        shape: &[i64],
+    ) -> Result<Tensor<f32>, ort::Error> {
+        let mut value = std::ptr::null_mut();
+        // SAFETY: `new`'s caller guarantees that the pointer refers to `len`
+        // values in the memory of the session's device, which `memory`
+        // describes, and the caller checked that `shape` has `len` elements.
+        // ONNX Runtime copies the shape and writes one pointer to `value`.
+        let status = unsafe {
+            (ort::api().CreateTensorWithDataAsOrtValue)(
+                memory.ptr(),
+                self.pointer.as_ptr(),
+                self.len * size_of::<f32>(),
+                shape.as_ptr(),
+                shape.len(),
+                ort::sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                &raw mut value,
+            )
+        };
+        // SAFETY: the status comes from the call above.
+        unsafe { ort::Error::result_from_status(status) }?;
+        let value = NonNull::new(value)
+            .ok_or_else(|| ort::Error::new("ONNX Runtime returned no tensor for the output"))?;
+        // SAFETY: `value` is a new tensor of `f32` values, which this call
+        // takes ownership of. ort only keeps the allocator alive for as long
+        // as the tensor; the tensor does not own its values, so dropping it
+        // frees none of the memory behind the pointer.
+        Ok(unsafe { Tensor::from_ptr(value, Some(allocator)) })
     }
 }
 
