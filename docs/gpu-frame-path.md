@@ -6,7 +6,21 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # GPU frame path
 
-Status: accepted, not yet implemented.
+Status: accepted, and implemented in part. Capture, the Vulkan passes, the
+effects and the output buffers work as this note and the notes that extend it
+describe: [GPU output buffers][output-buffers], [GPU previews][previews] and
+[inference tensors][tensors]. Three parts are not implemented:
+
+- Explicit synchronisation through `SPA_META_SyncTimeline` and the hand-over of
+  DMA-BUF `sync_file`s. The passes wait for their own Vulkan fences.
+- Negotiation of the DRM device with `SPA_FORMAT_VIDEO_deviceId`.
+- ONNX Runtime's interop API. No provider on the machines that dp2 has been
+  tested on imports Linux handles through it, and the inference tensors note
+  records what dp2 does in its place.
+
+[output-buffers]: gpu-output-buffers.md
+[previews]: gpu-previews.md
+[tensors]: inference-tensors.md
 
 ## Context
 
@@ -154,8 +168,9 @@ memory is system memory, so the cost is small. On discrete GPUs it means about
 path as ONNX Runtime's providers implement the API, without vendor-specific code
 in `dp2`.
 
-The `ort` crate does not yet wrap the interop API. `dp2` will contribute the
-bindings to `ort`.
+The `ort` crate does not wrap the interop API. dp2 makes no upstream
+contributions, so it would call the API through `ort::sys`, as the inference
+tensors note describes.
 
 ONNX Runtime 1.23 and later load execution providers from plugin libraries
 through `RegisterExecutionProviderLibrary`, and sessions use the devices that
@@ -229,8 +244,9 @@ stalls capture.
 
 ## Consequences
 
-- The frame path needs a new crate built on `ash`, and pipewire-rs and `ort`
-  need small additions.
+- The frame path needs a new crate built on `ash`. Where pipewire-rs and `ort`
+  do not wrap an interface that it needs, dp2 calls the interface through their
+  `-sys` crates.
 - Without the interop API, inference costs one round trip through host memory
   per frame. That is the remaining copy on AMD and Intel GPUs today.
 - Consumers that accept only memory buffers cost one write from the GPU into
