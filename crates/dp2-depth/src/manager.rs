@@ -194,6 +194,8 @@ struct State {
     installed: Option<ModelId>,
     /// The execution provider that runs the installed model.
     installed_provider: Option<ExecutionProvider>,
+    /// Whether the pipeline runs the installed model's variant.
+    variant_installed: bool,
     /// Whether the installed model's variant could not be made because the
     /// input had no frame to calibrate it on. The manager queues the variant
     /// job again when the input delivers a frame.
@@ -516,6 +518,7 @@ impl<S: ModelSource> ModelManager<S> {
                 board: JobBoard::new(),
                 installed: None,
                 installed_provider: None,
+                variant_installed: false,
                 variant_awaits_frame: false,
                 models,
                 downloads,
@@ -597,6 +600,14 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
 
         if state.installed.as_ref() == Some(id) {
             debug!(model = %id, "model is already active");
+            // Selecting the active model again is how a user retries a
+            // variant that failed, for example because the provider crashed.
+            if let Some(provider) = state
+                .installed_provider
+                .filter(|_| !state.variant_installed)
+            {
+                self.inner.queue_variant(&mut state, id, provider);
+            }
             return Ok(state.board.create_done(JobTarget::SelectModel(id.clone())));
         }
 
@@ -1136,6 +1147,7 @@ impl<S: ModelSource> Inner<S> {
         );
         state.installed = Some(model.clone());
         state.installed_provider = Some(provider);
+        state.variant_installed = false;
         self.queue_variant(&mut state, model, provider);
         Ok(())
     }
@@ -1275,6 +1287,7 @@ impl<S: ModelSource> Inner<S> {
             loaded.estimator,
         );
         state.installed_provider = Some(loaded.execution_provider);
+        state.variant_installed = true;
         JobEnd::Done
     }
 
@@ -1417,6 +1430,7 @@ impl<S: ModelSource> Inner<S> {
                         loaded.estimator,
                     );
                     state.installed_provider = Some(provider);
+                    state.variant_installed = false;
                     self.queue_variant(&mut state, id, provider);
                 }
                 None
