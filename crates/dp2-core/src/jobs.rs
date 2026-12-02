@@ -7,13 +7,12 @@ use std::{
     num::ParseIntError,
     str::FromStr,
     sync::{Arc, Mutex, MutexGuard},
-    task::{Context, Poll, Waker},
 };
 
 use derive_more::{Display, From, Into};
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelDescriptor, ModelId, ModelRefreshReport};
+use crate::{ChangeNotifier, ChangeSubscription, ModelDescriptor, ModelId, ModelRefreshReport};
 
 /// Numeric identifier of a [`ModelJob`], unique for the lifetime of the
 /// daemon.
@@ -403,35 +402,26 @@ pub struct ModelsSnapshot {
 /// The latest state of one job, shared between the board and subscribers.
 #[derive(Debug)]
 struct JobCell {
-    state: Mutex<CellState>,
-}
-
-#[derive(Debug)]
-struct CellState {
-    job: ModelJob,
-    version: u64,
-    wakers: Vec<Waker>,
+    job: Mutex<ModelJob>,
+    changes: ChangeNotifier,
 }
 
 impl JobCell {
     fn new(job: ModelJob) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(CellState {
-                job,
-                version: 0,
-                wakers: Vec::new(),
-            }),
+            job: Mutex::new(job),
+            changes: ChangeNotifier::new(),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, CellState> {
-        self.state
+    fn lock(&self) -> MutexGuard<'_, ModelJob> {
+        self.job
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn job(&self) -> ModelJob {
-        self.lock().job.clone()
+        self.lock().clone()
     }
 
     /// Applies `change` to the job. If `change` returns true, wakes every
@@ -439,18 +429,15 @@ impl JobCell {
     /// change is not allowed in the job's current phase, and `change` must
     /// have left the job as it was.
     fn update(&self, change: impl FnOnce(&mut ModelJob) -> bool) -> Option<ModelJob> {
-        let (job, wakers) = {
-            let mut state = self.lock();
-            if !change(&mut state.job) {
-                return None;
-            }
-            state.version += 1;
-            (state.job.clone(), std::mem::take(&mut state.wakers))
-        };
-        for waker in wakers {
-            waker.wake();
+        let mut job = self.lock();
+        if !change(&mut job) {
+            return None;
         }
-        Some(job)
+        // The change is recorded while the job is locked. A subscription
+        // that reads the job under the same lock therefore starts after
+        // exactly the changes that it has read.
+        self.changes.notify();
+        Some(job.clone())
     }
 }
 
@@ -464,7 +451,7 @@ impl JobCell {
 #[derive(Debug, Clone)]
 pub struct JobSubscription {
     cell: Arc<JobCell>,
-    seen: u64,
+    changes: ChangeSubscription,
     done: bool,
 }
 
@@ -476,12 +463,17 @@ impl JobSubscription {
     /// Returns the job's current state and a subscription to the states after
     /// it, both read under one lock so no change falls between them.
     fn with_current(cell: Arc<JobCell>) -> (ModelJob, Self) {
-        let (job, seen) = {
-            let state = cell.lock();
-            (state.job.clone(), state.version)
+        let (job, changes) = {
+            let job = cell.lock();
+            (job.clone(), cell.changes.subscribe())
         };
         let done = job.is_finished();
-        (job, Self { cell, seen, done })
+        let subscription = Self {
+            cell,
+            changes,
+            done,
+        };
+        (job, subscription)
     }
 
     /// Waits for the job to change and returns its new state. Returns `None`
@@ -504,23 +496,13 @@ impl JobSubscription {
     /// # });
     /// ```
     pub async fn next(&mut self) -> Option<ModelJob> {
-        std::future::poll_fn(|cx| self.poll_next(cx)).await
-    }
-
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<ModelJob>> {
         if self.done {
-            return Poll::Ready(None);
+            return None;
         }
-        let mut state = self.cell.lock();
-        if state.version == self.seen {
-            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                state.wakers.push(cx.waker().clone());
-            }
-            return Poll::Pending;
-        }
-        self.seen = state.version;
-        self.done = state.job.is_finished();
-        Poll::Ready(Some(state.job.clone()))
+        self.changes.changed().await;
+        let job = self.cell.job();
+        self.done = job.is_finished();
+        Some(job)
     }
 }
 
@@ -901,6 +883,12 @@ impl<T> JobBoard<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -997,8 +985,8 @@ mod tests {
         let before = board.get(id);
 
         let refused = change(&mut board, id);
-        let published = updates
-            .poll_next(&mut Context::from_waker(Waker::noop()))
+        let published = pin!(updates.next())
+            .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready();
 
         assert_eq!((refused, board.get(id), published), (None, before, false));
