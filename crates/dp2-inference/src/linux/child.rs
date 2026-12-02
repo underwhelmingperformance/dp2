@@ -17,9 +17,9 @@ use std::{
 use dp2_core::{Dimensions, ExecutionProvider, PciAddress};
 use dp2_depth::{
     DepthPro2Config, DepthSession, ExecutionProviderPreference, FocalLengthPolicy, GraphFocal,
-    StateMemory,
+    StateMemory, state_output_name,
 };
-use dp2_graph::Model;
+use dp2_graph::{GraphError, Model};
 use ndarray::ArrayView4;
 use rustix::net::{AddressFamily, SocketType};
 use tracing::{info, warn};
@@ -75,6 +75,23 @@ pub(super) fn describe(error: &dyn Error) -> String {
         source = cause.source();
     }
     description
+}
+
+/// The inputs and outputs of `model` that contain a streaming graph's state.
+/// A variant passes them between frames in half precision.
+fn state_tensors(model: &Model) -> Result<Vec<String>, GraphError> {
+    let (inputs, outputs) = model.interface()?;
+    Ok(inputs
+        .iter()
+        .filter_map(|input| {
+            let output = state_output_name(&input.name)?;
+            outputs
+                .iter()
+                .any(|candidate| candidate.name == output)
+                .then(|| [input.name.clone(), output])
+        })
+        .flatten()
+        .collect())
 }
 
 fn conversion_failed(error: impl Error) -> InferenceServiceError {
@@ -455,8 +472,11 @@ impl InferenceInterface {
         let [model_fd, output_fd] =
             <[OwnedFd; 2]>::try_from(fds).map_err(|fds| wrong_descriptors(2, fds.len()))?;
         let kept: Vec<&str> = single_precision.iter().map(String::as_str).collect();
-        let converted = Model::load(&fd_path(&model_fd))
-            .and_then(|model| model.to_float16(&kept))
+        let model = Model::load(&fd_path(&model_fd)).map_err(conversion_failed)?;
+        let state = state_tensors(&model).map_err(conversion_failed)?;
+        let state: Vec<&str> = state.iter().map(String::as_str).collect();
+        let converted = model
+            .to_float16_with_boundary(&kept, &state)
             .map_err(conversion_failed)?;
         std::fs::File::from(output_fd)
             .write_all(&converted.encode())

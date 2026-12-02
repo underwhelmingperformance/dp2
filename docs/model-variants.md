@@ -50,6 +50,12 @@ single-precision nodes. A variant records:
   invalidates old results;
 - the result of its validation on each backend where it was checked.
 
+A streaming model's variant also passes its temporal state between frames in
+half precision. The graph returns that state as `present_*` outputs and reads it
+again as `past_*` inputs, so a cast to single precision at the output and back
+at the input would cost time on every frame and change nothing. Every other
+input and output stays single precision.
+
 ### Calibration
 
 Calibration finds the tensors whose values come close to half precision's limit.

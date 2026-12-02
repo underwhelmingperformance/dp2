@@ -28,6 +28,7 @@ const CONVERTIBLE_OPERATORS: &[&str] = &[
     "ConvTranspose",
     "Div",
     "Erf",
+    "Expand",
     "Gather",
     "Gemm",
     "Identity",
@@ -36,6 +37,7 @@ const CONVERTIBLE_OPERATORS: &[&str] = &[
     "Mul",
     "Neg",
     "ReduceMean",
+    "ReduceSum",
     "Relu",
     "Reshape",
     "Slice",
@@ -44,6 +46,7 @@ const CONVERTIBLE_OPERATORS: &[&str] = &[
     "Squeeze",
     "Sub",
     "Transpose",
+    "Unsqueeze",
 ];
 
 /// Weights closer to zero than this become this value, so they do not round
@@ -85,13 +88,53 @@ impl Model {
     /// # Ok::<(), dp2_graph::GraphError>(())
     /// ```
     pub fn to_float16(&self, single_precision: &[&str]) -> Result<Self, GraphError> {
+        self.to_float16_with_boundary(single_precision, &[])
+    }
+
+    /// Converts the model as [`Model::to_float16`] does, except that the
+    /// graph inputs and outputs named in `half_precision` become half
+    /// precision themselves, and the graph does not cast them.
+    ///
+    /// A streaming graph returns its state as outputs and reads it again as
+    /// inputs on the next run. Casting that state to single precision at the
+    /// output and back at the input costs time on every run and changes
+    /// nothing, so a caller lists the state's inputs and outputs here and
+    /// passes the state between runs in half precision.
+    ///
+    /// An input that only single-precision nodes read, and an output that a
+    /// single-precision node writes, stay single precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Model::to_float16`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_graph::Model;
+    ///
+    /// let model = Model::load("depthpro2-s-stream4.onnx".as_ref())?;
+    /// model
+    ///     .to_float16_with_boundary(&["Softmax"], &["past_keys_5", "present_keys_5"])?
+    ///     .save("depthpro2-s-stream4-fp16.onnx".as_ref())?;
+    /// # Ok::<(), dp2_graph::GraphError>(())
+    /// ```
+    pub fn to_float16_with_boundary(
+        &self,
+        single_precision: &[&str],
+        half_precision: &[&str],
+    ) -> Result<Self, GraphError> {
         let mut converted = self.clone();
-        convert_graph(converted.graph_mut()?, single_precision)?;
+        convert_graph(converted.graph_mut()?, single_precision, half_precision)?;
         Ok(converted)
     }
 }
 
-fn convert_graph(graph: &mut GraphProto, single_precision: &[&str]) -> Result<(), GraphError> {
+fn convert_graph(
+    graph: &mut GraphProto,
+    single_precision: &[&str],
+    half_boundary: &[&str],
+) -> Result<(), GraphError> {
     for node in &graph.node {
         let operator = node.op_type.as_deref().unwrap_or_default();
         let standard = matches!(node.domain.as_deref(), None | Some("" | "ai.onnx"));
@@ -133,7 +176,7 @@ fn convert_graph(graph: &mut GraphProto, single_precision: &[&str]) -> Result<()
             graph.node.push(node);
         }
     }
-    plan.cast_boundary(graph, &mut added);
+    plan.cast_boundary(graph, half_boundary, &mut added);
     graph
         .value_info
         .retain(|value| plan.has_half_copy(&value_name(value)));
@@ -299,8 +342,14 @@ impl<'a> Plan<'a> {
     /// Casts each single-precision graph input to half precision where the
     /// graph reads it, and each half-precision result back to single
     /// precision where the graph returns it, and adds the types of the
-    /// half-precision copies to `added`.
-    fn cast_boundary(&self, graph: &mut GraphProto, added: &mut Vec<ValueInfoProto>) {
+    /// half-precision copies to `added`. The inputs and outputs named in
+    /// `half_boundary` become half precision and get no cast.
+    fn cast_boundary(
+        &self,
+        graph: &mut GraphProto,
+        half_boundary: &[&str],
+        added: &mut Vec<ValueInfoProto>,
+    ) {
         let weights: HashSet<String> = graph
             .initializer
             .iter()
@@ -322,6 +371,22 @@ impl<'a> Plan<'a> {
             .map(value_name)
             .filter(|name| self.float_tensors.contains(name) && !self.single_outputs.contains(name))
             .collect();
+
+        let is_half = |name: &String| half_boundary.contains(&name.as_str());
+        let (half_inputs, inputs): (Vec<String>, Vec<String>) =
+            inputs.into_iter().partition(is_half);
+        let (half_outputs, outputs): (Vec<String>, Vec<String>) =
+            outputs.into_iter().partition(is_half);
+        for value in &mut graph.input {
+            if half_inputs.contains(&value_name(value)) {
+                set_float16(value);
+            }
+        }
+        for value in &mut graph.output {
+            if half_outputs.contains(&value_name(value)) {
+                set_float16(value);
+            }
+        }
 
         let mut casts_in = Vec::new();
         for input in inputs {
@@ -594,6 +659,66 @@ mod tests {
                 ..GraphProto::default()
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_half_precision_boundary_tensor_has_no_cast() -> Result<(), GraphError> {
+        let original = model(GraphProto {
+            node: vec![
+                node("Add", &["x", "past"], &["present"]),
+                node("Mul", &["present", "w"], &["y"]),
+            ],
+            initializer: vec![weights(&[2.0])],
+            input: vec![
+                tensor_value("x", DataType::Float),
+                tensor_value("past", DataType::Float),
+            ],
+            output: vec![
+                tensor_value("y", DataType::Float),
+                tensor_value("present", DataType::Float),
+            ],
+            ..GraphProto::default()
+        });
+
+        let converted = original.to_float16_with_boundary(&[], &["past", "present"])?;
+
+        let graph = converted.graph()?;
+        assert_eq!(
+            (&graph.node, &graph.input, &graph.output),
+            (
+                &vec![
+                    cast("x", "x_float16", DataType::Float16),
+                    node("Add", &["x_float16", "past"], &["present"]),
+                    node("Mul", &["present", "w"], &["y_float16"]),
+                    cast("y_float16", "y", DataType::Float),
+                ],
+                &vec![
+                    tensor_value("x", DataType::Float),
+                    tensor_value("past", DataType::Float16),
+                ],
+                &vec![
+                    tensor_value("y", DataType::Float),
+                    tensor_value("present", DataType::Float16),
+                ],
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_boundary_tensor_of_a_single_precision_node_stays_single_precision()
+    -> Result<(), GraphError> {
+        let original = model(GraphProto {
+            node: vec![node("Softmax", &["past"], &["present"])],
+            input: vec![tensor_value("past", DataType::Float)],
+            output: vec![tensor_value("present", DataType::Float)],
+            ..GraphProto::default()
+        });
+
+        let converted = original.to_float16_with_boundary(&["Softmax"], &["past", "present"])?;
+
+        assert_eq!(converted, original);
         Ok(())
     }
 
