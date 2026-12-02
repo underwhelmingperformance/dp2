@@ -18,10 +18,10 @@ use std::{
 
 use clap::Parser;
 use dp2_core::{
-    AsyncDepthEstimator, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink, DepthError,
-    DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry, InputFrames,
-    InputPreviewDemand, JobId, ModelId, MotionCompensation, OutputPreviewDemand, Pipeline,
-    PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
+    AsyncDepthEstimator, CameraState, ChangeNotifier, ChangeSubscription, Clock, DeferredVideoSink,
+    DepthError, DynamicDepthEstimator, DynamicVideoSource, EffectConfig, EffectRegistry,
+    InputFrames, InputPreviewDemand, JobId, ModelId, MotionCompensation, OutputPreviewDemand,
+    Pipeline, PipelineController, PipelineStatus, SettingsStore, SinkInfo, SourceName, SourceStop,
     SourceTarget, SystemClock, ThreadedDepth, VideoFrame, VideoSink, VideoSource,
 };
 use dp2_depth::{
@@ -36,12 +36,12 @@ use dp2_varlink::{
     Dp2VarlinkClient, JobResultInfo, ModelJobInfo, RefreshStatusInfo, serve_from_systemd_or_socket,
     serve_on_listener,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task::JoinHandle};
 use tracing::{error, info, warn};
 
 use crate::{
-    AppError, Cli, Command, MotionCompensationArg, RefreshFailure, RunArgs, StartupSource,
-    default_varlink_socket, init_tracing,
+    AppError, Cli, Command, IdleDelay, MotionCompensationArg, RefreshFailure, RunArgs,
+    StartupSource, default_varlink_socket, init_tracing,
     lifecycle::Lifecycle,
     settings::{
         FileSettingsStore, NoSettingsDirectory, RememberedChoices, SavedSettings,
@@ -120,6 +120,10 @@ pub async fn run_command<W: Write>(
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
         Command::Infer => run_inference_child().await,
+        Command::Resume(args) => {
+            let remembered = Settings::open().saved.choices;
+            resume(&remembered, args.socket.as_deref(), xdg_runtime_dir).await
+        }
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
 }
@@ -182,18 +186,22 @@ impl Settings {
     }
 }
 
-/// Opens or selects the source that the daemon starts with. `remembered` is
-/// the camera that the daemon used last.
+/// Opens or selects the source that the daemon starts with. `remembered`
+/// contains the camera that the daemon used last, and whether the camera was
+/// switched on.
 ///
 /// A source that the command line gives must open. Otherwise the remembered
 /// camera takes the place of the default camera, and the default camera is
 /// used if the remembered one has gone. A daemon that starts idle opens no
-/// source: it starts with the camera off and the remembered camera selected,
-/// so `Start` opens that camera.
+/// source: it starts with the remembered camera selected, on standby if the
+/// camera was switched on and off otherwise. A reader or `Start` then opens
+/// that camera. With `standby_after` set to never, no task would wake a
+/// camera on standby, so the camera starts switched off.
 fn open_startup_source(
     controller: &PipelineController,
     source: StartupSource,
-    remembered: Option<&SourceName>,
+    remembered: &RememberedChoices,
+    standby_after: IdleDelay,
 ) -> Result<(), AppError> {
     let select_remembered = |name: &SourceName| {
         controller
@@ -203,7 +211,7 @@ fn open_startup_source(
             })
             .is_ok()
     };
-    match (source, remembered) {
+    match (source, remembered.source.as_ref()) {
         (StartupSource::Named(name), _) => {
             controller
                 .switch_source(&SourceTarget::Named(name))
@@ -211,7 +219,11 @@ fn open_startup_source(
         }
         (StartupSource::Idle, None) => {}
         (StartupSource::Idle, Some(name)) => {
-            controller.stop();
+            if remembered.camera_on == Some(true) && standby_after != IdleDelay::Never {
+                controller.stand_by();
+            } else {
+                controller.stop();
+            }
             select_remembered(name);
         }
         (StartupSource::Default, Some(name)) if select_remembered(name) => {}
@@ -222,6 +234,21 @@ fn open_startup_source(
         }
     }
     Ok(())
+}
+
+/// Opens the device of a camera that starts on standby. Such a camera reads
+/// no frame until an application reads it, and an application can read only
+/// a camera that is listed.
+fn list_camera_on_standby<K, F>(controller: &PipelineController, sink: &mut DeferredVideoSink<K, F>)
+where
+    K: VideoSink + 'static,
+    F: FnMut() -> Result<K, dp2_core::SinkError> + Send,
+{
+    if controller.status().state == CameraState::Standby
+        && let Err(err) = sink.open()
+    {
+        warn!(error = %err, "could not list the camera that starts on standby");
+    }
 }
 
 /// Queues the model that the daemon starts with, if there is one.
@@ -260,8 +287,9 @@ fn initial_effect(
 }
 
 /// The choices to remember while the pipeline's status is `status`: the
-/// active effect, the active model once a model is active, and the source
-/// once the pipeline has one that `is_camera` accepts.
+/// active effect, the active model once a model is active, the source once
+/// the pipeline has one that `is_camera` accepts, and whether the camera is
+/// switched on.
 fn choices_to_remember(
     remembered: &RememberedChoices,
     status: &PipelineStatus,
@@ -283,6 +311,14 @@ fn choices_to_remember(
             .or_else(|| remembered.model.clone()),
         effect: Some(status.active_effect.clone()),
         motion_compensation: Some(status.motion_compensation),
+        camera_on: match status.state {
+            CameraState::Stopped => Some(false),
+            CameraState::Exited => remembered.camera_on,
+            CameraState::Standby
+            | CameraState::WaitingForSource
+            | CameraState::WaitingForModel
+            | CameraState::Streaming => Some(true),
+        },
     }
 }
 
@@ -298,8 +334,9 @@ fn startup_motion_compensation(
         .unwrap_or(true)
 }
 
-/// Saves the active effect and model whenever they change, so the daemon
-/// starts with them again.
+/// Saves the user's choices whenever they change, so the daemon starts with
+/// them again. The task saves once more after shutdown is requested, because
+/// a choice can change in the same moment.
 async fn remember_choices(
     controller: PipelineController,
     store: Arc<FileSettingsStore>,
@@ -308,6 +345,7 @@ async fn remember_choices(
 ) {
     let mut changes = controller.subscribe_status();
     let mut unsaved = None;
+    let mut stopping = false;
     loop {
         let choices = choices_to_remember(&remembered, &controller.status(), |name| {
             controller.list_sources().is_ok_and(|sources| {
@@ -328,9 +366,12 @@ async fn remember_choices(
                 }
             }
         }
+        if stopping {
+            return;
+        }
         tokio::select! {
             biased;
-            () = shutdown.requested() => return,
+            () = shutdown.requested() => stopping = true,
             () = changes.changed() => {}
         }
     }
@@ -410,6 +451,31 @@ fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppErr
     })
 }
 
+/// Whether `dp2 resume` starts the daemon: the camera was switched on when
+/// the daemon last ran, and a camera is selected for a reader to wake.
+fn starts_at_login(remembered: &RememberedChoices) -> bool {
+    remembered.camera_on == Some(true) && remembered.source.is_some()
+}
+
+/// Starts the daemon if [`starts_at_login`] says so. The first request to
+/// the socket makes systemd start the daemon, which lists the camera before
+/// it replies.
+async fn resume(
+    remembered: &RememberedChoices,
+    socket: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Result<(), AppError> {
+    if !starts_at_login(remembered) {
+        info!("the camera was not left switched on, so the daemon is not started");
+        return Ok(());
+    }
+    connect_client(socket, xdg_runtime_dir)
+        .await?
+        .get_status()
+        .await?;
+    Ok(())
+}
+
 async fn connect_client(
     socket: Option<&Path>,
     xdg_runtime_dir: Option<&Path>,
@@ -432,6 +498,7 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::ResetDepth(args)
         | Command::Stop(args)
         | Command::Start(args)
+        | Command::Resume(args)
         | Command::Shutdown(args) => args.socket.as_deref(),
         Command::SetEffect { socket, .. }
         | Command::SetSource { socket, .. }
@@ -462,7 +529,9 @@ async fn run_control_command<W: Write>(
 ) -> Result<(), AppError> {
     let mut client = connect_client(command_socket(&command), xdg_runtime_dir).await?;
     match command {
-        Command::Run(_) | Command::Infer => unreachable!("handled by run_command"),
+        Command::Run(_) | Command::Infer | Command::Resume(_) => {
+            unreachable!("handled by run_command")
+        }
         Command::Status(_) => write_json_line(writer, &client.get_status().await?),
         Command::ListEffects(_) => write_json_line(writer, &client.list_effects().await?),
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
@@ -700,6 +769,32 @@ async fn run_daemon(args: &RunArgs, xdg_runtime_dir: Option<&Path>) -> Result<()
     result
 }
 
+/// The daemon's tasks that follow the controller until shutdown.
+struct Followers {
+    /// Saves the user's choices, when there is a settings file.
+    remembering: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    camera_seat: JoinHandle<()>,
+    /// Puts the camera on standby and releases the model, unless the command
+    /// line keeps both.
+    readers: Option<JoinHandle<()>>,
+}
+
+impl Followers {
+    /// Waits for the tasks, which end when shutdown is requested.
+    async fn finished(self) -> Result<(), tokio::task::JoinError> {
+        if let Some(remembering) = self.remembering {
+            remembering.await?;
+        }
+        #[cfg(target_os = "linux")]
+        self.camera_seat.await?;
+        if let Some(readers) = self.readers {
+            readers.await?;
+        }
+        Ok(())
+    }
+}
+
 async fn run_daemon_until_shutdown(
     args: &RunArgs,
     xdg_runtime_dir: Option<&Path>,
@@ -734,7 +829,7 @@ async fn run_daemon_until_shutdown(
     )?;
     let sink_connection = connection.clone();
     let camera_readers = readers.camera.clone();
-    let sink = DeferredVideoSink::new(sink_info, move || {
+    let mut sink = DeferredVideoSink::new(sink_info, move || {
         Ok(sink_connection.open_output_with_demand(sink_cfg.clone(), camera_readers.clone())?)
     });
 
@@ -755,8 +850,10 @@ async fn run_daemon_until_shutdown(
     open_startup_source(
         &controller,
         args.startup_source(),
-        settings.saved.choices.source.as_ref(),
+        &settings.saved.choices,
+        args.standby_after,
     )?;
+    list_camera_on_standby(&controller, &mut sink);
 
     let source = DynamicVideoSource::new(None, controller.clone());
     let estimator = ThreadedDepth::spawn(DynamicDepthEstimator::new(None, controller.clone()))?;
@@ -769,18 +866,19 @@ async fn run_daemon_until_shutdown(
     );
     select_startup_model(&controller, models.primary.as_ref());
 
-    let remembering = settings.file.map(|file| {
-        tokio::spawn(remember_choices(
-            controller.clone(),
-            file,
-            settings.saved.choices,
-            shutdown.clone(),
-        ))
-    });
-
-    #[cfg(target_os = "linux")]
-    let camera_seat_monitor = tokio::spawn(camera_seat::monitor(controller.clone()));
-    let following_readers = standby::spawn(&controller, readers, args.into(), estimator.releaser());
+    let followers = Followers {
+        remembering: settings.file.map(|file| {
+            tokio::spawn(remember_choices(
+                controller.clone(),
+                file,
+                settings.saved.choices,
+                shutdown.clone(),
+            ))
+        }),
+        #[cfg(target_os = "linux")]
+        camera_seat: tokio::spawn(camera_seat::monitor(controller.clone())),
+        readers: standby::spawn(&controller, readers, args.into(), estimator.releaser()),
+    };
 
     let status = run_pipeline_and_serve(
         source,
@@ -793,15 +891,8 @@ async fn run_daemon_until_shutdown(
     .await;
     shutdown.request();
     let manager_result = manager_runner.await;
-    if let Some(remembering) = remembering {
-        remembering.await?;
-    }
     input.set(None);
-    #[cfg(target_os = "linux")]
-    camera_seat_monitor.await?;
-    if let Some(following_readers) = following_readers {
-        following_readers.await?;
-    }
+    followers.finished().await?;
     manager_result?;
     let status = status?;
 
@@ -1164,7 +1255,91 @@ mod tests {
                 effect: Some(EffectConfig::Passthrough),
                 source: None,
                 motion_compensation: Some(false),
+                camera_on: Some(true),
             }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_choice_made_just_before_shutdown_is_saved() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = Arc::new(FileSettingsStore::new(
+            directory.path().join("settings.toml"),
+        ));
+        let controller = controller_with_two_cameras()?;
+        let saving = tokio::spawn(remember_choices(
+            controller.clone(),
+            Arc::clone(&store),
+            RememberedChoices::default(),
+            controller.shutdown_signal(),
+        ));
+        // The task saves the choices that it starts with and waits.
+        tokio::task::yield_now().await;
+
+        controller.stop();
+        controller.request_shutdown();
+        saving.await?;
+
+        assert_eq!(store.load()?.choices.camera_on, Some(false));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::left_on_with_a_camera(Some(true), Some("cam0"), true)]
+    #[case::left_on_without_a_camera(Some(true), None, false)]
+    #[case::switched_off(Some(false), Some("cam0"), false)]
+    #[case::never_recorded(None, Some("cam0"), false)]
+    fn the_daemon_starts_at_login_only_for_a_camera_that_was_left_on(
+        #[case] camera_on: Option<bool>,
+        #[case] source: Option<&str>,
+        #[case] expected: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let remembered = RememberedChoices {
+            camera_on,
+            source: source.map(SourceName::new).transpose()?,
+            ..RememberedChoices::default()
+        };
+
+        assert_eq!(starts_at_login(&remembered), expected);
+        Ok(())
+    }
+
+    /// The daemon's exit is not the user switching the camera off, so it
+    /// leaves the remembered value as it was.
+    #[rstest::rstest]
+    #[case::streaming(CameraState::Streaming, Some(false), Some(true))]
+    #[case::on_standby(CameraState::Standby, Some(false), Some(true))]
+    #[case::waiting_for_a_source(CameraState::WaitingForSource, None, Some(true))]
+    #[case::switched_off(CameraState::Stopped, Some(true), Some(false))]
+    #[case::exited_while_on(CameraState::Exited, Some(true), Some(true))]
+    #[case::exited_while_off(CameraState::Exited, Some(false), Some(false))]
+    fn whether_the_camera_is_on_is_remembered(
+        #[case] state: CameraState,
+        #[case] before: Option<bool>,
+        #[case] expected: Option<bool>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let controller = PipelineController::new(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "out".into(),
+                description: "Out".into(),
+            },
+        )?;
+        let status = PipelineStatus {
+            state,
+            ..controller.status()
+        };
+        let remembered = RememberedChoices {
+            camera_on: before,
+            ..RememberedChoices::default()
+        };
+
+        assert_eq!(
+            choices_to_remember(&remembered, &status, |_| true).camera_on,
+            expected
         );
         Ok(())
     }
@@ -1243,32 +1418,67 @@ mod tests {
     #[case::idle_selects_the_remembered_camera_and_stays_off(
         StartupSource::Idle,
         Some("cam1"),
-        (dp2_core::CameraState::Stopped, Some("cam1"))
+        Some(false),
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::Stopped, Some("cam1"))
+    )]
+    #[case::idle_with_settings_from_before_the_camera_was_remembered(
+        StartupSource::Idle,
+        Some("cam1"),
+        None,
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::Stopped, Some("cam1"))
+    )]
+    #[case::idle_puts_a_camera_that_was_on_on_standby(
+        StartupSource::Idle,
+        Some("cam1"),
+        Some(true),
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::Standby, Some("cam1"))
+    )]
+    #[case::idle_without_standby_leaves_a_camera_that_was_on_switched_off(
+        StartupSource::Idle,
+        Some("cam1"),
+        Some(true),
+        IdleDelay::Never,
+        (CameraState::Stopped, Some("cam1"))
     )]
     #[case::idle_without_a_remembered_camera(
         StartupSource::Idle,
         None,
-        (dp2_core::CameraState::WaitingForSource, None)
+        Some(true),
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::WaitingForSource, None)
     )]
     #[case::the_remembered_camera_opens_in_place_of_the_default(
         StartupSource::Default,
         Some("cam1"),
-        (dp2_core::CameraState::WaitingForSource, Some("cam1"))
+        Some(false),
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::WaitingForSource, Some("cam1"))
     )]
     #[case::a_remembered_camera_that_has_gone_gives_the_default(
         StartupSource::Default,
         Some("unplugged"),
-        (dp2_core::CameraState::WaitingForSource, Some("cam0"))
+        None,
+        IdleDelay::After(Duration::from_secs(10)),
+        (CameraState::WaitingForSource, Some("cam0"))
     )]
     fn the_daemon_starts_with_the_remembered_camera(
         #[case] startup: StartupSource,
-        #[case] remembered: Option<&str>,
-        #[case] expected: (dp2_core::CameraState, Option<&str>),
+        #[case] source: Option<&str>,
+        #[case] camera_on: Option<bool>,
+        #[case] standby_after: IdleDelay,
+        #[case] expected: (CameraState, Option<&str>),
     ) -> Result<(), Box<dyn std::error::Error>> {
         let controller = controller_with_two_cameras()?;
-        let remembered = remembered.map(SourceName::new).transpose()?;
+        let remembered = RememberedChoices {
+            source: source.map(SourceName::new).transpose()?,
+            camera_on,
+            ..RememberedChoices::default()
+        };
 
-        open_startup_source(&controller, startup, remembered.as_ref())?;
+        open_startup_source(&controller, startup, &remembered, standby_after)?;
 
         let status = controller.status();
         assert_eq!(

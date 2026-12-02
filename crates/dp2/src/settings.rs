@@ -67,6 +67,9 @@ pub(crate) struct RememberedChoices {
     pub(crate) effect: Option<EffectConfig>,
     /// Whether motion compensation was on last.
     pub(crate) motion_compensation: Option<bool>,
+    /// Whether the camera was switched on last. A camera on standby is
+    /// switched on.
+    pub(crate) camera_on: Option<bool>,
 }
 
 /// Everything in the settings file.
@@ -286,6 +289,7 @@ mod tests {
                 parameters: BTreeMap::from([("strength".to_owned(), "0.7".to_owned())]),
             }),
             motion_compensation: Some(false),
+            camera_on: Some(true),
         };
 
         store.save(&UserSettings {
