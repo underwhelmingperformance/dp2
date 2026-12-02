@@ -159,6 +159,34 @@ impl DepthMap {
         values_meters: Vec<f32>,
         focal_length_px: f32,
     ) -> Result<Self, DepthError> {
+        Self::from_shared(dimensions, values_meters.into(), focal_length_px)
+    }
+
+    /// Creates a validated metric depth map from values that are already
+    /// shared, which the map uses where they are. [`DepthMap::new`] copies
+    /// its values once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`DepthMap::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{DepthMap, Dimensions};
+    ///
+    /// let values: Arc<[f32]> = Arc::from([1.0_f32, 2.0]);
+    /// let depth = DepthMap::from_shared(Dimensions::new(2, 1)?, values, 500.0)?;
+    /// assert_eq!(depth.values_meters(), &[1.0, 2.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_shared(
+        dimensions: Dimensions,
+        values_meters: Arc<[f32]>,
+        focal_length_px: f32,
+    ) -> Result<Self, DepthError> {
         let expected = dimensions.pixel_count();
         if values_meters.len() != expected {
             return Err(DepthError::LengthMismatch {
@@ -173,7 +201,7 @@ impl DepthMap {
 
         Ok(Self {
             dimensions,
-            values_meters: values_meters.into(),
+            values_meters,
             focal_length_px,
             frame_sequence: None,
             resized: ResizedValues::default(),
@@ -487,6 +515,16 @@ mod tests {
             ),
             (true, false, true)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_map_uses_shared_values_where_they_are() -> Result<(), Box<dyn std::error::Error>> {
+        let values: Arc<[f32]> = Arc::from([1.5_f32, 3.0]);
+
+        let map = DepthMap::from_shared(Dimensions::new(2, 1)?, Arc::clone(&values), 500.0)?;
+
+        assert!(std::ptr::eq(map.values_meters(), &raw const *values));
         Ok(())
     }
 

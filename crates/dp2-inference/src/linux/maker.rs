@@ -394,7 +394,7 @@ fn depths(
 ) -> Result<Vec<f32>, InferenceError> {
     let mut all = Vec::new();
     for frame in frames {
-        all.extend(session.try_infer(frame, focal_length_px)?.values_meters);
+        all.extend_from_slice(&session.try_infer(frame, focal_length_px)?.values_meters);
     }
     Ok(all)
 }
