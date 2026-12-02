@@ -328,13 +328,16 @@ pub struct RunArgs {
     #[arg(long, env = "DP2_VARLINK_SOCKET")]
     pub varlink_socket: Option<PathBuf>,
 
-    /// Initial frame effect active at start-up.
-    #[arg(long, value_enum, default_value_t = EffectPresetArg::DepthMap)]
-    pub effect: EffectPresetArg,
+    /// Initial frame effect active at start-up. Without any effect option,
+    /// the daemon starts with the effect that was active when it last ran,
+    /// and otherwise with the depth map.
+    #[arg(long, value_enum)]
+    pub effect: Option<EffectPresetArg>,
 
-    /// Initial colour palette when `--effect depth-map` is selected.
-    #[arg(long, value_enum, default_value_t = Colormap::Turbo)]
-    pub colormap: Colormap,
+    /// Initial colour palette when `--effect depth-map` is selected
+    /// [default: turbo].
+    #[arg(long, value_enum)]
+    pub colormap: Option<Colormap>,
 
     /// Fixed depth bounds for the depth map.
     #[command(flatten)]
@@ -647,11 +650,45 @@ impl RunArgs {
         &self,
         cache: Option<&ModelCache<S>>,
     ) -> (ModelCatalog, Option<ModelId>) {
+        self.model_catalog_remembering(cache, None)
+    }
+
+    /// Builds the catalogue as [`RunArgs::model_catalog_with_cache`] does.
+    /// When `--model` gives no primary model, the primary model is
+    /// `remembered`, the model that was active when the daemon last ran, if
+    /// the catalogue still has it, and otherwise the first local model.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    /// use dp2_core::ModelId;
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let cli = Cli::try_parse_from(["dp2", "run"])?;
+    /// let Command::Run(args) = cli.command else {
+    ///     panic!("expected run")
+    /// };
+    /// let cache = args.model_cache(Some(dir.path()))?;
+    /// let remembered = ModelId::new("b");
+    /// let (_, primary) = args.model_catalog_remembering(cache.as_ref(), Some(&remembered));
+    /// assert_eq!(primary, Some(remembered));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn model_catalog_remembering<S>(
+        &self,
+        cache: Option<&ModelCache<S>>,
+        remembered: Option<&ModelId>,
+    ) -> (ModelCatalog, Option<ModelId>) {
         let (mut catalog, primary_id) = self.model_catalog();
         if let Some(cache) = cache {
             catalog = catalog.with_cached_models(cache);
         }
-        let primary_id = primary_id.or_else(|| catalog.first_local_id(cache));
+        let primary_id = primary_id
+            .or_else(|| remembered.filter(|id| catalog.get(id).is_some()).cloned())
+            .or_else(|| catalog.first_local_id(cache));
         (catalog, primary_id)
     }
 
@@ -677,14 +714,38 @@ impl RunArgs {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn initial_effect(&self) -> Result<EffectConfig, DepthError> {
-        Ok(match self.effect {
+        Ok(match self.effect.unwrap_or(EffectPresetArg::DepthMap) {
             EffectPresetArg::DepthMap => EffectConfig::DepthMap(DepthMapConfig {
-                colormap: self.colormap,
+                colormap: self.colormap.unwrap_or(Colormap::Turbo),
                 range: self.depth_range.range()?,
                 invert: self.invert_depth,
             }),
             EffectPresetArg::Passthrough => EffectConfig::Passthrough,
         })
+    }
+
+    /// Whether these flags choose the initial effect. When they do not, the
+    /// daemon starts with the effect that was active when it last ran.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clap::Parser;
+    /// use dp2::{Cli, Command};
+    ///
+    /// let cli = Cli::try_parse_from(["dp2", "run", "--colormap", "viridis"])?;
+    /// let Command::Run(args) = cli.command else {
+    ///     panic!("expected run")
+    /// };
+    /// assert!(args.chooses_effect());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub const fn chooses_effect(&self) -> bool {
+        self.effect.is_some()
+            || self.colormap.is_some()
+            || self.invert_depth
+            || self.depth_range.is_given()
     }
 }
 
@@ -868,6 +929,11 @@ pub struct DepthRangeArgs {
 }
 
 impl DepthRangeArgs {
+    /// Whether either bound is given.
+    const fn is_given(&self) -> bool {
+        self.min_depth.is_some() || self.max_depth.is_some()
+    }
+
     /// Returns the range between the two bounds, or `None` when neither is
     /// given.
     ///
@@ -1064,6 +1130,54 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    fn run_args(flags: &[&str]) -> Result<RunArgs, clap::Error> {
+        let cli = Cli::try_parse_from(["dp2", "run"].iter().chain(flags))?;
+        let Command::Run(args) = cli.command else {
+            panic!("expected run")
+        };
+        Ok(*args)
+    }
+
+    #[rstest]
+    #[case::no_effect_option(&[], false)]
+    #[case::effect(&["--effect", "passthrough"], true)]
+    #[case::colormap(&["--colormap", "viridis"], true)]
+    #[case::inverted(&["--invert-depth"], true)]
+    #[case::depth_range(&["--min-depth", "1", "--max-depth", "4"], true)]
+    fn an_effect_option_makes_the_command_line_choose_the_effect(
+        #[case] flags: &[&str],
+        #[case] chooses: bool,
+    ) -> Result<(), clap::Error> {
+        assert_eq!(run_args(flags)?.chooses_effect(), chooses);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::remembered(&[], Some("b"), Some("b"))]
+    #[case::not_in_the_catalogue(&[], Some("gone"), Some("s"))]
+    #[case::nothing_remembered(&[], None, Some("s"))]
+    #[case::the_command_line_gives_a_model(&["--model", "m.onnx"], Some("b"), Some("m"))]
+    fn the_remembered_model_is_primary_unless_the_command_line_gives_one(
+        #[case] flags: &[&str],
+        #[case] remembered: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("depthpro2-s.onnx"), b"")?;
+        std::fs::write(dir.path().join("depthpro2-b.onnx"), b"")?;
+        let directory = dir.path().to_string_lossy().into_owned();
+        let mut all = vec!["--model-dir", directory.as_str(), "--no-auto-download"];
+        all.extend_from_slice(flags);
+        let args = run_args(&all)?;
+        let remembered = remembered.map(ModelId::new);
+
+        let (_, primary) =
+            args.model_catalog_remembering(None::<&ModelCache<HfModelSource>>, remembered.as_ref());
+
+        assert_eq!(primary, expected.map(ModelId::new));
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[rstest]

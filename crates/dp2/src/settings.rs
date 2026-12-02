@@ -5,9 +5,11 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use dp2_core::{DownloadPolicy, ErrorCause, SettingsStore, UserSettings};
+use dp2_core::{DownloadPolicy, EffectConfig, ErrorCause, ModelId, SettingsStore, UserSettings};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Errors returned when the saved settings cannot be read.
@@ -49,15 +51,62 @@ pub(crate) enum SettingsSaveError {
     NoSettingsDirectory,
 }
 
-/// Keeps [`UserSettings`] as TOML in one file.
-#[derive(Debug, Clone)]
+/// The choices that the daemon starts with again after a restart, unless its
+/// command line makes a choice of its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RememberedChoices {
+    /// The model that the user selected last.
+    pub(crate) model: Option<ModelId>,
+    /// The effect that the user selected last.
+    pub(crate) effect: Option<EffectConfig>,
+}
+
+/// Everything in the settings file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedSettings {
+    #[serde(flatten)]
+    pub(crate) user: UserSettings,
+    #[serde(flatten)]
+    pub(crate) choices: RememberedChoices,
+}
+
+/// Keeps [`SavedSettings`] as TOML in one file. The model manager saves the
+/// [`UserSettings`] and the daemon saves the [`RememberedChoices`], and each
+/// save keeps the other part as it was.
+#[derive(Debug)]
 pub(crate) struct FileSettingsStore {
     path: PathBuf,
+    /// The settings in the file, as last read or written.
+    current: Mutex<SavedSettings>,
 }
 
 impl FileSettingsStore {
     pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            current: Mutex::default(),
+        }
+    }
+
+    fn current(&self) -> MutexGuard<'_, SavedSettings> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Saves `choices` and keeps the other settings.
+    pub(crate) fn remember(&self, choices: &RememberedChoices) -> Result<(), SettingsSaveError> {
+        self.change(|settings| settings.choices = choices.clone())
+    }
+
+    /// Applies `change` to the settings and writes them. The settings in
+    /// memory change only if the file was written.
+    fn change(&self, change: impl FnOnce(&mut SavedSettings)) -> Result<(), SettingsSaveError> {
+        let mut current = self.current();
+        let mut changed = current.clone();
+        change(&mut changed);
+        self.write(&changed)?;
+        *current = changed;
+        Ok(())
     }
 
     /// Returns `$XDG_CONFIG_HOME/dp2/settings.toml`, or
@@ -72,12 +121,13 @@ impl FileSettingsStore {
         Some(config.join("dp2").join("settings.toml"))
     }
 
-    /// Reads the saved settings. A missing file gives the defaults.
-    pub(crate) fn load(&self) -> Result<UserSettings, SettingsLoadError> {
+    /// Reads the saved settings, which later saves then build on. A missing
+    /// file gives the defaults.
+    pub(crate) fn load(&self) -> Result<SavedSettings, SettingsLoadError> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(UserSettings::default());
+                return Ok(SavedSettings::default());
             }
             Err(source) => {
                 return Err(SettingsLoadError::Read {
@@ -86,14 +136,17 @@ impl FileSettingsStore {
                 });
             }
         };
-        toml::from_str(&text).map_err(|source| SettingsLoadError::Parse {
-            path: self.path.clone(),
-            source,
-        })
+        let settings: SavedSettings =
+            toml::from_str(&text).map_err(|source| SettingsLoadError::Parse {
+                path: self.path.clone(),
+                source,
+            })?;
+        *self.current() = settings.clone();
+        Ok(settings)
     }
 
-    fn write(&self, settings: UserSettings) -> Result<(), SettingsSaveError> {
-        let text = toml::to_string(&settings)?;
+    fn write(&self, settings: &SavedSettings) -> Result<(), SettingsSaveError> {
+        let text = toml::to_string(settings)?;
         let failed = |source| SettingsSaveError::Write {
             path: self.path.clone(),
             source,
@@ -139,12 +192,16 @@ impl SettingsStore for NoSettingsDirectory {
 
 impl SettingsStore for FileSettingsStore {
     fn save(&self, settings: &UserSettings) -> Result<(), ErrorCause> {
-        self.write(*settings).map_err(ErrorCause::new)
+        self.change(|saved| saved.user = *settings)
+            .map_err(ErrorCause::new)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use dp2_core::EffectId;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -204,7 +261,60 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = FileSettingsStore::new(dir.path().join("dp2/settings.toml"));
 
-        assert_eq!(store.load()?, UserSettings::default());
+        assert_eq!(store.load()?, SavedSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn remembered_choices_are_read_back_and_survive_a_change_of_the_download_setting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp2/settings.toml");
+        let store = FileSettingsStore::new(&path);
+        let choices = RememberedChoices {
+            model: Some(ModelId::new("s-stream4")),
+            effect: Some(EffectConfig::Custom {
+                id: EffectId::new("background-blur"),
+                parameters: BTreeMap::from([("strength".to_owned(), "0.7".to_owned())]),
+            }),
+        };
+
+        store.save(&UserSettings {
+            downloads_allowed: false,
+        })?;
+        store.remember(&choices)?;
+        store.save(&UserSettings {
+            downloads_allowed: true,
+        })?;
+
+        assert_eq!(
+            FileSettingsStore::new(&path).load()?,
+            SavedSettings {
+                user: UserSettings {
+                    downloads_allowed: true,
+                },
+                choices,
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::depth_map(EffectConfig::DepthMap(dp2_core::DepthMapConfig::default()))]
+    #[case::passthrough(EffectConfig::Passthrough)]
+    fn a_remembered_effect_is_read_back(
+        #[case] effect: EffectConfig,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        let choices = RememberedChoices {
+            model: None,
+            effect: Some(effect),
+        };
+
+        FileSettingsStore::new(&path).remember(&choices)?;
+
+        assert_eq!(FileSettingsStore::new(&path).load()?.choices, choices);
         Ok(())
     }
 
@@ -224,7 +334,7 @@ mod tests {
             .collect::<Result<_, _>>()?;
 
         assert_eq!(
-            (store.load()?, fs::read_to_string(&path)?, entries),
+            (store.load()?.user, fs::read_to_string(&path)?, entries),
             (
                 settings,
                 "downloads_allowed = false\n".to_owned(),
