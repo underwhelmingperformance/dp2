@@ -30,6 +30,7 @@ import { SystemdUnit } from "./systemdUnit.js";
 import { failureTitle, placeholderText, type UserAction } from "./text.js";
 import {
   indicatorView,
+  loadingModel,
   menuBody,
   previewPlaceholder,
   toggleView,
@@ -157,6 +158,7 @@ export class DepthCamera {
       this.state.preview,
       placeholderText(previewPlaceholder(this.state)),
     );
+    this.toggle.showLoading(loadingModel(this.state));
   }
 
   private downloadFailed(failure: DownloadFailure): void {

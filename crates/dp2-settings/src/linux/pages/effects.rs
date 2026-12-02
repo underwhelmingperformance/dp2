@@ -167,6 +167,14 @@ impl EffectsPage {
     fn render_status(self: &std::rc::Rc<Self>, state: &SettingsState) {
         self.render_preview(state);
         self.render_options(state);
+        self.render_depth_state(state);
+    }
+
+    /// Shows what the status and the model jobs say about depth: a spinner
+    /// over the preview while the model loads, or else the warning when
+    /// depth is slow.
+    fn render_depth_state(&self, state: &SettingsState) {
+        self.preview.set_loading(state.loading_model());
         self.warning.show(state.performance_warning().as_ref());
     }
 
@@ -219,7 +227,7 @@ impl EffectsPage {
                 suffix.replace(widgets);
             }
         }
-        self.warning.show(state.performance_warning().as_ref());
+        self.render_depth_state(state);
     }
 
     fn render_options(self: &std::rc::Rc<Self>, state: &SettingsState) {

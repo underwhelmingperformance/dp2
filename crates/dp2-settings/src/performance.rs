@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_varlink::{
-    CameraStateInfo, ComputeDeviceInfo, EffectInfo, ExecutionProviderInfo, StatusSnapshot,
+    CameraStateInfo, ComputeDeviceInfo, EffectInfo, ExecutionProviderInfo, JobKindInfo,
+    JobStateInfo, ModelJobInfo, StatusSnapshot,
 };
 
 use crate::{ModelSize, ModelsView, SizeState};
@@ -67,6 +68,41 @@ pub struct PerformanceWarning {
     pub actions: Vec<PerformanceAction>,
 }
 
+/// Whether `status`'s effect needs depth.
+fn needs_depth(status: &StatusSnapshot, effects: &[EffectInfo]) -> bool {
+    effects
+        .iter()
+        .any(|effect| effect.id == status.active_effect.id && effect.requires_depth)
+}
+
+/// Whether the active effect has no depth because its model is loading.
+/// While the camera waits for a model, a job that selects the model or
+/// starts its process loads it. While the camera streams, only a job that
+/// starts the process again leaves the effect without depth: a job that
+/// selects another model runs beside the model in use.
+pub(crate) fn loading_model(
+    status: &StatusSnapshot,
+    effects: &[EffectInfo],
+    jobs: &[ModelJobInfo],
+) -> bool {
+    let running = |kind| {
+        jobs.iter()
+            .any(|job| job.kind == kind && job.state != JobStateInfo::Finished)
+    };
+    match status.state {
+        CameraStateInfo::WaitingForModel => {
+            running(JobKindInfo::SelectModel) || running(JobKindInfo::RestartModel)
+        }
+        CameraStateInfo::Streaming => {
+            needs_depth(status, effects) && running(JobKindInfo::RestartModel)
+        }
+        CameraStateInfo::Stopped
+        | CameraStateInfo::Standby
+        | CameraStateInfo::WaitingForSource
+        | CameraStateInfo::Exited => false,
+    }
+}
+
 /// Returns the warning to show while an effect that needs depth streams, and
 /// depth runs on the CPU or processes less than [`KEEPS_UP`] of the input's
 /// frames. A smaller model is suggested only while the Base model is active,
@@ -80,10 +116,7 @@ pub(crate) fn performance_warning(
     if status.state != CameraStateInfo::Streaming {
         return None;
     }
-    let needs_depth = effects
-        .iter()
-        .any(|effect| effect.id == status.active_effect.id && effect.requires_depth);
-    if !needs_depth {
+    if !needs_depth(status, effects) {
         return None;
     }
     let accelerator = status.accelerator?;
@@ -148,7 +181,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::testing::{catalogue, effects, status};
+    use crate::testing::{catalogue, effects, job, status};
 
     /// A streaming status in which frames arrive at 30 frames per second and
     /// depth maps finish `depth_fps` times a second on `device`.
@@ -175,6 +208,42 @@ mod tests {
         status.depth_fps = Some(depth_fps);
         status.input_fps = Some(30.0);
         status
+    }
+
+    /// While the camera waits for a model, a job that selects the model or
+    /// starts its process loads it. While the camera streams, a job that
+    /// selects another model runs beside the model in use.
+    #[rstest]
+    #[case::waiting_while_the_model_is_selected(
+        CameraStateInfo::WaitingForModel,
+        Some(JobKindInfo::SelectModel),
+        true
+    )]
+    #[case::waiting_with_no_job(CameraStateInfo::WaitingForModel, None, false)]
+    #[case::streaming_while_the_process_starts_again(
+        CameraStateInfo::Streaming,
+        Some(JobKindInfo::RestartModel),
+        true
+    )]
+    #[case::streaming_while_another_model_is_selected(
+        CameraStateInfo::Streaming,
+        Some(JobKindInfo::SelectModel),
+        false
+    )]
+    #[case::on_standby(CameraStateInfo::Standby, Some(JobKindInfo::RestartModel), false)]
+    fn the_notice_says_when_the_effect_waits_for_its_model(
+        #[case] state: CameraStateInfo,
+        #[case] running: Option<JobKindInfo>,
+        #[case] expected: bool,
+    ) {
+        let mut status = streaming(ComputeDeviceInfo::Gpu, 25.0);
+        status.state = state;
+        let jobs: Vec<ModelJobInfo> = running
+            .into_iter()
+            .map(|kind| job(1, kind, "s-stream4", None))
+            .collect();
+
+        assert_eq!(loading_model(&status, &effects(), &jobs), expected);
     }
 
     #[test]

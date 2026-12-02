@@ -439,6 +439,16 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
   export function gettext(text: string): string;
 }
 
+declare module "resource:///org/gnome/shell/ui/animation.js" {
+  import type St from "gi://St";
+
+  export class Spinner extends St.Widget {
+    constructor(size: number, params?: { animate?: boolean });
+    play(): void;
+    stop(): void;
+  }
+}
+
 declare module "resource:///org/gnome/shell/ui/quickSettings.js" {
   import type St from "gi://St";
   import type {

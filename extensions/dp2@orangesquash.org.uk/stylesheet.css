@@ -31,9 +31,11 @@
   font-size: 0.88em;
 }
 
-.dp2-preview-caption {
+.dp2-preview-loading {
   color: rgba(255, 255, 255, 0.68);
-  font-size: 0.8em;
+  font-size: 0.88em;
+  spacing: 6px;
+  padding-top: 6px;
 }
 
 .dp2-download-ring {

@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-shell-extension\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 16:41+0000\n"
+"POT-Creation-Date: 2026-12-02 16:57+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,11 +18,11 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: src/depthCamera.ts:173
+#: src/depthCamera.ts:175
 msgid "Model Download Failed"
 msgstr ""
 
-#: src/depthCamera.ts:175
+#: src/depthCamera.ts:177
 msgid ""
 "{model} could not be downloaded. Trying again continues where it stopped."
 msgstr ""
@@ -44,11 +44,15 @@ msgstr ""
 msgid "Depth Camera"
 msgstr ""
 
-#: src/preview.ts:59
+#: src/preview.ts:61
 msgid "Camera preview"
 msgstr ""
 
-#: src/preview.ts:98 src/text.ts:27
+#: src/preview.ts:91 src/text.ts:46
+msgid "Loading the model…"
+msgstr ""
+
+#: src/preview.ts:112 src/text.ts:27
 msgid "Waiting for video"
 msgstr ""
 
@@ -96,10 +100,6 @@ msgstr ""
 
 #: src/text.ts:44
 msgid "Waiting for a model"
-msgstr ""
-
-#: src/text.ts:46
-msgid "Loading the model…"
 msgstr ""
 
 #: src/text.ts:48

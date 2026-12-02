@@ -73,6 +73,39 @@ it.each([
     { checked: true, subtitle: { kind: "loading_model" } },
   ],
   [
+    "an effect that needs depth runs while the model's process starts again",
+    {
+      status: status({ active_effect: { id: "background-blur" } }),
+      effects: EFFECTS,
+      models: models(catalogue(), [
+        job({ id: 3, kind: "restart_model", model: "s" }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "loading_model" } },
+  ],
+  [
+    "an effect that needs no depth runs while the model's process starts again",
+    {
+      status: status(),
+      effects: EFFECTS,
+      models: models(catalogue(), [
+        job({ id: 4, kind: "restart_model", model: "s" }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "no_effect" } },
+  ],
+  [
+    "an effect runs while another model is being selected",
+    {
+      status: status({ active_effect: { id: "background-blur" } }),
+      effects: EFFECTS,
+      models: models(catalogue(), [
+        job({ id: 5, kind: "select_model", model: "b" }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "effect", name: "background-blur" } },
+  ],
+  [
     "an effect runs",
     {
       status: status({ active_effect: { id: "background-blur" } }),
