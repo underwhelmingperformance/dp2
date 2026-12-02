@@ -26,8 +26,10 @@ const PACKED_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preproces
 const WORKGROUP: u32 = 8;
 
 /// Converts frames to the depth model's input tensor on the GPU: planar RGB
-/// (NCHW) in `[0, 1]`, resized with bilinear interpolation. It produces the
-/// same tensor as the CPU path in `dp2-depth`, apart from float rounding.
+/// (NCHW) in `[0, 1]`. Where the tensor is smaller than the frame, each value
+/// is the mean of the pixels that it covers, and where it is larger, the two
+/// nearest pixels are interpolated. It produces the same tensor as the CPU
+/// path in `dp2-depth`, apart from float rounding.
 ///
 /// The pass is built for one frame layout, one input size and one tensor
 /// size. The tensor stays in host-visible memory, so ONNX Runtime can read
