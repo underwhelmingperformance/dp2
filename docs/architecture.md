@@ -188,13 +188,27 @@ goes on standby, so a frame from before the standby is never sent.
 `--standby-after` or `DP2_STANDBY_AFTER` changes the delay in seconds, and
 `never` keeps the camera on. `Stop` switches a camera on standby off.
 
+The daemon loads a model only when a frame needs depth. At start-up it selects
+the remembered model, or the model that the command line gives, without loading
+it: the model is the active model, and the status reports no `accelerator` for
+it, because the execution provider is known only once a session exists. Effects
+that need depth can be selected in that state. When a frame of such an effect
+arrives and no model is loaded, the pipeline asks the model manager for the
+selected model, and the manager runs the same job that `SetModel` runs. Until
+the job has installed the model, `state` is `waiting_for_model` and the frames
+are published without a known depth. A daemon that starts with its camera off or
+on standby therefore starts no inference process. `SetModel` loads its model at
+once, and a model that has to be downloaded first is downloaded and loaded as
+before. If the load fails, the daemon withdraws the selection, so no model is
+active until the user selects one.
+
 Once the camera has published no frames for five minutes, because it is on
 standby, switched off or without a source, the daemon also stops the inference
 process, which frees the model's memory ([the inference process][release]). The
 model stays the active model. The next frame that needs depth starts a new
 process, and the frames until its first depth map are published without a known
-depth, as at start-up. `--release-model-after` or `DP2_RELEASE_MODEL_AFTER`
-changes the delay in seconds, and `never` keeps the process.
+depth. `--release-model-after` or `DP2_RELEASE_MODEL_AFTER` changes the delay in
+seconds, and `never` keeps the process.
 
 [release]: inference-process.md#restarts
 

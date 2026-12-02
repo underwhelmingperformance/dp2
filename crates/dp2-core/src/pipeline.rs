@@ -166,8 +166,8 @@ struct BuiltEffect {
 enum DepthSupply {
     /// The pipeline's estimator is always ready.
     Fixed,
-    /// A [`ModelControl`] installs models. The value is the installed model,
-    /// which is `None` until the first model is installed.
+    /// A [`ModelControl`] installs models. The value is the active model,
+    /// which is `None` until a model is selected or installed.
     Models(Option<ActiveModel>),
 }
 
@@ -192,14 +192,25 @@ struct OutputState {
 }
 
 impl OutputState {
-    fn can_run(&self, effect: &BuiltEffect) -> bool {
+    /// Whether `effect` can be requested: it needs no depth, or a model is
+    /// active, which loads when a frame needs depth.
+    fn accepts(&self, effect: &BuiltEffect) -> bool {
         !effect.effect.requires_depth() || self.depth != DepthSupply::Models(None)
     }
 
-    /// The effect that produces output: the requested effect once it can
-    /// run. Until then the pipeline produces no output. `set_effect` refuses a
-    /// depth effect while no model is installed, so the requested effect has
-    /// no output only at start-up, before the first model is installed.
+    /// Whether an estimator can give `effect` its depth.
+    fn can_run(&self, effect: &BuiltEffect) -> bool {
+        !effect.effect.requires_depth()
+            || match &self.depth {
+                DepthSupply::Fixed => true,
+                DepthSupply::Models(model) => model.as_ref().is_some_and(ActiveModel::is_loaded),
+            }
+    }
+
+    /// The requested effect once an estimator can give it depth. Until
+    /// then the effect runs without a known depth: at start-up before the
+    /// first model has loaded, and while a model is selected and no frame
+    /// has needed it yet.
     fn output(&self) -> Option<&BuiltEffect> {
         self.can_run(&self.requested).then_some(&self.requested)
     }
@@ -1281,13 +1292,80 @@ impl PipelineController {
     ///     controller.status().active_model,
     ///     Some(ActiveModel {
     ///         id: ModelId::new("b"),
-    ///         execution_provider: ExecutionProvider::Cpu,
+    ///         execution_provider: Some(ExecutionProvider::Cpu),
     ///     })
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
         self.model_control()?.select_model(id)
+    }
+
+    /// Makes `id` the active model without loading it, when its files are
+    /// already local, and returns `None`. The model loads when a frame first
+    /// needs depth, and until it has loaded the status reports no execution
+    /// provider for it. A model that has to be downloaded first is selected
+    /// as [`PipelineController::select_model`] does, and the method returns
+    /// that job.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`PipelineController::select_model`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use dp2_core::{
+    ///     ActiveModel, EffectConfig, EffectRegistry, ModelId, PipelineController, SinkInfo,
+    ///     testing::FakeModelControl,
+    /// };
+    ///
+    /// let models = Arc::new(FakeModelControl::new());
+    /// models.register_constant("s", "Small", "1 MB", 2.0);
+    /// let controller = PipelineController::builder(
+    ///     EffectRegistry::with_builtin_effects(),
+    ///     EffectConfig::Passthrough,
+    ///     SinkInfo {
+    ///         name: "out".into(),
+    ///         description: "Out".into(),
+    ///     },
+    /// )
+    /// .models(models)
+    /// .build()?;
+    ///
+    /// assert!(
+    ///     controller
+    ///         .select_model_on_demand(&ModelId::new("s"))?
+    ///         .is_none()
+    /// );
+    /// assert_eq!(
+    ///     controller.status().active_model,
+    ///     Some(ActiveModel {
+    ///         id: ModelId::new("s"),
+    ///         execution_provider: None,
+    ///     })
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn select_model_on_demand(
+        &self,
+        id: &ModelId,
+    ) -> Result<Option<JobHandle>, ModelControlError> {
+        let job = self.model_control()?.select_model_on_demand(id)?;
+        if job.is_none() {
+            self.set_selected_model(Some(id.clone()));
+        }
+        Ok(job)
+    }
+
+    /// Asks for the selected model to load, because a frame needs depth and
+    /// no estimator is installed.
+    fn load_selected_model(&self) {
+        if let Some(models) = &self.inner.model_control {
+            models.load_selected();
+        }
     }
 
     /// Queues a job that downloads `id` without changing the active model,
@@ -1767,9 +1845,7 @@ impl PipelineController {
             effect: Arc::from(self.inner.registry.build(&config)?),
             config: config.clone(),
         };
-        // An installed model is never removed, so the effect can still run
-        // when `change_output` applies the request.
-        if !lock(&self.inner.output).can_run(&built) {
+        if !lock(&self.inner.output).accepts(&built) {
             return Err(EffectError::ModelRequired(config.id()));
         }
         self.change_output(|state| state.requested = built);
@@ -2572,7 +2648,7 @@ impl EstimatorSink for PipelineController {
     fn install_estimator(&self, model: ActiveModel, estimator: Box<dyn DepthEstimator>) {
         info!(
             model = %model.id,
-            execution_provider = %model.execution_provider,
+            execution_provider = ?model.execution_provider,
             "installed Depth Pro 2 model"
         );
         self.change_output(|state| {
@@ -2587,8 +2663,23 @@ impl EstimatorSink for PipelineController {
                 && &active.id == model
             {
                 info!(model = %model, execution_provider = %provider, "the model changed its execution provider");
-                active.execution_provider = provider;
+                active.execution_provider = Some(provider);
             }
+        });
+    }
+
+    fn set_selected_model(&self, model: Option<ModelId>) {
+        self.change_output(|state| {
+            let DepthSupply::Models(active) = &mut state.depth else {
+                return;
+            };
+            if active.as_ref().is_some_and(ActiveModel::is_loaded) {
+                return;
+            }
+            *active = model.map(|id| ActiveModel {
+                id,
+                execution_provider: None,
+            });
         });
     }
 }
@@ -2896,6 +2987,7 @@ where
                 Err(outcome) => return Ok(outcome),
             }
         } else {
+            self.controller.load_selected_model();
             (Some(Arc::clone(&self.unknown_depth)), None)
         };
 
@@ -3177,7 +3269,7 @@ mod tests {
         controller.install_estimator(
             ActiveModel {
                 id: small.clone(),
-                execution_provider: ExecutionProvider::Migraphx,
+                execution_provider: Some(ExecutionProvider::Migraphx),
             },
             Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
         );
@@ -3189,7 +3281,7 @@ mod tests {
             controller.status().active_model,
             Some(ActiveModel {
                 id: small,
-                execution_provider: ExecutionProvider::Cpu,
+                execution_provider: Some(ExecutionProvider::Cpu),
             })
         );
         Ok(())

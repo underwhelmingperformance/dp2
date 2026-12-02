@@ -79,13 +79,41 @@ impl fmt::Display for ExecutionProvider {
     }
 }
 
-/// The installed depth model and the execution provider that runs it.
+/// The depth model that effects use, and the execution provider that runs
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveModel {
     /// The model.
     pub id: ModelId,
-    /// The execution provider that the model's session uses.
-    pub execution_provider: ExecutionProvider,
+    /// The execution provider that the model's session uses. It is `None`
+    /// for a model that is selected and has not loaded yet: the provider is
+    /// known once a session exists.
+    pub execution_provider: Option<ExecutionProvider>,
+}
+
+impl ActiveModel {
+    /// Whether the model has loaded at least once, so an estimator for it
+    /// is installed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{ActiveModel, ExecutionProvider, ModelId};
+    ///
+    /// let selected = ActiveModel {
+    ///     id: ModelId::new("s"),
+    ///     execution_provider: None,
+    /// };
+    /// let loaded = ActiveModel {
+    ///     execution_provider: Some(ExecutionProvider::Cpu),
+    ///     ..selected.clone()
+    /// };
+    /// assert_eq!([selected.is_loaded(), loaded.is_loaded()], [false, true]);
+    /// ```
+    #[must_use]
+    pub const fn is_loaded(&self) -> bool {
+        self.execution_provider.is_some()
+    }
 }
 
 #[cfg(test)]

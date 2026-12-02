@@ -441,8 +441,9 @@ mod tests {
     use crate::{
         ActiveModel, AsyncDepthEstimator, CameraState, Colormap, CompletedDepth, DepthMapConfig,
         DepthRange, Dimensions, EffectConfig, EffectRegistry, EndOfStream, ErrorCause,
-        EstimatorSink, ExecutionProvider, ModelId, Pipeline, PipelineBuilder, PixelFormat,
-        PreviewStage, PreviewWidth, SinkInfo, SourceName, SourceTarget, StepOutcome, Submission,
+        EstimatorSink, ExecutionProvider, ModelControl, ModelId, Pipeline, PipelineBuilder,
+        PixelFormat, PreviewStage, PreviewWidth, SinkInfo, SourceName, SourceTarget, StepOutcome,
+        Submission,
         testing::{
             FakeClock, FakeDepthEstimator, FakeModelControl, FakeSourceFactory, FakeVideoSource,
             SpyObserver, SpyVideoSink,
@@ -1070,6 +1071,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_model_selected_on_demand_loads_when_a_frame_needs_depth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dims = Dimensions::new(2, 1)?;
+        let factory = Arc::new(FakeSourceFactory::new());
+        let frames = (0..3)
+            .map(|seq| VideoFrame::packed(dims, PixelFormat::Rgb8, 0, seq, vec![0; 6]))
+            .collect::<Result<Vec<_>, _>>()?;
+        factory.register_frames("cam0", "cam0", frames);
+        let models = Arc::new(FakeModelControl::new());
+        let small = ModelId::new("s");
+        models.register_constant(small.as_str(), "Small", "1 MB", 2.0);
+        let controller = PipelineController::builder(
+            EffectRegistry::with_builtin_effects(),
+            EffectConfig::Passthrough,
+            SinkInfo {
+                name: "dp2".into(),
+                description: "Depth".into(),
+            },
+        )
+        .sources(factory)
+        .models(models.clone())
+        .build()?;
+        models.set_sink(Arc::new(controller.clone()));
+        controller.switch_source(&SourceTarget::named("cam0")?)?;
+        let mut pipeline = Pipeline::new(
+            DynamicVideoSource::new(None, controller.clone()),
+            SpyVideoSink::new("dp2", "Depth"),
+            DynamicDepthEstimator::new(None, controller.clone()),
+            FakeClock::with_step(Duration::from_millis(5)),
+            controller.clone(),
+        );
+
+        let deferred = controller.select_model_on_demand(&small)?.is_none();
+        pipeline.step()?;
+        let selected = (controller.status().active_model, models.snapshot().jobs);
+        controller.set_effect(EffectConfig::DepthMap(DepthMapConfig {
+            colormap: Colormap::Grayscale,
+            range: None,
+            invert: false,
+        }))?;
+        pipeline.step()?;
+
+        assert_eq!(
+            (deferred, selected, controller.status().active_model),
+            (
+                true,
+                (
+                    Some(ActiveModel {
+                        id: small.clone(),
+                        execution_provider: None,
+                    }),
+                    Vec::new()
+                ),
+                Some(ActiveModel {
+                    id: small,
+                    execution_provider: Some(ExecutionProvider::Cpu),
+                })
+            )
+        );
+        Ok(())
+    }
+
     /// An estimator that counts its releases under `name`.
     struct Releasable {
         name: &'static str,
@@ -1104,7 +1168,7 @@ mod tests {
         };
         let model = ActiveModel {
             id: ModelId::new("s"),
-            execution_provider: ExecutionProvider::Cpu,
+            execution_provider: Some(ExecutionProvider::Cpu),
         };
         let mut dynamic = DynamicDepthEstimator::new(Some(estimator("first")), controller.clone());
 

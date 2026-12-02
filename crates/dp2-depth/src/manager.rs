@@ -192,6 +192,9 @@ struct State {
     board: JobBoard<Arc<CancelHandle>>,
     /// The model installed in the pipeline.
     installed: Option<ModelId>,
+    /// The model that loads when a frame first needs depth. It is selected
+    /// and not installed.
+    selected: Option<ModelId>,
     /// The execution provider that runs the installed model.
     installed_provider: Option<ExecutionProvider>,
     /// Whether the pipeline runs the installed model's variant.
@@ -257,6 +260,7 @@ impl State {
             .get(id)
             .is_some_and(|record| record.files.removable())
             && self.installed.as_ref() != Some(id)
+            && self.selected.as_ref() != Some(id)
             && self.board.active_job_for(id).is_none()
             && self.board.active_of_kind(JobKind::RefreshModels).is_empty()
     }
@@ -284,7 +288,7 @@ impl State {
     /// Whether a finished download may make its model active: no model is
     /// active and no selection is waiting or running.
     fn is_idle(&self) -> bool {
-        self.installed.is_none() && self.switching().is_none()
+        self.installed.is_none() && self.selected.is_none() && self.switching().is_none()
     }
 
     fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
@@ -517,6 +521,7 @@ impl<S: ModelSource> ModelManager<S> {
             state: Arc::new(Mutex::new(State {
                 board: JobBoard::new(),
                 installed: None,
+                selected: None,
                 installed_provider: None,
                 variant_installed: false,
                 variant_awaits_frame: false,
@@ -567,6 +572,42 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
         self.inner.snapshot()
     }
 
+    fn select_model_on_demand(&self, id: &ModelId) -> Result<Option<JobHandle>, ModelControlError> {
+        let entry = self
+            .inner
+            .catalog
+            .get(id)
+            .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
+        {
+            let mut state = self.inner.change();
+            self.inner.read_files(&mut state, entry);
+            if state.is_local(id) && state.is_idle() {
+                info!(model = %id, "selected a model to load when a frame needs depth");
+                state.selected = Some(id.clone());
+                return Ok(None);
+            }
+        }
+        self.select_model(id).map(Some)
+    }
+
+    fn load_selected(&self) {
+        let mut state = lock(&self.inner.state);
+        let Some(id) = state.selected.clone() else {
+            return;
+        };
+        if state.installed.is_some() || state.switching().is_some() {
+            return;
+        }
+        match self.queue(&mut state, JobTarget::SelectModel(id.clone())) {
+            Ok(handle) => {
+                info!(model = %id, job = %handle.job.id, "a frame needs depth, so the selected model loads");
+            }
+            Err(err) => warn!(model = %id, error = %err, "could not queue the selected model"),
+        }
+        drop(state);
+        self.inner.changes.notify();
+    }
+
     fn select_model(&self, id: &ModelId) -> Result<JobHandle, ModelControlError> {
         let entry = self
             .inner
@@ -574,14 +615,7 @@ impl<S: ModelSource> ModelControl for ModelManager<S> {
             .get(id)
             .ok_or_else(|| ModelControlError::UnknownModel(id.clone()))?;
         let mut state = self.inner.change();
-        if !state.is_local(id) {
-            // Another process, such as `dp2 download-model`, may have
-            // downloaded the model since the record was made.
-            let on_disk = model_files(self.inner.cache.as_ref(), entry);
-            if let Some(record) = state.record_mut(id) {
-                record.files = on_disk;
-            }
-        }
+        self.inner.read_files(&mut state, entry);
         let downloadable = matches!(entry.origin, ModelOrigin::Hub(_));
         let obtainable = state.is_local(id) || (downloadable && state.downloads.allows_downloads());
         if !obtainable {
@@ -878,6 +912,20 @@ impl<S: ModelSource> ModelManagerTask<S> {
 }
 
 impl<S> Inner<S> {
+    /// Reads from disk whether `entry`'s files are local, unless the record
+    /// already says so. Another process, such as `dp2 download-model`, may
+    /// have downloaded the model since the record was made.
+    fn read_files(&self, state: &mut State, entry: &ModelEntry) {
+        let id = &entry.metadata.id;
+        if state.is_local(id) {
+            return;
+        }
+        let on_disk = model_files(self.cache.as_ref(), entry);
+        if let Some(record) = state.record_mut(id) {
+            record.files = on_disk;
+        }
+    }
+
     fn change(&self) -> Changing<'_> {
         Changing {
             state: lock(&self.state),
@@ -1038,7 +1086,24 @@ impl<S: ModelSource> Inner<S> {
         let end = cancel
             .reason()
             .map_or(end, |reason| JobEnd::Canceled { reason });
+        if let JobTarget::SelectModel(model) = &target
+            && end != JobEnd::Done
+        {
+            self.withdraw_selection(model, sink);
+        }
         self.finish(id, end);
+    }
+
+    /// Forgets that `model` loads on demand, after its load did not finish.
+    /// The pipeline asks for the selected model with every frame that needs
+    /// depth, so a selection that stayed would start the load again at once.
+    fn withdraw_selection(&self, model: &ModelId, sink: &Arc<dyn EstimatorSink>) {
+        let mut state = self.change();
+        if state.selected.as_ref() != Some(model) {
+            return;
+        }
+        state.selected = None;
+        sink.set_selected_model(None);
     }
 
     /// Downloads, loads and installs `model`. Returns how the job ended if it
@@ -1141,11 +1206,12 @@ impl<S: ModelSource> Inner<S> {
         sink.install_estimator(
             ActiveModel {
                 id: model.clone(),
-                execution_provider: provider,
+                execution_provider: Some(provider),
             },
             loaded.estimator,
         );
         state.installed = Some(model.clone());
+        state.selected = None;
         state.installed_provider = Some(provider);
         state.variant_installed = false;
         self.queue_variant(&mut state, model, provider);
@@ -1282,7 +1348,7 @@ impl<S: ModelSource> Inner<S> {
         sink.install_estimator(
             ActiveModel {
                 id: model.clone(),
-                execution_provider: loaded.execution_provider,
+                execution_provider: Some(loaded.execution_provider),
             },
             loaded.estimator,
         );
@@ -1425,7 +1491,7 @@ impl<S: ModelSource> Inner<S> {
                     sink.install_estimator(
                         ActiveModel {
                             id: id.clone(),
-                            execution_provider: provider,
+                            execution_provider: Some(provider),
                         },
                         loaded.estimator,
                     );

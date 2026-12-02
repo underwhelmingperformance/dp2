@@ -93,6 +93,7 @@ impl EstimatorLoader for FakeLoader {
 #[derive(Default)]
 struct SpySink {
     installed: Mutex<Vec<ActiveModel>>,
+    selections: Mutex<Vec<Option<ModelId>>>,
 }
 
 impl SpySink {
@@ -105,6 +106,13 @@ impl SpySink {
 
     fn installed_models(&self) -> Vec<ActiveModel> {
         self.installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn selections(&self) -> Vec<Option<ModelId>> {
+        self.selections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -127,8 +135,15 @@ impl EstimatorSink for SpySink {
         if let Some(last) = installed.last_mut()
             && &last.id == model
         {
-            last.execution_provider = provider;
+            last.execution_provider = Some(provider);
         }
+    }
+
+    fn set_selected_model(&self, model: Option<ModelId>) {
+        self.selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(model);
     }
 }
 
@@ -498,6 +513,87 @@ async fn failed_load_finishes_the_job_with_the_reason() -> Result<(), Box<dyn st
         ))
     );
     assert_eq!(h.sink.installed(), Vec::<ModelId>::new());
+    Ok(())
+}
+
+/// A manager over a cache in `dir` that already contains the model `s`,
+/// with nothing installed, as after a restart of the daemon.
+async fn harness_with_local_model(
+    dir: &Path,
+    loader: FakeLoader,
+) -> Result<Harness, Box<dyn std::error::Error>> {
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut first = harness(dir, &source, &["s"], true);
+    first.manager.download_model(&ModelId::new("s"))?;
+    first.task.run_pending(first.sink.clone()).await;
+    Ok(harness_with_loader(dir, &source, &["s"], true, loader))
+}
+
+#[tokio::test]
+async fn a_local_model_selected_on_demand_loads_when_it_is_asked_for()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut h = harness_with_local_model(dir.path(), FakeLoader::default()).await?;
+    let id = ModelId::new("s");
+
+    let deferred = h.manager.select_model_on_demand(&id)?.is_none();
+    h.task.run_pending(h.sink.clone()).await;
+    let selected = (h.manager.snapshot().jobs, h.sink.installed());
+    h.manager.load_selected();
+    h.manager.load_selected();
+    let loading = h.manager.snapshot().jobs.len();
+    h.task.run_pending(h.sink.clone()).await;
+    h.manager.load_selected();
+
+    assert_eq!(
+        (
+            deferred,
+            selected,
+            loading,
+            h.sink.installed(),
+            h.manager.snapshot().jobs
+        ),
+        (true, (Vec::new(), Vec::new()), 1, vec![id], Vec::new())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_local_is_selected_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let mut h = harness(dir.path(), &source, &["s"], true);
+    let id = ModelId::new("s");
+
+    let job = h.manager.select_model_on_demand(&id)?;
+    h.task.run_pending(h.sink.clone()).await;
+
+    assert_eq!(
+        (job.map(|handle| handle.job.target), h.sink.installed()),
+        (Some(JobTarget::SelectModel(id.clone())), vec![id])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_load_on_demand_withdraws_the_selection() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let loader = FakeLoader {
+        fail: true,
+        ..FakeLoader::default()
+    };
+    let mut h = harness_with_local_model(dir.path(), loader).await?;
+    h.manager.select_model_on_demand(&ModelId::new("s"))?;
+
+    h.manager.load_selected();
+    h.task.run_pending(h.sink.clone()).await;
+    h.manager.load_selected();
+
+    assert_eq!(
+        (h.sink.selections(), h.manager.snapshot().jobs),
+        (vec![None], Vec::new())
+    );
     Ok(())
 }
 
@@ -1265,7 +1361,7 @@ async fn the_installed_model_reports_the_loaders_execution_provider()
         h.sink.installed_models(),
         vec![ActiveModel {
             id: ModelId::new("s"),
-            execution_provider: ExecutionProvider::Migraphx,
+            execution_provider: Some(ExecutionProvider::Migraphx),
         }]
     );
     Ok(())
@@ -1327,7 +1423,7 @@ async fn a_restart_of_the_installed_model_is_a_job(
             Vec::new(),
             vec![ActiveModel {
                 id: ModelId::new("s"),
-                execution_provider,
+                execution_provider: Some(execution_provider),
             }],
         )
     );
