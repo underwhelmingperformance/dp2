@@ -36,7 +36,8 @@ pub use manager::{
 };
 pub use onnx::{
     ActivationProbe, DepthSession, GraphFocal, GraphSpec, GraphSpecError, OnnxDepthPro2Estimator,
-    RawDepth, StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime, state_output_name,
+    RawDepth, StageTimings, StateDtype, StateTensorSpec, TensorSession, load_onnx_runtime,
+    state_output_name,
 };
 pub use onnx_error::{OnnxError, OnnxModel};
 pub use preprocess::{
