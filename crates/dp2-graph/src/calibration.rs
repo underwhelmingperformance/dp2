@@ -22,6 +22,13 @@ impl Model {
     /// precision, and so does every node that reads one, because the reader
     /// would otherwise receive the value already rounded or overflowed.
     ///
+    /// When a `Softmax` stays single precision, the `MatMul` nodes that read
+    /// its output stay single precision too. Attention computes its scores
+    /// with one `MatMul`, normalises them with the `Softmax` and applies them
+    /// with another `MatMul`. `MIGraphX` 2.19 compiles the three as one
+    /// kernel, and it fails to compile a model in which a cast separates the
+    /// `Softmax` from the `MatMul` that applies it.
+    ///
     /// # Errors
     ///
     /// Returns [`GraphError::UnnamedNode`] if a node that must stay single
@@ -53,9 +60,36 @@ impl Model {
                 .get(tensor)
                 .is_some_and(|&magnitude| magnitude.is_nan() || magnitude.abs() > CALIBRATION_LIMIT)
         };
+        let graph = self.graph()?;
         let mut kept = BTreeSet::new();
-        for node in &self.graph()?.node {
+        for node in &graph.node {
             let Some(tensor) = node.output.iter().chain(&node.input).find(|t| at_risk(t)) else {
+                continue;
+            };
+            let name = node
+                .name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| GraphError::UnnamedNode {
+                    tensor: tensor.clone(),
+                })?;
+            kept.insert(name);
+        }
+
+        let normalised: BTreeSet<&String> = graph
+            .node
+            .iter()
+            .filter(|node| {
+                node.op_type.as_deref() == Some("Softmax")
+                    && node.name.as_ref().is_some_and(|name| kept.contains(name))
+            })
+            .flat_map(|node| &node.output)
+            .collect();
+        for node in &graph.node {
+            if node.op_type.as_deref() != Some("MatMul") {
+                continue;
+            }
+            let Some(tensor) = node.input.iter().find(|input| normalised.contains(input)) else {
                 continue;
             };
             let name = node
@@ -121,6 +155,32 @@ mod tests {
         let kept = attention("matmul").single_precision_nodes(&magnitudes)?;
 
         assert_eq!(kept, ["add", "matmul", "softmax"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_whole_attention_block_stays_in_one_precision() -> Result<(), GraphError> {
+        let model = Model::from_proto(ModelProto {
+            graph: Some(GraphProto {
+                node: vec![
+                    node("scores", "MatMul", &["queries", "keys"], "logits"),
+                    node("softmax", "Softmax", &["logits"], "weights"),
+                    node("apply", "MatMul", &["weights", "values"], "attended"),
+                    node("project", "MatMul", &["attended", "w"], "out"),
+                ],
+                ..GraphProto::default()
+            }),
+            ..ModelProto::default()
+        });
+        let magnitudes = BTreeMap::from([
+            ("logits".to_owned(), 2.18e6),
+            ("weights".to_owned(), 1.0),
+            ("attended".to_owned(), 12.0),
+        ]);
+
+        let kept = model.single_precision_nodes(&magnitudes)?;
+
+        assert_eq!(kept, ["apply", "scores", "softmax"]);
         Ok(())
     }
 

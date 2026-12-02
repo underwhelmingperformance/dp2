@@ -70,8 +70,16 @@ which leaves room for inputs brighter or more varied than the calibration
 frames. Every node that writes an at-risk tensor stays single precision, and so
 does every node that reads one, because the reader would otherwise receive the
 value already rounded or overflowed. The tensor itself passes between them in
-single precision. For Depth Pro 2 Small this selects exactly the first block's
-`MatMul` and `Softmax`.
+single precision. For Depth Pro 2 Small this selects the first block's `MatMul`
+and `Softmax`.
+
+When a `Softmax` stays single precision, so does each `MatMul` that reads its
+output, which is the product of the attention weights and the values. MIGraphX
+2.19 compiles the two `MatMul`s and the `Softmax` of an attention block as one
+kernel. With a cast between the `Softmax` and the second `MatMul`, it fails to
+compile the model ("'tosa.reduce_max' op can't trace the reduction output to a
+kernel result"). Depth Pro 2 Small therefore keeps three nodes of its first
+block in single precision.
 
 ### Measuring operators on the backend
 
