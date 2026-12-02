@@ -41,6 +41,33 @@ pub enum GraphError {
     /// A tensor's data is stored outside the model file.
     #[error("tensor {0} is stored outside the model file")]
     ExternalData(String),
+    /// The graph has no input that a patch embedding divides into a grid.
+    #[error("the graph has no input that a patch embedding divides into a grid of patches")]
+    NoPatchGrid,
+    /// The head of a Depth Pro 2 graph halves the grid once, so a grid must
+    /// have an even number of rows and of columns.
+    #[error("a grid of {rows} by {columns} patches does not have even numbers of rows and columns")]
+    UnevenPatchGrid {
+        /// The rows that were asked for.
+        rows: u32,
+        /// The columns that were asked for.
+        columns: u32,
+    },
+    /// A constant with one row for each patch is not a table of rotary
+    /// position angles that the rewrite can compute for another grid.
+    #[error("tensor {0} has one row for each patch and is not a rotary position table")]
+    UnknownPositionTable(String),
+    /// The graph has a patch grid and no table of rotary position angles.
+    #[error("the graph has no rotary position tables")]
+    NoPositionTables,
+    /// The graph's shape constants give more than one count of the tokens
+    /// that a frame has besides its patches.
+    #[error("the graph's shape constants do not agree on the tokens besides the patches")]
+    UnknownTokenCounts,
+    /// The graph does not compute the depth from the focal length divided
+    /// by the input's width, so the rewrite cannot keep the depth's scale.
+    #[error("the graph does not divide a focal length input by the input's width")]
+    UnknownDepthScale,
     /// A node that writes or reads `tensor` must stay single precision, and
     /// has no name to select it by.
     #[error("a node that uses tensor {tensor} must stay single precision and has no name")]

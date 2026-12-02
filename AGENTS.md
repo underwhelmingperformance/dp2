@@ -56,9 +56,10 @@ Use British English for project-owned prose.
 - `dp2-graph` reads and rewrites ONNX graphs in Rust, with `prost` and a
   vendored `onnx.proto`, so preparing a model for a runtime needs no Python
   tooling. It inspects models, extracts subgraphs, exposes intermediate tensors
-  as outputs, and converts models to half precision with chosen operators or
-  nodes kept in single precision. Its `dp2-graph` binary offers the same
-  operations.
+  as outputs, converts models to half precision with chosen operators or nodes
+  kept in single precision, and rewrites a Depth Pro 2 model for another grid of
+  patches, so one exported model serves any aspect ratio. Its `dp2-graph` binary
+  offers the same operations.
 - `dp2-vaapi` implements `HardwareJpegDecoder` with VA-API through `cros-libva`,
   which is a git dependency because its JPEG buffer types are not yet released.
   It reads baseline JPEG headers in safe Rust and decodes on a thread of its own

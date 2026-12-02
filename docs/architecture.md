@@ -76,9 +76,10 @@ learning, and IPC adapters through dependency-injection traits:
   reads the surfaces as DMA-BUFs. It builds on Linux only.
 - `crates/dp2-graph`: ONNX graph inspection and rewriting in Rust, built on
   `prost` and a vendored `onnx.proto`. It extracts subgraphs, exposes
-  intermediate tensors as outputs, and converts a model to half precision while
-  keeping chosen operators or nodes in single precision. The `dp2-graph` binary
-  runs these operations from the command line.
+  intermediate tensors as outputs, converts a model to half precision while
+  keeping chosen operators or nodes in single precision, and rewrites a Depth
+  Pro 2 model for another grid of patches (`Model::to_patch_grid`). The
+  `dp2-graph` binary runs these operations from the command line.
 - `crates/dp2-pipewire`: Linux PipeWire capture source, virtual camera sink
   (`Video/Source`, `node.virtual=true`, `node.driver=true`), PipeWire source
   discovery, and looping video file import. GStreamer plays an imported file,
