@@ -86,7 +86,6 @@ struct Report {
     /// The median time of each stage of an estimate.
     preprocess_ms: f64,
     inference_ms: f64,
-    resize_ms: f64,
     difference: Difference,
 }
 
@@ -205,7 +204,6 @@ fn main() -> Result<(), BenchmarkError> {
         worst_ms: sorted.last().copied().unwrap_or_default(),
         preprocess_ms: stage_median(|timings| timings.preprocess),
         inference_ms: stage_median(|timings| timings.inference),
-        resize_ms: stage_median(|timings| timings.resize),
         difference: difference(
             depths
                 .iter()
