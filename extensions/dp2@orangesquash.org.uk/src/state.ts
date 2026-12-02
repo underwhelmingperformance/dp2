@@ -14,11 +14,12 @@ import type {
 export type ModelsState = Replies["WatchModels"];
 
 /** Whether the daemon's systemd unit runs, once its state is known. */
-export type Presence = "unknown" | "running" | "stopped";
+export type Presence = "unknown" | "running" | "starting" | "stopped";
 
 /** Something that the daemon or its systemd unit reported. */
 export type DaemonEvent =
   | { kind: "started" }
+  | { kind: "starting" }
   | { kind: "stopped" }
   | { kind: "effects"; effects: EffectInfo[] }
   | { kind: "status"; status: StatusSnapshot }
@@ -46,9 +47,9 @@ export const INITIAL_STATE: DaemonState = {
 };
 
 /**
- * Returns `state` with `event` applied. When the daemon stops, everything
- * that it reported is cleared, because it reports everything again when it
- * starts.
+ * Returns `state` with `event` applied. When the daemon stops or starts
+ * again, everything that it reported is cleared, because it reports
+ * everything again once it runs.
  */
 export function applyEvent(
   state: DaemonState,
@@ -57,6 +58,8 @@ export function applyEvent(
   switch (event.kind) {
     case "started":
       return { ...state, presence: "running" };
+    case "starting":
+      return { ...INITIAL_STATE, presence: "starting" };
     case "stopped":
       return { ...INITIAL_STATE, presence: "stopped" };
     case "effects":

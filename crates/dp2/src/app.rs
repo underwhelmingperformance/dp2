@@ -120,10 +120,6 @@ pub async fn run_command<W: Write>(
     match cli.command {
         Command::Run(args) => run_daemon(&args, xdg_runtime_dir).await,
         Command::Infer => run_inference_child().await,
-        Command::Resume(args) => {
-            let remembered = Settings::open().saved.choices;
-            resume(&remembered, args.socket.as_deref(), xdg_runtime_dir).await
-        }
         other => run_control_command(other, xdg_runtime_dir, writer).await,
     }
 }
@@ -451,31 +447,6 @@ fn finish_job<W: Write>(writer: &mut W, job: &ModelJobInfo) -> Result<(), AppErr
     })
 }
 
-/// Whether `dp2 resume` starts the daemon: the camera was switched on when
-/// the daemon last ran, and a camera is selected for a reader to wake.
-fn starts_at_login(remembered: &RememberedChoices) -> bool {
-    remembered.camera_on == Some(true) && remembered.source.is_some()
-}
-
-/// Starts the daemon if [`starts_at_login`] says so. The first request to
-/// the socket makes systemd start the daemon, which lists the camera before
-/// it replies.
-async fn resume(
-    remembered: &RememberedChoices,
-    socket: Option<&Path>,
-    xdg_runtime_dir: Option<&Path>,
-) -> Result<(), AppError> {
-    if !starts_at_login(remembered) {
-        info!("the camera was not left switched on, so the daemon is not started");
-        return Ok(());
-    }
-    connect_client(socket, xdg_runtime_dir)
-        .await?
-        .get_status()
-        .await?;
-    Ok(())
-}
-
 async fn connect_client(
     socket: Option<&Path>,
     xdg_runtime_dir: Option<&Path>,
@@ -498,7 +469,6 @@ fn command_socket(command: &Command) -> Option<&Path> {
         | Command::ResetDepth(args)
         | Command::Stop(args)
         | Command::Start(args)
-        | Command::Resume(args)
         | Command::Shutdown(args) => args.socket.as_deref(),
         Command::SetEffect { socket, .. }
         | Command::SetSource { socket, .. }
@@ -529,9 +499,7 @@ async fn run_control_command<W: Write>(
 ) -> Result<(), AppError> {
     let mut client = connect_client(command_socket(&command), xdg_runtime_dir).await?;
     match command {
-        Command::Run(_) | Command::Infer | Command::Resume(_) => {
-            unreachable!("handled by run_command")
-        }
+        Command::Run(_) | Command::Infer => unreachable!("handled by run_command"),
         Command::Status(_) => write_json_line(writer, &client.get_status().await?),
         Command::ListEffects(_) => write_json_line(writer, &client.list_effects().await?),
         Command::GetEffect(_) => write_json_line(writer, &client.get_effect().await?),
@@ -1283,26 +1251,6 @@ mod tests {
         saving.await?;
 
         assert_eq!(store.load()?.choices.camera_on, Some(false));
-        Ok(())
-    }
-
-    #[rstest::rstest]
-    #[case::left_on_with_a_camera(Some(true), Some("cam0"), true)]
-    #[case::left_on_without_a_camera(Some(true), None, false)]
-    #[case::switched_off(Some(false), Some("cam0"), false)]
-    #[case::never_recorded(None, Some("cam0"), false)]
-    fn the_daemon_starts_at_login_only_for_a_camera_that_was_left_on(
-        #[case] camera_on: Option<bool>,
-        #[case] source: Option<&str>,
-        #[case] expected: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let remembered = RememberedChoices {
-            camera_on,
-            source: source.map(SourceName::new).transpose()?,
-            ..RememberedChoices::default()
-        };
-
-        assert_eq!(starts_at_login(&remembered), expected);
         Ok(())
     }
 

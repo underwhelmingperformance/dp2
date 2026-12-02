@@ -34,6 +34,8 @@ export function subtitleText(subtitle: ToggleSubtitle): string {
   switch (subtitle.kind) {
     case "off":
       return _("Off");
+    case "starting":
+      return _("Starting…");
     case "choose_input":
       return _("Choose an input");
     case "no_active_seat":

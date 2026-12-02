@@ -43,9 +43,9 @@ camera icon appears in the top bar while the camera sends video.
 application. Its Effects page has the output preview and the effect's options,
 its Input page has the camera's own preview, the cameras and video files, and
 its Models page downloads, uses and removes depth models, and has the **Follow
-Movement** switch. The background service starts automatically when you turn the
-camera on or open the settings. `dp2` remembers your camera, effect and model,
-and starts with them the next time.
+Movement** switch. The GNOME extension starts the background service when you
+log in, and opening the settings starts it too. `dp2` remembers your camera,
+effect and model, and starts with them the next time.
 
 You can leave the camera switched on. While no app uses it, `dp2` releases your
 webcam after ten seconds, and opens it again when an app starts using the

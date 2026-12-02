@@ -24,16 +24,24 @@ interface NativePreview {
  * The effects are fixed for each daemon run, so the link lists them each
  * time it opens the status stream.
  *
- * The streams stay closed while the unit is stopped, because opening the
- * socket would start the daemon through socket activation.
+ * A request to the daemon's socket makes systemd start the daemon. The link
+ * sends one such request when it starts and finds the unit stopped, so the
+ * daemon runs whenever the extension does, and a camera that was left on is
+ * listed again. The streams stay closed while the unit is stopped, so a
+ * daemon that is stopped afterwards stays stopped until a request from the
+ * user starts it.
  */
 export class DaemonLink {
+  private readonly client: Dp2Client;
   private readonly onEvent: (event: DaemonEvent) => void;
+  private readonly onFailure: (err: unknown) => void;
   private readonly watcher: DaemonWatcher;
   private readonly previewWatcher: DaemonWatcher;
   private readonly presence: DaemonPresenceMonitor;
   private previewWanted = false;
   private running = false;
+  /** Cancels the request that starts the daemon, while the link runs. */
+  private activation: Gio.Cancellable | null = null;
 
   constructor(
     client: Dp2Client,
@@ -42,7 +50,9 @@ export class DaemonLink {
     onFailure: (err: unknown) => void,
     native?: NativePreview,
   ) {
+    this.client = client;
     this.onEvent = onEvent;
+    this.onFailure = onFailure;
     this.watcher = new DaemonWatcher(daemonStreams(client, onEvent), onFailure);
     this.previewWatcher = new DaemonWatcher(
       [previewStream(client, onEvent, native)],
@@ -50,15 +60,19 @@ export class DaemonLink {
     );
     this.presence = new DaemonPresenceMonitor(unit, {
       running: () => this.started(),
-      stopped: () => this.stopped(),
+      starting: () => this.left("starting"),
+      stopped: () => this.left("stopped"),
     });
   }
 
   start(): void {
+    this.activation = new Gio.Cancellable();
     this.presence.start();
   }
 
   stop(): void {
+    this.activation?.cancel();
+    this.activation = null;
     this.presence.stop();
     this.watcher.stop();
     this.previewWatcher.stop();
@@ -86,11 +100,34 @@ export class DaemonLink {
     this.updatePreview();
   }
 
-  private stopped(): void {
+  /** The daemon does not serve its interface: it is stopped or starting. */
+  private left(presence: "starting" | "stopped"): void {
     this.running = false;
     this.watcher.stop();
     this.updatePreview();
-    this.onEvent({ kind: "stopped" });
+    this.onEvent({ kind: presence });
+    if (presence === "stopped") {
+      this.activate();
+    }
+  }
+
+  /**
+   * Sends the request that starts the daemon, at most once for each time
+   * the link starts.
+   */
+  private activate(): void {
+    const cancellable = this.activation;
+    if (cancellable === null || cancellable.is_cancelled()) {
+      return;
+    }
+    this.activation = null;
+    this.client
+      .call("GetStatus", {}, cancellable, null)
+      .catch((err: unknown) => {
+        if (!cancellable.is_cancelled()) {
+          this.onFailure(err);
+        }
+      });
   }
 }
 
