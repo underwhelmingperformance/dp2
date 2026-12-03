@@ -43,7 +43,7 @@ export function subtitleText(subtitle: ToggleSubtitle): string {
     case "waiting_for_model":
       return _("Waiting for a model");
     case "loading_model":
-      return _("Loading the model…");
+      return _("Preparing depth model");
     case "no_effect":
       return _("No effect");
     case "effect":

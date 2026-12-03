@@ -41,7 +41,9 @@ export class JobLedger {
       const model =
         job.model === null ? undefined : findModel(models.models, job.model);
       const downloading =
-        job.received_bytes !== null || model?.state === "remote";
+        job.stage === null
+          ? job.received_bytes !== null || model?.state === "remote"
+          : job.stage === "downloading";
       if (job.model === null || job.kind === "refresh_models" || !downloading) {
         continue;
       }

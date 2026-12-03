@@ -97,6 +97,7 @@ pub(crate) fn job(
         kind,
         model: Some(model.into()),
         state: JobStateInfo::Running,
+        stage: None,
         result: None,
         received_bytes: progress.map(|(received, _)| received),
         total_bytes: progress.map(|(_, total)| total),

@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-settings\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 23:13+0000\n"
+"POT-Creation-Date: 2026-12-03 19:15+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -96,7 +96,7 @@ msgstr ""
 msgid "Open"
 msgstr ""
 
-#: src/linux/dialogs.rs:36
+#: src/linux/dialogs.rs:36 src/linux/pages/size_row.rs:124
 msgid "Cancel"
 msgstr ""
 
@@ -352,24 +352,28 @@ msgstr ""
 msgid "Downloading"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:110
-msgid "Loading"
+#: src/linux/pages/size_row.rs:110 src/linux/preview.rs:49
+msgid "Preparing depth model"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:115
+#: src/linux/pages/size_row.rs:111
+msgid "Optimising depth model"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:112
+msgid "Queued"
+msgstr ""
+
+#: src/linux/pages/size_row.rs:122
 msgid "Cancel download"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:125
+#: src/linux/pages/size_row.rs:138
 msgid "Use"
 msgstr ""
 
-#: src/linux/pages/size_row.rs:134
+#: src/linux/pages/size_row.rs:147
 msgid "In Use"
-msgstr ""
-
-#: src/linux/preview.rs:49
-msgid "Loading the model…"
 msgstr ""
 
 #: src/linux/window.rs:69

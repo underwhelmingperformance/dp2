@@ -22,8 +22,8 @@ pub use types::{
     AcceleratorInfo, CameraDiscoveryIssueInfo, CameraStateInfo, ColormapInfo, ComputeDeviceInfo,
     DepthMapSettings, DepthRangeInfo, DimensionsInfo, DownloadPolicyInfo, EffectGroupInfo,
     EffectInfo, EffectParameterInfo, EffectSettings, ExecutionProviderInfo, InputFormatInfo,
-    JobKindInfo, JobResultInfo, JobStateInfo, ModelInfo, ModelJobInfo, ModelJobOutcomeInfo,
-    ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply, ModelsStateReply,
-    ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewStreamInfo, RefreshStatusInfo,
-    SourceDeviceInfo, SourceReply, StatusSnapshot,
+    JobKindInfo, JobResultInfo, JobStageInfo, JobStateInfo, ModelInfo, ModelJobInfo,
+    ModelJobOutcomeInfo, ModelRefreshInfo, ModelStateInfo, ModelTierInfo, ModelsReply,
+    ModelsStateReply, ParameterChoiceInfo, ParameterKindInfo, PreviewFrameInfo, PreviewStreamInfo,
+    RefreshStatusInfo, SourceDeviceInfo, SourceReply, StatusSnapshot,
 };

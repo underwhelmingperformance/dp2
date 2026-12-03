@@ -88,7 +88,7 @@ export const PreviewMenuItem = GObject.registerClass(
       this.loading.add_child(this.spinner);
       this.loading.add_child(
         new St.Label({
-          text: _("Loading the model…"),
+          text: _("Preparing depth model"),
           y_align: Clutter.ActorAlign.CENTER,
         }),
       );

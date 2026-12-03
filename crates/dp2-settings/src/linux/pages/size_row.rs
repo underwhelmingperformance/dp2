@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use adw::prelude::*;
-use dp2_varlink::DownloadPolicyInfo;
+use dp2_varlink::{DownloadPolicyInfo, JobStageInfo};
 
 use crate::{
     linux::i18n::gettext,
@@ -84,11 +84,11 @@ pub(crate) fn size_row_suffix(row: &SizeRow, models: &ModelsView) -> Vec<gtk::Wi
         }
         SizeState::Busy {
             job,
-            downloading,
+            stage,
             received,
             total,
         } => {
-            if *downloading {
+            if *stage == Some(JobStageInfo::Downloading) {
                 let progress = gtk::ProgressBar::builder()
                     .valign(gtk::Align::Center)
                     .width_request(120)
@@ -106,13 +106,26 @@ pub(crate) fn size_row_suffix(row: &SizeRow, models: &ModelsView) -> Vec<gtk::Wi
                 progress.set_tooltip_text(Some(&gettext("Downloading")));
                 widgets.push(progress.upcast());
             } else {
-                let spinner = adw::Spinner::builder().valign(gtk::Align::Center).build();
-                spinner.set_tooltip_text(Some(&gettext("Loading")));
-                widgets.push(spinner.upcast());
+                let label = match stage {
+                    Some(JobStageInfo::Preparing) => gettext("Preparing depth model"),
+                    Some(JobStageInfo::Optimising) => gettext("Optimising depth model"),
+                    Some(JobStageInfo::Downloading) | None => gettext("Queued"),
+                };
+                if stage.is_some() {
+                    let spinner = adw::Spinner::builder().valign(gtk::Align::Center).build();
+                    spinner.set_tooltip_text(Some(&label));
+                    widgets.push(spinner.upcast());
+                }
+                widgets.push(gtk::Label::new(Some(&label)).upcast());
             }
+            let cancel_label = if *stage == Some(JobStageInfo::Downloading) {
+                gettext("Cancel download")
+            } else {
+                gettext("Cancel")
+            };
             let cancel = gtk::Button::builder()
                 .icon_name("process-stop-symbolic")
-                .tooltip_text(gettext("Cancel download"))
+                .tooltip_text(cancel_label)
                 .valign(gtk::Align::Center)
                 .action_name("app.cancel-job")
                 .action_target(&job.to_variant())

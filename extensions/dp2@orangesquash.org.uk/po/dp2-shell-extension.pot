@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: dp2-shell-extension\n"
 "Report-Msgid-Bugs-To: https://github.com/underwhelmingperformance/dp2/"
 "issues\n"
-"POT-Creation-Date: 2026-12-02 16:58+0000\n"
+"POT-Creation-Date: 2026-12-03 19:15+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -49,7 +49,7 @@ msgid "Camera preview"
 msgstr ""
 
 #: src/preview.ts:91 src/text.ts:46
-msgid "Loading the model…"
+msgid "Preparing depth model"
 msgstr ""
 
 #: src/preview.ts:112 src/text.ts:27

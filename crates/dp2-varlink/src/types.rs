@@ -9,10 +9,10 @@ use dp2_core::{
     CameraDiscoveryIssue, CameraState, CaptureFormat, Choice, Colormap, ComputeDevice, DepthError,
     DepthMapConfig, DepthMapEffect, DepthRange, Dimensions, DownloadPolicy, EffectConfig,
     EffectDescriptor, EffectError, EffectGroup, EffectId, ExecutionProvider, FrameRate, JobEnd,
-    JobKind, JobResult, JobState, ModelDescriptor, ModelJob, ModelJobOutcome, ModelOutcome,
-    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot, ParameterKind,
-    ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage, SourceKind,
-    VideoDeviceDescriptor,
+    JobKind, JobResult, JobStage, JobState, ModelDescriptor, ModelJob, ModelJobOutcome,
+    ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, ModelTier, ModelsSnapshot,
+    ParameterKind, ParameterSpec, PassthroughEffect, PipelineStatus, PreviewFrame, PreviewStage,
+    SourceKind, VideoDeviceDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use zlink::introspect;
@@ -884,6 +884,29 @@ wire_enum! {
     }
 }
 
+/// What a running model job is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename = "JobStage", rename_all = "snake_case")]
+pub enum JobStageInfo {
+    /// Fetching the model file.
+    Downloading,
+    /// Loading the model into an inference session.
+    Preparing,
+    /// Building or checking a model variant.
+    Optimising,
+}
+
+impl From<JobStage> for JobStageInfo {
+    fn from(stage: JobStage) -> Self {
+        match stage {
+            JobStage::Downloading(_) => Self::Downloading,
+            JobStage::Preparing => Self::Preparing,
+            JobStage::Optimising => Self::Optimising,
+        }
+    }
+}
+
 /// Varlink wire representation of a [`ModelJob`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[zlink(rename = "ModelJob")]
@@ -896,6 +919,8 @@ pub struct ModelJobInfo {
     pub model: Option<String>,
     /// Lifecycle state.
     pub state: JobStateInfo,
+    /// Current stage, if the running job has started one.
+    pub stage: Option<JobStageInfo>,
     /// How the job ended, once it is `finished`.
     pub result: Option<JobResultInfo>,
     /// Bytes received by the current download.
@@ -917,6 +942,7 @@ impl From<ModelJob> for ModelJobInfo {
             kind: value.target.kind().into(),
             model: value.target.model().map(|model| model.as_str().to_owned()),
             state: value.phase.state().into(),
+            stage: value.phase.stage().map(JobStageInfo::from),
             result: end.map(|end| end.result().into()),
             received_bytes: progress.map(|p| p.received_bytes),
             total_bytes: progress.and_then(|p| p.total_bytes),
@@ -1098,20 +1124,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::waiting(JobPhase::Waiting, JobStateInfo::Waiting, None, None, None)]
+    #[case::waiting(JobPhase::Waiting, JobStateInfo::Waiting, None, None, None, None)]
     #[case::downloading(
         JobPhase::Running {
-            progress: Some(dp2_core::JobProgress { received_bytes: 5, total_bytes: Some(10) }),
+            stage: Some(JobStage::Downloading(Some(dp2_core::JobProgress { received_bytes: 5, total_bytes: Some(10) }))),
         },
         JobStateInfo::Running,
         None,
         Some((5, Some(10))),
+        Some(JobStageInfo::Downloading),
+        None,
+    )]
+    #[case::preparing(
+        JobPhase::Running { stage: Some(JobStage::Preparing) },
+        JobStateInfo::Running,
+        None,
+        None,
+        Some(JobStageInfo::Preparing),
         None,
     )]
     #[case::canceled(
         JobPhase::Finished(JobEnd::Canceled { reason: "replaced".into() }),
         JobStateInfo::Finished,
         Some(JobResultInfo::Canceled),
+        None,
         None,
         Some("replaced"),
     )]
@@ -1120,6 +1156,7 @@ mod tests {
         #[case] state: JobStateInfo,
         #[case] result: Option<JobResultInfo>,
         #[case] progress: Option<(u64, Option<u64>)>,
+        #[case] stage: Option<JobStageInfo>,
         #[case] message: Option<&str>,
     ) {
         let wire = ModelJobInfo::from(ModelJob {
@@ -1136,6 +1173,7 @@ mod tests {
                 kind: JobKindInfo::SelectModel,
                 model: Some("s".into()),
                 state,
+                stage,
                 result,
                 received_bytes: progress.map(|(received, _)| received),
                 total_bytes: progress.and_then(|(_, total)| total),
