@@ -38,6 +38,7 @@ jobs:
       url: https://cupboard.supply/t/dp2
       preset: pull-request-and-branch
       trusted-public-key: cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
+      nix-config: .#cupboardNixConfig
 
   # FlakeHub receives the flake's source. The binaries stay in the cupboard
   # cache, so this job waits for them.
@@ -134,11 +135,16 @@ jobs:
             extra-substituters = ${{ steps.caches.outputs.caches }}
             extra-trusted-public-keys = cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
 
+      # The runner's user is trusted, so the daemon accepts the settings that
+      # the publishing workflow also uses.
       - name: Build the targets
         env:
           ATTRS: ${{ matrix.attrs }}
         run: |
           set -euo pipefail
+
+          NIX_CONFIG=$(nix eval --raw .#cupboardNixConfig)
+          export NIX_CONFIG
 
           read -r -a attrs <<< "${ATTRS}"
           nix build --keep-going --no-link --print-build-logs "${attrs[@]}"
