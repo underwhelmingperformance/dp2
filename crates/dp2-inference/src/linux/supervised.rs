@@ -156,6 +156,10 @@ impl SupervisedSession {
         self.session.as_ref().and_then(RemoteSession::pid)
     }
 
+    pub(super) const fn uses_released_variant(&self) -> bool {
+        self.using_variant
+    }
+
     /// The running session, starting a new child first when the previous
     /// one failed and the backoff allows it.
     fn session(&mut self) -> Result<&mut RemoteSession, InferenceError> {
@@ -204,11 +208,7 @@ impl SupervisedSession {
             return Err(InferenceError::Cancelled);
         }
         match &result {
-            Ok(_) | Err(InferenceError::Service(_)) => {
-                self.backoff.succeeded();
-                self.provider_failures = 0;
-            }
-            Err(err) => {
+            Err(err) if self.using_variant || !matches!(err, InferenceError::Service(_)) => {
                 warn!(error = %err, "the inference process failed");
                 self.session = None;
                 if self.using_variant {
@@ -219,6 +219,10 @@ impl SupervisedSession {
                     self.failed(err);
                 }
                 self.restarts.restarting();
+            }
+            _ => {
+                self.backoff.succeeded();
+                self.provider_failures = 0;
             }
         }
         result
@@ -437,16 +441,43 @@ impl Drop for SupervisedSession {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
-    use dp2_depth::{ExecutionProviderPreference, ReleasedVariant};
+    use dp2_core::{Dimensions, SystemClock};
+    use dp2_depth::{
+        ExecutionProviderPreference, GraphFocal, GraphSpec, ReleasedVariant, RestartObserver,
+    };
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
     use super::{
-        DepthPro2Config, ExecutionProvider, InferenceError, PatchGrid, SourceStop, cpu_fallback,
-        start_model,
+        ChildSettings, DepthPro2Config, ExecutionProvider, InferenceError, PatchGrid, SourceStop,
+        SupervisedSession, cpu_fallback, start_model,
     };
+    use crate::{Backoff, ChildMemoryMax, InferenceServiceError, OutcomeRecorder};
+
+    struct Quiet;
+
+    impl RestartObserver for Quiet {
+        fn restarting(&self) {}
+
+        fn restarted(&self, _: ExecutionProvider) {}
+
+        fn closed(&self) {}
+    }
+
+    fn released_variant() -> ReleasedVariant {
+        let grid = PatchGrid {
+            rows: 30,
+            columns: 40,
+        };
+        ReleasedVariant {
+            path: "half.onnx".into(),
+            provider: ExecutionProvider::Migraphx,
+            exported_grid: grid,
+            validated_grids: vec![grid],
+        }
+    }
 
     #[rstest]
     #[case::available(false, &["half.onnx"])]
@@ -455,17 +486,8 @@ mod tests {
         #[case] fails: bool,
         #[case] attempted: &[&str],
     ) -> Result<(), InferenceError> {
-        let grid = PatchGrid {
-            rows: 30,
-            columns: 40,
-        };
         let mut config = DepthPro2Config {
-            released_variant: Some(ReleasedVariant {
-                path: "half.onnx".into(),
-                provider: ExecutionProvider::Migraphx,
-                exported_grid: grid,
-                validated_grids: vec![grid],
-            }),
+            released_variant: Some(released_variant()),
             ..DepthPro2Config::new("full.onnx")
         };
         let mut loaded = Vec::new();
@@ -488,6 +510,56 @@ mod tests {
                 !fails,
                 !fails
             )
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::released(true, 1)]
+    #[case::original(false, 0)]
+    fn an_inference_error_retries_with_the_original_graph_after_using_a_released_graph(
+        #[case] using_variant: bool,
+        #[case] restart_failures: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = SupervisedSession {
+            settings: ChildSettings::new("/proc/self/exe", ChildMemoryMax::INFERENCE),
+            config: DepthPro2Config {
+                released_variant: using_variant.then(released_variant),
+                ..DepthPro2Config::new("full.onnx")
+            },
+            clock: Arc::new(SystemClock::new()),
+            restarts: Arc::new(Quiet),
+            recorder: OutcomeRecorder::disabled(),
+            session: None,
+            backoff: Backoff::default(),
+            last_failure_was_oom: false,
+            provider_failures: 0,
+            released: false,
+            using_variant,
+            spec: GraphSpec {
+                input_dimensions: Dimensions::new(560, 420)?,
+                focal: GraphFocal::Input,
+                state_specs: Vec::new(),
+                depth_output_name: "depth".into(),
+            },
+            execution_provider: ExecutionProvider::Migraphx,
+            focal_model_input: None,
+            exported_grid: None,
+        };
+
+        let result = session.settle::<()>(Err(InferenceError::Service(
+            InferenceServiceError::InferFailed {
+                description: "inference failed".into(),
+            },
+        )));
+        assert_eq!(
+            (
+                result.is_err(),
+                session.uses_released_variant(),
+                session.config.released_variant.is_some(),
+                session.backoff.failures(),
+            ),
+            (true, false, false, restart_failures),
         );
         Ok(())
     }

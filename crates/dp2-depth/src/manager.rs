@@ -61,6 +61,8 @@ pub struct LoadedEstimator {
     pub estimator: Box<dyn DepthEstimator>,
     /// The execution provider that runs the estimator's model.
     pub execution_provider: ExecutionProvider,
+    /// Whether the loader started the released graph for this model.
+    pub used_released_variant: bool,
 }
 
 /// [`EstimatorLoader`] that creates ONNX Runtime sessions.
@@ -77,6 +79,7 @@ impl EstimatorLoader for OnnxEstimatorLoader {
         Ok(LoadedEstimator {
             execution_provider: estimator.active_execution_provider(),
             estimator: Box::new(estimator),
+            used_released_variant: false,
         })
     }
 }
@@ -1208,7 +1211,6 @@ impl<S: ModelSource> Inner<S> {
             });
         }
 
-        let has_release = config.released_variant.is_some();
         let loaded = self
             .load(model, config, sink)
             .await
@@ -1233,7 +1235,7 @@ impl<S: ModelSource> Inner<S> {
         state.selected = None;
         state.installed_provider = Some(provider);
         state.variant_installed = false;
-        if !has_release {
+        if !loaded.used_released_variant {
             self.queue_variant(&mut state, model, provider);
         }
         Ok(())

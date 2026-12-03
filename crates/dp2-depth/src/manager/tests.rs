@@ -41,6 +41,7 @@ struct FakeLoader {
     frames: Mutex<Vec<Option<dp2_core::Dimensions>>>,
     restarts: Mutex<Vec<Arc<dyn RestartObserver>>>,
     fail: bool,
+    used_released_variant: bool,
     execution_provider: ExecutionProvider,
 }
 
@@ -51,6 +52,7 @@ impl Default for FakeLoader {
             frames: Mutex::default(),
             restarts: Mutex::default(),
             fail: false,
+            used_released_variant: false,
             execution_provider: ExecutionProvider::Cpu,
         }
     }
@@ -93,6 +95,7 @@ impl EstimatorLoader for FakeLoader {
         Ok(LoadedEstimator {
             estimator: Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
             execution_provider: self.execution_provider,
+            used_released_variant: self.used_released_variant && config.released_variant.is_some(),
         })
     }
 }
@@ -176,6 +179,7 @@ impl EstimatorLoader for GatedLoader {
         Ok(LoadedEstimator {
             estimator: Box::new(FakeDepthEstimator::constant(2.0, 500.0)),
             execution_provider: ExecutionProvider::Cpu,
+            used_released_variant: false,
         })
     }
 }
@@ -1873,6 +1877,71 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
         0,
         vec![1, 2, 3],
     )?)
+}
+
+#[rstest]
+#[case::the_released_graph_loaded(true, 0)]
+#[case::the_original_graph_loaded(false, 1)]
+#[tokio::test]
+async fn the_loader_decides_whether_local_conversion_is_needed(
+    #[case] used_released_variant: bool,
+    #[case] conversions: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let released = dir.path().join("released");
+    std::fs::create_dir(&released)?;
+    std::fs::write(released.join("depthpro2-s-stream4.onnx"), b"released")?;
+    let model = ModelId::new("s-stream4");
+    let source = FakeSource::new(Remote::serving(b"model", "c1"));
+    let cache = ModelCache::new(
+        dir.path(),
+        vec![crate::KnownModelSpec {
+            pinned: Some(RemoteRevision {
+                commit: test_commit("c1"),
+                sha256: sha256_of(b"model"),
+                size: 5,
+            }),
+            ..spec(model.as_str())
+        }],
+        source,
+        Arc::new(OsStagingStorage),
+    );
+    cache.ensure_model(&model, &|_, _| {}).await?;
+    let catalog = ModelCatalog::new(DepthPro2Config::new("unused.onnx"))
+        .with_cached_models(&cache)
+        .with_migraphx_fp16_directory(released);
+    assert!(catalog.released_variant(&model, &cache).is_some());
+    let maker = Arc::new(FakeVariantMaker {
+        outcome: VariantOutcome::Passed {
+            single_precision: Vec::new(),
+            speed: VARIANT_SPEED,
+        },
+        made: Mutex::new(0),
+    });
+
+    let (manager, mut task) = ModelManager::new(
+        catalog,
+        Some(cache),
+        DownloadPolicy::Allowed,
+        Arc::new(FakeSettingsStore::new()),
+        Arc::new(FakeLoader {
+            used_released_variant,
+            execution_provider: ExecutionProvider::Migraphx,
+            ..FakeLoader::default()
+        }),
+        Some(VariantSupport {
+            allow_conversion: true,
+            maker: maker.clone(),
+            frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
+        }),
+    );
+    manager.select_model(&model)?;
+    task.run_pending(Arc::new(SpySink::default())).await;
+    assert_eq!(
+        *maker.made.lock().expect("variant maker state"),
+        conversions
+    );
+    Ok(())
 }
 
 /// What happens after a model loads on `provider` when the variant maker
