@@ -111,7 +111,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: $/.github/actions/nix
+      # A merge group contains one pull request, whose run has published its
+      # builds to that pull request's cache.
+      - name: Choose the caches to read
+        id: caches
+        env:
+          CACHE: https://cupboard.supply/t/dp2
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+
+          caches="${CACHE}"
+          if [[ "${HEAD_REF}" =~ /pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            caches+=" ${CACHE}/cache/gh-${REPOSITORY_ID}-pr-${BASH_REMATCH[1]}"
+          fi
+          printf 'caches=%s\n' "${caches}" >> "${GITHUB_OUTPUT}"
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            extra-substituters = ${{ steps.caches.outputs.caches }}
+            extra-trusted-public-keys = cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
 
       - name: Build the targets
         env:
@@ -122,18 +143,14 @@ jobs:
           read -r -a attrs <<< "${ATTRS}"
           nix build --keep-going --no-link --print-build-logs "${attrs[@]}"
 
-  # `nix flake check` also evaluates the outputs that are not targets, such as
-  # the modules and the development shell, for every system. The jobs before it
-  # have built the checks, so it downloads their results.
+  # The jobs above build every check, because every check is a target.
+  # `nix flake check` adds the evaluation of the outputs that are not targets,
+  # such as the modules and the development shell, for every system.
   flake-check:
     name: nix flake check
-    if: >-
-      !cancelled() && (needs.publish.result == 'success' || needs.build.result
-      == 'success') && (github.event_name != 'pull_request' ||
-      github.event.action != 'closed')
-    needs: [publish, build]
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: read # check out the flake
     steps:
@@ -141,14 +158,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: $/.github/actions/nix
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
-      - run: nix flake check --all-systems --print-build-logs
+      - run: nix flake check --all-systems --no-build
 
   check:
     name: check
     if: always()
-    needs: [publish, build, flake-check]
+    needs: [publish, flakehub, plan, build, flake-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     permissions: {}
@@ -156,6 +173,7 @@ jobs:
       - name: Require a build to have passed and no job to have failed
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run:
-          jq --exit-status '[.[].result] | any(. == "success") and all(. ==
-          "success" or . == "skipped")' <<< "${RESULTS}"
+        run: >-
+          jq --exit-status '(.publish.result == "success" or .build.result ==
+          "success") and all(.[]; .result == "success" or .result == "skipped")'
+          <<< "${RESULTS}"
