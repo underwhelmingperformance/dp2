@@ -214,8 +214,8 @@ impl SettingsState {
     }
 
     /// Returns the warning to show under the previews when depth estimation
-    /// runs on the CPU or cannot keep up with the input. While the model
-    /// loads, depth has no speed to judge.
+    /// cannot keep up with the input. While the model loads, depth has no
+    /// speed to judge.
     #[must_use]
     pub(crate) fn performance_warning(&self) -> Option<PerformanceWarning> {
         if self.loading_model() {

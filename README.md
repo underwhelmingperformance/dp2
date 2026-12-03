@@ -35,9 +35,9 @@ Settings menu:
 
 The **Depth Camera** toggle in Quick Settings turns the virtual camera on and
 off, and its subtitle names the effect. Its menu shows a live preview of the
-virtual camera and lists the effects. While depth runs on the CPU, or cannot
-keep up with the camera, a warning under the preview suggests what would help. A
-camera icon appears in the top bar while the camera sends video.
+virtual camera and lists the effects. While depth cannot keep up with the
+camera, a warning under the preview suggests what would help. A camera icon
+appears in the top bar while the camera sends video.
 
 **Depth Camera Settings**, at the end of the menu, opens the settings
 application. Its Effects page has the output preview and the effect's options,

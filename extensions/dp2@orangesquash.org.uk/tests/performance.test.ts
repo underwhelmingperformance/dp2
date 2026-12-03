@@ -29,10 +29,11 @@ function streaming(fields: Record<string, unknown>) {
 }
 
 it.each([
-  ["a GPU keeps up", "gpu", 25, null],
-  ["a GPU falls behind", "gpu", 17, "cannot_keep_up"],
-  ["the CPU keeps up", "cpu", 29, "on_cpu"],
-])("appears only when %s is not the case", (_, device, fps, problem) => {
+  ["stays hidden while a GPU keeps up", "gpu", 25, null],
+  ["appears when a GPU falls behind", "gpu", 17, "cannot_keep_up"],
+  ["stays hidden while the CPU keeps up", "cpu", 29, null],
+  ["appears when the CPU falls behind", "cpu", 17, "on_cpu"],
+])("%s", (_, device, fps, problem) => {
   const state = daemon({
     effects: EFFECTS,
     models: models(catalogue(["s-stream4"])),
