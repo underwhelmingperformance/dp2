@@ -40,6 +40,7 @@
       imports = [
         ./nix/base.nix
         ./nix/checks.nix
+        ./nix/cupboard.nix
         ./nix/devshell.nix
         ./nix/git-hooks.nix
         ./nix/modules.nix

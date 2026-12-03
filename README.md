@@ -200,6 +200,26 @@ provided. Both install the settings application unless `installSettings` is
 `false`. Once enabled, turn on the **Depth Camera** extension in GNOME
 Extensions and open Quick Settings.
 
+CI builds every commit on `main` and publishes the packages to a binary cache.
+Add the cache to your Nix configuration so that Nix downloads `dp2` and does not
+compile it:
+
+```nix
+{
+  nix.settings = {
+    extra-substituters = ["https://cupboard.supply/t/dp2"];
+    extra-trusted-public-keys = ["cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ="];
+  };
+}
+```
+
+The cache has the packages as `dp2`'s own flake builds them. If you make `dp2`'s
+`nixpkgs` input follow yours, Nix builds different packages, which the cache
+does not have. Each commit on `main` is also published to [FlakeHub][flakehub]
+as `https://flakehub.com/f/underwhelmingperformance/dp2/*`.
+
+[flakehub]: https://flakehub.com/flake/underwhelmingperformance/dp2
+
 Until a depth model is downloaded, the menu offers to set up depth effects: it
 downloads the Small model from Hugging Face into `~/.cache/dp2/models`. Each
 version of `dp2` downloads one fixed version of each model and checks the file
@@ -349,8 +369,10 @@ turns this off.
 
 For crate layout, architecture, Varlink protocol details, test suites, and
 development workflows, see [docs/architecture.md][arch-doc].
+[docs/ci.md][ci-doc] describes what CI builds and how to add a check.
 
 [arch-doc]: docs/architecture.md
+[ci-doc]: docs/ci.md
 
 ## Licence
 
