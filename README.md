@@ -29,7 +29,7 @@ Settings menu:
 
 ![GNOME Shell live demo switching through depth effects][demo-screencast]
 
-[demo-screencast]: docs/demos/gnome-demo.webp
+[demo-screencast]: docs/demos/gnome-demo.avif
 
 ## Controlling dp2 from GNOME
 
