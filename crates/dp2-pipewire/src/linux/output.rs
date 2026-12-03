@@ -15,8 +15,8 @@ use std::{
 
 use crossbeam_channel::Sender;
 use dp2_core::{
-    CameraDemand, Dimensions, OutputKind, OutputMemory, OutputMemoryAllocator, PendingWrite,
-    PixelFormat, SinkError, SinkInfo, VideoFrame, VideoSink,
+    CameraDemand, Dimensions, FrameRate, OutputKind, OutputMemory, OutputMemoryAllocator,
+    PendingWrite, PixelFormat, SinkError, SinkInfo, VideoFrame, VideoSink,
 };
 use pipewire as pw;
 use pw::{
@@ -38,11 +38,14 @@ use tracing::{debug, info, warn};
 
 use super::{
     connection::{PipeWireConnection, StreamId},
-    pods::{OutputBufferTypes, OutputFormat, build_buffers_pod, build_sink_format_pod},
+    pods::{
+        CameraModeOffer, OutputBufferTypes, OutputFormat, VideoMode, build_buffers_pod,
+        build_sink_format_pod,
+    },
 };
 use crate::{
-    EncodedBuffer, PipeWireError, PipeWireSinkConfig, SpaVideoFormat, encode_spa_frame,
-    format::encode_spa_frame_with_layout,
+    EncodedBuffer, PipeWireError, PipeWireSinkConfig, SpaVideoFormat,
+    format::{Scaling, encode_spa_frame_with_layout},
     output_buffers::{Completion, Fence, FenceStatus, OutputBuffers, STALL},
 };
 
@@ -228,6 +231,7 @@ struct OutputState {
     format: PixelFormat,
     layout: Option<EncodedBuffer>,
     streaming: bool,
+    mode: Option<VideoMode>,
     /// The stream's own buffers, when it allocates them.
     allocated: Option<Allocated>,
 }
@@ -238,9 +242,19 @@ pub(super) enum OutputRole {
     Preview,
 }
 
+impl OutputRole {
+    const fn scaling(self) -> Scaling {
+        match self {
+            Self::Camera => Scaling::Contain,
+            Self::Preview => Scaling::Stretch,
+        }
+    }
+}
+
 /// A video output stream on the PipeWire thread.
 pub(super) struct Output {
-    node_name: String,
+    config: PipeWireSinkConfig,
+    offers: Vec<CameraModeOffer>,
     alive: Arc<AtomicBool>,
     _listener: StreamListener<()>,
     stream: StreamRc,
@@ -258,7 +272,35 @@ impl Output {
     }
 
     pub(super) fn node_name(&self) -> &str {
-        &self.node_name
+        &self.config.node_name
+    }
+
+    pub(super) fn active_mode(&self) -> Option<VideoMode> {
+        let state = self.state.borrow();
+        state.streaming.then_some(state.mode).flatten()
+    }
+
+    pub(super) fn update_camera_offers(&mut self, offers: &[CameraModeOffer]) {
+        let state = self.state.borrow();
+        if !self.config.mirror_source_modes || state.mode.is_some() || offers == self.offers {
+            return;
+        }
+        drop(state);
+
+        let result = CameraModeOffer::build_output_pods(&self.config, offers).and_then(|bytes| {
+            let mut params = bytes
+                .iter()
+                .map(|bytes| Pod::from_bytes(bytes).ok_or(PipeWireError::InvalidPod))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.stream
+                .update_params(&mut params)
+                .map_err(PipeWireError::Stream)
+        });
+        if let Err(error) = result {
+            warn!(%error, "failed to update the virtual camera's formats");
+        } else {
+            self.offers = offers.to_vec();
+        }
     }
 
     /// Whether the stream has failed or disconnected.
@@ -327,6 +369,7 @@ pub(super) fn open(
     config: &PipeWireSinkConfig,
     role: OutputRole,
     signals: OutputSignals,
+    camera_offers: &[CameraModeOffer],
     allocator: Option<Arc<dyn OutputMemoryAllocator>>,
     ready: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Output, PipeWireError> {
@@ -361,6 +404,7 @@ pub(super) fn open(
         format: config.format,
         layout: None,
         streaming: false,
+        mode: None,
         allocated,
     }));
     let stream =
@@ -397,10 +441,14 @@ pub(super) fn open(
     }
     let listener = listener.register().map_err(PipeWireError::Stream)?;
 
-    let pod_bytes = offers
-        .iter()
-        .map(|&format| build_sink_format_pod(config, format))
-        .collect::<Result<Vec<_>, _>>()?;
+    let pod_bytes = if role == OutputRole::Camera {
+        CameraModeOffer::build_output_pods(config, camera_offers)?
+    } else {
+        offers
+            .iter()
+            .map(|&format| build_sink_format_pod(config, format))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut params = pod_bytes
         .iter()
         .map(|bytes| Pod::from_bytes(bytes).ok_or(PipeWireError::InvalidPod))
@@ -416,7 +464,8 @@ pub(super) fn open(
         .map_err(PipeWireError::Stream)?;
 
     Ok(Output {
-        node_name: config.node_name.clone(),
+        config: config.clone(),
+        offers: camera_offers.to_vec(),
         state,
         alive,
         _listener: listener,
@@ -471,12 +520,13 @@ fn handle_param_changed(
     id: u32,
     param: Option<&Pod>,
 ) {
-    let Some(param) = param else {
-        return;
-    };
     if id != ParamType::Format.as_raw() {
         return;
     }
+    let Some(param) = param else {
+        state.borrow_mut().mode = None;
+        return;
+    };
     let Ok((media_type, media_subtype)) = parse_format(param) else {
         return;
     };
@@ -496,6 +546,11 @@ fn handle_param_changed(
         .unwrap_or(PixelFormat::Rgba8);
     let buffers = {
         let mut state = state.borrow_mut();
+        let rate = info.framerate();
+        state.mode = Some(VideoMode {
+            dimensions,
+            rate: FrameRate::new(rate.num, rate.denom),
+        });
         state.dimensions = dimensions;
         state.format = format;
         if let Some(allocated) = state.allocated.as_mut() {
@@ -551,7 +606,17 @@ fn handle_process(stream: &pw::stream::Stream, state: &RefCell<OutputState>) {
     let Some(slice) = plane.data() else {
         return;
     };
-    match encode_spa_frame(frame, state.format, state.dimensions, slice) {
+    let Some(layout) = state.layout else {
+        return;
+    };
+    match encode_spa_frame_with_layout(
+        frame,
+        state.format,
+        state.dimensions,
+        layout,
+        state.role.scaling(),
+        slice,
+    ) {
         Ok(encoded) => {
             let chunk = plane.chunk_mut();
             *chunk.offset_mut() = 0;
@@ -729,7 +794,12 @@ fn write_allocated_buffer(stream: &pw::stream::Stream, state: &RefCell<OutputSta
             });
         let frame = thumbnail.as_ref().unwrap_or(&frame);
         memory.write_with(&mut |bytes| match encode_spa_frame_with_layout(
-            frame, format, dimensions, layout, bytes,
+            frame,
+            format,
+            dimensions,
+            layout,
+            role.scaling(),
+            bytes,
         ) {
             Ok(done) => encoded = Some((done.stride, done.size)),
             Err(err) => warn!(error = %err, "failed to encode a frame into an output buffer"),

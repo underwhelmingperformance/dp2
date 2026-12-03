@@ -237,15 +237,15 @@ pub(crate) struct RunArgs {
     #[arg(long, default_value = "Depth Pro 2 Camera")]
     pub(crate) sink_description: String,
 
-    /// Output virtual camera frame width in pixels.
-    #[arg(long, default_value_t = 640)]
-    pub(crate) width: u32,
+    /// Fix the virtual camera's width. The default height is 480.
+    #[arg(long)]
+    pub(crate) width: Option<u32>,
 
-    /// Output virtual camera frame height in pixels.
-    #[arg(long, default_value_t = 480)]
-    pub(crate) height: u32,
+    /// Fix the virtual camera's height. The default width is 640.
+    #[arg(long)]
+    pub(crate) height: Option<u32>,
 
-    /// Output virtual camera nominal framerate in frames per second.
+    /// Preferred frame rate for a fixed virtual camera size.
     #[arg(long, default_value_t = NonZeroU32::new(30).expect("30 is not zero"))]
     pub(crate) framerate: NonZeroU32,
 
@@ -434,12 +434,13 @@ impl RunArgs {
     ///
     /// Returns [`AppError::Frame`] if `width` or `height` is zero.
     pub(crate) fn sink_config(&self) -> Result<PipeWireSinkConfig, AppError> {
-        let dimensions = Dimensions::new(self.width, self.height)?;
+        let dimensions = Dimensions::new(self.width.unwrap_or(640), self.height.unwrap_or(480))?;
         let mut cfg = PipeWireSinkConfig::new(
             self.sink_name.clone(),
             self.sink_description.clone(),
             dimensions,
         );
+        cfg.mirror_source_modes = self.width.is_none() && self.height.is_none();
         cfg.format = self.format.into();
         cfg.framerate = FrameRate::whole(self.framerate);
         Ok(cfg)
@@ -951,6 +952,23 @@ mod tests {
             args.model_catalog_remembering(None::<&ModelCache<HfModelSource>>, remembered.as_ref());
 
         assert_eq!(primary, expected.map(ModelId::new));
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_output_mirrors_the_camera_modes() -> Result<(), Box<dyn std::error::Error>> {
+        let args = run_args(&[])?;
+        assert_eq!(
+            args.sink_config()?,
+            PipeWireSinkConfig {
+                mirror_source_modes: true,
+                ..PipeWireSinkConfig::new(
+                    "dp2-depth",
+                    "Depth Pro 2 Camera",
+                    Dimensions::new(640, 480)?,
+                )
+            },
+        );
         Ok(())
     }
 

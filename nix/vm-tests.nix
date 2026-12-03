@@ -1687,6 +1687,11 @@
             assert "imported a camera DMA-BUF" in journal, journal
             assert "importing camera frames on the CPU" not in journal, journal
 
+        with subtest("the virtual camera publishes the selected camera's frame size"):
+            as_alice("dp2-consume /tmp/camera-mode.rgba target-object=dp2-depth")
+            size = int(machine.succeed("stat -c %s /tmp/camera-mode.rgba"))
+            assert size == 3 * 320 * 180 * 4, size
+
         with subtest("preview streams send the same frames as the byte previews"):
             for stage in ("input", "output"):
                 streamed = dp2_await("preview-stream", "--stage", stage, "--max-width", "640")

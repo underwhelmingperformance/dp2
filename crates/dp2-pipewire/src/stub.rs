@@ -165,6 +165,19 @@ impl PipeWireConnection {
         Err(PipeWireError::UnsupportedPlatform)
     }
 
+    /// Sets the source whose modes the virtual camera advertises.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::SourceName;
+    /// use dp2_pipewire::PipeWireConnection;
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// connection.set_camera_source(Some(SourceName::new("my-camera")?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_camera_source(&self, _source: Option<SourceName>) {}
+
     /// Returns no cameras on non-Linux targets.
     ///
     /// # Examples

@@ -30,7 +30,8 @@ use tracing::{debug, info, warn};
 use super::{
     connection::{ImportJob, PipeWireConnection, StreamId},
     pods::{
-        CaptureVideo, build_capture_buffers_pod, build_capture_format_pods, parse_capture_format,
+        CaptureVideo, VideoMode, build_capture_buffers_pod, build_capture_format_pods,
+        parse_capture_format,
     },
 };
 use crate::{PipeWireError, PipeWireSourceConfig};
@@ -39,9 +40,16 @@ use crate::{PipeWireError, PipeWireSourceConfig};
 type FrameMessage = Result<FrameImport, PipeWireError>;
 
 /// The PipeWire thread's end of a capture's channels.
+#[derive(Clone)]
 pub(super) struct CaptureSender {
     queue: FrameQueue,
     formats: Latest<CaptureVideo>,
+}
+
+impl CaptureSender {
+    pub(super) fn discard_frames(&self) {
+        while self.queue.oldest.try_recv().is_ok() {}
+    }
 }
 
 /// The handle's end of a capture's channels.
@@ -185,6 +193,7 @@ impl Drop for PipeWireVideoSource {
 }
 
 /// A channel that keeps only the newest value.
+#[derive(Clone)]
 struct Latest<T> {
     sender: Sender<T>,
     oldest: Receiver<T>,
@@ -199,6 +208,7 @@ impl<T> Latest<T> {
 
 /// The queue of captured frames. It keeps only the newest frames: when it is
 /// full, the oldest frame is dropped to make room.
+#[derive(Clone)]
 struct FrameQueue {
     frames: Sender<FrameMessage>,
     oldest: Receiver<FrameMessage>,
@@ -237,9 +247,17 @@ struct CaptureData {
     /// Whether the importer reads DMA-BUFs, so the stream asks for them.
     dma_buf: bool,
     format: Option<CaptureVideo>,
-    sequence: u64,
+    sequence: Rc<Cell<u64>>,
     queue: SharedQueue,
     formats: Latest<CaptureVideo>,
+}
+
+/// Imports can finish after PipeWire replaces the stream for a new mode.
+/// Their sequence numbers and count follow the capture handle.
+#[derive(Default)]
+pub(super) struct CaptureProgress {
+    sequence: Rc<Cell<u64>>,
+    in_flight: usize,
 }
 
 /// A capture stream on the PipeWire thread.
@@ -248,11 +266,27 @@ pub(super) struct Capture {
     imports: Rc<RefCell<CaptureImports>>,
     /// The node that feeds the stream, once PipeWire has linked one.
     source_node: Cell<Option<u32>>,
+    formats: Latest<CaptureVideo>,
+    sequence: Rc<Cell<u64>>,
     _listener: StreamListener<CaptureData>,
     stream: StreamRc,
 }
 
 impl Capture {
+    pub(super) fn progress(&self) -> CaptureProgress {
+        CaptureProgress {
+            sequence: Rc::clone(&self.sequence),
+            in_flight: self.imports.borrow().in_flight,
+        }
+    }
+
+    pub(super) fn channels(&self) -> Option<CaptureSender> {
+        Some(CaptureSender {
+            queue: self.queue.borrow().as_ref()?.clone(),
+            formats: self.formats.clone(),
+        })
+    }
+
     /// Records `output` as the capture's camera if the link from `output` to
     /// `input` ends at the capture's node.
     pub(super) fn link_added(&self, output: u32, input: u32) {
@@ -355,6 +389,13 @@ struct CaptureImports {
 }
 
 impl CaptureImports {
+    fn with_pending(in_flight: usize) -> Self {
+        Self {
+            in_flight,
+            ..Self::default()
+        }
+    }
+
     fn can_submit(&self) -> bool {
         // A replacement pool can reuse the previous pool's DMA-BUFs.
         self.frames.len() < self.buffer_count && (self.in_flight == 0 || !self.frames.is_empty())
@@ -405,6 +446,8 @@ pub(super) fn open(
     importer: Arc<dyn FrameImporter>,
     channels: CaptureSender,
     jobs: ImportSender,
+    mode: Option<VideoMode>,
+    progress: CaptureProgress,
 ) -> Result<Capture, PipeWireError> {
     let mut props = PropertiesBox::new();
     props.insert(*pw::keys::MEDIA_TYPE, "Video");
@@ -418,7 +461,9 @@ pub(super) fn open(
         StreamRc::new(core.clone(), &config.stream_name, props).map_err(PipeWireError::Stream)?;
 
     let queue = Rc::new(RefCell::new(Some(channels.queue)));
-    let imports = Rc::new(RefCell::new(CaptureImports::default()));
+    let imports = Rc::new(RefCell::new(CaptureImports::with_pending(
+        progress.in_flight,
+    )));
     let data = CaptureData {
         dma_buf: importer.accepts_dma_buf(),
         importer,
@@ -426,9 +471,9 @@ pub(super) fn open(
         jobs,
         imports: Rc::clone(&imports),
         format: None,
-        sequence: 0,
+        sequence: Rc::clone(&progress.sequence),
         queue: Rc::clone(&queue),
-        formats: channels.formats,
+        formats: channels.formats.clone(),
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -440,7 +485,10 @@ pub(super) fn open(
         .register()
         .map_err(PipeWireError::Stream)?;
 
-    let pod_bytes = build_capture_format_pods()?;
+    let mut pod_bytes = build_capture_format_pods(mode)?;
+    if mode.is_some() {
+        pod_bytes.extend(build_capture_format_pods(None)?);
+    }
     let mut params = pod_bytes
         .iter()
         .map(|bytes| Pod::from_bytes(bytes).ok_or(PipeWireError::InvalidPod))
@@ -463,6 +511,8 @@ pub(super) fn open(
         queue,
         imports,
         source_node: Cell::new(None),
+        formats: channels.formats,
+        sequence: progress.sequence,
         _listener: listener,
         stream,
     })
@@ -546,7 +596,7 @@ fn handle_process(data: &mut CaptureData) {
         buffer.requeue();
         return;
     }
-    let sequence = data.sequence + 1;
+    let sequence = data.sequence.get() + 1;
     let import = buffer.with_dependent_mut(|_, buffer| {
         prepare_import(buffer.as_deref_mut()?, format, data, sequence)
     });
@@ -554,7 +604,7 @@ fn handle_process(data: &mut CaptureData) {
         buffer.requeue();
         return;
     };
-    data.sequence = sequence;
+    data.sequence.set(sequence);
 
     let state = match import {
         Ok(import @ FrameImport::Pending(_)) => {
@@ -637,4 +687,25 @@ fn borrow_fd(data: &spa::buffer::Data) -> Option<BorrowedFd<'_>> {
     // until the buffer is queued again, and the borrow cannot outlive
     // `data`, which borrows the dequeued buffer.
     (fd >= 0).then(|| unsafe { BorrowedFd::borrow_raw(fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn a_reopened_stream_waits_for_the_old_streams_last_import() {
+        let mut imports = CaptureImports::with_pending(1);
+        imports.buffer_count = 3;
+
+        let while_pending = imports.can_submit();
+        imports.complete(9, Err(ImportError::NotMapped));
+
+        assert_eq!(
+            (while_pending, imports.can_submit(), imports.frames.len()),
+            (false, true, 0)
+        );
+    }
 }

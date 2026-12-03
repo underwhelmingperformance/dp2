@@ -27,8 +27,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     PipeWireVideoSink, PipeWireVideoSource,
-    capture::{self, Capture, CaptureSender},
+    capture::{self, Capture, CaptureProgress, CaptureSender},
     output::{self, Output, OutputRole, OutputSignals},
+    pods::{CameraModeOffer, VideoMode},
     sources::SourceList,
 };
 use crate::{
@@ -54,6 +55,7 @@ type OutputReply = Sender<Result<(StreamId, Option<u64>), PipeWireError>>;
 
 /// A request to the PipeWire thread.
 enum Command {
+    SelectCameraSource(Option<SourceName>),
     OpenCapture {
         config: PipeWireSourceConfig,
         channels: CaptureSender,
@@ -368,6 +370,24 @@ impl PipeWireConnection {
             .map(|(sink, _)| sink)
     }
 
+    /// Sets the source whose modes the virtual camera advertises.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dp2_core::SourceName;
+    /// use dp2_pipewire::PipeWireConnection;
+    /// let connection = PipeWireConnection::connect(None)?;
+    /// connection.set_camera_source(Some(SourceName::new("my-camera")?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_camera_source(&self, source: Option<SourceName>) {
+        let _ = self
+            .inner
+            .commands
+            .send(Command::SelectCameraSource(source));
+    }
+
     fn open_video_output(
         &self,
         config: PipeWireSinkConfig,
@@ -623,6 +643,85 @@ struct PreviewRegistration {
     reply: OutputReply,
 }
 
+#[derive(Default)]
+struct PendingModes {
+    seq: Option<pw::spa::utils::result::AsyncSeq>,
+    offers: Vec<CameraModeOffer>,
+}
+
+struct CameraFormats {
+    name: SourceName,
+    pending: Rc<RefCell<PendingModes>>,
+    offers: Vec<CameraModeOffer>,
+    _listener: pw::node::NodeListener,
+    _node: Rc<pw::node::Node>,
+}
+
+impl CameraFormats {
+    fn new(core: &pw::core::CoreRc, node: pw::node::Node, name: SourceName) -> Self {
+        let node = Rc::new(node);
+        let pending = Rc::new(RefCell::new(PendingModes::default()));
+        let listener = node
+            .add_listener_local()
+            .info({
+                let node = Rc::downgrade(&node);
+                let core = core.clone();
+                let pending = Rc::clone(&pending);
+                move |info| {
+                    if !info
+                        .change_mask()
+                        .contains(pw::node::NodeChangeMask::PARAMS)
+                    {
+                        return;
+                    }
+                    let Some(node) = node.upgrade() else {
+                        return;
+                    };
+                    let mut pending = pending.borrow_mut();
+                    pending.offers.clear();
+                    node.enum_params(0, Some(pw::spa::param::ParamType::EnumFormat), 0, u32::MAX);
+                    pending.seq = core.sync(0).ok();
+                }
+            })
+            .param({
+                let pending = Rc::clone(&pending);
+                move |_, param_type, _, _, pod| {
+                    if param_type == pw::spa::param::ParamType::EnumFormat
+                        && let Some(offer) =
+                            pod.and_then(|pod| CameraModeOffer::parse(pod.as_bytes()))
+                    {
+                        let mut pending = pending.borrow_mut();
+                        if !pending.offers.contains(&offer) {
+                            pending.offers.push(offer);
+                        }
+                    }
+                }
+            })
+            .register();
+        Self {
+            name,
+            pending,
+            offers: Vec::new(),
+            _listener: listener,
+            _node: node,
+        }
+    }
+
+    fn done(&mut self, seq: pw::spa::utils::result::AsyncSeq) {
+        let mut pending = self.pending.borrow_mut();
+        if pending.seq == Some(seq) {
+            self.offers = std::mem::take(&mut pending.offers);
+            pending.seq = None;
+        }
+    }
+}
+
+struct OpenedCapture {
+    config: PipeWireSourceConfig,
+    mode: Option<VideoMode>,
+    stream: Capture,
+}
+
 /// The streams on the PipeWire thread.
 struct Streams {
     core: pw::core::CoreRc,
@@ -633,8 +732,10 @@ struct Streams {
     commands: pw::channel::Sender<Command>,
     import_jobs: Sender<ImportJob>,
     sources: Arc<SourceList>,
+    camera_source: Option<SourceName>,
+    camera_formats: HashMap<u32, CameraFormats>,
     next_id: u64,
-    captures: HashMap<StreamId, Capture>,
+    captures: HashMap<StreamId, OpenedCapture>,
     outputs: HashMap<StreamId, Output>,
     node_serials: HashMap<u32, u64>,
     pending_previews: Vec<PreviewRegistration>,
@@ -645,6 +746,38 @@ struct Streams {
 }
 
 impl Streams {
+    fn camera_offers<'a>(
+        formats: &'a HashMap<u32, CameraFormats>,
+        source: Option<&SourceName>,
+    ) -> &'a [CameraModeOffer] {
+        formats
+            .values()
+            .find(|formats| Some(&formats.name) == source)
+            .map_or(&[], |formats| &formats.offers)
+    }
+
+    fn update_camera_offers(&mut self) {
+        let offers = Self::camera_offers(&self.camera_formats, self.camera_source.as_ref());
+        for output in self.outputs.values_mut() {
+            if output.role() == OutputRole::Camera {
+                output.update_camera_offers(offers);
+            }
+        }
+    }
+
+    fn capture_mode(&self) -> Option<VideoMode> {
+        self.camera_source.as_ref()?;
+        self.outputs
+            .values()
+            .filter(|output| output.role() == OutputRole::Camera)
+            .find_map(Output::active_mode)
+            .or_else(|| {
+                Self::camera_offers(&self.camera_formats, self.camera_source.as_ref())
+                    .iter()
+                    .find_map(CameraModeOffer::preferred)
+            })
+    }
+
     fn next_id(&mut self) -> StreamId {
         self.next_id += 1;
         StreamId(self.next_id)
@@ -653,14 +786,14 @@ impl Streams {
     /// Tells every capture about a new link from `output` to `input`.
     fn link_added(&self, output: u32, input: u32) {
         for capture in self.captures.values() {
-            capture.link_added(output, input);
+            capture.stream.link_added(output, input);
         }
     }
 
     /// Tells every capture that the node `id` was removed.
     fn node_removed(&self, id: u32) {
         for capture in self.captures.values() {
-            capture.node_removed(id);
+            capture.stream.node_removed(id);
         }
     }
 
@@ -699,6 +832,7 @@ impl Streams {
                 alive: Arc::new(AtomicBool::new(true)),
                 demand: None,
             },
+            &[],
             None,
             Arc::new(|| {}),
         ) {
@@ -775,15 +909,59 @@ impl Streams {
         channels: CaptureSender,
     ) -> Result<StreamId, PipeWireError> {
         let id = self.next_id();
-        let capture = capture::open(
+        let mode = self
+            .capture_mode()
+            .filter(|_| config.target.name() == self.camera_source.as_ref());
+        let stream = capture::open(
             &self.core,
             config,
             Arc::clone(&self.importer),
             channels,
             capture::ImportSender::new(id, self.import_jobs.clone()),
+            mode,
+            CaptureProgress::default(),
         )?;
-        self.captures.insert(id, capture);
+        self.captures.insert(
+            id,
+            OpenedCapture {
+                config: config.clone(),
+                mode,
+                stream,
+            },
+        );
         Ok(id)
+    }
+
+    fn update_capture_modes(&mut self) {
+        let mode = self.capture_mode();
+        for (id, capture) in &mut self.captures {
+            let mode = mode.filter(|_| capture.config.target.name() == self.camera_source.as_ref());
+            if capture.mode == mode {
+                continue;
+            }
+
+            let Some(channels) = capture.stream.channels() else {
+                continue;
+            };
+
+            let stream = capture::open(
+                &self.core,
+                &capture.config,
+                Arc::clone(&self.importer),
+                channels.clone(),
+                capture::ImportSender::new(*id, self.import_jobs.clone()),
+                mode,
+                capture.stream.progress(),
+            );
+            capture.mode = mode;
+            match stream {
+                Ok(stream) => {
+                    capture.stream = stream;
+                    channels.discard_frames();
+                }
+                Err(error) => warn!(%error, "failed to reopen capture with the negotiated mode"),
+            }
+        }
     }
 
     fn open_output(
@@ -802,11 +980,17 @@ impl Streams {
         if role == OutputRole::Camera {
             self.sources.exclude(&config.node_name);
         }
+        let offers = if config.mirror_source_modes {
+            Self::camera_offers(&self.camera_formats, self.camera_source.as_ref())
+        } else {
+            &[]
+        };
         let output = match output::open(
             &self.core,
             config,
             role,
             signals,
+            offers,
             self.allocator.clone(),
             ready,
         ) {
@@ -878,6 +1062,7 @@ impl Streams {
     /// Handles `command` and returns whether the thread keeps running.
     fn handle(&mut self, command: Command) -> bool {
         match command {
+            Command::SelectCameraSource(source) => self.camera_source = source,
             Command::OpenCapture {
                 config,
                 channels,
@@ -934,7 +1119,7 @@ impl Streams {
                 frame,
             } => {
                 if let Some(capture) = self.captures.get(&id) {
-                    capture.complete_import(sequence, frame);
+                    capture.stream.complete_import(sequence, frame);
                 }
             }
             Command::OutputReady { id } => {
@@ -991,6 +1176,8 @@ fn run(
         commands: sender,
         import_jobs,
         sources: Arc::clone(sources),
+        camera_source: None,
+        camera_formats: HashMap::new(),
         next_id: 0,
         captures: HashMap::new(),
         outputs: HashMap::new(),
@@ -1008,9 +1195,18 @@ fn run(
     let ready = ready.clone();
     let _core_listener = core
         .add_listener_local()
-        .done(move |id, seq| {
-            if id == pw::core::PW_ID_CORE && seq == initial_sync {
-                let _ = ready.send(Ok(()));
+        .done({
+            let streams = Rc::clone(&streams);
+            move |id, seq| {
+                if id != pw::core::PW_ID_CORE {
+                    return;
+                }
+                if seq == initial_sync {
+                    let _ = ready.send(Ok(()));
+                }
+                for formats in streams.borrow_mut().camera_formats.values_mut() {
+                    formats.done(seq);
+                }
             }
         })
         .error({
@@ -1051,18 +1247,26 @@ fn follow_registry(
         .global({
             let sources = Arc::clone(sources);
             let streams = Rc::clone(streams);
+            let registry = registry.downgrade();
             move |global| {
                 let Some(props) = global.props else {
                     return;
                 };
                 match global.type_ {
                     pw::types::ObjectType::Node => {
-                        sources.add_global(global.id, |key| props.get(key));
+                        let mut streams = streams.borrow_mut();
+                        if let Some(name) = sources.add_global(global.id, |key| props.get(key))
+                            && let Some(registry) = registry.upgrade()
+                            && let Ok(node) = registry.bind::<pw::node::Node, _>(global)
+                        {
+                            let formats = CameraFormats::new(&streams.core, node, name);
+                            streams.camera_formats.insert(global.id, formats);
+                        }
                         if let Some(serial) = props
                             .get(*pw::keys::OBJECT_SERIAL)
                             .and_then(|serial| serial.parse().ok())
                         {
-                            streams.borrow_mut().node_serials.insert(global.id, serial);
+                            streams.node_serials.insert(global.id, serial);
                         }
                     }
                     pw::types::ObjectType::Link => {
@@ -1085,6 +1289,7 @@ fn follow_registry(
                 sources.remove_global(id);
                 let mut streams = streams.borrow_mut();
                 streams.node_serials.remove(&id);
+                streams.camera_formats.remove(&id);
                 streams.node_removed(id);
             }
         })
@@ -1101,6 +1306,8 @@ fn drive(
         mainloop.loop_().iterate(Timeout::Infinite);
         let closing = {
             let mut streams = streams.borrow_mut();
+            streams.update_camera_offers();
+            streams.update_capture_modes();
             streams.register_previews();
             streams.remove_ended_videos();
             std::mem::take(&mut streams.closing)
