@@ -66,6 +66,15 @@ _: {
           WantedBy=sockets.target
           EOF
 
+          cat > "$out/share/systemd/user/app-dp2.slice" <<'EOF'
+          [Unit]
+          Description=CPU budget for Depth Camera and its inference workers
+
+          [Slice]
+          CPUWeight=20
+          CPUQuota=400%
+          EOF
+
           cat > "$out/share/systemd/user/dp2.service" <<EOF
           [Unit]
           Description=Depth Pro 2 PipeWire Virtual Camera Daemon
@@ -75,6 +84,7 @@ _: {
 
           [Service]
           Type=notify
+          Slice=app-dp2.slice
           ExecStart=$out/bin/dp2 run --idle --model-dir %h/.local/share/dp2/models
           Restart=on-failure
           RestartSec=2s
