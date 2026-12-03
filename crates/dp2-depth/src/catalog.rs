@@ -7,9 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dp2_core::{ModelId, ModelTier};
+use dp2_core::{ExecutionProvider, ModelId, ModelTier};
+use dp2_graph::PatchGrid;
 
-use crate::{DepthPro2Config, KnownModelSpec, ModelCache};
+use crate::{DepthPro2Config, KnownModelSpec, ModelCache, ReleasedVariant};
 
 /// What a model is: its name, size and kind. Whether it is on disk, and any
 /// job for it, belong to the model manager.
@@ -54,6 +55,7 @@ pub struct ModelEntry {
 pub struct ModelCatalog {
     entries: BTreeMap<ModelId, ModelEntry>,
     template: DepthPro2Config,
+    migraphx_fp16_dir: Option<PathBuf>,
 }
 
 impl ModelCatalog {
@@ -74,6 +76,7 @@ impl ModelCatalog {
         Self {
             entries: BTreeMap::new(),
             template,
+            migraphx_fp16_dir: None,
         }
     }
 
@@ -250,6 +253,55 @@ impl ModelCatalog {
                 }
             })
             .map(|entry| entry.metadata.id.clone())
+    }
+
+    /// Uses the released mixed-precision ONNX files installed for `MIGraphX`.
+    ///
+    /// The directory comes from a package that selects a validated runtime.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_depth::{DepthPro2Config, ModelCatalog};
+    /// let catalog = ModelCatalog::new(DepthPro2Config::new(""))
+    ///     .with_migraphx_fp16_directory("/opt/dp2/models".into());
+    /// assert!(catalog.entries().is_empty());
+    /// ```
+    #[must_use]
+    pub fn with_migraphx_fp16_directory(mut self, directory: PathBuf) -> Self {
+        self.migraphx_fp16_dir = Some(directory);
+        self
+    }
+
+    pub(crate) fn released_variant<S>(
+        &self,
+        model: &ModelId,
+        cache: &ModelCache<S>,
+    ) -> Option<ReleasedVariant> {
+        let directory = self.migraphx_fp16_dir.as_ref()?;
+        let ModelOrigin::Hub(spec) = &self.get(model)?.origin else {
+            return None;
+        };
+        if !cache.matches_pinned_revision(model) {
+            return None;
+        }
+
+        let exported_grid = PatchGrid {
+            rows: 30,
+            columns: 40,
+        };
+        let wide_grid = exported_grid.fitted(1280, 720);
+        let grids = match model.as_str() {
+            "s-stream4" => vec![wide_grid],
+            _ => return None,
+        };
+        let path = directory.join(&spec.filename);
+        path.is_file().then_some(ReleasedVariant {
+            path,
+            provider: ExecutionProvider::Migraphx,
+            exported_grid,
+            validated_grids: grids,
+        })
     }
 
     /// The configuration that loads the model file at `path`.

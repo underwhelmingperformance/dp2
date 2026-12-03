@@ -1565,6 +1565,7 @@ async fn shutdown_removes_an_incomplete_variant_and_finishes_the_job()
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader,
         Some(VariantSupport {
+            allow_conversion: true,
             maker: Arc::new(GatedVariantMaker {
                 started: Mutex::new(Some(started)),
                 shutdown: shutdown.clone(),
@@ -1699,6 +1700,7 @@ async fn selecting_the_active_model_again_retries_a_variant_that_failed()
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader.clone(),
         Some(VariantSupport {
+            allow_conversion: true,
             maker: maker.clone(),
             frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
         }),
@@ -1757,6 +1759,7 @@ async fn refreshing_the_active_model_makes_its_variant_again()
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader.clone(),
         Some(VariantSupport {
+            allow_conversion: true,
             maker: maker.clone(),
             frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
         }),
@@ -1811,6 +1814,7 @@ async fn a_variant_is_made_when_the_input_delivers_its_first_frame()
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader.clone(),
         Some(VariantSupport {
+            allow_conversion: true,
             maker: maker.clone(),
             frames: frames.clone(),
         }),
@@ -1875,7 +1879,16 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
 /// gives `outcome`: which files the loader loads, how often the maker runs,
 /// and whether the cache then has a variant for the provider.
 #[rstest]
+#[case::reuse_policy_does_not_convert(
+    false,
+    ExecutionProvider::Migraphx,
+    VariantOutcome::Passed { single_precision: Vec::new(), speed: VARIANT_SPEED },
+    &["depthpro2-s.onnx"],
+    0,
+    false
+)]
 #[case::a_cpu_provider_makes_no_variant(
+    true,
     ExecutionProvider::Cpu,
     VariantOutcome::Passed { single_precision: Vec::new(), speed: VARIANT_SPEED },
     &["depthpro2-s.onnx"],
@@ -1883,6 +1896,7 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
     false
 )]
 #[case::a_passing_variant_replaces_the_model(
+    true,
     ExecutionProvider::Migraphx,
     VariantOutcome::Passed {
         single_precision: vec!["node_MatMul_250".to_owned()],
@@ -1893,6 +1907,7 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
     true
 )]
 #[case::a_rejected_variant_keeps_the_model(
+    true,
     ExecutionProvider::Migraphx,
     VariantOutcome::Rejected(VariantCheck::NonFinite { pixels: 3 }),
     &["depthpro2-s.onnx"],
@@ -1901,6 +1916,7 @@ fn a_frame() -> Result<VideoFrame, Box<dyn std::error::Error>> {
 )]
 #[tokio::test]
 async fn a_backend_that_uses_variants_gets_one_made(
+    #[case] allow_conversion: bool,
     #[case] provider: ExecutionProvider,
     #[case] outcome: VariantOutcome,
     #[case] loaded: &[&str],
@@ -1924,6 +1940,7 @@ async fn a_backend_that_uses_variants_gets_one_made(
         (DownloadPolicy::Allowed, Arc::new(FakeSettingsStore::new())),
         loader.clone(),
         Some(VariantSupport {
+            allow_conversion,
             maker: maker.clone(),
             frames: Arc::new(OneFrame(Arc::new(a_frame()?))),
         }),

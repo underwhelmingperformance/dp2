@@ -320,6 +320,8 @@ pub struct VariantSupport {
     /// The frames from the current input, which variants are calibrated and
     /// checked on.
     pub frames: Arc<dyn InputFrames>,
+    /// Whether the manager may convert a model when no cached variant matches.
+    pub allow_conversion: bool,
 }
 
 /// The [`RestartObserver`] of one loaded model, which reports its restarts as
@@ -1192,7 +1194,11 @@ impl<S: ModelSource> Inner<S> {
         cancel: &CancelHandle,
         sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
-        let config = self.catalog.config_for(path);
+        let mut config = self.catalog.config_for(path);
+        config.released_variant = self
+            .cache
+            .as_ref()
+            .and_then(|cache| self.catalog.released_variant(model, cache));
         if !config.model_path.is_file() {
             return Err(JobEnd::Failed {
                 message: format!(
@@ -1202,6 +1208,7 @@ impl<S: ModelSource> Inner<S> {
             });
         }
 
+        let has_release = config.released_variant.is_some();
         let loaded = self
             .load(model, config, sink)
             .await
@@ -1226,7 +1233,9 @@ impl<S: ModelSource> Inner<S> {
         state.selected = None;
         state.installed_provider = Some(provider);
         state.variant_installed = false;
-        self.queue_variant(&mut state, model, provider);
+        if !has_release {
+            self.queue_variant(&mut state, model, provider);
+        }
         Ok(())
     }
 
@@ -1265,10 +1274,14 @@ impl<S: ModelSource> Inner<S> {
     /// and no such job is queued already.
     fn queue_variant(&self, state: &mut State, model: &ModelId, provider: ExecutionProvider) {
         state.variant_awaits_frame = false;
-        if self.variants.is_none()
-            || self.cache.is_none()
-            || VariantKind::for_provider(provider).is_none()
-        {
+        let (Some(support), Some(cache), Some(kind)) = (
+            &self.variants,
+            &self.cache,
+            VariantKind::for_provider(provider),
+        ) else {
+            return;
+        };
+        if !support.allow_conversion && !cache.has_variant_for(model, kind, provider) {
             return;
         }
         let target = JobTarget::MakeVariant(model.clone());
@@ -1326,6 +1339,9 @@ impl<S: ModelSource> Inner<S> {
         let path = if let Some(path) = cache.variant(model, kind, provider, &environment) {
             path
         } else {
+            if !support.allow_conversion {
+                return JobEnd::Done;
+            }
             if let Some(check) = cache.variant_rejection(model, kind, provider, &environment) {
                 debug!(%model, %provider, ?check, "the backend already rejected the variant");
                 return JobEnd::Done;
