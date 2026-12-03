@@ -22,8 +22,11 @@ concurrency:
     }}
 
 jobs:
-  publish:
-    name: publish
+  # The stages are separate calls so that the second starts after the first.
+  # The `build` stage compiles the workspace once, and the `test` stage reads
+  # the packages and the Cargo artifacts from the cache.
+  build:
+    name: build
     if: >-
       github.event_name == 'push' || (github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.id == github.repository_id)
@@ -36,6 +39,24 @@ jobs:
     uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.55 # zizmor: ignore[unpinned-uses]
     with:
       url: https://cupboard.supply/t/dp2
+      targets: .#cupboardBuildOutputs
+      preset: pull-request-and-branch
+      trusted-public-key: cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
+      nix-config: .#cupboardNixConfig
+
+  # The `build` stage has closed a closed pull request's cache.
+  test:
+    name: test
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
+    needs: build
+    permissions:
+      attestations: write # sign build provenance for the published paths
+      contents: read # check out the flake
+      id-token: write # the OIDC token that the cache accepts for a push
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.55 # zizmor: ignore[unpinned-uses]
+    with:
+      url: https://cupboard.supply/t/dp2
+      targets: .#cupboardTestOutputs
       preset: pull-request-and-branch
       trusted-public-key: cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
       nix-config: .#cupboardNixConfig
@@ -45,7 +66,7 @@ jobs:
   flakehub:
     name: flakehub
     if: github.event_name == 'push'
-    needs: publish
+    needs: [build, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -64,8 +85,8 @@ jobs:
           rolling: true
 
   # The publishing workflow accepts pushes to main and pull requests from this
-  # repository. Merge groups and pull requests from forks build the same
-  # targets here and publish nothing.
+  # repository. Merge groups and pull requests from forks build the targets of
+  # both stages here and publish nothing.
   plan:
     name: plan
     if: >-
@@ -96,8 +117,8 @@ jobs:
               'group_by(.cohort) | map({cohort: .[0].cohort, os: .[0].os, attrs: (map(.attr) | join(" "))})')
           printf 'jobs=%s\n' "${jobs}" >> "${GITHUB_OUTPUT}"
 
-  build:
-    name: build (${{ matrix.cohort }})
+  unpublished:
+    name: unpublished (${{ matrix.cohort }})
     needs: plan
     strategy:
       fail-fast: false
@@ -170,16 +191,18 @@ jobs:
 
   check:
     name: check
-    if: always()
-    needs: [publish, flakehub, plan, build, flake-check]
+    if: >-
+      always() && (github.event_name != 'pull_request' || github.event.action !=
+      'closed')
+    needs: [build, test, flakehub, plan, unpublished, flake-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     permissions: {}
     steps:
-      - name: Require a build to have passed and no job to have failed
+      - name: Require the targets to have been built and no job to have failed
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: >-
-          jq --exit-status '(.publish.result == "success" or .build.result ==
-          "success") and all(.[]; .result == "success" or .result == "skipped")'
-          <<< "${RESULTS}"
+          jq --exit-status '((.build.result == "success" and .test.result ==
+          "success") or .unpublished.result == "success") and all(.[]; .result
+          == "success" or .result == "skipped")' <<< "${RESULTS}"
