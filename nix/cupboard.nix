@@ -63,6 +63,13 @@
       name)
     (removeAttrs config.flake.packages.${system} ["default" "demo-capture"]);
 in {
-  flake.cupboardOutputs =
-    lib.concatMap (system: checkTargets system ++ packageTargets system) (lib.attrNames runners);
+  flake = {
+    cupboardOutputs =
+      lib.concatMap (system: checkTargets system ++ packageTargets system) (lib.attrNames runners);
+
+    # The jobs of a run ask the cache for their paths at the same moment, and
+    # the cache answers 503 for about ten seconds when that load is too high.
+    # Nix's default of five attempts ends within those ten seconds.
+    cupboardNixConfig = "download-attempts = 10\n";
+  };
 }
