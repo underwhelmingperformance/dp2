@@ -1091,7 +1091,7 @@
               Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
               win = Adw.ApplicationWindow(application=self)
               win.set_title("Depth Pro 2 Virtual Camera")
-              win.set_default_size(680, 540)
+              win.set_default_size(800, 650)
 
               header = Adw.HeaderBar()
               title = Adw.WindowTitle(
@@ -1181,6 +1181,7 @@
 
       stem = sys.argv[1]
       ready_file = pathlib.Path(sys.argv[2])
+      framerate = int(sys.argv[3])
       bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
       proxy = Gio.DBusProxy.new_sync(
           bus,
@@ -1198,7 +1199,7 @@
               (
                   stem,
                   {
-                      "framerate": GLib.Variant("i", 60),
+                      "framerate": GLib.Variant("i", framerate),
                       "draw-cursor": GLib.Variant("b", False),
                   },
               ),
@@ -1244,9 +1245,31 @@
       '';
     };
 
+    # The capture VM has no GPU, and its CPU estimates depth a few times a
+    # second. The capture therefore runs slowed down: the camera's video, GNOME
+    # Shell's animations and the script's pauses all take `demoSlowdown` times
+    # as long, so depth is ready for every frame, and `demoCapture` then plays
+    # the recording `demoSlowdown` times faster.
+    demoSlowdown = 24;
+    demoFramerate = 30;
+
+    # The Quick Settings menu with every effect is 1188 pixels tall.
+    demoResolution = {
+      x = 1280;
+      y = 1200;
+    };
+
+    demoVideo =
+      pkgs.runCommand "dp2-demo-video.webm" {
+        nativeBuildInputs = [pkgs.ffmpeg-headless];
+      } ''
+        ffmpeg -loglevel error -itsscale ${toString demoSlowdown} -i ${testVideo} \
+          -an -c:v copy "$out"
+      '';
+
     demoCaptureRaw = pkgs.testers.runNixOSTest {
       name = "dp2-gnome-demo-capture";
-      globalTimeout = 1200;
+      globalTimeout = 3600;
 
       nodes.machine = {pkgs, ...}: {
         imports = [self.nixosModules.default];
@@ -1254,10 +1277,12 @@
         virtualisation = {
           memorySize = 6144;
           cores = 4;
-          resolution = {
-            x = 1280;
-            y = 800;
-          };
+          resolution = demoResolution;
+          # The display's preferred mode comes from QEMU's VGA device. A
+          # `-global` for the device would stop QEMU from creating it.
+          qemu.options = [
+            "-device VGA,xres=${toString demoResolution.x},yres=${toString demoResolution.y}"
+          ];
         };
 
         users.users.alice = {
@@ -1345,7 +1370,33 @@
             shell_eval(f"{QS}.menu.open(false); {TOGGLE}.menu.open(false); 'ok'")
             shell_await("object", "Depth Camera Settings", "--has", "showing")
 
+        # Passthrough is the only effect of the demo that uses no depth.
+        depth_expected = True
+
+        def assert_depth_keeps_up():
+            status = dp2_await("status", 'status["depth_fps"] is not None')
+            print(
+                f"depth: {status['depth_fps']:.2f} of {status['current_fps']:.2f} frames per second, "
+                f"{status['last_inference_ms']} ms for the last estimate, "
+                f"{status['depth_age_ms']} ms old",
+                flush=True,
+            )
+            # The interfaces show their warning below 0.6. The frame rate is a
+            # smoothed value that one early frame raises for a moment, so a
+            # stricter limit here fails captures that show no warning.
+            assert status["depth_fps"] >= 0.6 * status["current_fps"], status
+            # The rate keeps its last value when depth maps stop arriving, so
+            # the newest frame's depth map must also be at most three frames
+            # old.
+            assert status["depth_age_ms"] <= ${toString (3 * 1000 * demoSlowdown / 30)}, status
+
+        def pause(seconds):
+            machine.sleep(seconds * ${toString demoSlowdown})
+            if depth_expected:
+                assert_depth_keeps_up()
+
         def switch_effect(effect_id, parameters=None, settle=2):
+            global depth_expected
             params = " ".join(
                 f"--param {shlex.quote(key)}={shlex.quote(value)}"
                 for key, value in (parameters or {}).items()
@@ -1356,13 +1407,20 @@
                 as_alice(f"dp2 set-effect custom {shlex.quote(effect_id)} {params}")
             dp2_await("status", f'status["active_effect"]["id"] == "{effect_id}"')
             wait_new_frames(settle)
-            # A pause in the recording.
-            machine.sleep(2)
+            depth_expected = effect_id != "passthrough"
+            if depth_expected:
+                assert_depth_keeps_up()
+            pause(3)
 
         machine.wait_for_unit("display-manager.service")
         machine.wait_for_file("/run/user/1000/wayland-0")
         machine.wait_for_unit("default.target", "alice")
         machine.wait_for_file("/run/user/1000/uk.org.orangesquash.dp2")
+
+        # The capture takes longer than the idle delay, after which GNOME
+        # locks the screen and disables extensions.
+        as_alice("gsettings set org.gnome.desktop.session idle-delay 0")
+        as_alice("gsettings set org.gnome.desktop.screensaver lock-enabled false")
 
         leave_startup_overview()
 
@@ -1370,8 +1428,20 @@
         as_alice("gnome-extensions enable dp2@orangesquash.org.uk")
         shell_await("extension", "dp2@orangesquash.org.uk")
 
+        # The slowdown factor of St applies to every animation of the Shell.
+        # The clock would run fast in the finished video, so a label with the
+        # time at the start replaces it.
+        shell_eval(
+            "const St = imports.gi.St; "
+            "St.Settings.get().slow_down_factor = ${toString demoSlowdown}; "
+            "const clock = Main.panel.statusArea.dateMenu._clockDisplay; "
+            "const fixed = new St.Label({text: clock.text, y_align: imports.gi.Clutter.ActorAlign.CENTER}); "
+            "clock.get_parent().insert_child_above(fixed, clock); "
+            "clock.hide(); 'ok'"
+        )
+
         # Importing a looping video starts dp2 through socket activation.
-        as_alice("dp2 import-video '${testVideo}'")
+        as_alice("dp2 import-video '${demoVideo}'")
         dp2_await("status", 'status["state"] == "streaming"')
         open_menu()
         wait_new_frames(2)
@@ -1384,25 +1454,28 @@
             "dp2-demo-viewer"
         )
         shell_await("object", "Depth Pro 2 Virtual Camera", "--application", "", "--has", "showing")
-        shell_eval("let w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'); if (w) w.move_frame(false, 48, 96); 'ok'")
+        shell_eval("let w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Depth Pro 2 Virtual Camera'); if (w) w.move_frame(false, 36, 290); 'ok'")
         open_menu()
         wait_new_frames(2)
 
-        # Start native 60fps GNOME Shell Wayland compositor screencast.
+        # GNOME Shell records its own screen. The finished video plays
+        # ${toString demoSlowdown} times faster, so a low rate here is enough.
+        assert_depth_keeps_up()
         as_alice(
             "systemd-run --user --unit=dp2-demo-recorder --collect "
             "--setenv=WAYLAND_DISPLAY=wayland-0 "
-            "dp2-demo-recorder /tmp/dp2-screencast /tmp/dp2-recorder-ready"
+            "dp2-demo-recorder /tmp/dp2-screencast /tmp/dp2-recorder-ready "
+            "${toString (builtins.ceil (2.0 * demoFramerate / demoSlowdown))}"
         )
         machine.wait_for_file("/tmp/dp2-recorder-ready")
         recorded_path = machine.succeed("cat /tmp/dp2-recorder-ready").strip()
 
         # 1. Depth Map (Turbo) and grouped menus
         machine.screenshot("gnome-effect-depth-map")
-        machine.sleep(2)
+        pause(2)
 
         open_menu()
-        machine.sleep(2)
+        pause(2)
         machine.screenshot("gnome-effects-menu")
         shell_eval(f"{QS}.menu.close(false); 'ok'")
 
@@ -1413,7 +1486,7 @@
         )
         shell_await("object", "Allow Model Downloads", "--application", "dp2-settings", "--has", "showing")
         # A pause in the recording.
-        machine.sleep(2)
+        pause(2)
         machine.screenshot("gnome-models-menu")
         as_alice(
             "gdbus call --session --dest uk.org.orangesquash.dp2.Settings "
@@ -1422,11 +1495,11 @@
         )
         shell_await("object", "Options", "--application", "dp2-settings", "--has", "showing")
         # A pause in the recording.
-        machine.sleep(2)
+        pause(2)
         machine.screenshot("gnome-settings-effects")
         machine.succeed("pkill -u alice -f dp2-settings || true")
         open_menu()
-        machine.sleep(1)
+        pause(1)
 
         # 2. Background Blur
         switch_effect("background-blur", {"blur_radius": "16"})
@@ -1467,7 +1540,7 @@
         # 11. Passthrough (original feed)
         switch_effect("passthrough")
         machine.screenshot("gnome-effect-passthrough")
-        machine.sleep(2)
+        pause(2)
 
         # Stop screencast cleanly and export the recorded video into $out.
         # systemctl stop returns once the unit has stopped.
@@ -1486,15 +1559,17 @@
         raw_video="$(find ${demoCaptureRaw} -maxdepth 1 -type f \( -name 'dp2-screencast.*' \) | head -n 1)"
         test -n "$raw_video"
 
-        ffmpeg -y -i "$raw_video" \
-          -vf "scale=800:-1:flags=lanczos" \
-          -c:v libwebp \
-          -lossless 0 \
-          -compression_level 6 \
-          -q:v 52 \
-          -loop 0 \
-          -fps_mode passthrough \
-          "$out/gnome-demo.webp"
+        # An animated AVIF is a video stream in an image file, which GitHub
+        # shows in a README. An animated WebP of the same frames is four times
+        # the size, because WebP encodes every frame as a still image.
+        ffmpeg -y -loglevel error -i "$raw_video" \
+          -vf "setpts=PTS/${toString demoSlowdown},fps=${toString demoFramerate},format=yuv420p" \
+          -c:v libsvtav1 \
+          -preset 6 \
+          -crf 36 \
+          -g 300 \
+          -f avif \
+          "$out/gnome-demo.avif"
       '';
     vmDmaBufCaptureTest = pkgs.testers.runNixOSTest {
       name = "dp2-dma-buf-capture";

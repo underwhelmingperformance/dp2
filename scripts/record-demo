@@ -14,9 +14,9 @@ mkdir -p "${OUT_DIR}"
 echo "Building GNOME desktop demo capture VM for ${SYSTEM}..."
 STORE_PATH="$(nix build --no-link --print-out-paths --print-build-logs ".#packages.${SYSTEM}.demo-capture")"
 
-rm -f "${OUT_DIR}"/*.png "${OUT_DIR}"/*.gif "${OUT_DIR}"/*.mp4 "${OUT_DIR}"/*.webm "${OUT_DIR}"/*.webp
+rm -f "${OUT_DIR}"/*.png "${OUT_DIR}"/*.gif "${OUT_DIR}"/*.mp4 "${OUT_DIR}"/*.webm "${OUT_DIR}"/*.webp "${OUT_DIR}"/*.avif
 shopt -s nullglob
-for asset in "${STORE_PATH}"/*.{png,webp,mp4,webm,gif}; do
+for asset in "${STORE_PATH}"/*.{png,avif,webp,mp4,webm,gif}; do
   cp "${asset}" "${OUT_DIR}/"
 done
 chmod 0644 "${OUT_DIR}"/*
