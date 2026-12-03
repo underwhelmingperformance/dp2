@@ -112,6 +112,19 @@
       pkgs.pkg-config
       pkgs.rustPlatform.bindgenHook
     ];
+
+    # rustc writes the absolute path of each source file into panic messages
+    # and debug information, and generated sources are in the build directory.
+    # Nix gives every build a directory of its own, which only its Linux
+    # sandbox presents as `/build`, so without this flag two builds on macOS
+    # or outside the sandbox produce different binaries.
+    #
+    # A wrapper adds the flag because Cargo recompiles every crate when
+    # RUSTFLAGS change, and the dependencies are built in another derivation,
+    # which has another directory.
+    remapBuildDirectory = pkgs.writeShellScript "rustc-remap-build-directory" ''
+      exec "$@" --remap-path-prefix="$NIX_BUILD_TOP=/build"
+    '';
   in {
     dp2 = {
       inherit craneLib rustfmtNightly rustToolchain;
@@ -131,6 +144,7 @@
           };
           strictDeps = true;
           cargoExtraArgs = "--locked --workspace";
+          RUSTC_WRAPPER = remapBuildDirectory;
           nativeBuildInputs = linuxNativeBuildInputs;
           buildInputs = linuxBuildInputs;
         }
