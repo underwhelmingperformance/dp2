@@ -18,6 +18,7 @@
         check-added-large-files = {
           enable = true;
           args = ["--maxkb=4096"];
+          excludes = ["^docs/demos/"];
         };
         check-yaml.enable = true;
         end-of-file-fixer.enable = true;
