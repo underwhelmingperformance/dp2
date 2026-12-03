@@ -262,12 +262,12 @@ _: {
         dp2-unwrapped = dp2Unwrapped;
         dp2-test-camera = dp2TestCamera;
         dp2-test-hub = dp2TestHub;
-        dp2-settings = dp2Settings;
         dp2-wire-ts = dp2WireTs;
-        gnome-shell-extension = gnomeShellExtension;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        dp2-settings = dp2Settings;
         dp2-shell-preview = shellPreview;
+        gnome-shell-extension = gnomeShellExtension;
         onnxruntime-webgpu = pkgs.callPackage ./onnxruntime-webgpu.nix {};
       }
       // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
