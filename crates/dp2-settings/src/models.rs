@@ -245,7 +245,12 @@ fn size_state(
                 .find(|model| job.model.as_deref() == Some(model.id.as_str()))
                 .map(|target| (job, target))
         })
-        .min_by_key(|(job, _)| job.kind == JobKindInfo::MakeVariant);
+        .min_by_key(|(job, _)| {
+            (
+                job.state != JobStateInfo::Running,
+                job.kind == JobKindInfo::MakeVariant,
+            )
+        });
     if let Some((job, target)) = busy {
         let stage = (job.state == JobStateInfo::Running).then(|| {
             job.stage.unwrap_or(match (job.kind, target.state) {
@@ -391,6 +396,50 @@ mod tests {
                     total: Some(100),
                 }),
                 Some(ModelSize::Small)
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::while_optimising(JobStateInfo::Running, 4, Some(JobStageInfo::Optimising))]
+    #[case::after_optimising(JobStateInfo::Finished, 7, None)]
+    fn the_row_shows_the_job_that_is_running_before_a_waiting_selection(
+        #[case] variant_state: JobStateInfo,
+        #[case] shown: u64,
+        #[case] stage: Option<JobStageInfo>,
+    ) {
+        let mut models = catalogue(&["s", "s-stream4"]);
+        models.jobs = vec![
+            ModelJobInfo {
+                state: JobStateInfo::Waiting,
+                ..job(7, JobKindInfo::SelectModel, "s-stream4", None)
+            },
+            ModelJobInfo {
+                state: variant_state,
+                stage: Some(JobStageInfo::Optimising),
+                ..job(4, JobKindInfo::MakeVariant, "s", None)
+            },
+        ];
+
+        let view = ModelsView::new(&models, Some("s"));
+
+        assert_eq!(
+            (
+                view.steady,
+                view.size(ModelSize::Small).map(|row| row.state.clone())
+            ),
+            (
+                SteadySwitch {
+                    requested: true,
+                    running: false,
+                    job: Some(7)
+                },
+                Some(SizeState::Busy {
+                    job: shown,
+                    stage,
+                    received: None,
+                    total: None
+                }),
             )
         );
     }
