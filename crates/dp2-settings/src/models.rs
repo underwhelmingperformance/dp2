@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use dp2_varlink::{
-    DownloadPolicyInfo, JobKindInfo, JobResultInfo, JobStateInfo, ModelInfo, ModelJobInfo,
-    ModelStateInfo, ModelTierInfo, ModelsStateReply,
+    DownloadPolicyInfo, JobKindInfo, JobResultInfo, JobStageInfo, JobStateInfo, ModelInfo,
+    ModelJobInfo, ModelStateInfo, ModelTierInfo, ModelsStateReply,
 };
 
 /// A model size that the settings offer. Each size has a steady file, which
@@ -42,9 +42,8 @@ pub(crate) enum SizeState {
     Busy {
         /// The job.
         job: u64,
-        /// Whether the job downloads the file, as opposed to loading a file
-        /// that is on disk.
-        downloading: bool,
+        /// The running stage. A queued job has none.
+        stage: Option<JobStageInfo>,
         /// Bytes received so far.
         received: Option<u64>,
         /// The size of the download.
@@ -236,16 +235,28 @@ fn size_state(
     wanted: &ModelInfo,
     active: Option<&ModelInfo>,
 ) -> SizeState {
-    let busy = models.jobs.iter().find_map(|job| {
-        let target = files
-            .iter()
-            .find(|model| job.model.as_deref() == Some(model.id.as_str()))?;
-        (job.state != JobStateInfo::Finished).then_some((job, target))
-    });
+    let busy = models
+        .jobs
+        .iter()
+        .filter(|job| job.state != JobStateInfo::Finished)
+        .filter_map(|job| {
+            files
+                .iter()
+                .find(|model| job.model.as_deref() == Some(model.id.as_str()))
+                .map(|target| (job, target))
+        })
+        .min_by_key(|(job, _)| job.kind == JobKindInfo::MakeVariant);
     if let Some((job, target)) = busy {
+        let stage = (job.state == JobStateInfo::Running).then(|| {
+            job.stage.unwrap_or(match (job.kind, target.state) {
+                (JobKindInfo::MakeVariant, _) => JobStageInfo::Optimising,
+                (_, ModelStateInfo::Remote) => JobStageInfo::Downloading,
+                _ => JobStageInfo::Preparing,
+            })
+        });
         return SizeState::Busy {
             job: job.id,
-            downloading: target.state == ModelStateInfo::Remote,
+            stage,
             received: job.received_bytes,
             total: job.total_bytes,
         };
@@ -375,7 +386,7 @@ mod tests {
                 },
                 Some(&SizeState::Busy {
                     job: 7,
-                    downloading: true,
+                    stage: Some(JobStageInfo::Downloading),
                     received: Some(10),
                     total: Some(100),
                 }),

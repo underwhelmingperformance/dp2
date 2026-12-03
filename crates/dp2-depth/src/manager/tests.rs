@@ -11,7 +11,7 @@ use assert_matches::assert_matches;
 use dp2_core::{
     ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, DownloadPolicy,
     EstimatorSink, ExecutionProvider, InputFrames, JobEnd, JobHandle, JobId, JobPhase, JobProgress,
-    JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
+    JobStage, JobSubscription, JobTarget, ModelControl, ModelControlError, ModelId, ModelJob,
     ModelJobOutcome, ModelOutcome, ModelRefreshReport, ModelRefreshStatus, ModelState, SourceStop,
     UserSettings, VideoFrame,
     testing::{FakeDepthEstimator, FakeSettingsStore},
@@ -902,6 +902,7 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
 
     let JobHandle { job, mut updates } = manager.select_model(&ModelId::new("s"))?;
     tokio::task::spawn_blocking(move || started_rx.recv()).await??;
+    let preparing = manager.snapshot();
     manager.cancel_job(job.id)?;
     // The test runtime has one thread, so yielding lets the manager's task
     // handle the cancel request before the check.
@@ -913,8 +914,21 @@ async fn cancelling_during_the_load_ends_the_job_after_the_load_without_installi
     runner.abort();
 
     assert_eq!(
-        (finished_during_load, ended, sink.installed()),
         (
+            preparing.models.first().map(|model| model.state),
+            preparing.jobs,
+            finished_during_load,
+            ended,
+            sink.installed()
+        ),
+        (
+            Some(ModelState::Local),
+            vec![ModelJob {
+                phase: JobPhase::Running {
+                    stage: Some(JobStage::Preparing)
+                },
+                ..job.clone()
+            }],
             false,
             finished(&job, canceled("cancelled on request")),
             Vec::new(),
@@ -1440,7 +1454,9 @@ async fn a_restart_of_the_installed_model_is_a_job(
             vec![ModelJob {
                 id: job.id,
                 target: JobTarget::RestartModel(ModelId::new("s")),
-                phase: JobPhase::Running { progress: None },
+                phase: JobPhase::Running {
+                    stage: Some(JobStage::Preparing)
+                },
                 refresh_results: Vec::new(),
             }],
             Some(finished(&job, end)),
@@ -1907,7 +1923,7 @@ async fn a_backend_that_uses_variants_gets_one_made(
         let sink: Arc<dyn EstimatorSink> = sink;
         let after_reselection = manager
             .inner
-            .make_variant(&id, &CancelHandle::default(), &sink)
+            .make_variant(JobId::from(1), &id, &CancelHandle::default(), &sink)
             .await;
         assert_eq!(after_reselection, JobEnd::Done);
     }

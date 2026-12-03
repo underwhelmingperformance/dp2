@@ -4,7 +4,7 @@
 
 use dp2_varlink::{
     CameraStateInfo, ComputeDeviceInfo, EffectInfo, ExecutionProviderInfo, JobKindInfo,
-    JobStateInfo, ModelJobInfo, StatusSnapshot,
+    JobStageInfo, JobStateInfo, ModelJobInfo, StatusSnapshot,
 };
 
 use crate::models::{ModelSize, ModelsView, SizeState};
@@ -85,16 +85,22 @@ pub(crate) fn loading_model(
     effects: &[EffectInfo],
     jobs: &[ModelJobInfo],
 ) -> bool {
-    let running = |kind| {
-        jobs.iter()
-            .any(|job| job.kind == kind && job.state != JobStateInfo::Finished)
-    };
     match status.state {
-        CameraStateInfo::WaitingForModel => {
-            running(JobKindInfo::SelectModel) || running(JobKindInfo::RestartModel)
-        }
+        CameraStateInfo::WaitingForModel => jobs.iter().any(|job| {
+            job.state == JobStateInfo::Running
+                && job.stage.map_or(
+                    matches!(
+                        job.kind,
+                        JobKindInfo::SelectModel | JobKindInfo::RestartModel
+                    ),
+                    |stage| stage == JobStageInfo::Preparing,
+                )
+        }),
         CameraStateInfo::Streaming => {
-            needs_depth(status, effects) && running(JobKindInfo::RestartModel)
+            needs_depth(status, effects)
+                && jobs.iter().any(|job| {
+                    job.kind == JobKindInfo::RestartModel && job.state == JobStateInfo::Running
+                })
         }
         CameraStateInfo::Stopped
         | CameraStateInfo::Standby

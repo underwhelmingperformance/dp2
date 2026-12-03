@@ -394,15 +394,16 @@ fn user_compiled_model_dir() -> Option<PathBuf> {
     default_compiled_model_dir(xdg_cache.as_deref(), home.as_deref())
 }
 
-/// Logs a followed model job at info level when its state changes and when
-/// its download passes another percent.
+/// Logs changes to a followed job's state, stage and download percentage.
 fn job_logger() -> impl FnMut(&ModelJobInfo) {
     let mut last_state = None;
     let mut last_percent = None;
     move |job| {
-        if last_state != Some(job.state) {
-            last_state = Some(job.state);
-            info!(job = job.id, state = ?job.state, model = job.model, "model job update");
+        let state = (job.state, job.stage);
+        if last_state != Some(state) {
+            last_state = Some(state);
+            last_percent = None;
+            info!(job = job.id, state = ?job.state, stage = ?job.stage, model = job.model, "model job update");
         }
         if let (Some(received), Some(total)) = (job.received_bytes, job.total_bytes)
             && total > 0
@@ -1510,6 +1511,7 @@ mod tests {
             kind: dp2_varlink::JobKindInfo::RefreshModels,
             model: None,
             state: dp2_varlink::JobStateInfo::Finished,
+            stage: None,
             result: Some(JobResultInfo::Done),
             received_bytes: None,
             total_bytes: None,
@@ -1566,6 +1568,7 @@ mod tests {
             kind: dp2_varlink::JobKindInfo::RefreshModels,
             model: None,
             state: dp2_varlink::JobStateInfo::Finished,
+            stage: None,
             result: Some(JobResultInfo::Done),
             received_bytes: None,
             total_bytes: None,

@@ -33,19 +33,23 @@ export type ToggleSubtitle =
  */
 export function loadingModel(state: DaemonState): boolean {
   const status = state.status;
-  const running = new Set(
-    (state.models?.jobs ?? [])
-      .filter((job) => job.state !== "finished")
-      .map((job) => job.kind),
+  const running = (state.models?.jobs ?? []).filter(
+    (job) => job.state === "running",
   );
   if (status?.state === "waiting_for_model") {
-    return running.has("select_model") || running.has("restart_model");
+    return running.some((job) =>
+      job.stage === null
+        ? job.kind === "select_model" || job.kind === "restart_model"
+        : job.stage === "preparing",
+    );
   }
   const needsDepth = state.effects.some(
     (effect) => effect.id === status?.active_effect.id && effect.requires_depth,
   );
   return (
-    status?.state === "streaming" && needsDepth && running.has("restart_model")
+    status?.state === "streaming" &&
+    needsDepth &&
+    running.some((job) => job.kind === "restart_model")
   );
 }
 

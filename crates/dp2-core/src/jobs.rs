@@ -240,6 +240,18 @@ pub struct JobProgress {
     pub total_bytes: Option<u64>,
 }
 
+/// What a running model job is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStage {
+    /// Fetching the model file. Byte counts may be unavailable.
+    Downloading(Option<JobProgress>),
+    /// Loading the model into an inference session.
+    Preparing,
+    /// Building or checking a model variant.
+    Optimising,
+}
+
 /// Where a [`ModelJob`] is in its lifecycle. A job moves from waiting to
 /// running to finished, and a waiting job can also finish directly when it is
 /// cancelled.
@@ -250,8 +262,8 @@ pub enum JobPhase {
     Waiting,
     /// In progress.
     Running {
-        /// Progress of the current download, if one is running.
-        progress: Option<JobProgress>,
+        /// Current work, if the job has started a stage.
+        stage: Option<JobStage>,
     },
     /// Complete.
     Finished(JobEnd),
@@ -276,29 +288,49 @@ impl JobPhase {
         }
     }
 
+    /// Returns the current stage of a running job, if known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobPhase, JobStage};
+    ///
+    /// let phase = JobPhase::Running {
+    ///     stage: Some(JobStage::Preparing),
+    /// };
+    /// assert_eq!(phase.stage(), Some(JobStage::Preparing));
+    /// ```
+    #[must_use]
+    pub const fn stage(&self) -> Option<JobStage> {
+        match self {
+            Self::Running { stage } => *stage,
+            Self::Waiting | Self::Finished(_) => None,
+        }
+    }
+
     /// Returns the progress of the current download, if the job is running
     /// one.
     ///
     /// # Examples
     ///
     /// ```
-    /// use dp2_core::{JobPhase, JobProgress};
+    /// use dp2_core::{JobPhase, JobProgress, JobStage};
     ///
     /// let progress = JobProgress {
     ///     received_bytes: 1,
     ///     total_bytes: None,
     /// };
     /// let phase = JobPhase::Running {
-    ///     progress: Some(progress),
+    ///     stage: Some(JobStage::Downloading(Some(progress))),
     /// };
     /// assert_eq!(phase.progress(), Some(progress));
     /// assert_eq!(JobPhase::Waiting.progress(), None);
     /// ```
     #[must_use]
     pub const fn progress(&self) -> Option<JobProgress> {
-        match self {
-            Self::Running { progress } => *progress,
-            Self::Waiting | Self::Finished(_) => None,
+        match self.stage() {
+            Some(JobStage::Downloading(progress)) => progress,
+            _ => None,
         }
     }
 
@@ -685,7 +717,7 @@ impl<T> JobBoard<T> {
     /// let id = board.create(JobTarget::RefreshModels, ()).job.id;
     /// assert_eq!(
     ///     board.start(id).map(|job| job.phase),
-    ///     Some(JobPhase::Running { progress: None })
+    ///     Some(JobPhase::Running { stage: None })
     /// );
     /// assert_eq!(board.start(id), None);
     /// ```
@@ -694,7 +726,7 @@ impl<T> JobBoard<T> {
             if job.phase != JobPhase::Waiting {
                 return false;
             }
-            job.phase = JobPhase::Running { progress: None };
+            job.phase = JobPhase::Running { stage: None };
             true
         })
     }
@@ -724,11 +756,39 @@ impl<T> JobBoard<T> {
     /// );
     /// ```
     pub fn set_progress(&mut self, id: JobId, progress: Option<JobProgress>) -> Option<ModelJob> {
+        self.set_stage(
+            id,
+            progress.map(|progress| JobStage::Downloading(Some(progress))),
+        )
+    }
+
+    /// Records the current stage of the running job `id` and returns the job.
+    /// Returns `None` if the job is no longer running or the stage is
+    /// unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dp2_core::{JobBoard, JobStage, JobTarget};
+    ///
+    /// let mut board = JobBoard::new();
+    /// let id = board.create(JobTarget::RefreshModels, ()).job.id;
+    /// board.start(id);
+    /// let job = board.set_stage(id, Some(JobStage::Preparing));
+    /// assert_eq!(
+    ///     job.and_then(|job| job.phase.stage()),
+    ///     Some(JobStage::Preparing)
+    /// );
+    /// ```
+    pub fn set_stage(&mut self, id: JobId, stage: Option<JobStage>) -> Option<ModelJob> {
         self.active.get(&id)?.cell.update(|job| {
-            let JobPhase::Running { progress: current } = &mut job.phase else {
+            let JobPhase::Running { stage: current } = &mut job.phase else {
                 return false;
             };
-            *current = progress;
+            if *current == stage {
+                return false;
+            }
+            *current = stage;
             true
         })
     }
@@ -926,9 +986,9 @@ mod tests {
                     board.jobs(),
                 ),
                 (
-                    Some(JobPhase::Running { progress: None }),
+                    Some(JobPhase::Running { stage: None }),
                     Some(JobPhase::Running {
-                        progress: Some(progress(4)),
+                        stage: Some(JobStage::Downloading(Some(progress(4)))),
                     }),
                     finished,
                     None,
@@ -958,8 +1018,8 @@ mod tests {
         assert_eq!(seen, Some(JobPhase::Finished(canceled)));
     }
 
-    /// A change that the job's phase does not allow returns `None`, leaves
-    /// the job unchanged, and publishes nothing to subscribers.
+    /// The board rejects changes that the current phase forbids. Subscribers
+    /// continue waiting for a change.
     #[rstest]
     #[case::start_twice(true, |board: &mut JobBoard, id| board.start(id))]
     #[case::progress_while_waiting(false, |board: &mut JobBoard, id| {

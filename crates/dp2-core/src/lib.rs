@@ -64,7 +64,7 @@ pub use hardware_jpeg::{DecodedJpeg, HardwareDecodeError, HardwareJpegDecoder, P
 pub use idle::{IdleDelay, IdleDelayError};
 pub use jobs::{
     DownloadPolicy, JobBoard, JobEnd, JobHandle, JobId, JobKind, JobPhase, JobProgress, JobResult,
-    JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
+    JobStage, JobState, JobSubscription, JobTarget, ModelJob, ModelsSnapshot,
 };
 pub use motion::{
     DepthFollower, LumaPyramid, MotionCompensation, MotionField, MotionVector, PyramidLayout,

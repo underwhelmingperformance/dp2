@@ -72,3 +72,28 @@ it("forgets a finished download", () => {
     download: null,
   });
 });
+
+it("removes the download indicator once the cached model starts preparing", () => {
+  const ledger = new JobLedger();
+  const running = job({
+    id: 5,
+    model: "s-stream4",
+    stage: "downloading",
+    received_bytes: 10,
+    total_bytes: 100,
+  });
+  ledger.update(models(catalogue(), [running]));
+  const downloading = ledger.download;
+
+  const failures = ledger.update(
+    models(catalogue(["s-stream4"]), [
+      job({ id: 5, model: "s-stream4", stage: "preparing" }),
+    ]),
+  );
+
+  expect({ downloading, preparing: ledger.download, failures }).toStrictEqual({
+    downloading: { model: "s-stream4", fraction: 0.1 },
+    preparing: null,
+    failures: [],
+  });
+});

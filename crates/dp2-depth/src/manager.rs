@@ -11,9 +11,10 @@ use std::{
 use dp2_core::{
     ActiveModel, ChangeNotifier, ChangeSubscription, DepthError, DepthEstimator, Dimensions,
     DownloadPolicy, ErrorCause, EstimatorSink, ExecutionProvider, InputFrames, JobBoard, JobEnd,
-    JobHandle, JobId, JobKind, JobPhase, JobProgress, JobTarget, ModelControl, ModelControlError,
-    ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelOutcome, ModelRefreshReport,
-    ModelRefreshStatus, ModelState, ModelsSnapshot, SettingsStore, SourceStop, UserSettings,
+    JobHandle, JobId, JobKind, JobPhase, JobProgress, JobStage, JobTarget, ModelControl,
+    ModelControlError, ModelDescriptor, ModelId, ModelJob, ModelJobOutcome, ModelOutcome,
+    ModelRefreshReport, ModelRefreshStatus, ModelState, ModelsSnapshot, SettingsStore, SourceStop,
+    UserSettings,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -375,6 +376,9 @@ impl RestartObserver for ModelRestarts {
             .board
             .create(JobTarget::RestartModel(self.model.clone()), Arc::default());
         state.board.start(handle.job.id);
+        state
+            .board
+            .set_stage(handle.job.id, Some(JobStage::Preparing));
         drop(state);
         self.changes.notify();
         info!(job = %handle.job.id, model = %self.model, "restarting the inference process");
@@ -1090,7 +1094,7 @@ impl<S: ModelSource> Inner<S> {
             // A restart job starts running when the manager creates it, so it
             // never reaches the queue.
             JobTarget::RestartModel(_) => return,
-            JobTarget::MakeVariant(model) => self.make_variant(model, &cancel, sink).await,
+            JobTarget::MakeVariant(model) => self.make_variant(id, model, &cancel, sink).await,
         };
         let end = cancel
             .reason()
@@ -1125,6 +1129,9 @@ impl<S: ModelSource> Inner<S> {
         sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
         let path = self.obtain(job, model, cancel).await?;
+        self.change()
+            .board
+            .set_stage(job, Some(JobStage::Preparing));
         self.install(model, path, Activation::Always, cancel, sink)
             .await
     }
@@ -1142,6 +1149,9 @@ impl<S: ModelSource> Inner<S> {
         if !lock(&self.state).is_idle() {
             return Ok(());
         }
+        self.change()
+            .board
+            .set_stage(job, Some(JobStage::Preparing));
         self.install(model, path, Activation::IfIdle, cancel, sink)
             .await
     }
@@ -1163,6 +1173,14 @@ impl<S: ModelSource> Inner<S> {
                 let cache = self.cache.as_ref().ok_or_else(|| JobEnd::Failed {
                     message: format!("no model cache is configured to download '{model}'"),
                 })?;
+                {
+                    let mut state = self.change();
+                    if !state.is_local(model) {
+                        state
+                            .board
+                            .set_stage(job, Some(JobStage::Downloading(None)));
+                    }
+                }
                 let progress = |received, total| self.report_progress(job, received, total);
                 let path = tokio::select! {
                     biased;
@@ -1291,6 +1309,7 @@ impl<S: ModelSource> Inner<S> {
     /// on that provider.
     async fn make_variant(
         &self,
+        job: JobId,
         model: &ModelId,
         cancel: &CancelHandle,
         sink: &Arc<dyn EstimatorSink>,
@@ -1326,6 +1345,9 @@ impl<S: ModelSource> Inner<S> {
                 debug!(%model, %provider, ?check, "the backend already rejected the variant");
                 return JobEnd::Done;
             }
+            self.change()
+                .board
+                .set_stage(job, Some(JobStage::Optimising));
             match self
                 .build_variant(model, kind, provider, &environment, cancel)
                 .await
@@ -1339,6 +1361,9 @@ impl<S: ModelSource> Inner<S> {
             execution_provider: provider.into(),
             ..self.catalog.config_for(path)
         };
+        self.change()
+            .board
+            .set_stage(job, Some(JobStage::Optimising));
         let loaded = match self.load(model, variant_config, sink).await {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -1458,7 +1483,7 @@ impl<S: ModelSource> Inner<S> {
             let (status, message) = match refreshed {
                 Ok(RefreshOutcome::Updated { path, .. }) => (
                     ModelRefreshStatus::Updated,
-                    self.reload(entry, path, sink).await,
+                    self.reload(job, entry, path, sink).await,
                 ),
                 Ok(RefreshOutcome::UpToDate { .. }) => (ModelRefreshStatus::UpToDate, None),
                 Ok(RefreshOutcome::FallbackToCached { warning, .. }) => {
@@ -1484,6 +1509,7 @@ impl<S: ModelSource> Inner<S> {
     /// keeps the previous version.
     async fn reload(
         &self,
+        job: JobId,
         entry: &ModelEntry,
         path: PathBuf,
         sink: &Arc<dyn EstimatorSink>,
@@ -1492,6 +1518,9 @@ impl<S: ModelSource> Inner<S> {
         if lock(&self.state).installed.as_ref() != Some(id) {
             return None;
         }
+        self.change()
+            .board
+            .set_stage(job, Some(JobStage::Preparing));
         match self.load(id, self.catalog.config_for(path), sink).await {
             Ok(loaded) => {
                 let mut state = self.change();
@@ -1520,6 +1549,7 @@ impl<S: ModelSource> Inner<S> {
     /// on the model.
     fn record_refresh(&self, job: JobId, report: ModelRefreshReport) {
         let mut state = self.change();
+        state.board.set_stage(job, None);
         let refreshed = matches!(
             report.status,
             ModelRefreshStatus::Updated | ModelRefreshStatus::UpToDate

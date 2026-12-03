@@ -46,7 +46,7 @@ impl PreviewView {
             .visible(false)
             .build();
         loading.append(&adw::Spinner::new());
-        loading.append(&gtk::Label::new(Some(&gettext("Loading the model…"))));
+        loading.append(&gtk::Label::new(Some(&gettext("Preparing depth model"))));
         let frame = gtk::Overlay::builder().child(&picture).build();
         frame.add_overlay(&loading);
         let root = gtk::Stack::builder()

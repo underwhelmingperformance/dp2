@@ -63,6 +63,21 @@ it.each([
     { checked: true, subtitle: { kind: "loading_model" } },
   ],
   [
+    "the first model is cached and preparing",
+    {
+      status: status({ state: "waiting_for_model" }),
+      models: models(catalogue(["s-stream4"]), [
+        job({
+          id: 1,
+          kind: "download_model",
+          model: "s-stream4",
+          stage: "preparing",
+        }),
+      ]),
+    },
+    { checked: true, subtitle: { kind: "loading_model" } },
+  ],
+  [
     "the effect waits for the model's process to start again",
     {
       status: status({ state: "waiting_for_model" }),

@@ -322,6 +322,29 @@ mod tests {
         format!("{}{disabled}", widget.type_().name())
     }
 
+    #[gtk::test]
+    #[ignore = "needs a display; `nix flake check` runs it under Xvfb"]
+    fn the_first_model_shows_preparation_after_download() {
+        let (page, _, _window, _actions) = page();
+        let mut state = SettingsState::default();
+        let mut models = catalogue(&["s-stream4"]);
+        models
+            .jobs
+            .push(job(1, JobKindInfo::DownloadModel, "s-stream4", None));
+        state.apply(Event::Models(models));
+
+        page.render_models(&state);
+
+        let tooltips: Vec<_> = page.sizes[0]
+            .suffix
+            .borrow()
+            .iter()
+            .filter_map(gtk::Widget::tooltip_text)
+            .map(|text| text.to_string())
+            .collect();
+        assert_eq!(tooltips, ["Preparing depth model", "Cancel"]);
+    }
+
     fn shown(page: &ModelsPage, window: &adw::ApplicationWindow) -> Shown {
         let revealed = page.banner.is_revealed();
         Shown {
