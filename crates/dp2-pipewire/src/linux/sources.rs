@@ -68,17 +68,21 @@ impl SourceList {
     }
 
     /// Records the registry global `id` if `property` describes a camera.
-    pub(super) fn add_global<'a>(&self, id: u32, property: impl Fn(&str) -> Option<&'a str>) {
-        let Some(camera) = camera_from_properties(property) else {
-            return;
-        };
+    pub(super) fn add_global<'a>(
+        &self,
+        id: u32,
+        property: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<SourceName> {
+        let camera = camera_from_properties(property)?;
         let mut state = self.lock();
         if state.own_nodes.contains(camera.name.as_str()) {
-            return;
+            return None;
         }
+        let name = camera.name.clone();
         state.cameras.insert(id, camera);
         drop(state);
         self.changes.notify();
+        Some(name)
     }
 
     /// Forgets the registry global `id`.

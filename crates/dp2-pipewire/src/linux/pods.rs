@@ -48,7 +48,17 @@ const CAPTURE_LAYOUTS: [VideoFormat; 9] = [
 /// therefore collapse to a single default layout. With one offer per layout,
 /// the camera sends JPEG frames only when it has no raw layout at the default
 /// size and rate.
-pub(super) fn build_capture_format_pods() -> Result<Vec<Vec<u8>>, PipeWireError> {
+pub(super) fn build_capture_format_pods(
+    mode: Option<VideoMode>,
+) -> Result<Vec<Vec<u8>>, PipeWireError> {
+    let size = mode.map_or_else(capture_size, |mode| {
+        spa::pod::property!(FormatProperties::VideoSize, Rectangle, mode.size())
+    });
+    let rate = mode
+        .and_then(VideoMode::fraction)
+        .map_or_else(capture_framerate, |rate| {
+            spa::pod::property!(FormatProperties::VideoFramerate, Fraction, rate)
+        });
     let mut pods = CAPTURE_LAYOUTS
         .into_iter()
         .map(|layout| {
@@ -58,8 +68,8 @@ pub(super) fn build_capture_format_pods() -> Result<Vec<Vec<u8>>, PipeWireError>
                 spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
                 spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
                 spa::pod::property!(FormatProperties::VideoFormat, Id, layout),
-                capture_size(),
-                capture_framerate(),
+                size.clone(),
+                rate.clone(),
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -68,8 +78,8 @@ pub(super) fn build_capture_format_pods() -> Result<Vec<Vec<u8>>, PipeWireError>
         ParamType::EnumFormat,
         spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
         spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Mjpg),
-        capture_size(),
-        capture_framerate(),
+        size,
+        rate,
     ))?);
     Ok(pods)
 }
@@ -108,6 +118,129 @@ fn capture_framerate() -> Property {
             denom: 1
         }
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VideoMode {
+    pub(super) dimensions: Dimensions,
+    pub(super) rate: Option<FrameRate>,
+}
+
+impl VideoMode {
+    fn size(self) -> Rectangle {
+        Rectangle {
+            width: self.dimensions.width(),
+            height: self.dimensions.height(),
+        }
+    }
+
+    fn fraction(self) -> Option<Fraction> {
+        self.rate.map(|rate| Fraction {
+            num: rate.numerator(),
+            denom: rate.denominator(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CameraModeOffer {
+    size: Property,
+    rate: Option<Property>,
+}
+
+impl CameraModeOffer {
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+        let (_, Value::Object(object)) = PodDeserializer::deserialize_any_from(bytes).ok()? else {
+            return None;
+        };
+        let find = |key| {
+            object
+                .properties
+                .iter()
+                .find(|property| property.key == key)
+        };
+        let id = |key| match fixed(&find(key)?.value) {
+            Value::Id(id) => Some(id.0),
+            _ => None,
+        };
+        if id(spa::sys::SPA_FORMAT_mediaType)? != MediaType::Video.as_raw() {
+            return None;
+        }
+        let subtype = id(spa::sys::SPA_FORMAT_mediaSubtype)?;
+        if subtype == MediaSubtype::Raw.as_raw() {
+            match &find(spa::sys::SPA_FORMAT_VIDEO_format)?.value {
+                Value::Choice(ChoiceValue::Id(Choice(
+                    _,
+                    ChoiceEnum::Enum {
+                        default,
+                        alternatives,
+                    },
+                ))) if std::iter::once(default)
+                    .chain(alternatives)
+                    .any(|id| CAPTURE_LAYOUTS.contains(&VideoFormat::from_raw(id.0))) => {}
+                value => match fixed(value) {
+                    Value::Id(id) if CAPTURE_LAYOUTS.contains(&VideoFormat::from_raw(id.0)) => {}
+                    _ => return None,
+                },
+            }
+        } else if subtype != MediaSubtype::Mjpg.as_raw() {
+            return None;
+        }
+        let size = find(spa::sys::SPA_FORMAT_VIDEO_size)?.clone();
+        let rate = find(spa::sys::SPA_FORMAT_VIDEO_framerate).cloned();
+        Some(Self { size, rate })
+    }
+
+    pub(super) fn preferred(&self) -> Option<VideoMode> {
+        let size = match &self.size.value {
+            Value::Rectangle(size) => *size,
+            Value::Choice(ChoiceValue::Rectangle(Choice(_, values))) => default_choice(values),
+            _ => return None,
+        };
+        let rate = match self.rate.as_ref().map(|property| &property.value) {
+            Some(Value::Fraction(rate)) => Some(*rate),
+            Some(Value::Choice(ChoiceValue::Fraction(Choice(_, values)))) => {
+                Some(default_choice(values))
+            }
+            _ => None,
+        };
+        Some(VideoMode {
+            dimensions: Dimensions::new(size.width, size.height).ok()?,
+            rate: rate.and_then(|rate| FrameRate::new(rate.num, rate.denom)),
+        })
+    }
+
+    pub(super) fn build_output_pods(
+        config: &PipeWireSinkConfig,
+        offers: &[Self],
+    ) -> Result<Vec<Vec<u8>>, PipeWireError> {
+        if offers.is_empty() {
+            return Ok(vec![build_sink_format_pod(config, OutputFormat::Camera)?]);
+        }
+        offers
+            .iter()
+            .map(|offer| {
+                let mut object = sink_format(config, OutputFormat::Camera);
+                object.properties.retain(|property| {
+                    property.key != FormatProperties::VideoSize.as_raw()
+                        && property.key != FormatProperties::VideoFramerate.as_raw()
+                });
+                object.properties.push(offer.size.clone());
+                object.properties.extend(offer.rate.clone());
+                serialize_object(object)
+            })
+            .collect()
+    }
+}
+
+fn default_choice<T: spa::pod::CanonicalFixedSizedPod + Copy>(choice: &ChoiceEnum<T>) -> T {
+    match choice {
+        ChoiceEnum::None(default)
+        | ChoiceEnum::Range { default, .. }
+        | ChoiceEnum::Step { default, .. }
+        | ChoiceEnum::Enum { default, .. }
+        | ChoiceEnum::Flags { default, .. } => *default,
+    }
 }
 
 /// The video format that a capture stream negotiated.
@@ -197,6 +330,10 @@ pub(super) fn build_sink_format_pod(
     config: &PipeWireSinkConfig,
     format: OutputFormat,
 ) -> Result<Vec<u8>, PipeWireError> {
+    serialize_object(sink_format(config, format))
+}
+
+fn sink_format(config: &PipeWireSinkConfig, format: OutputFormat) -> Object {
     let preferred = VideoFormat::from(SpaVideoFormat::from(config.format));
     let rect = Rectangle {
         width: config.dimensions.width(),
@@ -247,7 +384,7 @@ pub(super) fn build_sink_format_pod(
             RateOffer::Exact => Value::Fraction(rate),
         },
     });
-    serialize_object(obj)
+    obj
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -465,9 +602,39 @@ mod tests {
             .collect()
     }
 
+    #[rstest]
+    #[case(Dimensions::new(1280, 720)?, FrameRate::new(30000, 1001))]
+    #[case(Dimensions::new(640, 480)?, FrameRate::new(25, 1))]
+    fn camera_mode_is_advertised_to_the_reader_and_requested_from_capture(
+        #[case] dimensions: Dimensions,
+        #[case] rate: Option<FrameRate>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mode = VideoMode { dimensions, rate };
+        let config = PipeWireSinkConfig::new("camera", "Camera", Dimensions::new(1, 1)?);
+        let capture = build_capture_format_pods(Some(mode))?;
+        let offers = capture
+            .iter()
+            .map(|bytes| CameraModeOffer::parse(bytes).expect("the format is supported"))
+            .collect::<Vec<_>>();
+        let output = CameraModeOffer::build_output_pods(&config, &offers[..1])?;
+        let forwarded = CameraModeOffer::parse(&output[0]).expect("the output is raw video");
+
+        assert_eq!(
+            (
+                offers
+                    .iter()
+                    .map(CameraModeOffer::preferred)
+                    .collect::<Vec<_>>(),
+                forwarded
+            ),
+            (vec![Some(mode); 10], offers[0].clone())
+        );
+        Ok(())
+    }
+
     #[test]
     fn the_capture_offers_each_raw_layout_and_then_mjpeg() -> Result<(), PipeWireError> {
-        let pods = build_capture_format_pods()?;
+        let pods = build_capture_format_pods(None)?;
 
         let id = |raw| Some(Value::Id(spa::utils::Id(raw)));
         let raw = |layout: VideoFormat| (id(MediaSubtype::Raw.as_raw()), id(layout.as_raw()));

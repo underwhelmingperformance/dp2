@@ -69,6 +69,8 @@ pub struct PipeWireSinkConfig {
     /// Whether the stream offers [`PipeWireSinkConfig::framerate`] exactly or
     /// as the preferred rate of a range.
     pub rate_offer: RateOffer,
+    /// Advertise the selected source's sizes and rates when available.
+    pub mirror_source_modes: bool,
 }
 
 /// How a stream that dp2 publishes advertises its frame rate.
@@ -116,6 +118,7 @@ impl PipeWireSinkConfig {
             format: PixelFormat::Rgba8,
             framerate: DEFAULT_SINK_FRAMERATE,
             rate_offer: RateOffer::Range,
+            mirror_source_modes: false,
         }
     }
 }

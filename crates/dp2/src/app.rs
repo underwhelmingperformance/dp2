@@ -762,6 +762,7 @@ struct Followers {
     camera_seat: JoinHandle<()>,
     /// Puts the camera on standby and releases the model.
     readers: JoinHandle<()>,
+    camera_source: JoinHandle<()>,
 }
 
 impl Followers {
@@ -773,6 +774,7 @@ impl Followers {
         #[cfg(target_os = "linux")]
         self.camera_seat.await?;
         self.readers.await?;
+        self.camera_source.await?;
         Ok(())
     }
 }
@@ -816,8 +818,9 @@ async fn run_daemon_until_shutdown(
     });
 
     let preview_output = Arc::new(connection.clone());
-    let source_manager =
-        Arc::new(PipeWireSourceManager::new(connection, sink_dims).with_shutdown(shutdown.clone()));
+    let source_manager = Arc::new(
+        PipeWireSourceManager::new(connection.clone(), sink_dims).with_shutdown(shutdown.clone()),
+    );
 
     let input = Arc::new(PipelineInput::default());
     let models = model_manager(args, &settings, loader, &input, shutdown)?;
@@ -835,6 +838,8 @@ async fn run_daemon_until_shutdown(
         &settings.saved.choices,
         controller.status().standby_after,
     )?;
+    let camera_source = controller.status().source.map(|source| source.name);
+    connection.set_camera_source(camera_source.clone());
     list_camera_on_standby(&controller, &mut sink);
 
     let source = DynamicVideoSource::new(None, controller.clone());
@@ -860,6 +865,11 @@ async fn run_daemon_until_shutdown(
         #[cfg(target_os = "linux")]
         camera_seat: tokio::spawn(camera_seat::monitor(controller.clone())),
         readers: standby::spawn(&controller, readers, estimator.releaser()),
+        camera_source: tokio::spawn(follow_camera_source(
+            controller.clone(),
+            connection,
+            camera_source,
+        )),
     };
 
     let status = run_pipeline_and_serve(
@@ -880,6 +890,27 @@ async fn run_daemon_until_shutdown(
 
     info!(frames = status.frames_processed, "pipeline stopped cleanly");
     Ok(())
+}
+
+async fn follow_camera_source(
+    controller: PipelineController,
+    connection: PipeWireConnection,
+    mut source: Option<SourceName>,
+) {
+    let mut status = controller.subscribe_status();
+    let shutdown = controller.shutdown_signal();
+    loop {
+        let selected = controller.status().source.map(|source| source.name);
+        if selected != source {
+            connection.set_camera_source(selected.clone());
+            source = selected;
+        }
+
+        tokio::select! {
+            () = shutdown.requested() => return,
+            () = status.changed() => {}
+        }
+    }
 }
 
 /// Runs an injected [`Pipeline`] on a dedicated worker thread concurrently with

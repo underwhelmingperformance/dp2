@@ -109,8 +109,7 @@ impl EncodedBuffer {
 /// dimensions and pixel format.
 ///
 /// When `frame.dimensions()` differs from `dst_dimensions`, nearest-neighbour
-/// scaling is applied so the virtual camera output remains valid even across
-/// input resolution changes.
+/// scaling fills the destination buffer.
 ///
 /// # Errors
 ///
@@ -139,7 +138,21 @@ pub fn encode_spa_frame(
     dst: &mut [u8],
 ) -> Result<EncodedBuffer, PipeWireError> {
     let layout = EncodedBuffer::layout(dst_dimensions, dst_format, 1)?;
-    encode_spa_frame_with_layout(frame, dst_format, dst_dimensions, layout, dst)
+    encode_spa_frame_with_layout(
+        frame,
+        dst_format,
+        dst_dimensions,
+        layout,
+        Scaling::Stretch,
+        dst,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scaling {
+    Stretch,
+    #[cfg(any(target_os = "linux", test))]
+    Contain,
 }
 
 pub(crate) fn encode_spa_frame_with_layout(
@@ -147,6 +160,7 @@ pub(crate) fn encode_spa_frame_with_layout(
     dst_format: PixelFormat,
     dst_dimensions: Dimensions,
     layout: EncodedBuffer,
+    scaling: Scaling,
     dst: &mut [u8],
 ) -> Result<EncodedBuffer, PipeWireError> {
     let dst_w = dst_dimensions.width() as usize;
@@ -176,17 +190,47 @@ pub(crate) fn encode_spa_frame_with_layout(
     let rgb = frame.to_rgb8()?;
     let src_w = frame.dimensions().width() as usize;
     let src_h = frame.dimensions().height() as usize;
+    let (fit_w, fit_h) = match scaling {
+        Scaling::Stretch => (dst_w, dst_h),
+        #[cfg(any(target_os = "linux", test))]
+        Scaling::Contain => {
+            let scale_to_fit = |limit: u32, src: u32, dst: u32, other: u32| {
+                let scaled = (u64::from(src) * u64::from(dst)) / u64::from(other);
+                usize::try_from(scaled.clamp(1, u64::from(limit)))
+                    .expect("the scaled dimension fits in the destination")
+            };
+            (
+                scale_to_fit(
+                    dst_dimensions.width(),
+                    frame.dimensions().width(),
+                    dst_dimensions.height(),
+                    frame.dimensions().height(),
+                ),
+                scale_to_fit(
+                    dst_dimensions.height(),
+                    frame.dimensions().height(),
+                    dst_dimensions.width(),
+                    frame.dimensions().width(),
+                ),
+            )
+        }
+    };
+    let left = (dst_w - fit_w) / 2;
+    let top = (dst_h - fit_h) / 2;
 
     for (y, row) in dst.chunks_exact_mut(layout.stride).enumerate() {
         let (pixels, padding) = row.split_at_mut(row_bytes);
         padding.fill(0);
-        let src_y = (y * src_h) / dst_h;
         for (x, pixel) in pixels.chunks_exact_mut(dst_bpp).enumerate() {
-            let src_x = (x * src_w) / dst_w;
-            let src_idx = (src_y * src_w + src_x) * 3;
-            let r = rgb[src_idx];
-            let g = rgb[src_idx + 1];
-            let b = rgb[src_idx + 2];
+            let [r, g, b] = if (left..left + fit_w).contains(&x) && (top..top + fit_h).contains(&y)
+            {
+                let src_x = ((x - left) * src_w) / fit_w;
+                let src_y = ((y - top) * src_h) / fit_h;
+                let src_idx = (src_y * src_w + src_x) * 3;
+                [rgb[src_idx], rgb[src_idx + 1], rgb[src_idx + 2]]
+            } else {
+                [0, 0, 0]
+            };
             match dst_format {
                 PixelFormat::Rgba8 => pixel.copy_from_slice(&[r, g, b, 255]),
                 PixelFormat::Bgra8 => pixel.copy_from_slice(&[b, g, r, 255]),
@@ -227,7 +271,14 @@ mod tests {
             size: 16,
         };
         let mut bytes = [u8::MAX; 16];
-        let encoded = encode_spa_frame_with_layout(&frame, format, dimensions, layout, &mut bytes)?;
+        let encoded = encode_spa_frame_with_layout(
+            &frame,
+            format,
+            dimensions,
+            layout,
+            Scaling::Stretch,
+            &mut bytes,
+        )?;
         assert_eq!((encoded, bytes), (layout, expected));
         Ok(())
     }
@@ -262,6 +313,44 @@ mod tests {
     }
 
     #[test]
+    fn encode_preserves_the_whole_image_and_its_orientation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frame = VideoFrame::packed(
+            Dimensions::new(2, 1)?,
+            PixelFormat::Rgb8,
+            0,
+            1,
+            vec![255, 0, 0, 0, 0, 255],
+        )?;
+        let mut pixels = [1; 32];
+        let dimensions = Dimensions::new(2, 4)?;
+        let format = PixelFormat::Rgba8;
+        let layout = EncodedBuffer::layout(dimensions, format, 1)?;
+        let encoded = encode_spa_frame_with_layout(
+            &frame,
+            format,
+            dimensions,
+            layout,
+            Scaling::Contain,
+            &mut pixels,
+        )?;
+        assert_eq!(
+            (encoded, pixels),
+            (
+                EncodedBuffer {
+                    size: 32,
+                    stride: 8
+                },
+                [
+                    0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0,
+                    0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+                ]
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
     fn encode_spa_frame_resizes_and_converts_format() -> Result<(), Box<dyn std::error::Error>> {
         let frame = VideoFrame::packed(
             Dimensions::new(2, 1)?,
@@ -270,20 +359,21 @@ mod tests {
             0,
             vec![10, 20, 30, 40, 50, 60],
         )?;
-        let mut out = vec![0u8; 4 * 4];
+        let mut out = vec![0u8; 4 * 8];
         let encoded =
-            encode_spa_frame(&frame, PixelFormat::Bgra8, Dimensions::new(2, 2)?, &mut out)?;
+            encode_spa_frame(&frame, PixelFormat::Bgra8, Dimensions::new(4, 2)?, &mut out)?;
         assert_eq!(
             encoded,
             EncodedBuffer {
-                size: 16,
-                stride: 8
+                size: 32,
+                stride: 16
             }
         );
         assert_eq!(
             out,
             vec![
-                30, 20, 10, 255, 60, 50, 40, 255, 30, 20, 10, 255, 60, 50, 40, 255,
+                30, 20, 10, 255, 30, 20, 10, 255, 60, 50, 40, 255, 60, 50, 40, 255, 30, 20, 10,
+                255, 30, 20, 10, 255, 60, 50, 40, 255, 60, 50, 40, 255,
             ]
         );
         Ok(())
