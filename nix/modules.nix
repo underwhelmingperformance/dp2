@@ -57,6 +57,16 @@
       '';
     };
 
+  cpuSlice = "app-dp2";
+  cpuSliceDescription = "CPU budget for Depth Camera and its inference workers";
+  cpuSliceConfig = cfg:
+    {CPUWeight = 20;}
+    // (
+      if cfg.cpuQuotaPercent == null
+      then {}
+      else {CPUQuota = "${toString cfg.cpuQuotaPercent}%";}
+    );
+
   mkOptions = {
     lib,
     pkg,
@@ -145,6 +155,15 @@
       The daemon supplies the default.
     '';
 
+    cpuQuotaPercent = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = 400;
+      description = ''
+        Combined CPU quota for the daemon and its inference workers.
+        100 means one logical CPU. Set to null to remove the quota.
+      '';
+    };
+
     onnxruntimePackage = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
@@ -211,6 +230,11 @@ in {
           };
         };
 
+        systemd.user.slices.${cpuSlice} = {
+          description = cpuSliceDescription;
+          sliceConfig = cpuSliceConfig cfg;
+        };
+
         systemd.user.services.dp2 = {
           description = "Depth Pro 2 PipeWire Virtual Camera Daemon";
           requires = ["dp2.socket"];
@@ -222,6 +246,7 @@ in {
               ExecStart = "${lib.getExe cfg.package} ${execArgs}";
               Restart = "on-failure";
               RestartSec = "2s";
+              Slice = "${cpuSlice}.slice";
             }
             // lib.optionalAttrs (ortEnv != []) {
               Environment = ortEnv;
@@ -273,6 +298,11 @@ in {
           Install.WantedBy = ["sockets.target"];
         };
 
+        systemd.user.slices.${cpuSlice} = {
+          Unit.Description = cpuSliceDescription;
+          Slice = cpuSliceConfig cfg;
+        };
+
         systemd.user.services.dp2 = {
           Unit = {
             Description = "Depth Pro 2 PipeWire Virtual Camera Daemon";
@@ -286,6 +316,7 @@ in {
               ExecStart = "${lib.getExe cfg.package} ${execArgs}";
               Restart = "on-failure";
               RestartSec = "2s";
+              Slice = "${cpuSlice}.slice";
             }
             // lib.optionalAttrs (ortEnv != []) {
               Environment = ortEnv;

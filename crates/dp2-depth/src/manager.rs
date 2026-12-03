@@ -289,8 +289,7 @@ impl State {
         }
     }
 
-    /// Whether a finished download may make its model active: no model is
-    /// active and no selection is waiting or running.
+    /// Whether the user has no installed, selected or pending model.
     fn is_idle(&self) -> bool {
         self.installed.is_none() && self.selected.is_none() && self.switching().is_none()
     }
@@ -298,16 +297,6 @@ impl State {
     fn record_mut(&mut self, id: &ModelId) -> Option<&mut ModelRecord> {
         self.models.get_mut(id)
     }
-}
-
-/// Whether a loaded model replaces the active one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Activation {
-    /// Install the model whatever is active.
-    Always,
-    /// Install the model only if no model is active and no selection is
-    /// pending when it has loaded.
-    IfIdle,
 }
 
 struct Inner<S> {
@@ -1132,12 +1121,11 @@ impl<S: ModelSource> Inner<S> {
         self.change()
             .board
             .set_stage(job, Some(JobStage::Preparing));
-        self.install(model, path, Activation::Always, cancel, sink)
-            .await
+        self.install(model, path, cancel, sink).await
     }
 
-    /// Downloads `model`, and installs it if no model is active and no
-    /// selection is pending. Returns how the job ended if it did not finish.
+    /// Downloads `model` and selects it for loading on demand when the user
+    /// has no other selection.
     async fn download(
         &self,
         job: JobId,
@@ -1145,15 +1133,16 @@ impl<S: ModelSource> Inner<S> {
         cancel: &CancelHandle,
         sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
-        let path = self.obtain(job, model, cancel).await?;
-        if !lock(&self.state).is_idle() {
-            return Ok(());
+        self.obtain(job, model, cancel).await?;
+        let mut state = self.change();
+        if let Some(reason) = cancel.reason() {
+            return Err(JobEnd::Canceled { reason });
         }
-        self.change()
-            .board
-            .set_stage(job, Some(JobStage::Preparing));
-        self.install(model, path, Activation::IfIdle, cancel, sink)
-            .await
+        if state.is_idle() {
+            state.selected = Some(model.clone());
+            sink.set_selected_model(Some(model.clone()));
+        }
+        Ok(())
     }
 
     /// Returns the path of `model`'s file, downloading it first if the model
@@ -1200,7 +1189,6 @@ impl<S: ModelSource> Inner<S> {
         &self,
         model: &ModelId,
         path: PathBuf,
-        activation: Activation,
         cancel: &CancelHandle,
         sink: &Arc<dyn EstimatorSink>,
     ) -> Result<(), JobEnd> {
@@ -1225,9 +1213,6 @@ impl<S: ModelSource> Inner<S> {
         let mut state = self.change();
         if let Some(reason) = cancel.reason() {
             return Err(JobEnd::Canceled { reason });
-        }
-        if activation == Activation::IfIdle && !state.is_idle() {
-            return Ok(());
         }
         let provider = loaded.execution_provider;
         sink.install_estimator(

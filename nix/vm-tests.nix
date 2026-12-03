@@ -325,6 +325,10 @@
             properties = dict(line.split("=", 1) for line in shown.split())
             child_slice = properties.pop("Slice")
             assert child_slice.startswith(daemon_slice.removesuffix(".slice") + "-"), child_slice
+            daemon_group = as_alice("systemctl --user show -p ControlGroup --value app-dp2.slice").strip()
+            assert daemon_group.endswith(f"/{daemon_slice}"), daemon_group
+            quota, period = map(int, machine.succeed(f"cat /sys/fs/cgroup{daemon_group}/cpu.max").split())
+            assert quota == period * 4, (quota, period)
             assert properties == {
                 "OOMPolicy": "continue",
                 "CollectMode": "inactive-or-failed",

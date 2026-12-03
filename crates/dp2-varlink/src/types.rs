@@ -848,7 +848,7 @@ wire_enum! {
     pub JobKindInfo = JobKind as "JobKind" {
         /// Download the model if necessary, load it, and make it active.
         SelectModel,
-        /// Download the model, and make it active only if no model is active.
+        /// Download the model and select it for loading on demand if there is no selection.
         DownloadModel,
         /// Refresh every cached model from its remote source.
         RefreshModels,
