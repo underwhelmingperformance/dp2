@@ -164,12 +164,14 @@ impl EstimatorLoader for ChildEstimatorLoader {
             source: ErrorCause::new(err),
         })?;
         let execution_provider = session.execution_provider();
+        let used_released_variant = session.uses_released_variant();
         Ok(LoadedEstimator {
             estimator: Box::new(OnnxDepthPro2Estimator::with_session(
                 session,
                 &config.focal_length,
             )),
             execution_provider,
+            used_released_variant,
         })
     }
 }
