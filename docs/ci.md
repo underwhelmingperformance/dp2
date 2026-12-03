@@ -79,8 +79,11 @@ job, so a new target needs no change to the ruleset.
 ## The binary cache
 
 The cache is the `dp2` tenant of the cupboard deployment at `cupboard.supply`.
-Its trust rules accept the `publish` job's OIDC token for this repository, so
-the repository has no secret for it.
+Its trust rules accept the OIDC tokens of the `build` and `test` jobs for this
+repository, so the repository has no secret for it. A webhook on the repository
+tells the tenant when a pull request closes, and the tenant then closes that
+pull request's cache. `cupboard github setup` creates the trust rules and the
+webhook, and
 `cupboard github check https://cupboard.supply/t/dp2 --repo underwhelmingperformance/dp2`
 reports whether the tenant accepts the jobs in the workflow files.
 

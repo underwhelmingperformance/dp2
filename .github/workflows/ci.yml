@@ -10,16 +10,14 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
   merge_group:
 
 permissions: {}
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request' && github.event.action != 'closed'
-    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The stages are separate calls so that the second starts after the first.
@@ -36,7 +34,7 @@ jobs:
       id-token: write # the OIDC token that the cache accepts for a push
     # The cache's trust rules accept this workflow at a `v*` tag, so the
     # reference cannot be a commit hash.
-    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.55 # zizmor: ignore[unpinned-uses]
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.56 # zizmor: ignore[unpinned-uses]
     with:
       url: https://cupboard.supply/t/dp2
       targets: .#cupboardBuildOutputs
@@ -44,16 +42,14 @@ jobs:
       trusted-public-key: cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
       nix-config: .#cupboardNixConfig
 
-  # The `build` stage has closed a closed pull request's cache.
   test:
     name: test
-    if: github.event_name != 'pull_request' || github.event.action != 'closed'
     needs: build
     permissions:
       attestations: write # sign build provenance for the published paths
       contents: read # check out the flake
       id-token: write # the OIDC token that the cache accepts for a push
-    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.55 # zizmor: ignore[unpinned-uses]
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.56 # zizmor: ignore[unpinned-uses]
     with:
       url: https://cupboard.supply/t/dp2
       targets: .#cupboardTestOutputs
@@ -91,8 +87,7 @@ jobs:
     name: plan
     if: >-
       github.event_name == 'merge_group' || (github.event_name == 'pull_request'
-      && github.event.action != 'closed' &&
-      github.event.pull_request.head.repo.id != github.repository_id)
+      && github.event.pull_request.head.repo.id != github.repository_id)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -175,7 +170,6 @@ jobs:
   # such as the modules and the development shell, for every system.
   flake-check:
     name: nix flake check
-    if: github.event_name != 'pull_request' || github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -191,9 +185,7 @@ jobs:
 
   check:
     name: check
-    if: >-
-      always() && (github.event_name != 'pull_request' || github.event.action !=
-      'closed')
+    if: always()
     needs: [build, test, flakehub, plan, unpublished, flake-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
