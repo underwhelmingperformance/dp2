@@ -46,10 +46,14 @@ only five macOS jobs at a time.
   group reads the cache of its pull request. When `main` has not changed since
   the pull request's run, the merge group's derivations are the same and its
   jobs download every result.
+- The `nix flake check` job then runs that command with `--all-systems`. The
+  jobs before it have built the checks, so it downloads their results from the
+  cache. It also evaluates the outputs that are not targets, such as the modules
+  and the development shell, for every system.
 - After a push to `main`, the `flakehub` job publishes the flake's source to
   [FlakeHub] as a rolling release.
 - The `check` job passes when the `publish` job or the `build` jobs passed and
-  none failed.
+  no job failed.
 
 `.github/workflows/commit-messages.yml` lints the commit messages with
 [wrapscallion], which is also the `commit-msg` hook. A flake check sees the
