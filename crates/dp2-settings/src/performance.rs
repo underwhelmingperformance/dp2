@@ -16,7 +16,7 @@ const KEEPS_UP: f64 = 0.6;
 /// Why depth estimation is slow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PerformanceProblem {
-    /// Depth runs on the CPU.
+    /// Depth runs on the CPU and processes too few frames.
     OnCpu,
     /// Depth runs on a GPU or an unknown device and processes too few
     /// frames.
@@ -104,9 +104,9 @@ pub(crate) fn loading_model(
 }
 
 /// Returns the warning to show while an effect that needs depth streams, and
-/// depth runs on the CPU or processes less than [`KEEPS_UP`] of the input's
-/// frames. A smaller model is suggested only while the Base model is active,
-/// and turning off Steady Depth only while it is on and no switch is pending.
+/// depth processes less than [`KEEPS_UP`] of the input's frames. A smaller
+/// model is suggested only while the Base model is active, and turning off
+/// Steady Depth only while it is on and no switch is pending.
 pub(crate) fn performance_warning(
     status: &StatusSnapshot,
     effects: &[EffectInfo],
@@ -126,14 +126,13 @@ pub(crate) fn performance_warning(
     // when a camera's privacy shutter is closed.
     let input_fps = status.current_fps?;
 
+    if processing_fps >= KEEPS_UP * input_fps {
+        return None;
+    }
+
     let problem = match accelerator.device {
         ComputeDeviceInfo::Cpu => PerformanceProblem::OnCpu,
-        ComputeDeviceInfo::Gpu | ComputeDeviceInfo::Unknown
-            if processing_fps < KEEPS_UP * input_fps =>
-        {
-            PerformanceProblem::CannotKeepUp
-        }
-        ComputeDeviceInfo::Gpu | ComputeDeviceInfo::Unknown => return None,
+        ComputeDeviceInfo::Gpu | ComputeDeviceInfo::Unknown => PerformanceProblem::CannotKeepUp,
     };
 
     let base_active = models.active == Some(ModelSize::Base);
@@ -262,9 +261,10 @@ mod tests {
     #[rstest]
     #[case::fast_gpu(ComputeDeviceInfo::Gpu, 25.0, None)]
     #[case::slow_gpu(ComputeDeviceInfo::Gpu, 17.0, Some(PerformanceProblem::CannotKeepUp))]
-    #[case::fast_cpu(ComputeDeviceInfo::Cpu, 29.0, Some(PerformanceProblem::OnCpu))]
+    #[case::fast_cpu(ComputeDeviceInfo::Cpu, 29.0, None)]
+    #[case::slow_cpu(ComputeDeviceInfo::Cpu, 17.0, Some(PerformanceProblem::OnCpu))]
     #[case::unknown_device_keeping_up(ComputeDeviceInfo::Unknown, 18.0, None)]
-    fn the_warning_appears_on_the_cpu_or_below_sixty_percent(
+    fn the_warning_appears_below_sixty_percent_of_the_frames(
         #[case] device: ComputeDeviceInfo,
         #[case] fps: f64,
         #[case] expected: Option<PerformanceProblem>,

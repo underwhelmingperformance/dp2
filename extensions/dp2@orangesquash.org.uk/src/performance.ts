@@ -45,9 +45,9 @@ export interface PerformanceWarning {
 
 /**
  * Returns the warning to show while an effect that needs depth streams, and
- * depth runs on the CPU or finishes depth maps for less than 60% of the
- * frames that arrive. A smaller model is suggested only while the Base model
- * is active, and turning off Steady Depth only while it is on.
+ * depth finishes depth maps for less than 60% of the frames that arrive. A
+ * smaller model is suggested only while the Base model is active, and turning
+ * off Steady Depth only while it is on.
  */
 export function performanceWarning(
   state: DaemonState,
@@ -84,8 +84,8 @@ interface Slowness {
 
 /**
  * Returns how depth estimation is slow while an effect that needs depth
- * streams, or null when it keeps up on a GPU or nothing needs depth. While
- * the model loads, depth has no speed to judge.
+ * streams, or null when it keeps up or nothing needs depth. While the model
+ * loads, depth has no speed to judge.
  */
 function slowness(state: DaemonState): Slowness | null {
   const status = state.status;
@@ -111,13 +111,12 @@ function slowness(state: DaemonState): Slowness | null {
   ) {
     return null;
   }
-  const onCpu = status.accelerator.device === "cpu";
-  if (!onCpu && processingFps >= KEEPS_UP * inputFps) {
+  if (processingFps >= KEEPS_UP * inputFps) {
     return null;
   }
   return {
     status,
-    onCpu,
+    onCpu: status.accelerator.device === "cpu",
     provider: status.accelerator.provider,
     processingFps,
     inputFps,
