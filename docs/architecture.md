@@ -423,9 +423,33 @@ just check       # clippy, unit tests, doctests, cargo doc, cargo-deny, cargo-au
 just ts-check    # tsc --noEmit and oxlint for the GNOME Shell extension and its tests
 just ts-test     # vitest unit tests for the GNOME Shell extension
 just vm-test     # run Linux NixOS VM integration tests (vm-pipeline, vm-gnome-extension and vm-gnome-models)
-just record-demo # rebuild the 60 fps GNOME 50 screencast and all effect screenshots into docs/demos/
+just record-demo # capture the GNOME screencast and the effect screenshots again into docs/demos/
 nix fmt          # format Rust, Nix, TypeScript, CSS, JSON, Markdown, and shell scripts
 ```
+
+### Demo capture
+
+`just record-demo` builds the `demo-capture` package, which is a NixOS VM test,
+so it runs in the Nix sandbox on any `x86_64-linux` builder with KVM and needs
+no graphics card. The VM's CPU estimates depth a few times a second, which is
+far below the video's 30 frames per second, so the capture runs slowed down by
+the factor `demoSlowdown` in `nix/vm-tests.nix`:
+
+- the demo video's timestamps are stretched by the factor, so the daemon
+  receives its frames that much more slowly and has a depth map ready for each;
+- GNOME Shell's animations and the pauses of the test script take that many
+  times as long;
+- a label with the time at the start replaces the top bar's clock;
+- the final step plays the recording faster by the same factor and writes it as
+  an animated AVIF at `demoFramerate` frames per second.
+
+The daemon, the effects and the interfaces are the ones that the packages
+install, and every frame of the result was computed by them. After every
+recorded pause the test checks what the interfaces check before they show their
+warning, that depth finishes at least 60% of the frames, and that the newest
+frame's depth map is at most three frames old. A builder that is too slow for
+the factor, or a model that stops, therefore gives an error and no recording. A
+capture takes about 25 minutes.
 
 ### Benchmark
 
