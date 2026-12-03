@@ -106,35 +106,12 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read # check out the flake
-    env:
-      CACHE: https://cupboard.supply/t/dp2
-      CACHE_KEY: cupboard-dp2-1:nDn8OwRf0co4hkiMvs+FLcwEYCZ+/Pz9QG1tdho1GKQ=
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # A merge group contains one pull request, whose run has published its
-      # builds to that pull request's cache.
-      - name: Choose the caches to read
-        id: caches
-        env:
-          HEAD_REF: ${{ github.event.merge_group.head_ref }}
-          REPOSITORY_ID: ${{ github.repository_id }}
-        run: |
-          set -euo pipefail
-
-          caches="${CACHE}"
-          if [[ "${HEAD_REF}" =~ /pr-([0-9]+)-[0-9a-f]+$ ]]; then
-            caches+=" ${CACHE}/cache/gh-${REPOSITORY_ID}-pr-${BASH_REMATCH[1]}"
-          fi
-          printf 'caches=%s\n' "${caches}" >> "${GITHUB_OUTPUT}"
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        with:
-          extra_nix_config: |
-            extra-substituters = ${{ steps.caches.outputs.caches }}
-            extra-trusted-public-keys = ${{ env.CACHE_KEY }}
+      - uses: $/.github/actions/nix
 
       - name: Build the targets
         env:
@@ -145,15 +122,38 @@ jobs:
           read -r -a attrs <<< "${ATTRS}"
           nix build --keep-going --no-link --print-build-logs "${attrs[@]}"
 
+  # `nix flake check` also evaluates the outputs that are not targets, such as
+  # the modules and the development shell, for every system. The jobs before it
+  # have built the checks, so it downloads their results.
+  flake-check:
+    name: nix flake check
+    if: >-
+      !cancelled() && (needs.publish.result == 'success' || needs.build.result
+      == 'success') && (github.event_name != 'pull_request' ||
+      github.event.action != 'closed')
+    needs: [publish, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out the flake
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/nix
+
+      - run: nix flake check --all-systems --print-build-logs
+
   check:
     name: check
     if: always()
-    needs: [publish, build]
+    needs: [publish, build, flake-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     permissions: {}
     steps:
-      - name: Require one of the two builds to have passed
+      - name: Require a build to have passed and no job to have failed
         env:
           RESULTS: ${{ toJSON(needs) }}
         run:
