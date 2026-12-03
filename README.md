@@ -335,9 +335,9 @@ dp2 start         # open the camera again
 dp2 shutdown      # exit the daemon
 ```
 
-`dp2 download-model s` asks the daemon to download a model without switching to
-it, and waits for the download to finish. The daemon makes the model active only
-if no model is active yet. The daemon is the only process that writes the model
+`dp2 download-model s` waits for the daemon to download and verify the model. If
+no model is selected, the first frame that needs depth triggers a model load.
+Use `dp2 set-model s` to load a model immediately. The daemon manages the model
 cache.
 
 `--hub-endpoint` (or `DP2_HUB_ENDPOINT`) sets the base URL for model downloads.

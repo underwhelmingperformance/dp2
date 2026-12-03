@@ -62,7 +62,8 @@ impl FromStr for JobId {
 pub enum JobKind {
     /// Download the model if necessary, load it, and make it active.
     SelectModel,
-    /// Download the model, and make it active only if no model is active.
+    /// Download the model and select it for loading on demand if there is no
+    /// selection.
     DownloadModel,
     /// Check every cached model against its remote source and download newer
     /// versions.
@@ -80,8 +81,8 @@ pub enum JobKind {
 pub enum JobTarget {
     /// Download the model if necessary, load it, and make it active.
     SelectModel(ModelId),
-    /// Download the model, and make it active only if no model is active
-    /// and none is being selected.
+    /// Download the model and select it for loading on demand if there is
+    /// no installed, selected or pending model.
     DownloadModel(ModelId),
     /// Check every cached model against its remote source and download newer
     /// versions.

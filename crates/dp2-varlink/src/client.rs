@@ -566,9 +566,9 @@ impl Dp2VarlinkClient {
         read_job_updates(replies, on_update).await
     }
 
-    /// Queues a job that downloads `id` without changing the active model,
-    /// and returns the queued job without waiting for it. The model becomes
-    /// active only if no model is active when the download finishes.
+    /// Queues a job that downloads `id` and returns the job immediately. If
+    /// there is no model selected when the download finishes, the first
+    /// frame that needs depth triggers a load of `id`.
     ///
     /// # Errors
     ///

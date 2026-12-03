@@ -1354,16 +1354,30 @@ async fn downloading_a_model_keeps_the_active_model() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
-async fn downloading_the_first_model_activates_it() -> Result<(), Box<dyn std::error::Error>> {
+async fn the_first_download_selects_the_model_without_loading_it()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source = FakeSource::new(Remote::serving(b"model", "c1"));
     let mut h = harness(dir.path(), &source, &["s"], true);
     let s = ModelId::new("s");
 
-    h.manager.download_model(&s)?;
+    let JobHandle { mut updates, .. } = h.manager.download_model(&s)?;
+    h.task.run_pending(h.sink.clone()).await;
+    let downloaded = wait_for(&mut updates, ModelJob::is_finished).await;
+    let before_depth = (h.sink.selections(), h.sink.installed());
+
+    h.manager
+        .load_selected(dp2_core::Dimensions::new(1280, 720)?);
     h.task.run_pending(h.sink.clone()).await;
 
-    assert_eq!(h.sink.installed(), vec![s]);
+    assert_eq!(
+        (downloaded.phase, before_depth, h.sink.installed()),
+        (
+            JobPhase::Finished(JobEnd::Done),
+            (vec![Some(s.clone())], Vec::new()),
+            vec![s]
+        )
+    );
     Ok(())
 }
 

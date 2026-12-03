@@ -548,10 +548,9 @@ pub trait ModelControl: Send + Sync {
     /// frame, which lets the model load for frames of that shape at once.
     fn load_selected(&self, frames: Dimensions);
 
-    /// Downloads `id` without changing the active model, and returns the job
-    /// with a subscription to its later states. The model becomes active only
-    /// if no model is active and none is being selected when the download
-    /// finishes.
+    /// Downloads `id` and returns the job with a subscription to its later
+    /// states. If there is no model selected when the download finishes,
+    /// the first frame that needs depth triggers a load of `id`.
     ///
     /// If `id` is already downloaded, the returned job is already finished.
     /// If a job is already downloading or selecting `id`, that job is
