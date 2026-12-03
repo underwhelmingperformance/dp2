@@ -17,6 +17,39 @@
     providerArgs = ["--execution-provider" cfg.executionProvider];
     inherit (cfg.executionProviders) migraphx webgpu;
     migraphxPackage = packages.onnxruntime-migraphx.override {inherit (migraphx) gpuTarget;};
+    releaseMatches =
+      migraphx.enable
+      && migraphx.releasedModels
+      && migraphx.gpuTarget == "gfx1152"
+      && migraphxPackage.version == "1.0.0"
+      && migraphxPackage.rocmVersion == "10.2.0"
+      && cfg.onnxruntimePackage == null
+      && pkgs.onnxruntime.version == "1.27.1";
+    releaseRepo = "https://huggingface.co/christianengel/DepthPro2-S-ONNX/resolve/feb41e6075fd295590ea47619c039aef59cfb929";
+    streamingModel = pkgs.fetchurl {
+      url = "${releaseRepo}/onnx/model_stream4_fp16.onnx";
+      hash = "sha256-YsMkB8StYGGTY2Pud7DQQEHHNitS+XZvv+sXcHhFd+0=";
+    };
+    modelLicence = pkgs.fetchurl {
+      url = "${releaseRepo}/LICENSE";
+      hash = "sha256-NDxQg3924lNkQLj9D69QOM916IO0kzS3mi+Cb1VRDFs=";
+    };
+    releasedModels = pkgs.runCommandLocal "dp2-migraphx-released-models" {} ''
+      mkdir -p "$out"
+      cp ${streamingModel} "$out/depthpro2-s-stream4.onnx"
+      cp ${modelLicence} "$out/LICENSE"
+      cat > "$out/NOTICE" <<'EOF'
+      Apple Machine Learning Research Model is licensed under the Apple Machine
+      Learning Research Model License Agreement.
+
+      depthpro2-s-stream4.onnx is an unofficial Model Derivative of DepthPro2-S.
+      Christian Engel exported it to ONNX, removed the focal-length network,
+      added streaming state tensors and converted most weights to half precision.
+      Source: ${releaseRepo}/onnx/model_stream4_fp16.onnx
+      EOF
+    '';
+    releasedModelArgs =
+      lib.optionals releaseMatches ["--migraphx-fp16-model-dir" (toString releasedModels)];
     webgpuPackage = packages.onnxruntime-webgpu;
     pluginArgs =
       lib.optionals migraphx.enable [
@@ -39,7 +72,7 @@
       then "libonnxruntime.dylib"
       else "libonnxruntime.so";
   in {
-    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ memoryArgs ++ cfg.extraArgs);
+    execArgs = lib.escapeShellArgs (["run" "--idle"] ++ modelDirArg ++ providerArgs ++ pluginArgs ++ memoryArgs ++ releasedModelArgs ++ cfg.extraArgs);
     ortEnv = lib.optional (cfg.onnxruntimePackage != null) "ORT_DYLIB_PATH=${cfg.onnxruntimePackage}/lib/${ortLibName}";
   };
 
@@ -132,6 +165,10 @@
       migraphx =
         {
           enable = lib.mkEnableOption "the AMD MIGraphX execution provider plugin";
+          releasedModels = lib.mkEnableOption ''
+            the released mixed-precision Depth Pro 2 models for the supported
+            MIGraphX runtime. The model licence permits research use
+          '';
           gpuTarget = lib.mkOption {
             type = lib.types.enum ["gfx1151" "gfx1152"];
             default = "gfx1152";

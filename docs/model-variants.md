@@ -144,13 +144,26 @@ source digest, conversion and validation version, provider, and versions of ONNX
 Runtime, the plugin and the driver. A change to any of those requires a new
 check.
 
+### Released graphs
+
+The Nix module can install a released mixed-precision Small Streaming graph with
+`services.dp2.executionProviders.migraphx.releasedModels`. The graph is for
+research use under the Apple Machine Learning Research Model License Agreement.
+The package includes the licence and attribution. The module enables the graph
+for gfx1152 with ONNX Runtime 1.27.1 and the MIGraphX 1.0.0 plugin for ROCm
+10.2.0.
+
+The inference worker uses the released graph for the pinned built-in model when
+the fitted grid is 22×40 patches. It uses the original graph for other grids and
+if it cannot load or run the variant. MIGraphX compiles either graph locally and
+caches the compiled program for subsequent sessions.
+
 ### When variants are made
 
-The model manager makes a variant as a model job, like a download, when a
-backend that benefits from one first loads a model. Until the variant has
-passed, the backend runs the single-precision model, so depth starts at once and
-gets faster when the job finishes. The job can be cancelled, and the clients see
-its progress.
+With `dp2 run --model-variants prepare`, the model manager makes a local variant
+when a backend that benefits from half precision first loads the model. The
+backend runs the single-precision model until the variant passes its checks.
+Clients can follow and cancel the conversion job.
 
 Conversion and calibration run in the inference process, which already maps the
 model and has a CPU session. The model file then never passes through the

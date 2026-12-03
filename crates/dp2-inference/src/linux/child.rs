@@ -164,6 +164,7 @@ fn config_from(
         // The child has already given the model its grid.
         grid: ModelGrid::Exported,
         frames: None,
+        released_variant: None,
     })
 }
 

@@ -4,7 +4,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider};
+use dp2_core::{Clock, DepthError, Dimensions, ErrorCause, ExecutionProvider, SourceStop};
 use dp2_depth::{
     DepthPro2Config, ExecutionProviderPreference, GraphSpec, RawDepth, RestartObserver,
     SharedDepth, SharedTensor, TensorSession,
@@ -32,6 +32,7 @@ pub struct SupervisedSession {
     /// Whether the session stopped its child on request, so the absence of
     /// a child is not a restart in progress.
     released: bool,
+    using_variant: bool,
     spec: GraphSpec,
     execution_provider: ExecutionProvider,
     focal_model_input: Option<Dimensions>,
@@ -99,10 +100,11 @@ impl SupervisedSession {
         restarts: Arc<dyn RestartObserver>,
         recorder: OutcomeRecorder,
     ) -> Result<Self, InferenceError> {
-        let session = RemoteSession::start_with(settings, config)?;
+        let mut config = config.clone();
+        let (session, using_variant) = start_remote(settings, &mut config)?;
         Ok(Self {
             settings: settings.clone(),
-            config: config.clone(),
+            config,
             clock,
             restarts,
             recorder,
@@ -115,6 +117,7 @@ impl SupervisedSession {
             last_failure_was_oom: false,
             provider_failures: 0,
             released: false,
+            using_variant,
         })
     }
 
@@ -168,8 +171,9 @@ impl SupervisedSession {
             if std::mem::take(&mut self.released) {
                 self.restarts.restarting();
             }
-            match RemoteSession::start_with(&self.settings, &self.config) {
-                Ok(session) => {
+            match start_remote(&self.settings, &mut self.config) {
+                Ok((session, using_variant)) => {
+                    self.using_variant = using_variant;
                     self.settings.check_shutdown()?;
                     info!("started the inference process again");
                     // A child that loaded the model for another grid reports
@@ -207,7 +211,13 @@ impl SupervisedSession {
             Err(err) => {
                 warn!(error = %err, "the inference process failed");
                 self.session = None;
-                self.failed(err);
+                if self.using_variant {
+                    self.config.released_variant = None;
+                    self.using_variant = false;
+                    self.backoff.failed(self.clock.now());
+                } else {
+                    self.failed(err);
+                }
                 self.restarts.restarting();
             }
         }
@@ -242,6 +252,42 @@ impl SupervisedSession {
             self.config.execution_provider = preference;
         }
     }
+}
+
+fn start_remote(
+    settings: &ChildSettings,
+    config: &mut DepthPro2Config,
+) -> Result<(RemoteSession, bool), InferenceError> {
+    start_model(config, &settings.shutdown, |config| {
+        RemoteSession::start_with(settings, config)
+    })
+}
+
+fn start_model<T>(
+    config: &mut DepthPro2Config,
+    shutdown: &SourceStop,
+    mut start: impl FnMut(&DepthPro2Config) -> Result<T, InferenceError>,
+) -> Result<(T, bool), InferenceError> {
+    if let Some(variant) = config
+        .released_variant
+        .as_ref()
+        .and_then(|variant| variant.configuration(config))
+    {
+        match start(&variant) {
+            Ok(session) => {
+                info!(model = %variant.model_path.display(), "loaded the released mixed-precision model");
+                return Ok((session, true));
+            }
+            Err(error) => {
+                if shutdown.is_requested() {
+                    return Err(InferenceError::Cancelled);
+                }
+                warn!(%error, "could not load the released mixed-precision model");
+                config.released_variant = None;
+            }
+        }
+    }
+    start(config).map(|session| (session, false))
 }
 
 /// The number of failures in a row after which a child under
@@ -391,11 +437,60 @@ impl Drop for SupervisedSession {
 
 #[cfg(test)]
 mod tests {
-    use dp2_depth::ExecutionProviderPreference;
+    use std::path::PathBuf;
+
+    use dp2_depth::{ExecutionProviderPreference, ReleasedVariant};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::cpu_fallback;
+    use super::{
+        DepthPro2Config, ExecutionProvider, InferenceError, PatchGrid, SourceStop, cpu_fallback,
+        start_model,
+    };
+
+    #[rstest]
+    #[case::available(false, &["half.onnx"])]
+    #[case::fails_to_load(true, &["half.onnx", "full.onnx"])]
+    fn a_released_variant_loads_first_and_the_original_is_the_fallback(
+        #[case] fails: bool,
+        #[case] attempted: &[&str],
+    ) -> Result<(), InferenceError> {
+        let grid = PatchGrid {
+            rows: 30,
+            columns: 40,
+        };
+        let mut config = DepthPro2Config {
+            released_variant: Some(ReleasedVariant {
+                path: "half.onnx".into(),
+                provider: ExecutionProvider::Migraphx,
+                exported_grid: grid,
+                validated_grids: vec![grid],
+            }),
+            ..DepthPro2Config::new("full.onnx")
+        };
+        let mut loaded = Vec::new();
+        let ((), using_variant) = start_model(&mut config, &SourceStop::new(), |config| {
+            loaded.push(config.model_path.clone());
+            if fails && config.execution_provider == ExecutionProviderPreference::Migraphx {
+                return Err(InferenceError::Restarting);
+            }
+            Ok(())
+        })?;
+
+        assert_eq!(
+            (loaded, using_variant, config.released_variant.is_some()),
+            (
+                attempted
+                    .iter()
+                    .copied()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+                !fails,
+                !fails
+            )
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::two_failures_under_auto(ExecutionProviderPreference::Auto, 2, None)]

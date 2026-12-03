@@ -755,6 +755,16 @@ impl<S> ModelCache<S> {
         Some(target)
     }
 
+    pub(crate) fn matches_pinned_revision(&self, model: &ModelId) -> bool {
+        let Some(pinned) = self.specs.get(model).and_then(|spec| spec.pinned.as_ref()) else {
+            return false;
+        };
+        self.load_manifest()
+            .models
+            .get(model)
+            .is_some_and(|entry| (entry.sha256, entry.size_bytes) == (pinned.sha256, pinned.size))
+    }
+
     /// Removes the downloaded file of `id`, its manifest entry and any
     /// partial download of it.
     ///
@@ -936,6 +946,15 @@ impl<S> ModelCache<S> {
         Ok(target)
     }
 
+    pub(crate) fn has_variant_for(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+    ) -> bool {
+        self.variant_path(id, kind, provider, None).is_some()
+    }
+
     /// The path of `id`'s variant of `kind` for `provider`, when the cache has
     /// one that the current conversion made from the model's current file and
     /// that passed its check on `provider` with the software in `environment`.
@@ -978,6 +997,16 @@ impl<S> ModelCache<S> {
         provider: ExecutionProvider,
         environment: &CheckEnvironment,
     ) -> Option<PathBuf> {
+        self.variant_path(id, kind, provider, Some(environment))
+    }
+
+    fn variant_path(
+        &self,
+        id: &ModelId,
+        kind: VariantKind,
+        provider: ExecutionProvider,
+        environment: Option<&CheckEnvironment>,
+    ) -> Option<PathBuf> {
         let manifest = self.load_manifest();
         let source = manifest.models.get(id)?;
         manifest.variants.get(id)?.iter().rev().find_map(|variant| {
@@ -985,10 +1014,10 @@ impl<S> ModelCache<S> {
             (variant.kind == kind
                 && variant.source_sha256 == source.sha256
                 && variant.conversion == CONVERSION_VERSION
-                && variant
-                    .passed_on
-                    .iter()
-                    .any(|(passed, checked)| *passed == provider && checked == environment)
+                && variant.passed_on.iter().any(|(passed, checked)| {
+                    *passed == provider
+                        && environment.is_none_or(|environment| checked == environment)
+                })
                 && path.is_file())
             .then_some(path)
         })

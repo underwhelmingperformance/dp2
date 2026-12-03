@@ -708,6 +708,7 @@ fn variant_support(
     shutdown: &SourceStop,
 ) -> Option<VariantSupport> {
     Some(VariantSupport {
+        allow_conversion: args.model_variants == crate::cli::ModelVariantsArg::Prepare,
         maker: Arc::new(
             dp2_inference::ChildVariantMaker::new("/proc/self/exe")
                 .with_memory_limits(
@@ -1121,8 +1122,11 @@ fn model_manager(
 ) -> Result<Models, AppError> {
     let default_cache = user_cache_dir();
     let cache = args.model_cache(default_cache.as_deref())?;
-    let (catalog, primary) =
+    let (mut catalog, primary) =
         args.model_catalog_remembering(cache.as_ref(), settings.saved.choices.model.as_ref());
+    if let Some(directory) = &args.migraphx_fp16_model_dir {
+        catalog = catalog.with_migraphx_fp16_directory(directory.clone());
+    }
     let downloads = startup_download_policy(
         args.no_auto_download || cache.is_none(),
         settings.saved.user,

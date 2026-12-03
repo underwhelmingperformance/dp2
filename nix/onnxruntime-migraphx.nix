@@ -114,7 +114,7 @@ in
     dontAutoPatchelf = true;
 
     passthru = {
-      inherit pluginPath;
+      inherit pluginPath rocmVersion;
     };
 
     meta = {

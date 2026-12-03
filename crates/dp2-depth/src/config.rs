@@ -207,6 +207,66 @@ pub enum ModelGrid {
     Exported,
 }
 
+/// A released model variant and the patch grids on which it was validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedVariant {
+    /// Path to the mixed-precision ONNX file.
+    pub path: PathBuf,
+    /// Provider that was used to validate the variant.
+    pub provider: ExecutionProvider,
+    /// Grid in the released ONNX graph.
+    pub exported_grid: dp2_graph::PatchGrid,
+    /// Grids validated on this provider.
+    pub validated_grids: Vec<dp2_graph::PatchGrid>,
+}
+
+impl ReleasedVariant {
+    /// Returns the variant configuration for a validated provider and grid.
+    ///
+    /// ```
+    /// use dp2_core::ExecutionProvider;
+    /// use dp2_depth::{DepthPro2Config, ReleasedVariant};
+    /// use dp2_graph::PatchGrid;
+    /// let grid = PatchGrid {
+    ///     rows: 30,
+    ///     columns: 40,
+    /// };
+    /// let variant = ReleasedVariant {
+    ///     path: "mixed.onnx".into(),
+    ///     provider: ExecutionProvider::Migraphx,
+    ///     exported_grid: grid,
+    ///     validated_grids: vec![grid],
+    /// };
+    /// let mut original = DepthPro2Config::new("original.onnx");
+    /// original.execution_provider = ExecutionProvider::Cpu.into();
+    /// assert_eq!(variant.configuration(&original), None);
+    /// ```
+    #[must_use]
+    pub fn configuration(&self, original: &DepthPro2Config) -> Option<DepthPro2Config> {
+        let grid = match (original.grid, original.frames) {
+            (ModelGrid::Fitted, Some(frames)) => {
+                self.exported_grid.fitted(frames.width(), frames.height())
+            }
+            _ => self.exported_grid,
+        };
+        if !self.validated_grids.contains(&grid)
+            || original
+                .execution_provider
+                .named()
+                .is_some_and(|provider| provider != self.provider)
+            || original.excluded_providers.contains(&self.provider)
+        {
+            return None;
+        }
+        Some(DepthPro2Config {
+            model_path: self.path.clone(),
+            execution_provider: self.provider.into(),
+            released_variant: None,
+            ..original.clone()
+        })
+    }
+}
+
 /// Configuration for [`crate::OnnxDepthPro2Estimator`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthPro2Config {
@@ -250,6 +310,8 @@ pub struct DepthPro2Config {
     /// the inference process then loads the model for a grid of that shape
     /// at once. A session in this process keeps the exported grid.
     pub frames: Option<Dimensions>,
+    /// Released mixed-precision file for a matching provider and patch grid.
+    pub released_variant: Option<ReleasedVariant>,
 }
 
 impl DepthPro2Config {
@@ -307,6 +369,7 @@ impl DepthPro2Config {
             state_memory: StateMemory::default(),
             grid: ModelGrid::default(),
             frames: None,
+            released_variant: None,
         }
     }
 
@@ -348,5 +411,58 @@ pub(crate) const fn default_ort_dylib_name() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "libonnxruntime.so"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dp2_graph::PatchGrid;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::validated(ExecutionProviderPreference::Auto, 720, vec![], true)]
+    #[case::requested(ExecutionProviderPreference::Migraphx, 720, vec![], true)]
+    #[case::another_provider(ExecutionProviderPreference::Cpu, 720, vec![], false)]
+    #[case::another_grid(ExecutionProviderPreference::Auto, 960, vec![], false)]
+    #[case::excluded(ExecutionProviderPreference::Auto, 720, vec![ExecutionProvider::Migraphx], false)]
+    fn a_released_variant_requires_a_validated_provider_and_grid(
+        #[case] provider: ExecutionProviderPreference,
+        #[case] height: u32,
+        #[case] excluded_providers: Vec<ExecutionProvider>,
+        #[case] matches: bool,
+    ) -> Result<(), dp2_core::FrameError> {
+        let variant = ReleasedVariant {
+            path: "half-precision.onnx".into(),
+            provider: ExecutionProvider::Migraphx,
+            exported_grid: PatchGrid {
+                rows: 30,
+                columns: 40,
+            },
+            validated_grids: vec![PatchGrid {
+                rows: 22,
+                columns: 40,
+            }],
+        };
+        let original = DepthPro2Config {
+            execution_provider: provider,
+            frames: Some(Dimensions::new(1280, height)?),
+            excluded_providers,
+            released_variant: Some(variant.clone()),
+            ..DepthPro2Config::new("full-precision.onnx")
+        };
+
+        assert_eq!(
+            variant.configuration(&original),
+            matches.then(|| DepthPro2Config {
+                model_path: "half-precision.onnx".into(),
+                execution_provider: ExecutionProviderPreference::Migraphx,
+                released_variant: None,
+                ..original.clone()
+            })
+        );
+        Ok(())
     }
 }

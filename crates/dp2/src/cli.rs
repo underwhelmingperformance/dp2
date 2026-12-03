@@ -211,6 +211,15 @@ pub(crate) struct SocketArgs {
     pub(crate) socket: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ModelVariantsArg {
+    /// Reuse existing model variants when their validation still applies.
+    Cached,
+    /// Make and test a local variant when no cached variant matches.
+    Prepare,
+}
+
 /// Configuration flags for `dp2 run`.
 #[derive(Debug, Clone, PartialEq, Args)]
 #[command(group(
@@ -294,6 +303,16 @@ pub(crate) struct RunArgs {
     #[cfg(target_os = "linux")]
     #[arg(long)]
     variant_worker_memory_max: Option<ChildMemoryMax>,
+
+    /// Whether to make local half-precision variants for supported providers.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_enum, default_value_t = ModelVariantsArg::Cached)]
+    pub(crate) model_variants: ModelVariantsArg,
+
+    /// Directory of released mixed-precision models for a validated
+    /// `MIGraphX` runtime.
+    #[arg(long)]
+    pub(crate) migraphx_fp16_model_dir: Option<PathBuf>,
 
     /// Disable downloading and refreshing Depth Pro 2 models, and stop clients
     /// from turning downloads on. Models already in the cache directory remain
@@ -475,6 +494,7 @@ impl RunArgs {
             state_memory: StateMemory::default(),
             grid: self.model_grid.into(),
             frames: None,
+            released_variant: None,
         }
     }
 
