@@ -63,7 +63,7 @@ libc = "0.2.191"
 libloading = "0.9.1"
 listenfd = "1.0.2"
 memmap2 = "0.9.12"
-naga = { version = "30.0.2", default-features = false, features = ["spv-out", "wgsl-in"] }
+naga = { version = "31.0.0", default-features = false, features = ["spv-out", "wgsl-in"] }
 ndarray = "0.17.2"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
   "api-23",
