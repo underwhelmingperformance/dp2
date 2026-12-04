@@ -211,7 +211,7 @@ impl HfModelSource {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_endpoint(endpoint: &Url) -> Result<Self, RemoteError> {
-        let _already_installed = rustls::crypto::ring::default_provider().install_default();
+        let _already_installed = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let user_agent = concat!("dp2/", env!("CARGO_PKG_VERSION"));
         let metadata = reqwest::Client::builder()
             .user_agent(user_agent)
