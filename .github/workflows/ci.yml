@@ -34,7 +34,7 @@ jobs:
       id-token: write # the OIDC token that the cache accepts for a push
     # The cache's trust rules accept this workflow at a `v*` tag, so the
     # reference cannot be a commit hash.
-    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.56 # zizmor: ignore[unpinned-uses]
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@37eded4045ce59ed9ed72cfaacd5109cbe60a5b4 # v0.0.56 # zizmor: ignore[unpinned-uses]
     with:
       url: https://cupboard.supply/t/dp2
       targets: .#cupboardBuildOutputs
@@ -52,7 +52,7 @@ jobs:
       attestations: write # sign build provenance for the published paths
       contents: read # check out the flake
       id-token: write # the OIDC token that the cache accepts for a push
-    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.56 # zizmor: ignore[unpinned-uses]
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@37eded4045ce59ed9ed72cfaacd5109cbe60a5b4 # v0.0.56 # zizmor: ignore[unpinned-uses]
     with:
       url: https://cupboard.supply/t/dp2
       targets: .#cupboardTestOutputs
