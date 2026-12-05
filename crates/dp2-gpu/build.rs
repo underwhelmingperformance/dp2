@@ -122,7 +122,7 @@ fn main() -> Result<(), BuildError> {
             .validate(&module)
             .map_err(|source| BuildError::Validate {
                 path: path.clone(),
-                source: Box::new(source),
+                source,
             })?;
         let words =
             spv::write_vec(&module, &info, &options, None).map_err(|source| BuildError::Write {
