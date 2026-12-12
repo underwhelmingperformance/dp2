@@ -25,7 +25,9 @@ use tokio::{io::Interest, net::UnixStream as TokioUnixStream};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
 use zlink::{
-    Call, Connection, Listener as _, Reply, Server, Service, interface,
+    Call, Connection, Listener as _, Reply, Server, Service,
+    connection::PeerInfo,
+    interface,
     service::{HandleResult, MethodReply},
     tokio::unix::{Listener, Stream as UnixStream, bind},
 };
@@ -767,15 +769,16 @@ impl Service<ClientSocket> for ClientService {
     async fn handle<'ser>(
         &'ser mut self,
         call: &'ser Call<Self::MethodCall<'_>>,
-        connection: &mut Connection<ClientSocket>,
+        peer_info: PeerInfo<'_, ClientSocket>,
         fds: Vec<OwnedFd>,
     ) -> HandleResult<
+        'ser,
         Self::ReplyParams<'ser>,
         Self::ReplyStream,
         Self::ReplyError<'ser>,
         Self::Upgrade,
     > {
-        let (reply, fds) = self.service.handle(call, connection, fds).await;
+        let (reply, fds) = self.service.handle(call, peer_info, fds).await;
         if matches!(
             call.method(),
             __Dp2ServiceMethodCall::__Field0(__Dp2InterfaceUserMethods::Shutdown(_))
