@@ -41,13 +41,24 @@ po-update:
 ts-generate:
     cargo run --quiet --locked --package dp2-wire-ts -- extensions/dp2@orangesquash.org.uk/src/generated/wire.ts
 
-ts-check: ts-generate
+# The pre-commit hook runs ts-check on every commit, so an installation that is
+# newer than the manifests is reused, and committing works offline.
+ts-deps:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd extensions/dp2@orangesquash.org.uk
+    installed=node_modules/.package-lock.json
+    if [ "$installed" -nt package.json ] && [ "$installed" -nt package-lock.json ]; then
+        exit 0
+    fi
+    npm ci --no-audit --no-fund
+
+ts-check: ts-generate ts-deps
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.json --noEmit
     tsc --project extensions/dp2@orangesquash.org.uk/tsconfig.test.json
     oxlint --config extensions/dp2@orangesquash.org.uk/oxlint.json --deny-warnings extensions/dp2@orangesquash.org.uk/src extensions/dp2@orangesquash.org.uk/tests
 
-ts-test: ts-generate
-    npm ci --prefix extensions/dp2@orangesquash.org.uk --no-audit --no-fund
+ts-test: ts-generate ts-deps
     npm test --prefix extensions/dp2@orangesquash.org.uk
 
 vm-test:
