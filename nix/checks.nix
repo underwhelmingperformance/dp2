@@ -9,11 +9,7 @@
   }: let
     inherit (config.dp2) craneLib commonArgs checkArgs checkArtifacts;
     args = checkArgs // {cargoArtifacts = checkArtifacts;};
-    inherit (config.dp2) extensionSrc;
-    extensionNodeModules = pkgs.importNpmLock.buildNodeModules {
-      npmRoot = ../extensions + "/dp2@orangesquash.org.uk";
-      inherit (pkgs) nodejs;
-    };
+    inherit (config.dp2) extensionSrc extensionNodeModules;
     # The settings application's widget tests need a display, so plain
     # `cargo test` skips them.
     settingsWidgets = craneLib.cargoTest (args
@@ -162,7 +158,10 @@
           pkgs.runCommandLocal "dp2-gnome-extension-tsc" {
             nativeBuildInputs = [pkgs.typescript];
           } ''
-            tsc --project ${extensionSrc}/tsconfig.json --noEmit
+            cp -r ${extensionSrc} src
+            chmod -R u+w src
+            ln -s ${extensionNodeModules}/node_modules src/node_modules
+            tsc --project src/tsconfig.json --noEmit
             touch "$out"
           '';
 

@@ -37,6 +37,8 @@ import {
   toggleView,
 } from "./views.js";
 
+type QuickSettings = NonNullable<typeof Main.panel.statusArea.quickSettings>;
+
 /**
  * The extension's Quick Settings toggle and top-bar indicator, driven by the
  * daemon's streams. Requests that fail are reported in a notification. A
@@ -52,9 +54,16 @@ export class DepthCamera {
   private readonly toggle: InstanceType<typeof DepthCameraToggle>;
   private readonly link: DaemonLink;
   private readonly menuHandler: number;
+  private readonly quickSettings: QuickSettings;
   private state: DaemonState = INITIAL_STATE;
 
   constructor(directory: string) {
+    const quickSettings = Main.panel.statusArea.quickSettings;
+    if (quickSettings === undefined) {
+      throw new Error("dp2: the top bar has no Quick Settings menu");
+    }
+    this.quickSettings = quickSettings;
+
     this.client = new Dp2Client(
       new VarlinkChannel(
         resolveSocketPath(),
@@ -86,7 +95,7 @@ export class DepthCamera {
       warningAction: (action) => this.runWarningAction(action),
     });
     this.indicator.quickSettingsItems.push(this.toggle);
-    Main.panel.statusArea.quickSettings.addExternalIndicator(this.indicator);
+    this.quickSettings.addExternalIndicator(this.indicator);
 
     this.link = this.connectDaemon(directory);
     this.menuHandler = this.toggle.menu.connect(
@@ -163,7 +172,7 @@ export class DepthCamera {
   }
 
   private downloadFailed(failure: DownloadFailure): void {
-    if (Main.panel.statusArea.quickSettings.menu.isOpen) {
+    if (this.quickSettings.menu.isOpen) {
       return;
     }
     const name =
@@ -182,7 +191,7 @@ export class DepthCamera {
           this.open("models");
           return;
         }
-        Main.panel.statusArea.quickSettings.menu.open();
+        this.quickSettings.menu.open();
         this.toggle.menu.open();
       },
     );

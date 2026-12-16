@@ -225,6 +225,11 @@ _: {
       ${lib.getExe dp2WireTs} "$out/src/generated/wire.ts"
     '';
 
+    extensionNodeModules = pkgs.importNpmLock.buildNodeModules {
+      npmRoot = ../extensions + "/dp2@orangesquash.org.uk";
+      inherit (pkgs) nodejs;
+    };
+
     gnomeShellExtension = pkgs.stdenvNoCC.mkDerivation {
       pname = "gnome-shell-extension-dp2";
       version = "0.1.0";
@@ -234,6 +239,7 @@ _: {
 
       buildPhase = ''
         runHook preBuild
+        ln -s ${extensionNodeModules}/node_modules node_modules
         tsc --project tsconfig.json --outDir dist
         runHook postBuild
       '';
@@ -263,7 +269,9 @@ _: {
       };
     };
   in {
-    dp2.extensionSrc = extensionSrc;
+    dp2 = {
+      inherit extensionSrc extensionNodeModules;
+    };
 
     packages =
       {

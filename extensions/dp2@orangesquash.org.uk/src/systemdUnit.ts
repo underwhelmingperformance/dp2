@@ -21,8 +21,9 @@ function callManager(
   replyType: GLib.VariantType | null,
   cancellable: Gio.Cancellable,
 ): Promise<GLib.Variant> {
+  const connection = Gio.DBus.session;
   return new Promise((resolve, reject) => {
-    Gio.DBus.session.call(
+    connection.call(
       SYSTEMD,
       MANAGER_PATH,
       MANAGER,
@@ -32,9 +33,9 @@ function callManager(
       Gio.DBusCallFlags.NONE,
       -1,
       cancellable,
-      (conn, res) => {
+      (_source, res) => {
         try {
-          resolve(conn.call_finish(res));
+          resolve(connection.call_finish(res));
         } catch (err) {
           reject(err);
         }

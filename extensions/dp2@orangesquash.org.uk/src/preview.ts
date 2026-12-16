@@ -26,7 +26,7 @@ export const PreviewMenuItem = GObject.registerClass(
     private container!: St.BoxLayout;
     private imageContent!: St.ImageContent;
     private nativeTexture!: Cogl.Texture | null;
-    private nativeContent!: Clutter.TextureContent | null;
+    private nativeContent!: Clutter.Content | null;
     private imageActor!: Clutter.Actor;
     private placeholder!: St.BoxLayout;
     private placeholderLabel!: St.Label;
@@ -46,10 +46,10 @@ export const PreviewMenuItem = GObject.registerClass(
         x_expand: true,
         style_class: "dp2-preview-box",
       });
-      this.imageContent = St.ImageContent.new_with_preferred_size(
-        PREVIEW_WIDTH,
-        PREVIEW_HEIGHT,
-      );
+      this.imageContent = new St.ImageContent({
+        preferred_width: PREVIEW_WIDTH,
+        preferred_height: PREVIEW_HEIGHT,
+      });
       this.nativeTexture = null;
       this.nativeContent = null;
       this.imageActor = new Clutter.Actor({

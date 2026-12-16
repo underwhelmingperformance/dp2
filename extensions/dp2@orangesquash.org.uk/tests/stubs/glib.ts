@@ -15,9 +15,10 @@ export const PRIORITY_DEFAULT = 0;
 export const SOURCE_CONTINUE = true;
 export const SOURCE_REMOVE = false;
 
+/** Stand-in for `GLib.Bytes`, which returns its contents from `get_data`. */
 export const Bytes = {
-  new(data: Uint8Array): Uint8Array {
-    return data;
+  new(data: Uint8Array): { get_data(): Uint8Array } {
+    return { get_data: () => data };
   },
 };
 

@@ -6,6 +6,16 @@
     "test": "vitest run"
   },
   "devDependencies": {
+    "@girs/atk-1.0": "5.6.0",
+    "@girs/clutter-51": "5.6.0",
+    "@girs/cogl-51": "5.6.0",
+    "@girs/gio-2.0": "5.6.0",
+    "@girs/girepository-3.0": "5.6.0",
+    "@girs/gjs": "5.6.0",
+    "@girs/glib-2.0": "5.6.0",
+    "@girs/gnome-shell": "51.0.1",
+    "@girs/gobject-2.0": "5.6.0",
+    "@girs/st-51": "5.6.0",
     "vitest": "5.1.2"
   }
 }

@@ -61,6 +61,11 @@
         description = "The GNOME Shell extension's source with its generated wire schemas";
       };
 
+      extensionNodeModules = lib.mkOption {
+        type = t.package;
+        description = "The GNOME Shell extension's npm development dependencies";
+      };
+
       devShellDigest = lib.mkOption {
         type = t.package;
         description = "Program that prints a digest of the files that define the development shell";
