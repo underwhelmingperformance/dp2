@@ -12,6 +12,7 @@ import { Dp2Client } from "./client.js";
 import { DaemonLink } from "./daemonLink.js";
 import type { DownloadFailure } from "./jobLedger.js";
 import { JobLedger } from "./jobLedger.js";
+import { logFailure } from "./log.js";
 import { loadPreview } from "./nativePreview.js";
 import { Notifier } from "./notifications.js";
 import { type PerformanceAction, performanceWarning } from "./performance.js";
@@ -109,7 +110,7 @@ export class DepthCamera {
       this.client,
       new SystemdUnit(DAEMON_UNIT),
       (event) => this.apply(event),
-      (err) => logError(err, "dp2: following the daemon failed"),
+      (err) => logFailure(err, "dp2: following the daemon failed"),
       {
         load: () => loadPreview(directory),
         present: (texture) => {
@@ -217,7 +218,7 @@ export class DepthCamera {
   }
 
   private failed(action: UserAction, err: unknown): void {
-    logError(err, `dp2: ${action}`);
+    logFailure(err, `dp2: ${action}`);
     this.notifier.notify(
       failureTitle(action),
       err instanceof Error ? err.message : String(err),

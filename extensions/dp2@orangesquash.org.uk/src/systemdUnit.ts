@@ -5,6 +5,7 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
+import { logFailure } from "./log.js";
 import type { UnitStateSource } from "./presence.js";
 
 const SYSTEMD = "org.freedesktop.systemd1";
@@ -117,7 +118,7 @@ export class SystemdUnit implements UnitStateSource {
       })
       .catch((err: unknown) => {
         if (!cancellable.is_cancelled()) {
-          logError(err, `dp2 could not follow the ${this.unit} unit`);
+          logFailure(err, `dp2 could not follow the ${this.unit} unit`);
         }
       });
     return () => {
