@@ -21,7 +21,7 @@ export class Notifier {
   }
 
   destroy(): void {
-    this.source?.destroy();
+    this.source?.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
     this.source = null;
   }
 

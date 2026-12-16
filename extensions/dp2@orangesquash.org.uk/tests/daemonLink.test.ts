@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type GLib from "gi://GLib";
 import { expect, it } from "vitest";
 
 import type { VarlinkConnection } from "../src/channel.js";
@@ -12,7 +13,7 @@ import type { PreviewFrameInfo } from "../src/generated/wire.js";
 import type { DaemonEvent } from "../src/state.js";
 import { EFFECTS } from "./daemon.js";
 import { FakeUnit } from "./fakeUnit.js";
-import { FakeConnection, flushMicrotasks } from "./fakes.js";
+import { FakeConnection, flushMicrotasks, sentText } from "./fakes.js";
 import { fireTimers } from "./stubs/glib.js";
 
 /**
@@ -30,8 +31,8 @@ class StartingDaemon {
   connect(): Promise<VarlinkConnection> {
     let method = "";
     return Promise.resolve({
-      send: (bytes: Uint8Array) => {
-        const text = new TextDecoder().decode(bytes).replace(/\0$/u, "");
+      send: (bytes: GLib.Bytes) => {
+        const text = sentText(bytes).replace(/\0$/u, "");
         const call: unknown = JSON.parse(text);
         method =
           typeof call === "object" &&
@@ -97,9 +98,9 @@ function previewChannel(
       const reply = { error: "org.varlink.service.ExpectedMore" };
       let parameters: Record<string, unknown> | null = null;
       return Promise.resolve({
-        send: (bytes: Uint8Array) => {
+        send: (bytes: GLib.Bytes) => {
           const call: { method: string; parameters: Record<string, unknown> } =
-            JSON.parse(new TextDecoder().decode(bytes).replace(/\0$/u, ""));
+            JSON.parse(sentText(bytes).replace(/\0$/u, ""));
           if (call.method.endsWith(".WatchPreview")) {
             parameters = call.parameters;
             requests.push(call.parameters);
@@ -160,8 +161,8 @@ function nativePreviewChannel(preview: VarlinkConnection): VarlinkChannel {
       const other = await daemon.connect();
       let connection = other;
       return {
-        send: (bytes: Uint8Array) => {
-          const call = new TextDecoder().decode(bytes);
+        send: (bytes: GLib.Bytes) => {
+          const call = sentText(bytes);
           if (call.includes('"uk.org.orangesquash.dp2.WatchPreview"')) {
             connection = preview;
           }

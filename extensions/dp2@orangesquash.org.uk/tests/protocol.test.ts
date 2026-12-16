@@ -2,15 +2,16 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type GLib from "gi://GLib";
 import { describe, expect, it } from "vitest";
 
 import { VarlinkReplyError, decodeReply, encodeCall } from "../src/protocol.js";
+import { sentText } from "./fakes.js";
 
-const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-function message(bytes: unknown): unknown {
-  const text = decoder.decode(bytes as Uint8Array);
+function message(bytes: GLib.Bytes): unknown {
+  const text = sentText(bytes);
   expect(text.endsWith("\0")).toBe(true);
   return JSON.parse(text.slice(0, -1));
 }

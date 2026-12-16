@@ -2,7 +2,14 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type GLib from "gi://GLib";
+
 import type { VarlinkConnection } from "../src/channel.js";
+
+/** Decodes the bytes that the extension sent as UTF-8 text. */
+export function sentText(bytes: GLib.Bytes): string {
+  return new TextDecoder().decode(bytes.get_data() ?? new Uint8Array());
+}
 
 /** A Varlink reply as the daemon sends it. */
 export interface WireReply {
@@ -29,9 +36,8 @@ export class FakeConnection implements VarlinkConnection {
     this.waiting = null;
   }
 
-  send(bytes: Uint8Array): Promise<void> {
-    const text = new TextDecoder().decode(bytes);
-    this.sent.push(JSON.parse(text.replace(/\0$/u, "")));
+  send(bytes: GLib.Bytes): Promise<void> {
+    this.sent.push(JSON.parse(sentText(bytes).replace(/\0$/u, "")));
     return Promise.resolve();
   }
 

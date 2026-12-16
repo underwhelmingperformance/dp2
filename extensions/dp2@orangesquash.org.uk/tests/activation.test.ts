@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type GLib from "gi://GLib";
 import { expect, it } from "vitest";
 
 import { VarlinkChannel } from "../src/channel.js";
@@ -9,7 +10,7 @@ import { Dp2Client } from "../src/client.js";
 import { DaemonLink } from "../src/daemonLink.js";
 import type { DaemonEvent } from "../src/state.js";
 import { FakeUnit } from "./fakeUnit.js";
-import { flushMicrotasks } from "./fakes.js";
+import { flushMicrotasks, sentText } from "./fakes.js";
 
 /** A channel that records the method of each call and never replies. */
 function silentChannel(methods: string[]): VarlinkChannel {
@@ -17,9 +18,9 @@ function silentChannel(methods: string[]): VarlinkChannel {
     "/run/dp2.sock",
     () =>
       Promise.resolve({
-        send: (bytes: Uint8Array) => {
+        send: (bytes: GLib.Bytes) => {
           const call: { method: string } = JSON.parse(
-            new TextDecoder().decode(bytes).replace(/\0$/u, ""),
+            sentText(bytes).replace(/\0$/u, ""),
           );
           methods.push(call.method.replace("uk.org.orangesquash.dp2.", ""));
           return Promise.resolve();
