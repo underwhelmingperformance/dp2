@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# actionlint does not know the ubuntu-26.04 runner label yet; declare it
+# here so the ubuntu v26 update passes the runner-label check.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
