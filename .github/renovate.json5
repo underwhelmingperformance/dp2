@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+
+  // The org-wide configuration from underwhelmingperformance/.github is
+  // applied as self-hosted defaults to every repository, and this file is
+  // merged on top of it. Only dp2-specific additions belong here.
+
+  // A partial Cargo.lock update can flip bindgen onto the wrong syn
+  // major for its prettyplease, which then fails to compile; see the
+  // script for the full explanation. Repair the pairing after every
+  // update so the branch always lands with a lockfile that builds.
+  // The command is permitted through `allowedCommands` in the central
+  // Renovate workflow.
+  postUpgradeTasks: {
+    commands: ["bash .github/renovate-post-upgrade.bash"],
+    fileFilters: ["Cargo.lock"],
+    executionMode: "branch",
+  },
+}
