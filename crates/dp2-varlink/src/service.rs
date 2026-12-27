@@ -1281,7 +1281,7 @@ mod tests {
                 socket.read_until(0, &mut reply).await?;
                 assert_eq!(
                     serde_json::from_slice::<serde_json::Value>(&reply[..reply.len() - 1])?,
-                    serde_json::json!({ "parameters": { "ok": true }, "continues": false })
+                    serde_json::json!({ "parameters": { "ok": true } })
                 );
             }
 
@@ -1381,7 +1381,7 @@ mod tests {
             assert_eq!(prefix, vec![b' '; queued].as_slice());
             assert_eq!(
                 ack,
-                Some(serde_json::json!({ "parameters": { "ok": true }, "continues": false }))
+                Some(serde_json::json!({ "parameters": { "ok": true } }))
             );
             Ok::<_, Box<dyn std::error::Error>>(())
         };
