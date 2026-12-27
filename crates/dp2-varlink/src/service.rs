@@ -781,7 +781,7 @@ impl Service<ClientSocket> for ClientService {
         let (reply, fds) = self.service.handle(call, peer_info, fds).await;
         if matches!(
             call.method(),
-            __Dp2ServiceMethodCall::__Field0(__Dp2InterfaceUserMethods::Shutdown(_))
+            __Dp2ServiceMethodCall::__Field0(__Dp2InterfaceMethodCall::Shutdown(_))
         ) && matches!(&reply, MethodReply::Single(Some(_)))
         {
             if !call.oneway() {
