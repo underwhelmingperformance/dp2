@@ -3236,7 +3236,7 @@ where
         let inference = done.inference.unwrap_or(elapsed);
         if let Some(previous) = self.last_depth_at.replace(now) {
             let interval = now.saturating_sub(previous).as_secs_f64();
-            self.depth_rate = (interval > 0.0).then(|| 1.0 / interval);
+            self.depth_rate = (interval > 0.0).then_some(1.0 / interval);
         }
         self.depth = Some(LatestDepth {
             map: Arc::new(map),
