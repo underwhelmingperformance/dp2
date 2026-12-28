@@ -47,3 +47,8 @@ SPDX-License-Identifier = "CC0-1.0"
 path = "crates/dp2-graph/proto/onnx.proto"
 SPDX-FileCopyrightText = "Copyright (c) ONNX Project Contributors"
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "nix/onnxruntime-eigen-sse2-pcmp-lt-int64-sign.patch"
+SPDX-FileCopyrightText = "Copyright (c) Microsoft Corporation"
+SPDX-License-Identifier = "MIT"
