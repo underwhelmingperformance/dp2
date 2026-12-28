@@ -131,6 +131,22 @@
       exec "$@" --remap-path-prefix="$NIX_BUILD_TOP=/build"
     '';
   in {
+    # nixpkgs' microsoft-gsl builds its tests with -Werror, and the
+    # current darwin clang rejects gsl/util under its lifetime-safety
+    # suggestions, which breaks onnxruntime (and so dp2) on darwin.
+    # GSL is header-only; skip its tests there until nixpkgs fixes it.
+    _module.args.pkgs = import inputs.nixpkgs {
+      inherit system;
+      overlays = [
+        (_final: prev: {
+          microsoft-gsl =
+            if prev.stdenv.hostPlatform.isDarwin
+            then prev.microsoft-gsl.overrideAttrs {doCheck = false;}
+            else prev.microsoft-gsl;
+        })
+      ];
+    };
+
     dp2 = {
       inherit craneLib rustfmtNightly rustToolchain;
 
