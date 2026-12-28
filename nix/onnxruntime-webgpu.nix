@@ -59,10 +59,20 @@ in
   base.overrideAttrs (final: previous: {
     pname = "onnxruntime-webgpu";
     version = "0.6.0";
-    src = fetchurl {
-      name = "onnxruntime-${ortRevision}.tar.gz";
+    # nixpkgs' onnxruntime (1.32.0) patches eigen, cpuinfo and onnx with
+    # files referenced as ${src}/cmake/patches/..., so src must be the
+    # unpacked tree rather than the tarball. The ROCm tree predates the
+    # eigen patch, so supply the copy from upstream v1.32.0 at the path
+    # nixpkgs expects.
+    src = fetchzip {
+      name = "onnxruntime-${ortRevision}";
       url = "https://codeload.github.com/ROCm/onnxruntime/tar.gz/${ortRevision}";
-      sha256 = "9270d12f1320e097ea41fca9f4715cb57f6166c7d45533970da2a0232f036048";
+      extension = "tar.gz";
+      hash = "sha256-/me5ZXupCQLQN2YxGX1GU4uZ2TWCKgmLy/ZWkxDQI+Q=";
+      postFetch = ''
+        cp ${./onnxruntime-eigen-sse2-pcmp-lt-int64-sign.patch} \
+          "$out/cmake/patches/eigen/sse2-pcmp-lt-int64-sign.patch"
+      '';
     };
     patches = [];
     outputs = ["out"];
@@ -90,7 +100,7 @@ in
       )
     '';
     cmakeFlags =
-      lib.filter (flag: !(lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_ONNX:" flag || lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_DLPACK:" flag)) previous.cmakeFlags
+      lib.filter (flag: !(lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_ONNX:" flag || lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_DLPACK:" flag || lib.hasPrefix "-DFETCHCONTENT_SOURCE_DIR_PYTORCH_CPUINFO:" flag)) previous.cmakeFlags
       ++ [
         (lib.cmakeFeature "FETCHCONTENT_SOURCE_DIR_ONNX" "${onnxSource}")
         (lib.cmakeBool "onnxruntime_USE_WEBGPU" true)
